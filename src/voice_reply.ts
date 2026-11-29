@@ -14,7 +14,7 @@ import { getSetting, setSetting } from "./db.js";
 import { getRoleModel, NoModelError, voiceTtsRole } from "./model_settings.js";
 import { assertTestSeam } from "./test_seam.js";
 import { logLlmUsage } from "./usage.js";
-import type { VoiceCard } from "./voice_cards.js";
+import { canRideVoiceNote, type VoiceCard } from "./voice_cards.js";
 import { emailProviderWrite, EmailOperationError, noteEmailFailure } from "./email_outcomes.js";
 
 export const VOICE_REPLIES_SETTING = "voice_replies";
@@ -331,8 +331,13 @@ export async function deliverVoiceTurn(input: {
   const cards = input.cards ?? [];
   const withButtons = cards.filter((card) => card.keyboard);
   // The card whose buttons ride on the voice note comes first, so its caption (which
-  // names everyone those buttons confirm) is never the part a long caption loses.
-  const onVoice = [...withButtons.slice(0, 1), ...cards.filter((card) => !card.keyboard)];
+  // names everyone those buttons confirm) is never the part a long caption loses. A
+  // whole-text card too long for a caption never rides: it and the cards after it go
+  // as messages of their own, in order.
+  const first = withButtons[0];
+  const rider = first && canRideVoiceNote(first) ? first : undefined;
+  const ownMessages = withButtons.filter((card) => card !== rider);
+  const onVoice = [...(rider ? [rider] : []), ...cards.filter((card) => !card.keyboard)];
   const emailCard = onVoice.find(card => card.emailCard)?.emailCard;
   const spoken = speechText(input.replyText);
   const messageId = spoken
@@ -341,7 +346,7 @@ export async function deliverVoiceTurn(input: {
         chatId: input.chatId,
         spoken,
         caption: voiceCaption(spoken, onVoice.map((card) => card.caption)),
-        keyboard: withButtons[0]?.keyboard,
+        keyboard: rider?.keyboard,
         sourceText: input.sourceText,
         emailCard,
       })
@@ -351,7 +356,7 @@ export async function deliverVoiceTurn(input: {
       card.posted = true;
       card.onPosted?.(messageId);
     }
-    for (const card of withButtons.slice(1)) {
+    for (const card of ownMessages) {
       await input.postCard(card);
     }
     return { sentVoice: true, sentText: false };

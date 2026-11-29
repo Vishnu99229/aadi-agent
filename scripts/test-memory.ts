@@ -45,6 +45,8 @@ const {
 const {
   captureFromUserMessage,
   clearShownForgetForTests,
+  forgetCardGroups,
+  forgetMemoriesFromTool,
   OWN_MESSAGE_ONLY,
   SENSITIVE_REFUSAL,
   setMemoryTestHooks,
@@ -57,6 +59,9 @@ const { FORWARDED_TOOLS } = await import("../src/tools/index.ts");
 const { wrapForwardedContent } = await import("../src/security/owner_lock.ts");
 const { clearRoleModel, getRoleModel, JOB, setRoleModel } = await import("../src/model_settings.ts");
 const { modelReply, nextMessageId } = await import("./fakes.ts");
+const { CARD_CAPTION_CHARS, canRideVoiceNote, collectVoiceCards, postCard } = await import("../src/voice_cards.ts");
+const { deliverVoiceTurn, resetVoiceReplyTestHooks, setVoiceReplyTestHooks } = await import("../src/voice_reply.ts");
+const { TELEGRAM_MESSAGE_LIMIT } = await import("../src/telegram_io.ts");
 
 function assert(condition: boolean, message: string): void {
   if (!condition) {
@@ -200,22 +205,28 @@ testForgetAllCount();
 // ---- the model decides, through the memory tools ----
 
 /** Cards the memory tools posted: their text and the callback on each button. */
-const cards: Array<{ text: string; buttons: string[] }> = [];
-setMemoryTestHooks({
-  telegram: {
-    sendMessage: async (
-      _chatId: unknown,
-      text: string,
-      other?: { reply_markup?: { inline_keyboard?: Array<Array<{ callback_data?: string }>> } },
-    ) => {
-      cards.push({
-        text,
-        buttons: (other?.reply_markup?.inline_keyboard ?? []).flat().map((button) => button.callback_data ?? ""),
-      });
-      return { message_id: nextMessageId(), date: 0, chat: { id: CHAT, type: "private" }, text };
-    },
-  } as unknown as Api,
-});
+const cards: Array<{ text: string; buttons: string[]; labels: string[] }> = [];
+/** When set, a message whose text it matches is refused, the way Telegram can refuse one. */
+let refuseSend: ((text: string) => boolean) | undefined;
+const memoryTelegram = {
+  sendMessage: async (
+    _chatId: unknown,
+    text: string,
+    other?: { reply_markup?: { inline_keyboard?: Array<Array<{ text?: string; callback_data?: string }>> } },
+  ) => {
+    if (refuseSend?.(text)) {
+      throw new Error("Telegram refused the message");
+    }
+    const buttons = (other?.reply_markup?.inline_keyboard ?? []).flat();
+    cards.push({
+      text,
+      buttons: buttons.map((button) => button.callback_data ?? ""),
+      labels: buttons.map((button) => button.text ?? ""),
+    });
+    return { message_id: nextMessageId(), date: 0, chat: { id: CHAT, type: "private" }, text };
+  },
+} as unknown as Api;
+setMemoryTestHooks({ telegram: memoryTelegram });
 
 type ModelStep = { text?: string; tools?: Array<{ name: string; input?: unknown }> };
 
@@ -490,6 +501,199 @@ const second = createMemory({ content: `${maxis} prefers email over calls`, cate
   ], "forwarded");
   assert(getMemory(kept.id) !== undefined, "a forward forgets nothing");
   deleteMemory(kept.id);
+}
+
+// ---- forget cards: every Forget button beside its whole memory line ----
+
+/** Each listed line is a memory's id and its whole text, and the buttons are exactly
+ *  those ids, in the same order, labelled with the same id. */
+function assertExactButtons(text: string, buttons: readonly string[], labels: readonly string[]): number[] {
+  const lines = text.split("\n").slice(1);
+  const listed = lines.map((line) => Number(/^#(\d+) /.exec(line)?.[1]));
+  for (const [index, id] of listed.entries()) {
+    const memory = getMemory(id);
+    assert(memory !== undefined && lines[index] === `#${id} ${memory.content}`, `line ${index} shows memory #${id} in full (${lines[index]?.slice(0, 60)})`);
+  }
+  const pressed = buttons.map((data) => Number(data.replace("mem:forget:", "")));
+  assert(JSON.stringify(pressed) === JSON.stringify(listed), `buttons ${pressed.join(",")} are the listed ids ${listed.join(",")}`);
+  assert(labels.length === 0 || labels.every((label, index) => label === `Forget #${listed[index]}`), `labels match their ids (${labels.join(",")})`);
+  return listed;
+}
+const keyboardOf = (keyboard?: { inline_keyboard: Array<Array<{ text: string; callback_data?: string }>> }) => ({
+  buttons: (keyboard?.inline_keyboard ?? []).flat().map((button) => button.callback_data ?? ""),
+  labels: (keyboard?.inline_keyboard ?? []).flat().map((button) => button.text),
+});
+const makeMemories = (count: number, words: number, label: string) =>
+  Array.from({ length: count }, (_, index) =>
+    createMemory({
+      content: `${MARKER} ${label} ${index} ${"detail ".repeat(words).trim()}`,
+      category: "other",
+      tag: "work",
+      source: "explicit",
+    }),
+  );
+const dropAll = (memories: ReadonlyArray<{ id: number }>) => {
+  for (const memory of memories) {
+    deleteMemory(memory.id);
+  }
+};
+setRoleModel("voice.tts.en", "sarvam", "test-tts-en", "test");
+const voiceNotes: Array<{ caption: string; buttons: string[]; labels: string[] }> = [];
+const voiceWorks = () =>
+  setVoiceReplyTestHooks({
+    fetch: async () => new Response(JSON.stringify({ audios: [Buffer.from("x").toString("base64")] }), { status: 200 }),
+    sendVoice: async (_api, _chat, _path, caption, keyboard) => {
+      voiceNotes.push({ caption: caption ?? "", ...keyboardOf(keyboard as never) });
+      return nextMessageId();
+    },
+  });
+/** A spoken turn: forget_memory runs with its cards held, then the turn is delivered. */
+async function spokenForget(memoryIds: number[], replyText = "Which one should I forget?") {
+  const collector = collectVoiceCards();
+  const result = await collector.run(() => forgetMemoriesFromTool({ memoryIds, chatId: CHAT }));
+  const held = collector.close();
+  const texts: string[] = [];
+  const outcome = await deliverVoiceTurn({
+    api: {} as Api,
+    chatId: CHAT,
+    replyText,
+    sourceText: "forget the detail notes",
+    cards: held,
+    sendText: async (text) => {
+      texts.push(text);
+    },
+    postCard: (card) => postCard(memoryTelegram, CHAT, card),
+  });
+  return { result, held, outcome, texts };
+}
+
+// A short list, typed: one message, its buttons are its lines.
+{
+  clearShownForgetForTests();
+  cards.length = 0;
+  const short = makeMemories(2, 3, "short");
+  await forgetMemoriesFromTool({ memoryIds: short.map((m) => m.id), chatId: CHAT });
+  assert(cards.length === 1, `one message (${cards.length})`);
+  const listed = assertExactButtons(cards[0]!.text, cards[0]!.buttons, cards[0]!.labels);
+  assert(listed.slice().sort().join(",") === short.map((m) => m.id).sort().join(","), "both memories are on it");
+  dropAll(short);
+  passed.push("forget card, short list: one message whose Forget buttons are exactly its memory lines");
+}
+
+// A short list on a spoken turn: it fits the caption, so it rides the voice note whole.
+{
+  clearShownForgetForTests();
+  cards.length = 0;
+  voiceNotes.length = 0;
+  voiceWorks();
+  const short = makeMemories(2, 3, "spoken");
+  const said = await spokenForget(short.map((m) => m.id));
+  assert(said.held.length === 1 && canRideVoiceNote(said.held[0]!) && said.held[0]!.caption === said.held[0]!.text, "the whole card is its caption");
+  assert(said.outcome.sentVoice && !said.outcome.sentText && said.texts.length === 0, "the reply is a voice note");
+  assert(voiceNotes.length === 1 && cards.length === 0, "and nothing else is posted");
+  assert(voiceNotes[0]!.caption.startsWith("Which one should I forget?") && voiceNotes[0]!.caption.includes(said.held[0]!.text), "the voice note keeps Aadi's words and carries the whole list");
+  assertExactButtons(said.held[0]!.text, voiceNotes[0]!.buttons, voiceNotes[0]!.labels);
+  // Shown, so his "both" can now forget both.
+  await forgetMemoriesFromTool({ memoryIds: short.map((m) => m.id), chatId: CHAT });
+  assert(short.every((m) => getMemory(m.id) === undefined), "the shown list was recorded once the voice note went");
+  passed.push("forget card, spoken short list: rides the voice note with its whole text and its exact buttons");
+}
+
+// Over 450 characters on a spoken turn: no buttons on the voice note; the list goes whole as its own message.
+{
+  clearShownForgetForTests();
+  cards.length = 0;
+  voiceNotes.length = 0;
+  voiceWorks();
+  const long = makeMemories(6, 14, "long");
+  const said = await spokenForget(long.map((m) => m.id));
+  const card = said.held[0]!;
+  assert(said.held.length === 1 && card.text.length > CARD_CAPTION_CHARS, `one card over ${CARD_CAPTION_CHARS} characters (${card.text.length})`);
+  assert(card.caption === "" && !canRideVoiceNote(card), "it has no shortened caption and can't ride the voice note");
+  assert(said.outcome.sentVoice && voiceNotes.length === 1, "the voice reply still goes");
+  assert(voiceNotes[0]!.buttons.length === 0 && voiceNotes[0]!.caption === "Which one should I forget?", `the voice note has Aadi's words and no Forget buttons (${voiceNotes[0]!.caption.slice(0, 80)})`);
+  assert(cards.length === 1 && cards[0]!.text === card.text, "the whole list follows as a message of its own");
+  const listed = assertExactButtons(cards[0]!.text, cards[0]!.buttons, cards[0]!.labels);
+  assert(listed.length === long.length, "every memory is on it");
+  dropAll(long);
+  passed.push("forget card, spoken list over 450 characters: the voice note carries no buttons, the full list follows with its exact buttons");
+}
+
+// Over one Telegram message: several messages, each whole lines with exactly their buttons.
+{
+  clearShownForgetForTests();
+  cards.length = 0;
+  const many = makeMemories(45, 18, "many");
+  const { groups } = forgetCardGroups(many);
+  assert(groups.length > 1, `split into several cards (${groups.length})`);
+  const result = JSON.parse(await forgetMemoriesFromTool({ memoryIds: many.map((m) => m.id), chatId: CHAT })) as { shown_for_choice?: Array<{ id: number }> };
+  assert(cards.length === groups.length, `one message per card (${cards.length})`);
+  assert(cards[0]!.text.startsWith("Several memories matched:") && cards.slice(1).every((c) => c.text.startsWith("More that matched:")), "in order");
+  const everyId: number[] = [];
+  for (const posted of cards) {
+    assert(posted.text.length <= TELEGRAM_MESSAGE_LIMIT, `each fits one message (${posted.text.length})`);
+    everyId.push(...assertExactButtons(posted.text, posted.buttons, posted.labels));
+  }
+  assert(everyId.slice().sort().join(",") === many.map((m) => m.id).sort().join(","), "every memory exactly once, with its own button");
+  assert(result.shown_for_choice?.length === many.length, "the model is told all were shown");
+  dropAll(many);
+  passed.push("forget card, list over one message: split into messages, each with whole lines and exactly their buttons");
+}
+
+// A message Telegram refuses: those memories get no button and are not counted as shown.
+{
+  clearShownForgetForTests();
+  cards.length = 0;
+  const many = makeMemories(45, 18, "refused");
+  const { groups } = forgetCardGroups(many);
+  const refusedIds = groups[1]!.map((m) => m.id);
+  refuseSend = (text) => text.includes(`#${refusedIds[0]} `);
+  const result = JSON.parse(await forgetMemoriesFromTool({ memoryIds: many.map((m) => m.id), chatId: CHAT })) as {
+    shown_for_choice?: Array<{ id: number }>;
+    not_shown?: Array<{ id: number }>;
+  };
+  const buttoned = cards.flatMap((posted) => assertExactButtons(posted.text, posted.buttons, posted.labels));
+  assert(refusedIds.every((id) => !buttoned.includes(id)), "no Forget button for a memory whose message failed");
+  assert(cards.length === groups.length - 1, "the other messages still went");
+  assert(refusedIds.every((id) => result.not_shown?.some((item) => item.id === id)) && !refusedIds.some((id) => result.shown_for_choice?.some((item) => item.id === id)), "the model is told which were not shown");
+  // Not shown, so a batch including them is not deleted.
+  const shownId = groups[0]![0]!.id;
+  refuseSend = undefined;
+  await forgetMemoriesFromTool({ memoryIds: [shownId, refusedIds[0]!], chatId: CHAT });
+  assert(getMemory(shownId) !== undefined && getMemory(refusedIds[0]!) !== undefined, "a batch with an unshown memory deletes nothing");
+  dropAll(many);
+  passed.push("forget card, failed text delivery: no button and no batch delete for memories whose text didn't post");
+}
+
+// The voice fails: the reply goes as text, then the list in full; a list that fails gets no buttons.
+{
+  clearShownForgetForTests();
+  cards.length = 0;
+  setVoiceReplyTestHooks({ fetch: async () => new Response("nope", { status: 500 }) });
+  const long = makeMemories(6, 14, "fallback");
+  const said = await spokenForget(long.map((m) => m.id), "Which of these?");
+  assert(!said.outcome.sentVoice && said.outcome.sentText && said.texts[0] === "Which of these?", "the reply arrives as text");
+  assert(cards.length === 1 && cards[0]!.text === said.held[0]!.text, "then the whole list");
+  assertExactButtons(cards[0]!.text, cards[0]!.buttons, cards[0]!.labels);
+  dropAll(long);
+
+  clearShownForgetForTests();
+  cards.length = 0;
+  const lost = makeMemories(2, 3, "lost");
+  refuseSend = (text) => text.startsWith("Several memories matched:");
+  let threw = false;
+  try {
+    await spokenForget(lost.map((m) => m.id), "Which?");
+  } catch {
+    threw = true;
+  }
+  refuseSend = undefined;
+  assert(threw && cards.length === 0, "the list's message failed, and no buttons went anywhere");
+  await forgetMemoriesFromTool({ memoryIds: lost.map((m) => m.id), chatId: CHAT });
+  assert(lost.every((m) => getMemory(m.id) !== undefined), "so they were never counted as shown");
+  dropAll(lost);
+  resetVoiceReplyTestHooks();
+  passed.push("forget card, voice fails: text then the whole list; a list whose message fails has no buttons and isn't counted as shown");
 }
 
 // ---- auto-capture: structure only, and only on the memory_autosave role ----

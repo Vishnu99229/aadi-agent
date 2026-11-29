@@ -28,8 +28,13 @@ import {
 } from "./account_logic.js";
 import { completeBackground } from "./llm.js";
 import { assertTestSeam } from "./test_seam.js";
-import { installCaptionEditFallback, installNetworkRetry, installOutgoingTextGuard } from "./telegram_io.js";
-import { holdForVoiceNote, postCard, shortCardText } from "./voice_cards.js";
+import {
+  installCaptionEditFallback,
+  installNetworkRetry,
+  installOutgoingTextGuard,
+  TELEGRAM_MESSAGE_LIMIT,
+} from "./telegram_io.js";
+import { holdForVoiceNote, postCard, shortCardText, type VoiceCard } from "./voice_cards.js";
 import {
   addDaysYmd,
   autoCaptureSkip,
@@ -112,8 +117,15 @@ function shownForgetIds(chatId: number, now = Date.now()): ReadonlySet<number> |
   return shown.ids;
 }
 
-function noteShownForget(chatId: number, ids: readonly number[]): void {
-  shownForget.set(chatId, { ids: new Set(ids), expiresAt: Date.now() + SHOWN_FORGET_TTL_MS });
+/** Adds memories to the chat's shown list once the message listing them is posted. */
+function addShownForget(chatId: number, ids: readonly number[]): void {
+  const now = Date.now();
+  const shown = shownForget.get(chatId);
+  const live = shown && shown.expiresAt > now ? shown.ids : new Set<number>();
+  for (const id of ids) {
+    live.add(id);
+  }
+  shownForget.set(chatId, { ids: live, expiresAt: now + SHOWN_FORGET_TTL_MS });
 }
 
 function dropFromShownForget(chatId: number | undefined, ids: readonly number[]): void {
@@ -597,11 +609,94 @@ function forgetKeyboard(memories: readonly MemoryRecord[]): InlineKeyboard {
   return keyboard;
 }
 
+const FORGET_HEADING = "Several memories matched:";
+const FORGET_MORE_HEADING = "More that matched:";
+
+function forgetLine(memory: MemoryRecord): string {
+  return `#${memory.id} ${memory.content}`;
+}
+
+function forgetCardText(memories: readonly MemoryRecord[], first: boolean): string {
+  return [first ? FORGET_HEADING : FORGET_MORE_HEADING, ...memories.map(forgetLine)].join("\n");
+}
+
+/**
+ * The forget list as cards that each fit one Telegram message, in order. Every card
+ * lists whole memory lines and carries exactly their Forget buttons. A memory whose
+ * line can't fit in one message gets no card and no button.
+ */
+export function forgetCardGroups(memories: readonly MemoryRecord[]): {
+  groups: MemoryRecord[][];
+  tooLong: MemoryRecord[];
+} {
+  const groups: MemoryRecord[][] = [];
+  const tooLong: MemoryRecord[] = [];
+  for (const memory of memories) {
+    // Checked under the longer heading, so it fits on any card.
+    if (forgetCardText([memory], true).length > TELEGRAM_MESSAGE_LIMIT) {
+      tooLong.push(memory);
+      continue;
+    }
+    const last = groups.at(-1);
+    if (last && forgetCardText([...last, memory], groups.length === 1).length <= TELEGRAM_MESSAGE_LIMIT) {
+      last.push(memory);
+    } else {
+      groups.push([memory]);
+    }
+  }
+  return { groups, tooLong };
+}
+
+/**
+ * Shows the forget list. A card held for a spoken turn's voice note rides it only when
+ * its whole text fits the caption (voice_reply.ts deliverVoiceTurn); otherwise it is
+ * posted as a message of its own. A memory joins the chat's shown list only once the
+ * message listing it is posted, so no button and no batch delete ever stands for a
+ * memory he was not shown in full.
+ */
+async function showForgetCards(chatId: number, memories: readonly MemoryRecord[]): Promise<{
+  shown: MemoryRecord[];
+  notShown: MemoryRecord[];
+  held: boolean;
+}> {
+  // A new list replaces the last one.
+  shownForget.delete(chatId);
+  const { groups, tooLong } = forgetCardGroups(memories);
+  const shown: MemoryRecord[] = [];
+  const notShown: MemoryRecord[] = [...tooLong];
+  let held = false;
+  for (const [index, group] of groups.entries()) {
+    const text = forgetCardText(group, index === 0);
+    const ids = group.map((memory) => memory.id);
+    const card: VoiceCard = {
+      text,
+      caption: shortCardText(text, { wholeText: true }),
+      keyboard: forgetKeyboard(group),
+      wholeText: true,
+      onPosted: () => addShownForget(chatId, ids),
+    };
+    if (holdForVoiceNote(card)) {
+      held = true;
+      shown.push(...group);
+      continue;
+    }
+    try {
+      await postCard(memoryApi(), chatId, card);
+      shown.push(...group);
+    } catch (error) {
+      const errorType = error instanceof Error ? error.name : "UnknownError";
+      console.error(`Memory forget card failed (${errorType}): ${ids.length} memories not shown.`);
+      notShown.push(...group);
+    }
+  }
+  return { shown, notShown, held };
+}
+
 /**
  * forget_memory, after the dispatcher has checked the turn is his own message.
  * The model passes the ids it means. One memory is deleted and confirmed. Several
  * are deleted together only when every one was on the forget card just shown in
- * this chat (his answer to that list); otherwise they go on a card with a Forget
+ * this chat (his answer to that list); otherwise they go on cards with a Forget
  * button each and nothing is deleted.
  */
 export async function forgetMemoriesFromTool(input: {
@@ -630,16 +725,23 @@ export async function forgetMemoriesFromTool(input: {
       text: `Forgotten ${removed.map((id) => `#${id}`).join(" and ")}.`,
     });
   }
-  const text = `Several memories matched:\n${found.map((memory) => `#${memory.id} ${memory.content}`).join("\n")}`;
-  noteShownForget(input.chatId, found.map((memory) => memory.id));
-  const posted = await showMemoryCard(input.chatId, text, forgetKeyboard(found));
+  const shownCards = await showForgetCards(input.chatId, found);
+  // In card order, so his answer in words ("the second one") can be resolved next turn.
+  const listed = (memories: readonly MemoryRecord[]) => memories.map((memory) => ({ id: memory.id, memory: memory.content }));
+  if (shownCards.shown.length === 0) {
+    return JSON.stringify({
+      forgotten: [],
+      not_shown: listed(shownCards.notShown),
+      hint: `Nothing was deleted. The card could not be posted, so there are no Forget buttons: give him this list and ask which.\n${found.map(forgetLine).join("\n")}`,
+    });
+  }
   return JSON.stringify({
     forgotten: [],
-    // In card order, so his answer in words ("the second one") can be resolved next turn.
-    shown_for_choice: found.map((memory) => ({ id: memory.id, memory: memory.content })),
-    hint: posted
-      ? "Nothing was deleted. Vishnu was shown these memories with a Forget button each. Ask which in one short line and don't repeat the list."
-      : `Nothing was deleted. The card could not be posted: give him this list and ask which.\n${text}`,
+    shown_for_choice: listed(shownCards.shown),
+    ...(shownCards.notShown.length > 0 ? { not_shown: listed(shownCards.notShown) } : {}),
+    hint: `Nothing was deleted. Vishnu ${shownCards.held ? "will see" : "was shown"} these memories with a Forget button each. Ask which in one short line and don't repeat the list.${
+      shownCards.notShown.length > 0 ? " The ones in not_shown have no button: tell him those in words." : ""
+    }`,
   });
 }
 
