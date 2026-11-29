@@ -30,7 +30,7 @@ import { clearLlmBackendFlagsForTests } from "../src/llm_fallback.ts";
 import { formatAgentsReport, initMetrics, optimizationStats } from "../src/metrics.ts";
 import { getAgentModelSetting, resetAgentModelSettings, setAgentModelSetting } from "../src/models/agent_models.ts";
 import { circuitState, formatProviderHealth, recordCall, resetCircuitsForTests, setCircuitProbe } from "../src/models/circuit.ts";
-import { computeRecommendations, decideRecommendation, formatRecommendations, listRecommendations } from "../src/models/evaluation.ts";
+import { computeRecommendations, decideRecommendation, expireLegacyRecommendations, formatRecommendations, listRecommendations } from "../src/models/evaluation.ts";
 import { formatAgentHealthLines } from "../src/scheduler.ts";
 import { modelReply, nextMessageId } from "./fakes.ts";
 
@@ -442,6 +442,8 @@ passed.push("corrections: clear corrections, retries and complaints tied to the 
 
 // ---------------------------------------------------------------- recommendations
 resetAgentModelSettings();
+// The startup cutover first, as at a real start: only runs recorded after it are measured.
+expireLegacyRecommendations();
 setAgentModelSetting("knowledge", { primary: "kimi:test-model-a", fallbacks: [] });
 const insert = db.prepare(
   `INSERT INTO metric_agent_runs (created_at, agent_id, kind, primary_model, served_model, fallback, model_calls, input_tokens, output_tokens, cost_usd, latency_ms, tool_calls, tool_errors, outcome)

@@ -5,6 +5,7 @@ import {
   MODEL_PROVIDER_LABELS,
   MODEL_ROLES,
   roleDef,
+  roleModelProblem,
   seedModelSettingsFromEnv,
   setRoleModel,
   type ModelProvider,
@@ -67,6 +68,10 @@ export async function setModelFromCommand(
       };
     }
     provider = holders[0]!;
+  }
+  const problem = roleModelProblem(def.id, provider, modelId);
+  if (problem) {
+    return { ok: false, text: problem };
   }
   setRoleModel(def.id, provider, modelId, options.source ?? "set-model");
   return {

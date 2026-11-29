@@ -193,7 +193,7 @@ function shouldOpen(breaker: Breaker): string | undefined {
   return undefined;
 }
 
-/** Records one call's outcome against a breaker key ("gemini" or "model:gemini:flash"). */
+/** Records one call's outcome against a breaker key (a provider, or "model:<provider>:<id>"). */
 export function recordCall(key: string, outcome: CallOutcome, ms: number, now = Date.now()): void {
   const breaker = breakerOf(key);
   breaker.samples.push({ at: now, outcome, ms });

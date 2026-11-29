@@ -12,6 +12,7 @@ import {
   MODEL_PROVIDER_LABELS,
   MODEL_ROLES,
   roleDef,
+  roleModelProblem,
   setModelEffort,
   setModelPrice,
   setRoleModel,
@@ -243,6 +244,11 @@ export async function handleModelSettingsCallback(ctx: Context): Promise<void> {
       await ctx.reply("That list changed. Pick again.");
       return;
     }
+    const problem = roleModelProblem(role.id, b, modelId);
+    if (problem) {
+      await show(ctx, roleView(role, `Nothing was saved: ${problem}`), true);
+      return;
+    }
     setRoleModel(role.id, b, modelId, "telegram");
     await show(ctx, roleView(role, savedText(role, b, modelId)), true);
     return;
@@ -291,6 +297,11 @@ export async function handleTypedModelInput(ctx: Context, text: string): Promise
     const modelId = text.trim();
     if (!role || !modelId) {
       await ctx.reply("Nothing was saved: the id was empty.");
+      return true;
+    }
+    const problem = roleModelProblem(role.id, waiting.provider, modelId);
+    if (problem) {
+      await ctx.reply(`Nothing was saved: ${problem}`, { reply_markup: roleView(role).keyboard });
       return true;
     }
     setRoleModel(role.id, waiting.provider, modelId, "telegram");

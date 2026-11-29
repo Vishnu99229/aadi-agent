@@ -274,16 +274,44 @@ function logChange(role: string, model: RoleModel | undefined, source: string): 
 }
 
 /** Saves the exact id, as given. Takes effect on the next call: nothing caches it. */
-export function setRoleModel(role: string, provider: string, modelId: string, source: string): RoleModel {
+const MODEL_ID_MAX = 200;
+
+/**
+ * The one validation for every write of a role's model: Settings → Models, the
+ * set-model script, an accepted recommendation and the first-start seed. It
+ * checks the shape only (a known role, a provider that can serve it, one exact
+ * id); it never maps or rewrites the id. Undefined when it may be saved.
+ */
+export function roleModelProblem(role: string, provider: string, modelId: string): string | undefined {
   const def = roleDef(role);
   if (!def) {
-    throw new Error(`Unknown model role: ${role}`);
+    return `Unknown model role: ${role}.`;
   }
   if (!isModelProvider(provider) || !def.providers.includes(provider)) {
-    throw new Error(`${MODEL_PROVIDER_LABELS[provider as ModelProvider] ?? provider} can't serve ${def.label}.`);
+    return `${MODEL_PROVIDER_LABELS[provider as ModelProvider] ?? (provider || "No provider")} can't serve ${def.label}.`;
   }
   if (!modelId) {
-    throw new Error("A model id is required.");
+    return "A model id is required.";
+  }
+  if (modelId !== modelId.trim()) {
+    return "A model id can't start or end with a space.";
+  }
+  for (let index = 0; index < modelId.length; index += 1) {
+    const code = modelId.charCodeAt(index);
+    if (code < 32 || code === 127) {
+      return "A model id is one line, with no control characters.";
+    }
+  }
+  if (modelId.length > MODEL_ID_MAX) {
+    return `A model id is at most ${MODEL_ID_MAX} characters.`;
+  }
+  return undefined;
+}
+
+export function setRoleModel(role: string, provider: string, modelId: string, source: string): RoleModel {
+  const problem = roleModelProblem(role, provider, modelId);
+  if (problem || !isModelProvider(provider)) {
+    throw new Error(problem ?? `Unknown provider: ${provider}.`);
   }
   db.prepare(`
     INSERT INTO model_settings (role, provider, model_id, source, updated_at) VALUES (?, ?, ?, ?, ?)
@@ -570,7 +598,16 @@ export function seedModelSettingsFromEnv(env: Env = process.env): { already: boo
   const existing = new Set(
     (db.prepare("SELECT role FROM model_settings").all() as Array<{ role: string }>).map((row) => row.role),
   );
-  const roles = plan.roles.filter((entry) => !existing.has(entry.role));
+  const roles = plan.roles.filter((entry) => {
+    if (existing.has(entry.role)) {
+      return false;
+    }
+    const problem = roleModelProblem(entry.role, entry.provider, entry.modelId);
+    if (problem) {
+      console.log(`Model settings: not seeding ${entry.role} from ${entry.from.join(" + ")}: ${problem}`);
+    }
+    return problem === undefined;
+  });
   for (const entry of roles) {
     setRoleModel(entry.role, entry.provider, entry.modelId, "env_seed");
   }
