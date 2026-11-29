@@ -15,15 +15,17 @@ ensureTestEnv();
 const {
   autoCaptureSkip,
   confirmationLine,
-  findMemoryToUpdate,
   formatMemoryContextBlock,
   formatMemoryLine,
   groupedMemoryText,
   isPastEventDate,
   isSensitiveMemoryText,
   kolkataYmd,
+  normalizedMemoryText,
   parseExtractedFacts,
   ranMemoryTool,
+  rankMemoryCandidates,
+  validUpdateTarget,
 } = await import("../src/memory_logic.ts");
 const {
   clearMessages,
@@ -34,6 +36,8 @@ const {
   getRecentMessages,
   isMemoriesFtsReady,
   listMemories,
+  memoryHistory,
+  restoreMemoryVersion,
   saveMessage,
   searchMemories,
   updateMemory,
@@ -75,8 +79,8 @@ function testSensitiveIsTheRedaction(): void {
   passed.push("secrets: every save is checked by the existing redaction");
 }
 
-function testUpdateScoring(): void {
-  const existing = [
+function testCandidatesOnlyRank(): void {
+  const pool = [
     {
       id: 1,
       content: "Eternal demo is on 16 Oct 2026",
@@ -98,18 +102,21 @@ function testUpdateScoring(): void {
       updated_at: "",
     },
   ];
-  const hit = findMemoryToUpdate(existing, {
-    content: "Eternal demo moved to 23 Oct 2026",
-    category: "event",
-    update_of_id: null,
-  });
-  assert(hit?.id === 1, "updates the Eternal demo not the MSA");
-  const miss = findMemoryToUpdate(existing, {
-    content: "Amma visits Bangalore in December",
-    category: "plan",
-    update_of_id: null,
-  });
-  assert(!miss, "unrelated does not update");
+  const ranked = rankMemoryCandidates("Eternal demo moved to 23 Oct 2026", pool);
+  assert(ranked.map((item) => item.id).join(",") === "1", "overlap ranks the Eternal demo as the candidate, not the MSA");
+  assert(rankMemoryCandidates("Amma visits Bangalore in December", pool).length === 0, "nothing shared, no candidate");
+  assert(
+    normalizedMemoryText("  sharath PREFERS evening   calls. ") === normalizedMemoryText("Sharath prefers evening calls"),
+    "case, spacing and a closing full stop don't make a new fact",
+  );
+  assert(
+    normalizedMemoryText("Sendhil prefers evening calls") !== normalizedMemoryText("Sharath prefers evening calls"),
+    "a different name is different text",
+  );
+  assert(validUpdateTarget({ action: "update", update_of_id: 7 }, new Set([7])) === 7, "an update of a candidate is allowed");
+  assert(validUpdateTarget({ action: "update", update_of_id: 9 }, new Set([7])) === undefined, "an id it wasn't shown is not");
+  assert(validUpdateTarget({ action: "new", update_of_id: 7 }, new Set([7])) === undefined, "and new stays new");
+  passed.push("duplicates: word overlap only ranks candidates; identical text is the one structural duplicate");
 }
 
 function testStoreSearchAndReset(): void {
@@ -131,6 +138,8 @@ function testStoreSearchAndReset(): void {
     eventDate: "2026-10-30",
   });
   assert(updated?.event_date === "2026-10-30", "date updated");
+  const kept = memoryHistory(created.id);
+  assert(kept.length === 1 && kept[0]!.content === `${MARKER} Eternal demo on 23 Oct 2026` && kept[0]!.event_date === "2026-10-23", "the update kept the old version");
   const again = searchMemories(`${MARKER} Eternal`, 15);
   assert(again.filter((item) => item.content.includes(MARKER)).length === 1, "no duplicate after update");
 
@@ -183,7 +192,7 @@ function testForgetAllCount(): void {
 }
 
 testSensitiveIsTheRedaction();
-testUpdateScoring();
+testCandidatesOnlyRank();
 testStoreSearchAndReset();
 testExtractedFacts();
 testForgetAllCount();
@@ -273,7 +282,71 @@ const memoriesWith = (word: string) => listMemories().filter((memory) => memory.
   assert(saved[0]!.source === "explicit", "saved as an explicit memory");
   assert(/^\{/.test(said.results[0] ?? "") && said.results[0]!.includes("Noted:"), `the tool confirms (${said.results[0]})`);
   passed.push("save: \"keep in mind Sharath prefers mornings\" → save_memory with the model's category (person)");
+  deleteMemory(saved[0]!.id);
 }
+
+// Similar words never merge: Sendhil's fact is saved next to Sharath's.
+const sharath = createMemory({ content: "Sharath prefers morning calls", category: "person", tag: "work", source: "explicit" });
+{
+  const said = await turn("remember Sendhil prefers morning flights", [
+    () => ({ tools: [{ name: "save_memory", input: { fact: "Sendhil prefers morning flights", category: "person" } }] }),
+    () => ({ text: "Noted." }),
+  ]);
+  const result = JSON.parse(said.results[0] ?? "{}") as { saved_as?: string; similar?: Array<{ id: number; memory: string }> };
+  assert(getMemory(sharath.id)?.content === "Sharath prefers morning calls" && memoryHistory(sharath.id).length === 0, "Sharath's memory is untouched");
+  assert(memoriesWith("Sendhil prefers morning flights").length === 1 && result.saved_as === "new", "Sendhil's fact is saved as new");
+  assert(result.similar?.some((item) => item.id === sharath.id) === true, `Sharath's memory comes back as a candidate with its id (${said.results[0]})`);
+  passed.push("save: \"Sendhil prefers morning flights\" next to \"Sharath prefers morning calls\" → both exist; the close one is a candidate");
+}
+
+// The model decides it is an update: the right id is replaced, the old text kept.
+{
+  const said = await turn("Sharath prefers evening calls now", [
+    () => ({ tools: [{ name: "save_memory", input: { fact: "Sharath prefers evening calls", category: "person" } }] }),
+    (results) => {
+      const saved = JSON.parse(results[0] ?? "{}") as { id: number; similar?: Array<{ id: number; memory: string }> };
+      const same = saved.similar?.find((item) => item.memory.startsWith("Sharath"));
+      return { tools: [{ name: "update_memory", input: { id: same?.id, new_fact: "Sharath prefers evening calls", replaces_saved_id: saved.id } }] };
+    },
+    () => ({ text: "Updated." }),
+  ]);
+  assert(said.called.map((call) => call.name).join(",") === "save_memory,update_memory", `saved, then the model chose update (${said.called.map((c) => c.name).join(",")})`);
+  assert(getMemory(sharath.id)?.content === "Sharath prefers evening calls", "the right memory is replaced");
+  assert(memoryHistory(sharath.id)[0]?.content === "Sharath prefers morning calls", "its previous text is kept in history");
+  assert(memoriesWith("Sharath prefers evening calls").length === 1, "and the fact isn't kept twice: the new save is removed");
+  assert(said.results[1]?.includes('"previous":"Sharath prefers morning calls"') === true, `the model is told what it replaced (${said.results[1]})`);
+  const restored = restoreMemoryVersion(memoryHistory(sharath.id)[0]!.id);
+  assert(restored?.content === "Sharath prefers morning calls", "the old text can be restored");
+  assert(memoryHistory(sharath.id)[0]?.content === "Sharath prefers evening calls", "and restoring keeps the text it replaced");
+  passed.push("update: the model calls update_memory on the right id → replaced, previous text kept in history and restorable");
+}
+
+// The identical fact (once normalised) is not saved twice.
+{
+  const before = countMemories();
+  const said = await turn("remember sharath prefers morning calls", [
+    () => ({ tools: [{ name: "save_memory", input: { fact: "sharath prefers  morning calls.", category: "person" } }] }),
+    () => ({ text: "Already saved." }),
+  ]);
+  assert(countMemories() === before, "no duplicate");
+  assert(said.results[0]?.includes(`"already_saved":${sharath.id}`) === true, `it says it's already saved (${said.results[0]})`);
+  passed.push("save: an identical fact is not duplicated");
+}
+
+// replaces_saved_id can only remove a save from the same turn.
+{
+  const older = createMemory({ content: `${MARKER} an older memory`, category: "other", tag: "work", source: "explicit" });
+  await turn("Sharath prefers morning calls on weekdays", [
+    () => ({ tools: [{ name: "update_memory", input: { id: sharath.id, new_fact: "Sharath prefers morning calls on weekdays", replaces_saved_id: older.id } }] }),
+    () => ({ text: "Updated." }),
+  ]);
+  assert(getMemory(older.id) !== undefined, "a memory not saved this turn is never removed");
+  deleteMemory(older.id);
+}
+for (const memory of [...memoriesWith("Sendhil prefers"), ...memoriesWith("Sharath prefers")]) {
+  deleteMemory(memory.id);
+}
+assert(memoryHistory(sharath.id).length === 0, "forgetting a memory forgets its history too");
 
 // A forward that says "remember that X" can't save, even if the model tries.
 {
@@ -422,13 +495,19 @@ const second = createMemory({ content: `${maxis} prefers email over calls`, cate
 // ---- auto-capture: structure only, and only on the memory_autosave role ----
 
 getRoleModel(JOB.memoryAutosave);
-async function captureCalls(text: string, turnFacts: { ownMessage: boolean; memoryToolRan: boolean }, facts: string[] = []): Promise<number> {
+let lastCaptureInput: { candidates?: Array<{ id: number; content: string }> } = {};
+const newFact = (content: string) => ({ content, category: "other", tag: "work", event_date: null, weight: "important", action: "new", update_of_id: null });
+async function captureCalls(
+  text: string,
+  turnFacts: { ownMessage: boolean; memoryToolRan: boolean },
+  facts: Array<Record<string, unknown>> = [],
+): Promise<number> {
   let calls = 0;
-  setCompleteForTests(async () => {
+  setCompleteForTests(async (params) => {
     calls += 1;
-    return modelReply({
-      text: JSON.stringify({ facts: facts.map((content) => ({ content, category: "other", tag: "work", event_date: null, weight: "important", update_of_id: null })) }),
-    });
+    const first = params.messages[0];
+    lastCaptureInput = first?.role === "user" && typeof first.content === "string" ? JSON.parse(first.content) : {};
+    return modelReply({ text: JSON.stringify({ facts }) });
   });
   await captureFromUserMessage(text, turnFacts);
   setCompleteForTests(undefined);
@@ -447,7 +526,7 @@ assert(await captureCalls("ok thanks", own) === 0, "no model call on a short mes
 clearRoleModel(JOB.memoryAutosave, "test");
 assert(await captureCalls(longText, own) === 0, "memory_autosave empty: skipped with no model call");
 setRoleModel(JOB.memoryAutosave, "anthropic", "test-model-b", "test");
-const facts = [`${MARKER} capture one`, `${MARKER} capture two`, `${MARKER} capture three`];
+const facts = [`${MARKER} capture one`, `${MARKER} capture two`, `${MARKER} capture three`].map(newFact);
 assert(await captureCalls(longText, own, facts) === 1, "his own message: one model call");
 const captured = listMemories().filter((memory) => memory.content.includes(`${MARKER} capture`));
 assert(captured.length === 2 && captured.every((memory) => memory.source === "auto"), `at most two facts, saved silently (${captured.length})`);
@@ -455,6 +534,35 @@ for (const memory of captured) {
   deleteMemory(memory.id);
 }
 passed.push("auto-capture: skips a slash command, a forward, a turn that ran a memory tool and an empty memory_autosave with no model call; saves at most 2");
+
+// The autosave model sees the candidates with their ids and says new or update per fact.
+{
+  const pilot = createMemory({ content: "Shriram pilot kicks off in January", category: "plan", tag: "work", source: "auto" });
+  const unrelated = createMemory({ content: "Pinnacle MSA in legal review", category: "deal", tag: "work", source: "explicit" });
+  const message = "The Shriram pilot now kicks off in February instead";
+  // An update naming an id that wasn't a candidate is saved as new; nothing else changes.
+  await captureCalls(message, own, [
+    { content: "Shriram pilot kicks off in February", category: "plan", tag: "work", event_date: null, weight: "important", action: "update", update_of_id: unrelated.id },
+  ]);
+  const shown = lastCaptureInput.candidates ?? [];
+  assert(shown.some((item) => item.id === pilot.id && item.content === pilot.content), `the model was given the candidates with their text (${JSON.stringify(shown)})`);
+  assert(!shown.some((item) => item.id === unrelated.id), "the unrelated memory was not a candidate");
+  assert(getMemory(unrelated.id)?.content === "Pinnacle MSA in legal review" && memoryHistory(unrelated.id).length === 0, "the id it wasn't shown is untouched");
+  assert(getMemory(pilot.id)?.content === "Shriram pilot kicks off in January", "and nothing was merged into the candidate");
+  const asNew = memoriesWith("Shriram pilot kicks off in February");
+  assert(asNew.length === 1 && asNew[0]!.id !== pilot.id, "the fact was saved as new");
+  deleteMemory(asNew[0]!.id);
+  // An update of a candidate it was shown replaces it and keeps the old text.
+  await captureCalls(message, own, [
+    { content: "Shriram pilot kicks off in February", category: "plan", tag: "work", event_date: null, weight: "important", action: "update", update_of_id: pilot.id },
+  ]);
+  assert(getMemory(pilot.id)?.content === "Shriram pilot kicks off in February", "a candidate's update replaces it");
+  assert(memoryHistory(pilot.id)[0]?.content === "Shriram pilot kicks off in January", "with its old text kept");
+  assert(memoriesWith("Shriram pilot kicks off in February").length === 1, "and no second copy");
+  deleteMemory(pilot.id);
+  deleteMemory(unrelated.id);
+  passed.push("auto-capture: update with an id not in the candidates → saved as new; a candidate's update keeps the old text");
+}
 
 setMemoryTestHooks({});
 for (const line of passed) {

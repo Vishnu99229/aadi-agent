@@ -58,6 +58,8 @@ export interface ExtractedFact {
   tag: ItemTag;
   event_date: string | null;
   weight: "important" | "unsure" | "trivial";
+  /** The model's call: a new fact, or an update of the candidate in update_of_id. */
+  action: "new" | "update";
   update_of_id: number | null;
 }
 
@@ -227,52 +229,54 @@ function significantTokens(text: string): Set<string> {
   );
 }
 
-export function scoreMemoryUpdate(
-  existing: Pick<MemoryRecord, "content" | "category">,
-  incoming: Pick<ExtractedFact, "content" | "category">,
-): number {
-  const left = significantTokens(existing.content);
-  const right = significantTokens(incoming.content);
-  if (left.size === 0 || right.size === 0) {
+/** Shared-word overlap between two texts, 0 to 1. For ranking candidates only:
+ *  it never decides whether a fact is new or an update. */
+export function memoryOverlap(left: string, right: string): number {
+  const a = significantTokens(left);
+  const b = significantTokens(right);
+  if (a.size === 0 || b.size === 0) {
     return 0;
   }
-  let overlap = 0;
-  for (const token of left) {
-    if (right.has(token)) {
-      overlap += 1;
+  let shared = 0;
+  for (const token of a) {
+    if (b.has(token)) {
+      shared += 1;
     }
   }
-  if (overlap === 0) {
-    return 0;
-  }
-  const union = new Set([...left, ...right]).size;
-  let score = overlap / union;
-  if (existing.category === incoming.category) {
-    score += 0.15;
-  }
-  return score;
+  return shared / new Set([...a, ...b]).size;
 }
 
-export function findMemoryToUpdate(
-  existing: MemoryRecord[],
-  incoming: Pick<ExtractedFact, "content" | "category" | "update_of_id">,
-): MemoryRecord | undefined {
-  if (incoming.update_of_id) {
-    const named = existing.find((item) => item.id === incoming.update_of_id);
-    if (named) {
-      return named;
-    }
-  }
-  let best: MemoryRecord | undefined;
-  let bestScore = 0;
-  for (const item of existing) {
-    const score = scoreMemoryUpdate(item, incoming);
-    if (score > bestScore) {
-      best = item;
-      bestScore = score;
-    }
-  }
-  return bestScore >= 0.35 ? best : undefined;
+/** At most this many saved memories are shown with a new fact as possible updates. */
+export const MEMORY_CANDIDATE_LIMIT = 5;
+
+/** The saved memories closest to a text, best first, for the model to judge. */
+export function rankMemoryCandidates(
+  text: string,
+  pool: readonly MemoryRecord[],
+  limit = MEMORY_CANDIDATE_LIMIT,
+): MemoryRecord[] {
+  return pool
+    .map((memory) => ({ memory, score: memoryOverlap(memory.content, text) }))
+    .filter((entry) => entry.score > 0)
+    .sort((left, right) => right.score - left.score || right.memory.id - left.memory.id)
+    .slice(0, limit)
+    .map((entry) => entry.memory);
+}
+
+/** The one structural duplicate test: the same text once case, spacing and a
+ *  closing full stop are set aside. */
+export function normalizedMemoryText(text: string): string {
+  return text.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim().replace(/[.!\s]+$/, "");
+}
+
+/** The candidate id the model named, only when it was one of the candidates it was shown. */
+export function validUpdateTarget(
+  fact: Pick<ExtractedFact, "action" | "update_of_id">,
+  candidateIds: ReadonlySet<number>,
+): number | undefined {
+  return fact.action === "update" && fact.update_of_id !== null && candidateIds.has(fact.update_of_id)
+    ? fact.update_of_id
+    : undefined;
 }
 
 export function confirmationLine(
@@ -410,6 +414,7 @@ function normalizeFacts(value: unknown): ExtractedFact[] {
       tag,
       event_date: eventDate,
       weight,
+      action: entry.action === "update" ? "update" : "new",
       update_of_id: updateOfId,
     });
   }

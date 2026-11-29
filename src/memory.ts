@@ -34,7 +34,6 @@ import {
   addDaysYmd,
   autoCaptureSkip,
   confirmationLine,
-  findMemoryToUpdate,
   formatMemoryContextBlock,
   groupedMemoryText,
   hasEquivalentRelationshipMemory,
@@ -42,8 +41,12 @@ import {
   relationshipFactIsSafe,
   kolkataYmd,
   looksLikeDatedEvent,
+  MEMORY_CANDIDATE_LIMIT,
+  normalizedMemoryText,
   parseExtractedFacts,
+  rankMemoryCandidates,
   reminderAtNine,
+  validUpdateTarget,
   type CaptureTurn,
   type ExtractedFact,
 } from "./memory_logic.js";
@@ -158,12 +161,35 @@ export function memoriesMatchingText(haystack: string): MemoryRecord[] {
   return searchMemories(haystack, 8);
 }
 
+/** The saved memories closest to a text (word overlap ranks them, nothing more),
+ *  for the model to judge whether a fact is new or changes one of them. */
+export function memoryCandidates(text: string): MemoryRecord[] {
+  return rankMemoryCandidates(text, searchMemories(text, 15), MEMORY_CANDIDATE_LIMIT);
+}
+
+/** A saved memory with exactly this text, once normalised: the one duplicate code
+ *  refuses by itself. */
+export function identicalMemory(text: string): MemoryRecord | undefined {
+  const target = normalizedMemoryText(text);
+  return target ? listMemories().find((memory) => normalizedMemoryText(memory.content) === target) : undefined;
+}
+
+type Persisted =
+  | { outcome: "created" | "updated"; memory: MemoryRecord }
+  | { outcome: "duplicate"; memory: MemoryRecord };
+
+/**
+ * Writes one fact. Code never merges on its own: it updates only the memory id it
+ * is handed (the model's choice, already checked against what it was shown), and
+ * otherwise saves the fact as new, unless the identical text is already saved.
+ * An update keeps the old version in memory_history (db.ts updateMemory).
+ */
 function persistFact(
   fact: ExtractedFact,
   source: MemorySource,
-  existing: MemoryRecord[],
-): { memory: MemoryRecord; updated: boolean } {
-  const target = findMemoryToUpdate(existing, fact);
+  updateOfId?: number,
+): Persisted {
+  const target = updateOfId === undefined ? undefined : getMemory(updateOfId);
   if (target) {
     const memory = updateMemory(target.id, {
       content: fact.content,
@@ -172,7 +198,11 @@ function persistFact(
       eventDate: fact.event_date,
       source,
     })!;
-    return { memory, updated: true };
+    return { outcome: "updated", memory };
+  }
+  const same = identicalMemory(fact.content);
+  if (same) {
+    return { outcome: "duplicate", memory: same };
   }
   const memory = createMemory({
     content: fact.content,
@@ -181,7 +211,45 @@ function persistFact(
     eventDate: fact.event_date,
     source,
   });
-  return { memory, updated: false };
+  return { outcome: "created", memory };
+}
+
+/**
+ * What save_memory saved in each of his turns, so update_memory can remove that
+ * new save when the model decides the fact was an update of an older memory.
+ * Only a save from the same turn can be removed this way.
+ */
+const SAVED_THIS_TURN_TTL_MS = 10 * 60 * 1000;
+const savedThisTurn = new Map<string, { ids: Set<number>; at: number }>();
+
+function turnKey(confirmation: { chatId: number; messageId: number }): string {
+  return `${confirmation.chatId}:${confirmation.messageId}`;
+}
+
+function noteSavedThisTurn(confirmation: { chatId: number; messageId: number }, id: number): void {
+  const now = Date.now();
+  for (const [key, entry] of savedThisTurn) {
+    if (now - entry.at > SAVED_THIS_TURN_TTL_MS) {
+      savedThisTurn.delete(key);
+    }
+  }
+  const key = turnKey(confirmation);
+  const entry = savedThisTurn.get(key) ?? { ids: new Set<number>(), at: now };
+  entry.ids.add(id);
+  savedThisTurn.set(key, entry);
+}
+
+/** Removes a memory save_memory created in this same turn. False for any other id. */
+export function dropSavedThisTurn(
+  confirmation: { chatId: number; messageId: number },
+  id: number,
+): boolean {
+  const entry = savedThisTurn.get(turnKey(confirmation));
+  if (!entry?.ids.has(id)) {
+    return false;
+  }
+  entry.ids.delete(id);
+  return deleteMemory(id);
 }
 
 /** A dated plan, event or deal still ahead gets a "Set a reminder" button. */
@@ -208,18 +276,15 @@ async function sendConfirmation(
   await ctx.reply(text, keyboard ? { reply_markup: keyboard } : undefined);
 }
 
-async function extractFactsFromMessage(userText: string): Promise<ExtractedFact[]> {
-  const candidates = searchMemories(userText, 10).map((item) => ({
-    id: item.id,
-    category: item.category,
-    tag: item.tag,
-    event_date: item.event_date,
-  }));
+async function extractFactsFromMessage(
+  userText: string,
+  candidates: readonly MemoryRecord[],
+): Promise<ExtractedFact[]> {
   const response = await completeBackground({
     role: JOB.memoryAutosave,
     system: {
       cacheable: `You extract long-term facts from Vishnu's Telegram message for Aadi.
-Return JSON only: {"facts":[{"content":"one clear fact","category":"deal|plan|event|person|preference|other","tag":"work|personal","event_date":"YYYY-MM-DD or null","weight":"important|unsure|trivial","update_of_id":null or id}]}
+Return JSON only: {"facts":[{"content":"one clear fact","category":"deal|plan|event|person|preference|other","tag":"work|personal","event_date":"YYYY-MM-DD or null","weight":"important|unsure|trivial","action":"new|update","update_of_id":null or a candidate id}]}
 Important: deals and status, plans, upcoming demos/meetings, deadlines, decisions, commitments, key people and roles. Save those.
 Unsure: might matter but could be casual.
 Trivial: small talk, questions with no new fact, thanks, scheduling a one-off lookup. Ignore. Return [].
@@ -229,7 +294,7 @@ Do NOT extract facts from commands that modify Aadi's database — "ignore that 
 Never invent. Never include passwords, OTPs, card/account numbers, or health details (omit those).
 Never store mood, tone, or how Vishnu sounded. Those belong only in the rolling conversation summary.
 event_date only for a specific calendar day, Asia/Kolkata, YYYY-MM-DD.
-If the message updates a candidate memory, set update_of_id to that id.
+candidates are saved memories that may be related. For each fact decide: "action":"update" with update_of_id set to a candidate's id only when the fact is that same memory, changed (a demo moved, a stage changed); otherwise "action":"new" and update_of_id null. A different person, deal or thing is new even when the words are similar. The old text of an updated memory is kept.
 At most 2 facts. Prefer one. Content under 140 characters.`,
     },
     messages: [
@@ -238,7 +303,13 @@ At most 2 facts. Prefer one. Content under 140 characters.`,
         content: JSON.stringify({
           today: kolkataYmd(),
           message: userText,
-          candidates,
+          candidates: candidates.map((item) => ({
+            id: item.id,
+            content: item.content,
+            category: item.category,
+            tag: item.tag,
+            event_date: item.event_date,
+          })),
         }),
       },
     ],
@@ -268,15 +339,17 @@ export async function captureFromUserMessage(userText: string, turn: CaptureTurn
     console.log(`Memory capture: skipped (${JOB.memoryAutosave} is not set)`);
     return;
   }
+  // The same kind of candidates save_memory shows the model, with their ids.
+  const candidates = memoryCandidates(userText);
   let facts: ExtractedFact[];
   try {
-    facts = await extractFactsFromMessage(userText);
+    facts = await extractFactsFromMessage(userText, candidates);
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Memory capture failed (${errorType}).`);
     return;
   }
-  const existing = searchMemories(userText, 15);
+  const candidateIds = new Set(candidates.map((item) => item.id));
   const toSave = [
     ...facts.filter((item) => item.weight === "important"),
     ...facts.filter((item) => item.weight === "unsure"),
@@ -284,10 +357,13 @@ export async function captureFromUserMessage(userText: string, turn: CaptureTurn
     .filter((item) => !isSensitiveMemoryText(item.content))
     .slice(0, 2);
   for (const fact of toSave) {
-    const { memory, updated } = persistFact(fact, "auto", existing);
-    console.log(
-      `Memory ${memory.id}: auto-${updated ? "updated" : "saved"} (${fact.weight})`,
-    );
+    // An update only of a memory it was shown; any other id is saved as new.
+    const target = validUpdateTarget(fact, candidateIds);
+    if (fact.action === "update" && target === undefined) {
+      console.log(`Memory capture: update_of_id was not a candidate; saving as new`);
+    }
+    const saved = persistFact(fact, "auto", target);
+    console.log(`Memory ${saved.memory.id}: auto-${saved.outcome} (${fact.weight})`);
   }
 }
 
@@ -367,18 +443,19 @@ export async function handleMemoryConfirmCallback(
     tag: pending.tag,
     event_date: pending.event_date,
     weight: "important",
+    action: pending.update_of_id ? "update" : "new",
     update_of_id: pending.update_of_id,
   };
-  const existing = fact.update_of_id
-    ? ([getMemory(fact.update_of_id)].filter(Boolean) as MemoryRecord[])
-    : searchMemories(fact.content, 15);
-  const { memory, updated } = persistFact(fact, "confirmed", existing);
-  await ctx.answerCallbackQuery(updated ? "Updated" : "Noted");
-  await sendConfirmation(
-    ctx,
-    confirmationLine(updated ? "Updated" : "Noted", memory.content, memory.tag),
-    memory,
-  );
+  // The card he said Yes to named the memory it updates, if any; nothing else is merged.
+  const saved = persistFact(fact, "confirmed", pending.update_of_id ?? undefined);
+  if (saved.outcome === "duplicate") {
+    await ctx.answerCallbackQuery("Already saved");
+    await ctx.reply(`Already saved: ${saved.memory.content} (#${saved.memory.id})`);
+    return;
+  }
+  const kind = saved.outcome === "updated" ? "Updated" : "Noted";
+  await ctx.answerCallbackQuery(kind);
+  await sendConfirmation(ctx, confirmationLine(kind, saved.memory.content, saved.memory.tag), saved.memory);
 }
 
 export async function handleMemoryForgetCallback(
@@ -584,40 +661,58 @@ export async function offerForgetEverything(chatId: number): Promise<string> {
 /**
  * save_memory, after the dispatcher has checked the turn is his own message. The
  * model wrote the fact and chose its category. Every save passes the secret
- * redaction first; a fact it flags is refused with a short reason.
+ * redaction first; a fact it flags is refused with a short reason. The fact is
+ * saved as new, never merged: the closest saved memories come back with their
+ * ids, and the model decides whether it was really an update (update_memory with
+ * replaces_saved_id). Only the identical text is refused as already saved.
  */
 export async function saveMemoryFromTool(input: {
   content: string;
   category: MemoryRecord["category"];
   tag: ItemTag;
   eventDate?: string | null;
-  chatId?: number;
+  confirmation: { chatId: number; messageId: number };
 }): Promise<string> {
   const content = input.content.trim();
   if (isSensitiveMemoryText(content)) {
     return SENSITIVE_REFUSAL;
   }
-  const fact: ExtractedFact = {
+  const same = identicalMemory(content);
+  if (same) {
+    return JSON.stringify({
+      already_saved: same.id,
+      text: `Already saved: ${same.content} (#${same.id})`,
+      hint: "Nothing new was saved. Tell him it is already saved.",
+    });
+  }
+  // Found before the save, so the new memory is never its own candidate.
+  const similar = memoryCandidates(content);
+  const memory = createMemory({
     content,
     category: input.category,
     tag: input.tag,
-    event_date: input.eventDate ?? null,
-    weight: "important",
-    update_of_id: null,
-  };
-  const { memory, updated } = persistFact(
-    fact,
-    "explicit",
-    searchMemories(fact.content, 15),
-  );
-  const line = confirmationLine(updated ? "Updated" : "Noted", memory.content, memory.tag);
+    eventDate: input.eventDate ?? null,
+    source: "explicit",
+  });
+  noteSavedThisTurn(input.confirmation, memory.id);
+  const line = confirmationLine("Noted", memory.content, memory.tag);
+  if (similar.length > 0) {
+    return JSON.stringify({
+      id: memory.id,
+      saved_as: "new",
+      tag: memory.tag,
+      category: memory.category,
+      text: line,
+      similar: similar.map((item) => ({ id: item.id, memory: item.content })),
+      hint: `Saved as new memory #${memory.id}. If one of the similar memories is this same fact, now changed, call update_memory with that memory's id, the new fact as new_fact and replaces_saved_id ${memory.id}; its old text is kept in history. A different person, deal or thing stays new: do nothing more.`,
+    });
+  }
+  // The reminder button only when no update can still replace this save.
   const keyboard = offerKeyboard(memory);
-  const posted = keyboard && input.chatId !== undefined
-    ? await showMemoryCard(input.chatId, line, keyboard)
-    : false;
+  const posted = keyboard ? await showMemoryCard(input.confirmation.chatId, line, keyboard) : false;
   return JSON.stringify({
     id: memory.id,
-    updated,
+    saved_as: "new",
     tag: memory.tag,
     category: memory.category,
     text: line,
