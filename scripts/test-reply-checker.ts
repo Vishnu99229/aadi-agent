@@ -175,6 +175,7 @@ await test("the same false claim twice: outcome lines plus the withheld notice, 
   });
   assert.equal(result.reply, `${NOTHING_CHANGED_TEXT}\n\n${UNCONFIRMED_TEXT}`);
   assert(!result.reply.includes(claim));
+  assert.deepEqual(result.ran, [], "neither model reply requested a tool, so nothing ran");
   assert.deepEqual(result.report.replyChecks?.map((entry) => entry.action), ["retry_read_only", "withheld"]);
 });
 
@@ -231,7 +232,7 @@ await test("checker down: outcome lines first, then the reply under \"Not double
   const text = "Here is what I found.";
   const result = await replay("What's new?", [{ text }], { checks: ["throw", "throw"] });
   assert.equal(result.reply, `${NOTHING_CHANGED_TEXT}\n\n${NOT_CHECKED_LABEL}\n${text}`);
-  assert.equal(result.checkerCalls.length, 2, "Haiku, then the Gemini Flash fallback");
+  assert.equal(result.checkerCalls.length, 2, "the configured checker primary, then its backup");
   assert.deepEqual(result.checkerCalls.map((call) => call.route?.models[0]?.key), ["anthropic:test-model-b", "gemini:test-model-a"]);
   assert.deepEqual(result.report.replyChecks?.map((entry) => `${entry.verdict}:${entry.action}`), ["unavailable:sent_unchecked"]);
 

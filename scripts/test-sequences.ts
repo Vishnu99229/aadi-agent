@@ -1242,7 +1242,7 @@ assert(salesSequenceStepCap() === 9, "a fresh database allows 9 steps");
   const reply = await startSequenceFromTool("Mayur", turn, api, settingsArgs);
   assert(
     reply.startsWith("Started 3 follow-ups to Mayur Galande (mayur@caia.example), every 4 days, CTA: ask for a demo. First one goes "),
-    `a clear imperative enrols at once: ${reply}`,
+    `the owner's model-driven tool call enrols at once: ${reply}`,
   );
   assert(telegram.sent.length === sentBefore, "with no Start card");
   const row = getSalesSequenceByThread("t-cmd")!;
@@ -1261,26 +1261,26 @@ assert(salesSequenceStepCap() === 9, "a fresh database allows 9 steps");
   const plain = await startSequenceFromTool("Neeraja", owner("start a sequence for Neeraja"), api);
   assert(plain.startsWith("Started 3 follow-ups to Neeraja (neeraja@nu.example), every 2 days, CTA: same ask as your email."), plain);
 
-  // The command-guarantee fallback (code, not the model): a pre-filled card, and Start
-  // enrols exactly what the card says.
-  pitch("t-cmd-fallback", "Farah <farah@fa.example>", "Pitch for Farah", 1);
+  // A call without model provenance needs a Start tap, even on the owner's turn.
+  // The tap enrols exactly the settings shown on the card.
+  pitch("t-cmd-non-model", "Farah <farah@fa.example>", "Pitch for Farah", 1);
   const cardsBefore = telegram.sent.length;
   const farahTurn = owner("start 2 follow-ups for Farah every 5 days, asking for a demo", { modelCalled: false });
-  const fallback = await startSequenceFromTool("Farah", farahTurn, api, { total_steps: 2, step_days: 5, cta: "ask for a demo" });
-  assert(fallback.startsWith("Start card sent for Farah (farah@fa.example):"), `the fallback only offers a card: ${fallback}`);
-  assert(fallback.includes("Nothing is enrolled until you tap Start."), "and says so");
+  const cardReply = await startSequenceFromTool("Farah", farahTurn, api, { total_steps: 2, step_days: 5, cta: "ask for a demo" });
+  assert(cardReply.startsWith("Start card sent for Farah (farah@fa.example):"), `the non-model call only offers a card: ${cardReply}`);
+  assert(cardReply.includes("Nothing is enrolled until you tap Start."), "and says so");
   const farahCard = telegram.sent[telegram.sent.length - 1] ?? "";
   assert(telegram.sent.length === cardsBefore + 1, "one card");
   assert(
     farahCard.includes("2 follow-ups, every 5 days, CTA: ask for a demo"),
     `the card shows what was understood: ${farahCard}`,
   );
-  const farah = getSalesSequenceByThread("t-cmd-fallback")!;
+  const farah = getSalesSequenceByThread("t-cmd-non-model")!;
   assert(farah.status === "proposed", "nothing enrolled yet");
   const tapLog = { edits: [] as string[], replies: [] as string[] };
   // The card's own Start carries the message that set it.
   await handleSequenceCallback(callbackCtx(`seq:start:${farah.id}:${farahTurn.confirmation.messageId}`, tapLog));
-  const tapped = getSalesSequenceByThread("t-cmd-fallback")!;
+  const tapped = getSalesSequenceByThread("t-cmd-non-model")!;
   assert(tapped.status === "active" && tapped.total_steps === 2 && tapped.step_days === 5 && tapped.cta === "ask for a demo", "Start enrols exactly that");
   assert(listSalesSequenceSteps(tapped.id).length === 2, "two steps");
   assert(tapLog.edits[0]?.startsWith("Started 2 follow-ups to Farah"), `the card reports it: ${tapLog.edits[0]}`);
@@ -1394,11 +1394,11 @@ assert(salesSequenceStepCap() === 9, "a fresh database allows 9 steps");
   const delegated = await startSequenceFromTool("Olufemi", owner("start 3 follow-ups for Olufemi", { ownTurn: false }), api);
   assert(delegated.startsWith("Start card sent") && getSalesSequenceByThread("t-cmd-deleg")!.status === "proposed", delegated);
 
-  // Soft phrasing: the standard card. Stop words: nothing. Out of range: a card, never a guess.
-  pitch("t-cmd-soft", "Pamposh <pamposh@pi3.example>", "Pitch for Pamposh", 1);
-  const soft = await startSequenceFromTool("Pamposh", owner("remind me to follow up with Pamposh"), api, { preview: true });
-  assert(soft.startsWith("Start card sent for Pamposh") && soft.includes("Nothing is enrolled unless Vishnu taps Start."), soft);
-  pitch("t-cmd-stop", "Quintus <quintus@qu.example>", "Pitch for Quintus", 1);
+  // An explicit tool preview shows the Start card and leaves the sequence proposed.
+  pitch("t-cmd-preview", "Pamposh <pamposh@pi3.example>", "Pitch for Pamposh", 1);
+  const preview = await startSequenceFromTool("Pamposh", owner("show me a follow-up card for Pamposh"), api, { preview: true });
+  assert(preview.startsWith("Start card sent for Pamposh") && preview.includes("Nothing is enrolled until you tap Start."), preview);
+  assert(getSalesSequenceByThread("t-cmd-preview")?.status === "proposed", "a preview does not enrol the sequence");
   // Exclusions refuse with their reason, card or not. The newest email decides.
   pitch("t-cmd-old", "Rayyan <rayyan@rho2.example>", "Old pitch", 10);
   pitch("t-cmd-new", "Rayyan <rayyan@rho2.example>", "New pitch", 1, "Rajiv <rajiv@rho2.example>");
