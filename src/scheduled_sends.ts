@@ -289,6 +289,12 @@ export async function fireScheduledSend(due: ScheduledSendRecord, now: Date, res
     await prepareAgain(row, now, restarts);
     return;
   }
+  if (outcome.result === "recipient_unconfirmed") {
+    // This version was blocked before it could claim the schedule. A newer
+    // version or another worker's claim belongs to its own delivery attempt.
+    const current = getScheduledSend(row.id);
+    if (current?.status !== "scheduled" || current.request !== row.request) return;
+  }
   transitionScheduledSend(row.id, ["scheduled", "sending"], "failed");
   console.log(`Scheduled send ${row.id}: status -> failed`);
   await tell(`${row.item_text}\n${outcome.text}\nIt's still on your task list.`);

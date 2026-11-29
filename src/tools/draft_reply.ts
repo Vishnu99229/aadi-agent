@@ -212,7 +212,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
       return [`Sent to ${to}.`, sent.replacementNotice].filter(Boolean).join("\n");
     }
     if (sent.reason === "unconfirmed") {
-      return noteEmailFailure(new EmailOperationError("Gmail didn't confirm the send. Check Sent mail before any further action.", "write_unconfirmed", { draftId, account: account.id, recipient: to, threadId, messageId: emailId }));
+      return noteEmailFailure(new EmailOperationError(sent.message, "write_unconfirmed", { draftId, account: account.id, recipient: to, threadId, messageId: emailId }));
     }
     if (sent.reason === "card") {
       cardNote = sent.message;
