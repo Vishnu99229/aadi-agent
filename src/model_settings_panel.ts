@@ -5,6 +5,7 @@ import {
   clearRoleModel,
   EMBEDDINGS_ROLE,
   getModelOptions,
+  LOCAL_ROLE,
   getRoleModel,
   hasModelPrice,
   isModelProvider,
@@ -21,19 +22,20 @@ import {
 import { localModelOn, LOCAL_ALLOWED_AGENTS, toggleLocalModel } from "./models/local_agent_models.js";
 
 /**
- * Settings → Models: pick a role, then a model from the provider's live list,
- * or type the exact id. Buttons and his own next message only; no model is
+ * Settings → Models: Jobs first, then Agents. Pick a role, then a model from
+ * the provider's live list, or type the exact id. Buttons and his own next message only; no model is
  * called, so it works when nothing is set. Owner chat only.
  */
 
 const PAGE_SIZE = 8;
 const TYPED_INPUT_MS = 10 * 60 * 1000;
-const GROUPS: ReadonlyArray<{ id: ModelRoleDef["group"]; label: string }> = [
-  { id: "agents", label: "Agents" },
-  { id: "system", label: "Checker, background, documents, search" },
-  { id: "voice", label: "Voice" },
-  { id: "local", label: "Local model" },
+/** Jobs first, then the agents. */
+const SECTIONS: ReadonlyArray<{ id: ModelRoleDef["group"]; label: string; intro: string }> = [
+  { id: "jobs", label: "Jobs", intro: "Everything Aadi runs outside the agents' own turns, each on its own model." },
+  { id: "agents", label: "Agents", intro: "Aadi and the six agents, each with a main and a backup model." },
 ];
+/** A Telegram message holds 4096 characters; each row stays short so a section fits. */
+const ROW_MAX = 110;
 
 type Pending =
   | { kind: "id"; chatId: number; role: string; provider: ModelProvider; expiresAt: number }
@@ -53,9 +55,14 @@ function roleAt(index: string | undefined): ModelRoleDef | undefined {
   return Number.isInteger(n) ? MODEL_ROLES[n] : undefined;
 }
 
-function current(role: string): string {
-  const model = getRoleModel(role);
-  return model ? `${MODEL_PROVIDER_LABELS[model.provider]} / ${model.modelId}` : "not set";
+/** "set: <Provider> / <id>", or "empty — <what stops working>". */
+export function roleStatus(role: ModelRoleDef): string {
+  const model = getRoleModel(role.id);
+  return model ? `set: ${MODEL_PROVIDER_LABELS[model.provider]} / ${model.modelId}` : `empty — ${role.empty}`;
+}
+
+function clip(text: string, max: number): string {
+  return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 }
 
 function catalogKind(role: string): CatalogKind {
@@ -63,35 +70,33 @@ function catalogKind(role: string): CatalogKind {
 }
 
 function rootView(): { text: string; keyboard: InlineKeyboard } {
-  const lines = ["Models", "Every model Aadi uses is set here. A role with no model is not used.", ""];
-  for (const role of MODEL_ROLES) {
-    lines.push(`${role.label}: ${current(role.id)}`);
-  }
+  const lines = ["Models", "Every model Aadi uses is set here. An empty one is never filled in with another model.", ""];
   const keyboard = new InlineKeyboard();
-  for (const group of GROUPS) {
-    keyboard.text(group.label, `mset:g:${group.id}`).row();
+  for (const section of SECTIONS) {
+    const roles = MODEL_ROLES.filter((role) => role.group === section.id);
+    const set = roles.filter((role) => getRoleModel(role.id) !== undefined).length;
+    lines.push(`${section.label}: ${set} of ${roles.length} set`);
+    keyboard.text(section.label, `mset:g:${section.id}`).row();
   }
   return { text: lines.join("\n"), keyboard };
 }
 
-function groupView(group: string): { text: string; keyboard: InlineKeyboard } {
-  const label = GROUPS.find((item) => item.id === group)?.label ?? "Models";
+function sectionView(group: string): { text: string; keyboard: InlineKeyboard } {
+  const section = SECTIONS.find((item) => item.id === group) ?? SECTIONS[0]!;
+  const lines = [`Models: ${section.label}`, section.intro, ""];
   const keyboard = new InlineKeyboard();
-  for (const role of MODEL_ROLES.filter((item) => item.group === group)) {
+  for (const role of MODEL_ROLES.filter((item) => item.group === section.id)) {
+    lines.push(clip(`• ${role.label}: ${roleStatus(role)}`, ROW_MAX));
     keyboard.text(role.label, `mset:r:${roleIndex(role.id)}`).row();
   }
-  if (group === "local") {
-    for (const agent of LOCAL_ALLOWED_AGENTS) {
-      keyboard.text(`${agent} on the laptop: ${localModelOn(agent) ? "on" : "off"}`, `mset:l:${agent}`).row();
-    }
-  }
+  lines.push("", "Pick one to set it.");
   keyboard.text("Back", "mset:home");
-  return { text: `Models: ${label}\nPick a role.`, keyboard };
+  return { text: lines.join("\n"), keyboard };
 }
 
 function roleView(role: ModelRoleDef, note = ""): { text: string; keyboard: InlineKeyboard } {
   const model = getRoleModel(role.id);
-  const lines = [`${role.label}`, `Now: ${current(role.id)}`];
+  const lines = [`${role.label}`, `Now: ${roleStatus(role)}`, "Pick a provider to choose from its live list, or to type an exact ID."];
   const keyboard = new InlineKeyboard();
   const index = roleIndex(role.id);
   const usable = role.providers.filter(providerHasKey);
@@ -118,6 +123,11 @@ function roleView(role: ModelRoleDef, note = ""): { text: string; keyboard: Inli
       .text("Remove model", `mset:x:${index}`)
       .row();
   }
+  if (role.id === LOCAL_ROLE) {
+    for (const agent of LOCAL_ALLOWED_AGENTS) {
+      keyboard.text(`${agent} on the laptop: ${localModelOn(agent) ? "on" : "off"}`, `mset:l:${agent}`).row();
+    }
+  }
   keyboard.text("Back", `mset:g:${role.group}`);
   if (note) {
     lines.push("", note);
@@ -135,7 +145,7 @@ async function providerView(
   const result = await listProviderModels(provider, catalogKind(role.id), { refresh });
   const pages = Math.max(1, Math.ceil(result.models.length / PAGE_SIZE));
   const at = Math.min(Math.max(0, page), pages - 1);
-  const lines = [`${role.label}: ${MODEL_PROVIDER_LABELS[provider]}`, `Now: ${current(role.id)}`];
+  const lines = [`${role.label}: ${MODEL_PROVIDER_LABELS[provider]}`, `Now: ${roleStatus(role)}`];
   if (result.error) {
     lines.push(`Couldn't list ${MODEL_PROVIDER_LABELS[provider]} models (${result.error}). Type the id instead.`);
   } else if (result.models.length === 0) {
@@ -202,7 +212,7 @@ export async function handleModelSettingsCallback(ctx: Context): Promise<void> {
     return;
   }
   if (action === "g" && a) {
-    await show(ctx, groupView(a), true);
+    await show(ctx, sectionView(a), true);
     return;
   }
   if (action === "l" && a) {
@@ -210,7 +220,7 @@ export async function handleModelSettingsCallback(ctx: Context): Promise<void> {
     if ("refused" in result) {
       await ctx.reply(result.refused);
     }
-    await show(ctx, groupView("local"), true);
+    await show(ctx, roleView(roleDef(LOCAL_ROLE)!), true);
     return;
   }
   if (!role) {
@@ -244,7 +254,7 @@ export async function handleModelSettingsCallback(ctx: Context): Promise<void> {
   }
   if (action === "x") {
     clearRoleModel(role.id, "telegram");
-    await show(ctx, roleView(role, `Removed: ${role.label} has no model now and is not used.`), true);
+    await show(ctx, roleView(role, `Removed: ${role.label} is empty now (${role.empty}).`), true);
     return;
   }
   const model = getRoleModel(role.id);

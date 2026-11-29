@@ -1,4 +1,5 @@
 import type { Api } from "grammy";
+import { JOB } from "./model_settings.js";
 import { config } from "./config.js";
 import { completeForJob } from "./job_llm.js";
 import {
@@ -95,7 +96,7 @@ async function jobComplete(
         "You help Aadi finish one job step. Reply with JSON only. Never send email or book a meeting.",
     },
     messages: [{ role: "user", content: prompt }],
-  });
+  }, JOB.jobSteps);
   addJobCost(jobId, result.usage.estimatedCostUsd);
   const text = result.textParts.join("\n").trim();
   if (!text) {

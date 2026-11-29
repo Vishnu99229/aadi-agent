@@ -24,6 +24,7 @@ import { setGoalLimitsForTests } from "../src/agents/goal_policy.ts";
 import { specialistFor } from "../src/agents/index.ts";
 import { pickRoute, runOwnerTurn, type Route } from "../src/agents/orchestrator.ts";
 import { getRecentMessages, getSetting, setSetting } from "../src/db.ts";
+import { LOCAL_ROLE, MODEL_ROLES } from "../src/model_settings.ts";
 import { setCompleteForTests, type CompleteParams, type CompleteResult } from "../src/llm.ts";
 import { initMetrics } from "../src/metrics.ts";
 import { MODEL_AGENT_IDS, resolveAgentModel } from "../src/models/agent_models.ts";
@@ -200,7 +201,8 @@ passed.push("rules: 3 s connect, 120 s total, 15 read tools");
         return {};
       },
     }) as unknown as Context;
-  await handleModelSettingsCallback(tap("mset:g:local"));
+  // The toggle sits on the local-model job's own screen.
+  await handleModelSettingsCallback(tap(`mset:r:${MODEL_ROLES.findIndex((role) => role.id === LOCAL_ROLE)}`));
   assert(keyboard.flat().some((button) => button.callback_data === "mset:l:knowledge" && /off/.test(button.text)), "the Local model screen has Knowledge's laptop toggle, off");
   await handleModelSettingsCallback(tap("mset:l:knowledge"));
   assert(localModelForAgent("knowledge")?.model === MODEL && getSetting(LOCAL_AGENT_SETTING) === JSON.stringify({ knowledge: MODEL }), "tapping it switches Knowledge to the laptop, under its own key");

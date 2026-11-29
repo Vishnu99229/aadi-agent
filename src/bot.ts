@@ -52,7 +52,7 @@ import {
 import { findAccountByName } from "./account_logic.js";
 import { decodedAccounts } from "./accounts.js";
 import type { ModelTask } from "./agent.js";
-import { NoModelError } from "./model_settings.js";
+import { JOB, NoModelError } from "./model_settings.js";
 import {
   consumeDraftEdit,
   hasPendingDraftEdit,
@@ -1355,6 +1355,7 @@ Call update_draft exactly once with the draft ID above and the complete revised 
       saveUserMessage: false,
       task: "drafting",
       reactions: session,
+      modelRole: JOB.draftRevision,
     }),
   );
   if (chatId !== undefined) {

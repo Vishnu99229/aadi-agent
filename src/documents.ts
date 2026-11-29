@@ -1,5 +1,5 @@
 import { addressesFromReference } from "./email_references.js";
-import { NoModelError } from "./model_settings.js";
+import { JOB, NoModelError } from "./model_settings.js";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -530,7 +530,7 @@ async function analyzeExtractedImageText(
   userPrompt?: string,
 ): Promise<{ analysis: DocumentAnalysis; reply: string }> {
   const result = await complete({
-    role: "documents",
+    role: JOB.photoReading,
     tools: [],
     task: "document",
     system: {

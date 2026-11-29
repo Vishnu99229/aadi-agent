@@ -14,7 +14,7 @@ import { draftWriteInProgress, readDraftSnapshot } from "./approvals.js";
 import { emailDeliveryUnsettled, getScheduledSend, reconcileClosedEmail, type ClosedEmailContext } from "./db.js";
 import { groundGreeting, recipientGrounding } from "./email_grounding.js";
 import { complete, type CompleteResult } from "./llm.js";
-import { agentRoute } from "./models/agent_models.js";
+import { JOB } from "./model_settings.js";
 import { handler as draftNewEmail } from "./tools/draft_new_email.js";
 import { draftUpdateNotice, handler as updateDraft } from "./tools/update_draft.js";
 import { isGoogleNotFound } from "./google/auth.js";
@@ -121,7 +121,6 @@ export async function composeWithEmailAgent(
   const ground = grounding?.toEmail.includes("@")
     ? recipientGrounding(grounding.ownWords, grounding.toEmail, grounding.knownName)
     : undefined;
-  const route = agentRoute("email", { needs: { tools: false } });
   const result: CompleteResult = await complete({
     system: { cacheable: WRITER_SYSTEM },
     messages: [{
@@ -133,7 +132,7 @@ export async function composeWithEmailAgent(
     tools: [],
     jsonSchema: DRAFT_SCHEMA,
     maxTokens: 500,
-    route,
+    role: JOB.draftRevision,
     task: "drafting",
   });
   const raw = result.textParts.join("").trim().replace(/^```(?:json)?\s*/i, "").replace(/```$/, "");

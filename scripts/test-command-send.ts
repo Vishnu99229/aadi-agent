@@ -70,6 +70,7 @@ import { setSequenceTestHooks, startSequenceFromTool } from "../src/sequences.ts
 import { setGoogleAccountForTests, type LoadedGoogleAccount } from "../src/google/auth.ts";
 import { setGmailClientForTests } from "../src/google/mail.ts";
 import { setCompleteForTests, type CompleteParams, type CompleteResult } from "../src/llm.ts";
+import { JOB, setRoleModel } from "../src/model_settings.ts";
 import { parseAddressList } from "../src/mail_helpers.ts";
 import { evaluateCommandSendGate } from "../src/security/command_send.ts";
 import { handler as draftNewEmail } from "../src/tools/draft_new_email.ts";
@@ -489,7 +490,7 @@ mail({ threadId: "ravi-old", from: "Ravi K <ravi.k@sandlogic.com>", to: ME, subj
   assert(told[before]!.markup === undefined, "with no card");
   assert(draftsCreated.length === 0, "no draft");
   const call = writerCalls[writerCalls.length - 1]!;
-  assert(call.route?.agentId === "email" && call.route.models[0]?.key === "anthropic:test-model-a", "written on the Email Agent's own model");
+  assert(call.role === JOB.commandEmail && call.route === undefined, "written on the command-email job's own model");
   assert(call.tools.length === 0, "the writer has no tools");
 }
 
@@ -1248,7 +1249,7 @@ function clearScheduled(): void {
   assert(sends[count]!.subject === "Quick hello", "with the subject on his list");
   assert(sends[count]!.to.includes(`${name.toLowerCase()}@co${personCounter}.example`), "to the right person");
   const call = writerCalls[writerBefore]!;
-  assert(call.route?.agentId === "email", "written on the Email Agent's model at fire time");
+  assert(call.role === JOB.commandEmail, "written on the command-email job's model at fire time");
   assert(JSON.stringify(call.messages).includes("New since then"), "and it sees what changed");
   assert(!told.some((entry) => entry.text.startsWith("Send email")), "no noise");
   const done = getScheduledSend(row.id)!;
@@ -1587,6 +1588,7 @@ await expectCancelled("delete_task", async (row) => {
     payloads.push(JSON.stringify(params.messages));
     return modelReply({ text: "Brief." });
   });
+  setRoleModel(JOB.morningBrief, "anthropic", "test-model-a", "test");
   await buildMorningBrief();
   assert(payloads.some((text) => text.includes("Brief check")), "a send due today is in the morning brief");
   setCompleteForTests(async (params: CompleteParams): Promise<CompleteResult> => {

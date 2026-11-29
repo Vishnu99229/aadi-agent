@@ -1,7 +1,7 @@
 import type { gmail_v1 } from "googleapis";
+import { JOB } from "./model_settings.js";
 import { accountMatchesEmail } from "./account_logic.js";
 import { decodedAccounts } from "./accounts.js";
-import { agentRoute } from "./models/agent_models.js";
 import {
   getSalesSequence,
   getSalesSequenceStep,
@@ -413,6 +413,7 @@ async function ensureOriginalAsk(
     return sequence.original_ask;
   }
   const result = await completeBackground({
+    role: JOB.followupAsk,
     task: "sequence",
     system: { cacheable: ASK_SYSTEM },
     messages: [
@@ -455,10 +456,10 @@ export function writerInput(input: {
   ].join("\n\n");
 }
 
-/** Sequence emails are the Email Agent's writing, on its own models. */
+/** Sequence emails, on the follow-up-writing job's own model. */
 async function writeDraft(input: Parameters<typeof writerInput>[0]): Promise<string> {
   const result = await complete({
-    route: agentRoute("email"),
+    role: JOB.followupWriting,
     task: "sequence",
     system: { cacheable: WRITER_SYSTEM },
     messages: [{ role: "user", content: writerInput(input) }],

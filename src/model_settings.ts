@@ -47,9 +47,12 @@ export function isLlmProvider(value: string): value is LlmProviderId {
 export interface ModelRoleDef {
   id: string;
   label: string;
-  group: "agents" | "system" | "voice" | "local";
+  /** Jobs come first in Settings → Models, then the agents. */
+  group: "jobs" | "agents";
   /** Providers that can serve this role. */
   providers: readonly ModelProvider[];
+  /** What stops working while the role is empty. */
+  empty: string;
 }
 
 export const VOICE_TTS_LANGS = ["en", "hi", "ml"] as const;
@@ -70,32 +73,99 @@ export function voiceTtsRole(lang: VoiceTtsLang): string {
 
 export const CHECKER_PRIMARY_ROLE = "checker.primary";
 export const CHECKER_FALLBACK_ROLE = "checker.fallback";
-export const BACKGROUND_ROLE = "background";
-export const DOCUMENTS_ROLE = "documents";
 export const WEB_SEARCH_ROLE = "web_search";
 export const EMBEDDINGS_ROLE = "embeddings";
 export const VOICE_STT_ROLE = "voice.stt";
 export const LOCAL_ROLE = "local";
 
+/** Every job outside the agents' own turns that calls a model, each with its own role. */
+export const JOB = {
+  conversationSummary: "conversation_summary",
+  memoryAutosave: "memory_autosave",
+  followupWriting: "followup_writing",
+  followupAsk: "followup_ask",
+  followupPitch: "followup_pitch",
+  followupTimezone: "followup_timezone",
+  commandEmail: "command_email",
+  draftRevision: "draft_revision",
+  notes: "notes",
+  importantDates: "important_dates",
+  jobPlanning: "job_planning",
+  jobSteps: "job_steps",
+  morningBrief: "morning_brief",
+  documentAnalysis: "document_analysis",
+  documentReading: "document_reading",
+  photoReading: "photo_reading",
+  contractReview: "contract_review",
+  qaLearning: "qa_learning",
+  billScan: "bill_scan",
+  billFromDocument: "bill_from_document",
+  meetingDetection: "meeting_detection",
+  checkReply: "check_reply",
+  promiseTracking: "promise_tracking",
+  taskAudit: "task_audit",
+  reactions: "reactions",
+} as const;
+
+const job = (id: string, label: string, empty: string, providers: readonly ModelProvider[] = LLM_PROVIDERS): ModelRoleDef => ({
+  id,
+  label,
+  group: "jobs",
+  providers,
+  empty,
+});
+
 export const MODEL_ROLES: readonly ModelRoleDef[] = [
+  job(CHECKER_PRIMARY_ROLE, "Reply checker, main", "replies go out marked Not double-checked"),
+  job(CHECKER_FALLBACK_ROLE, "Reply checker, backup", "no second checker when the main one fails"),
+  job(JOB.conversationSummary, "Conversation summary", "older chat isn't folded into the summary"),
+  job(JOB.memoryAutosave, "Memory auto-save", "facts in your messages aren't saved on their own"),
+  job(JOB.followupWriting, "Follow-up writing", "follow-up emails aren't written or sent"),
+  job(JOB.followupAsk, "Follow-up: what was asked", "follow-up steps stop before writing"),
+  job(JOB.followupPitch, "Follow-up: sales-pitch check", "threads aren't checked for a sales pitch"),
+  job(JOB.followupTimezone, "Follow-up: prospect time zone", "time zones aren't guessed from a location"),
+  job(JOB.commandEmail, "Command email writing", "emails you ask for can't be written"),
+  job(JOB.draftRevision, "Draft revision", "drafts can't be written or revised from the chat"),
+  job(JOB.notes, "Meeting notes", "notes aren't turned into minutes or a follow-up"),
+  job(JOB.importantDates, "Important dates", "birthday and anniversary wishes aren't drafted"),
+  job(JOB.jobPlanning, "Big-job planning", "big jobs can't start"),
+  job(JOB.jobSteps, "Big-job steps", "big-job steps fail"),
+  job(JOB.morningBrief, "Morning brief", "the brief says no model is set"),
+  job(JOB.documentAnalysis, "Document classification", "uploads are kept but not classified or summarised"),
+  job(JOB.documentReading, "Document reading", "scanned PDFs aren't transcribed"),
+  job(JOB.photoReading, "Photo / OCR reading", "photos aren't read or answered"),
+  job(JOB.contractReview, "Contract review", "contract review doesn't run"),
+  job(JOB.qaLearning, "Q&A bank learning", "documents can't be added to the Q&A bank"),
+  job(JOB.billScan, "Bill scan", "bill emails aren't found or tracked"),
+  job(JOB.billFromDocument, "Bill from a document", "a bill can't be read from a document"),
+  job(JOB.meetingDetection, "Meeting requests", "meeting requests in email aren't spotted or booked"),
+  job(JOB.checkReply, "Reply check", "\"did they reply or confirm a time?\" can't read the reply"),
+  job(JOB.promiseTracking, "Promise tracking", "promises in your sent mail aren't tracked"),
+  job(JOB.taskAudit, "Task audit (Mon/Wed/Fri)", "the task audit is skipped"),
+  job(JOB.reactions, "Emoji reactions", "no contextual emoji reactions"),
+  job(WEB_SEARCH_ROLE, "Web search (Gemini)", "Gemini search is skipped; DeepSeek search still runs", ["gemini"]),
+  job(EMBEDDINGS_ROLE, "Message search", "past messages aren't searched by meaning", ["gemini"]),
+  job(VOICE_STT_ROLE, "Voice listening", "voice notes get the no-model reply", ["sarvam"]),
+  ...VOICE_TTS_LANGS.map((lang) =>
+    job(voiceTtsRole(lang), `Voice replies, ${TTS_LANG_LABELS[lang]}`, `${TTS_LANG_LABELS[lang]} voice notes get a text reply`, ["sarvam"]),
+  ),
+  job(LOCAL_ROLE, "Local model (laptop)", "Knowledge can't run on the laptop", ["ollama"]),
   ...AGENT_ROLE_IDS.flatMap((agent): ModelRoleDef[] => [
-    { id: agentPrimaryRole(agent), label: `${AGENT_ROLE_LABELS[agent]}, primary`, group: "agents", providers: LLM_PROVIDERS },
-    { id: agentFallbackRole(agent), label: `${AGENT_ROLE_LABELS[agent]}, fallback`, group: "agents", providers: LLM_PROVIDERS },
+    {
+      id: agentPrimaryRole(agent),
+      label: `${AGENT_ROLE_LABELS[agent]}, main`,
+      group: "agents",
+      providers: LLM_PROVIDERS,
+      empty: `${AGENT_ROLE_LABELS[agent]} answers "No model set"`,
+    },
+    {
+      id: agentFallbackRole(agent),
+      label: `${AGENT_ROLE_LABELS[agent]}, backup`,
+      group: "agents",
+      providers: LLM_PROVIDERS,
+      empty: "no backup when the main model fails",
+    },
   ]),
-  { id: CHECKER_PRIMARY_ROLE, label: "Reply checker, primary", group: "system", providers: LLM_PROVIDERS },
-  { id: CHECKER_FALLBACK_ROLE, label: "Reply checker, fallback", group: "system", providers: LLM_PROVIDERS },
-  { id: BACKGROUND_ROLE, label: "Background jobs", group: "system", providers: LLM_PROVIDERS },
-  { id: DOCUMENTS_ROLE, label: "Documents", group: "system", providers: LLM_PROVIDERS },
-  { id: WEB_SEARCH_ROLE, label: "Web search", group: "system", providers: ["gemini"] },
-  { id: EMBEDDINGS_ROLE, label: "Embeddings", group: "system", providers: ["gemini"] },
-  { id: VOICE_STT_ROLE, label: "Voice speech-to-text", group: "voice", providers: ["sarvam"] },
-  ...VOICE_TTS_LANGS.map((lang): ModelRoleDef => ({
-    id: voiceTtsRole(lang),
-    label: `Voice reply, ${TTS_LANG_LABELS[lang]}`,
-    group: "voice",
-    providers: ["sarvam"],
-  })),
-  { id: LOCAL_ROLE, label: "Local model (laptop)", group: "local", providers: ["ollama"] },
 ];
 
 export function roleDef(role: string): ModelRoleDef | undefined {
@@ -401,7 +471,27 @@ function slotModel(env: Env, slot: string): { provider: LlmProviderId; modelId: 
 }
 
 /** What the first start would seed, from .env alone. Pure: reads only the given env. */
-export function planEnvSeed(env: Env): { roles: SeedEntry[]; prices: PriceSeed[] } {
+/** Where the old Telegram agent picker kept its slot choices (read once, for the seed). */
+export const OLD_AGENT_PICKER_SETTING = "agent_models_v1";
+
+/** The old picker's stored choices: per agent, a primary slot and a list of fallback slots. */
+export type OldAgentPicks = Partial<Record<string, { primary?: unknown; fallbacks?: unknown }>>;
+
+function readOldAgentPicks(): OldAgentPicks {
+  try {
+    const parsed: unknown = JSON.parse(getSetting(OLD_AGENT_PICKER_SETTING) ?? "{}");
+    return parsed && typeof parsed === "object" ? (parsed as OldAgentPicks) : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * What the first start would seed. Per agent the old Telegram pick wins over
+ * AGENT_MODELS, as it did before; either way a slot is seeded only when .env
+ * holds that slot's model id ("auto" and unset slots stay empty).
+ */
+export function planEnvSeed(env: Env, picks: OldAgentPicks = {}): { roles: SeedEntry[]; prices: PriceSeed[] } {
   const roles: SeedEntry[] = [];
   const prices = new Map<string, PriceSeed>();
   const used: Array<{ provider: LlmProviderId; modelId: string; pricePrefix: string }> = [];
@@ -410,21 +500,34 @@ export function planEnvSeed(env: Env): { roles: SeedEntry[]; prices: PriceSeed[]
       roles.push({ role, provider, modelId, from });
     }
   };
+  const chains = new Map<AgentRoleId, { chain: string[]; from: string }>();
   for (const entry of (envValue(env, "AGENT_MODELS") ?? "").split(",")) {
     const [rawAgent, rawSetting] = entry.split("=").map((part) => part?.trim() ?? "");
     if (!rawAgent || !rawSetting || !(AGENT_ROLE_IDS as readonly string[]).includes(rawAgent)) {
       continue;
     }
-    const agent = rawAgent as AgentRoleId;
-    const chain = rawSetting.split("@")[0]!.split(">").map((part) => part.trim());
+    chains.set(rawAgent as AgentRoleId, {
+      chain: rawSetting.split("@")[0]!.split(">").map((part) => part.trim()),
+      from: "AGENT_MODELS",
+    });
+  }
+  for (const agent of AGENT_ROLE_IDS) {
+    const pick = picks[agent];
+    if (pick && typeof pick === "object") {
+      const primary = typeof pick.primary === "string" ? pick.primary : "";
+      const fallbacks = Array.isArray(pick.fallbacks) ? pick.fallbacks.filter((key): key is string => typeof key === "string") : [];
+      chains.set(agent, { chain: [primary, ...fallbacks], from: "Telegram picker" });
+    }
+  }
+  for (const [agent, { chain, from }] of chains) {
     const primary = chain[0] ? slotModel(env, chain[0]) : undefined;
     if (primary) {
-      add(agentPrimaryRole(agent), primary.provider, primary.modelId, ["AGENT_MODELS", primary.env]);
+      add(agentPrimaryRole(agent), primary.provider, primary.modelId, [from, primary.env]);
       used.push(primary);
     }
     const fallback = chain[1] ? slotModel(env, chain[1]) : undefined;
     if (fallback) {
-      add(agentFallbackRole(agent), fallback.provider, fallback.modelId, ["AGENT_MODELS", fallback.env]);
+      add(agentFallbackRole(agent), fallback.provider, fallback.modelId, [from, fallback.env]);
       used.push(fallback);
     }
   }
@@ -433,11 +536,6 @@ export function planEnvSeed(env: Env): { roles: SeedEntry[]; prices: PriceSeed[]
   if (checkerModel) {
     add(CHECKER_PRIMARY_ROLE, checkerModel.provider, checkerModel.modelId, ["CHECKER_MODEL", checkerModel.env]);
     used.push(checkerModel);
-  }
-  const background = slotModel(env, "anthropic:haiku");
-  if (background) {
-    add(BACKGROUND_ROLE, background.provider, background.modelId, [background.env]);
-    used.push(background);
   }
   const search = slotModel(env, "gemini:flash");
   if (search) {
@@ -468,7 +566,7 @@ export function seedModelSettingsFromEnv(env: Env = process.env): { already: boo
   if (getSetting(MODEL_SETTINGS_SEED_MARKER)) {
     return { already: true, roles: [], prices: [] };
   }
-  const plan = planEnvSeed(env);
+  const plan = planEnvSeed(env, readOldAgentPicks());
   const existing = new Set(
     (db.prepare("SELECT role FROM model_settings").all() as Array<{ role: string }>).map((row) => row.role),
   );

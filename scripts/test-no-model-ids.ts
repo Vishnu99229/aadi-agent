@@ -58,7 +58,7 @@ export function findModelIds(dirs: readonly string[]): string[] {
 const planted = mkdtempSync(join(tmpdir(), "aadi-model-ids-"));
 try {
   writeFileSync(join(planted, "planted.ts"), 'const model = "claude-sonnet-9-9";\n');
-  writeFileSync(join(planted, "clean.ts"), 'const model = getRoleModel("background");\n');
+  writeFileSync(join(planted, "clean.ts"), 'const model = getRoleModel("conversation_summary");\n');
   const hits = findModelIds([planted]);
   assert.equal(hits.length, 1, `the planted id is found, and only it (${hits.join(", ")})`);
   assert.match(hits[0]!, /planted\.ts:1: claude-sonnet-9-9/);

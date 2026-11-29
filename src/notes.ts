@@ -1,4 +1,5 @@
 import { InlineKeyboard, type Context } from "grammy";
+import { JOB } from "./model_settings.js";
 import {
   createNote,
   createTask,
@@ -79,7 +80,7 @@ function formatNoteContent(analysis: WrapUpAnalysis): string {
 
 export async function buildWrapUpNotes(rawInput: string): Promise<WrapUpAnalysis> {
   const response = await complete({
-    role: "documents",
+    role: JOB.notes,
     cacheTtl: "5m",
     task: "meeting_brief",
     maxTokens: 4096,
@@ -204,6 +205,7 @@ People involved: ${note.people}`;
   const reply = await runAgent(instruction, {
     saveUserMessage: false,
     task: "drafting",
+    modelRole: JOB.notes,
   });
   await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
   await ctx.reply(reply);

@@ -61,54 +61,6 @@ assert(
   "peak 03:00 UTC waits until 04:00 UTC",
 );
 
-const deepseekOff = ratesForModel("deepseek-flash", 1_000, offPeakTue);
-assert(deepseekOff.inputCostPerMillion === 0.15, "deepseek off-peak input");
-assert(deepseekOff.outputCostPerMillion === 0.6, "deepseek off-peak output");
-assert(deepseekOff.cacheReadCostPerMillion === 0.003, "deepseek cache hit");
-const deepseekPeak = ratesForModel("deepseek-flash", 1_000, peakTue);
-assert(deepseekPeak.inputCostPerMillion === 0.3, "deepseek peak input is 2x");
-assert(deepseekPeak.outputCostPerMillion === 1.2, "deepseek peak output is 2x");
-const deepseekAlias = ratesForModel("deepseek", 1_000, offPeakTue);
-assert(
-  deepseekAlias.inputCostPerMillion === deepseekOff.inputCostPerMillion,
-  "deepseek alias uses Flash rates",
-);
-assert(
-  Math.abs(
-    estimateLlmCostUsd(
-      { inputTokens: 1_000_000, outputTokens: 0, inputIncludesCacheTokens: true },
-      "deepseek",
-    ) -
-      estimateLlmCostUsd(
-        { inputTokens: 1_000_000, outputTokens: 0, inputIncludesCacheTokens: true },
-        "deepseek-flash",
-      ),
-  ) < 1e-9,
-  "deepseek and deepseek-flash cost the same",
-);
-
-const sonnet = ratesForModel("test-model-a", 8_000);
-assert(sonnet.inputCostPerMillion === 2, "sonnet input");
-assert(sonnet.cacheCreation1hCostPerMillion === 4, "sonnet 1h write");
-assert(sonnet.cacheReadCostPerMillion === 0.1, "sonnet cache read 5%");
-
-const uncached = estimateLlmCostUsd(
-  { inputTokens: 1_000_000, outputTokens: 0 },
-  "test-model-a",
-);
-assert(Math.abs(uncached - 2) < 1e-9, `sonnet 1M input is $2, got ${uncached}`);
-
-const cached = estimateLlmCostUsd(
-  {
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheWriteTokens: 0,
-    cacheReadTokens: 1_000_000,
-  },
-  "test-model-a",
-);
-assert(Math.abs(cached - 0.1) < 1e-9, `sonnet 1M cache read is $0.10, got ${cached}`);
-
 const now = new Date("2026-10-15T12:00:00+05:30");
 const windows = costWindows(now);
 assert(windows[0]?.label === "Today", "today window");

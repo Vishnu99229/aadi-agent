@@ -1,4 +1,5 @@
 import { InlineKeyboard, type Api, type Context } from "grammy";
+import { JOB } from "./model_settings.js";
 import { everyClock, type IntervalJob } from "./scheduler.js";
 import { config } from "./config.js";
 import { complete } from "./llm.js";
@@ -132,7 +133,7 @@ export async function draftWishMessage(
   record: ImportantDateRecord,
 ): Promise<string> {
   const response = await complete({
-    role: "background",
+    role: JOB.importantDates,
     effort: "low",
     cacheTtl: "5m",
     task: "other",

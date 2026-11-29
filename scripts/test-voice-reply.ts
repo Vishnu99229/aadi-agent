@@ -405,7 +405,7 @@ assert(voiceRepliesEnabled() === false || true, "toggle helper reachable");
   try {
     await synthesizeSpeech("hello", "en");
   } catch (error) {
-    threw = error instanceof Error && error.message === "No model set for Voice reply, English. Open Settings → Models.";
+    threw = error instanceof Error && error.message === "No model set for Voice replies, English. Open Settings → Models.";
   }
   assert(threw, "synthesizeSpeech names the unset role");
   setRoleModel("voice.tts.en", "sarvam", "test-tts-en", "test");

@@ -21,11 +21,11 @@ const samplePng = Buffer.from(SAMPLE_PNG_BASE64, "base64");
 const jpegBytes = new Uint8Array([1, 2, 3, 4]);
 
 // Photos are read by the model set for Documents, and only if its provider can see.
-clearRoleModel("documents", "test");
+clearRoleModel("photo_reading", "test");
 assert(!documentsReadImages(), "no documents model: no photo reading");
-setRoleModel("documents", "deepseek", "test-model-a", "test");
+setRoleModel("photo_reading", "deepseek", "test-model-a", "test");
 assert(!documentsReadImages(), "a provider without vision can't read photos");
-setRoleModel("documents", "anthropic", "test-model-a", "test");
+setRoleModel("photo_reading", "anthropic", "test-model-a", "test");
 assert(documentsReadImages(), "a provider with vision can");
 assert(
   IMAGE_READ_ERROR === "I couldn't read the text in this image. Please type it out.",
@@ -80,7 +80,7 @@ setCompleteForTests(async (params: CompleteParams) => {
   const photo = await analyzePhotoBytes(jpegBytes, "image/jpeg");
   assert(photo.source === "ocr", "successful OCR uses the text path");
   assert(calls.length === 1, "chat LLM is called once on OCR success");
-  assert(calls[0]!.role === "documents", "OCR reasoning uses the Documents model");
+  assert(calls[0]!.role === "photo_reading", "OCR reasoning uses the photo-reading job's model");
   const user = calls[0]!.messages[0];
   assert(user?.role === "user" && typeof user.content === "string", "OCR path sends text, not an image");
   assert(
@@ -197,7 +197,7 @@ assert(ocrSrc.includes("fullTextAnnotation"), "OCR reads fullTextAnnotation.text
 
 const docsSrc = await readFile(new URL("../src/documents.ts", import.meta.url), "utf8");
 assert(docsSrc.includes("extractTextFromImage"), "photo pipeline calls OCR first");
-assert(docsSrc.includes('role: "documents"'), "OCR success uses the Documents model");
+assert(docsSrc.includes("role: JOB.photoReading"), "OCR success uses the photo-reading job's model");
 assert(docsSrc.includes("falling back to vision LLM"), "empty OCR falls back");
 assert(docsSrc.includes("userPrompt"), "OCR pipeline accepts the caption");
 assert(docsSrc.includes("Answer ONLY the user's question"), "captioned OCR forbids a full dump");

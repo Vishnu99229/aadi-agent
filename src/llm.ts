@@ -1285,12 +1285,12 @@ export async function completeWithCreditFallback(
   return complete(params);
 }
 
+/** A job outside the agents' turns, on its own role's model (model_settings.ts JOB). */
 export async function completeBackground(
-  params: Omit<CompleteParams, "model" | "role" | "route">,
+  params: Omit<CompleteParams, "model" | "route"> & { role: string },
 ): Promise<CompleteResult> {
   return complete({
     ...params,
-    role: "background",
     task: params.task ?? "classification",
     effort: params.effort ?? "low",
   });

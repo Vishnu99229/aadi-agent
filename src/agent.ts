@@ -1,11 +1,11 @@
 import { config } from "./config.js";
 import type { LlmMessage, LlmTool, ModelRoute, ToolCall } from "./llm.js";
-import { resolveAgentModel, type ReasoningTier, type ResolvedAgentModel } from "./models/agent_models.js";
+import { resolveAgentModel, resolveJobModel, type ReasoningTier, type ResolvedAgentModel } from "./models/agent_models.js";
 import type { LocalAgentModel } from "./models/local_agent_models.js";
 import { completeOnLocalModel, LocalModelUnavailable } from "./local_agent_backend.js";
 import { historyForSpecialist, type ContextMeasure } from "./agents/context.js";
 import { readFile } from "node:fs/promises";
-import { noModelMessage } from "./model_settings.js";
+import { JOB, noModelMessage } from "./model_settings.js";
 import { contactQuestionAsked, contactQuestionMark } from "./contact_questions.js";
 import { draftBodyFromCall, shortenDraftReply } from "./draft_confirm.js";
 import {
@@ -378,6 +378,11 @@ export interface RunAgentOptions {
    * model comes from that agent's own model setting, not from task or backend.
    */
   modelAgent?: string;
+  /**
+   * A job's own role (model_settings JOB) in place of an agent's models: the
+   * morning brief, a draft edit, a note follow-up. Unset answers in code.
+   */
+  modelRole?: string;
   /** A goal's complexity, which replaces the agent's own tier for this run. */
   modelTier?: ReasoningTier;
 }
@@ -395,7 +400,7 @@ async function summariseOlderMessages(
 ): Promise<FoldSummaryResult> {
   const input = buildSummarizerInput(older, previous);
   const result = await complete({
-    role: "background",
+    role: JOB.conversationSummary,
     effort: "low",
     cacheTtl: "5m",
     task: "other",
@@ -414,7 +419,7 @@ async function summariseOlderMessages(
   const summary = redactAllSecrets(
     result.textParts.join("\n").trim() || previous,
   );
-  const cloudBackend = result.servedBy ?? "background";
+  const cloudBackend = result.servedBy ?? JOB.conversationSummary;
   const cloudModel = result.servedModel ?? cloudBackend;
   return { summary, input, cloudBackend, cloudModel };
 }
@@ -721,10 +726,13 @@ async function runAgentLoop(
   const collectedText: string[] = [];
   const task = options.task ?? "chat";
   const startedAt = Date.now();
-  // Every run reasons on an agent's own models: the specialist's, or Aadi's for
-  // briefs, notes, documents and forwards. Nothing else is ever used.
+  // A job's run (the brief, a draft edit) reasons on that job's own role; every
+  // other run on an agent's own models: the specialist's, or Aadi's for documents
+  // and forwards. Nothing else is ever used.
   const modelAgentId = options.modelAgent ?? specialist?.definition.id ?? "aadi";
-  let resolved: ResolvedAgentModel = resolveAgentModel(modelAgentId, { tier: options.modelTier });
+  let resolved: ResolvedAgentModel = options.modelRole
+    ? resolveJobModel(options.modelRole, { tier: options.modelTier })
+    : resolveAgentModel(modelAgentId, { tier: options.modelTier });
   const routeFor = (value: ResolvedAgentModel): ModelRoute => ({ agentId: value.agentId, models: value.models });
   let route = routeFor(resolved);
   /** What the run asked for first: the route's first model key. */

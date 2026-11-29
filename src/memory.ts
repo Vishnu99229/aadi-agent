@@ -1,4 +1,5 @@
 import { InlineKeyboard, type Api, type Context } from "grammy";
+import { JOB } from "./model_settings.js";
 import { config } from "./config.js";
 import {
   createMemory,
@@ -255,6 +256,7 @@ async function extractFactsFromMessage(userText: string): Promise<ExtractedFact[
     event_date: item.event_date,
   }));
   const response = await completeBackground({
+    role: JOB.memoryAutosave,
     system: {
       cacheable: `You extract long-term facts from Vishnu's Telegram message for Aadi.
 Return JSON only: {"facts":[{"content":"one clear fact","category":"deal|plan|event|person|preference|other","tag":"work|personal","event_date":"YYYY-MM-DD or null","weight":"important|unsure|trivial","update_of_id":null or id}]}

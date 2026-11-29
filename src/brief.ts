@@ -1,4 +1,5 @@
 import type { Api } from "grammy";
+import { JOB } from "./model_settings.js";
 import { everyClock, type IntervalJob } from "./scheduler.js";
 import { runAgent } from "./agent.js";
 import { config } from "./config.js";
@@ -155,6 +156,7 @@ export async function buildMorningBrief(): Promise<string> {
     saveUserMessage: false,
     saveAssistantMessage: false,
     task: "brief",
+    modelRole: JOB.morningBrief,
   });
 
   saveMessage("assistant", brief);

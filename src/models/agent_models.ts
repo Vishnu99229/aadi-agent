@@ -1,4 +1,3 @@
-import type { ModelRoute } from "../llm.js";
 import {
   AGENT_ROLE_IDS,
   AGENT_ROLE_LABELS,
@@ -7,7 +6,6 @@ import {
   clearRoleModel,
   getRoleModel,
   isLlmProvider,
-  NoModelError,
   resetModelSettingsForTests,
   seedModelSettingsFromEnv,
   setRoleModel,
@@ -220,15 +218,34 @@ export function resolveAgentModel(
 }
 
 /**
- * An agent's models as a route, for code that writes on the agent's behalf
- * (an email, a sequence step). A primary that is not set is a NoModelError.
+ * A job that runs the agent loop (the morning brief, a draft edit) on its own
+ * role's model, never an agent's. An unset role answers in code, like an unset agent.
  */
-export function agentRoute(agentId: string, options: { tier?: ReasoningTier; needs?: ModelNeeds } = {}): ModelRoute {
-  const resolved = resolveAgentModel(agentId, options);
-  if (!resolved.primarySet) {
-    throw new NoModelError(resolved.primaryRole);
+export function resolveJobModel(
+  role: string,
+  options: { tier?: ReasoningTier; needs?: ModelNeeds } = {},
+): ResolvedAgentModel {
+  const tier = options.tier ?? "light";
+  const needs: ModelNeeds = { tools: true, ...options.needs };
+  const requested: string[] = [];
+  const models: ModelSpec[] = [];
+  const skipped: Array<{ key: string; reason: string }> = [];
+  const model = getRoleModel(role);
+  let primarySet = false;
+  if (model && isLlmProvider(model.provider)) {
+    primarySet = true;
+    const spec = specFor(model.provider, model.modelId);
+    requested.push(spec.key);
+    const unavailable = modelUnavailableReason(spec);
+    if (unavailable) {
+      skipped.push({ key: spec.key, reason: unavailable });
+    } else if (!fits(spec, needs)) {
+      skipped.push({ key: spec.key, reason: "can't do what this run needs" });
+    } else {
+      models.push(spec);
+    }
   }
-  return { agentId: resolved.agentId, models: resolved.models };
+  return { agentId: role, primaryRole: role, primarySet, tier, effort: effortForTier(tier), requested, models, skipped };
 }
 
 /** "OpenAI / <model id>", or "not set". */

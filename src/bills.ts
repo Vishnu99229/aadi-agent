@@ -1,4 +1,5 @@
 import type { gmail_v1 } from "googleapis";
+import { JOB } from "./model_settings.js";
 
 import { InlineKeyboard, type Api, type Context } from "grammy";
 import { everyClock, SoftJobError, type IntervalJob } from "./scheduler.js";
@@ -224,6 +225,7 @@ async function classifyBills(
     snippet: candidate.snippet,
   }));
   const response = await completeBackground({
+    role: JOB.billScan,
     system: {
       cacheable: `You classify Gmail messages for personal finance admin.
 Identify bills, invoices with due dates, credit card statements, EMIs, insurance premiums, subscription renewals, and domain renewals.

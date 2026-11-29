@@ -13,11 +13,13 @@ import {
   clearRoleModel,
   getModelOptions,
   getRoleModel,
+  JOB,
   MODEL_ROLES,
   MODEL_SETTINGS_SEED_MARKER,
   modelSettingsLog,
   noModelMessage,
   NoModelError,
+  OLD_AGENT_PICKER_SETTING,
   planEnvSeed,
   resetModelSettingsForTests,
   seedModelSettingsFromEnv,
@@ -25,7 +27,8 @@ import {
 } from "../src/model_settings.ts";
 import { handleModelSettingsCallback, handleTypedModelInput, sendModelSettingsPanel } from "../src/model_settings_panel.ts";
 import { NOT_CHECKED_LABEL, NOTHING_CHANGED_TEXT, setReplyCheckerForTests } from "../src/reply_checker.ts";
-import { getSetting } from "../src/db.ts";
+import { getSetting, setSetting } from "../src/db.ts";
+import { setModelFromCommand } from "../src/set_model.ts";
 import { modelReply } from "./fakes.ts";
 
 assert.equal(process.env.AADI_DB_PATH, ":memory:");
@@ -73,14 +76,24 @@ await test("with no role set, the panel still opens and works, with no model cal
   setModelCatalogForTests(async (provider) => (provider === "anthropic" ? ["test-model-x", "test-model-y"] : []));
   const home = ownerCtx();
   await sendModelSettingsPanel(home.ctx);
-  assert.match(home.shown.replies[0]!, /Aadi Orchestrator, primary: not set/);
-  assert.ok(home.shown.buttons.some((button) => button.callback_data === "mset:g:agents"));
+  const jobCount = MODEL_ROLES.filter((item) => item.group === "jobs").length;
+  assert.match(home.shown.replies[0]!, new RegExp(`Jobs: 0 of ${jobCount} set\\nAgents: 0 of 14 set`), "Jobs come first, then Agents");
+  assert.deepEqual(home.shown.buttons.map((button) => button.callback_data), ["mset:g:jobs", "mset:g:agents"]);
+  const jobs = ownerCtx("mset:g:jobs");
+  await handleModelSettingsCallback(jobs.ctx);
+  assert.ok(jobs.shown.edits[0]!.length < 4096, "the Jobs section fits one Telegram message");
+  for (const role of MODEL_ROLES.filter((item) => item.group === "jobs")) {
+    assert.ok(jobs.shown.edits[0]!.includes(`• ${role.label}: empty — ${role.empty}`.slice(0, 109)), `${role.label} shows what stops working`);
+  }
+  assert.match(jobs.shown.edits[0]!, /• Reply checker, main: empty — replies go out marked Not double-checked/);
   const group = ownerCtx("mset:g:agents");
   await handleModelSettingsCallback(group.ctx);
+  assert.match(group.shown.edits[0]!, /• Aadi Orchestrator, main: empty — /);
+  assert.match(group.shown.edits[0]!, /• Aadi Orchestrator, backup: empty — /);
   assert.ok(group.shown.buttons.some((button) => button.callback_data === `mset:r:${aadiIndex}`));
   const role = ownerCtx(`mset:r:${aadiIndex}`);
   await handleModelSettingsCallback(role.ctx);
-  assert.match(role.shown.edits[0]!, /Now: not set/);
+  assert.match(role.shown.edits[0]!, /Now: empty — /);
   assert.ok(role.shown.buttons.some((button) => button.callback_data === `mset:p:${aadiIndex}:anthropic:0`), "a provider whose key is set is offered");
   const provider = ownerCtx(`mset:p:${aadiIndex}:anthropic:0`);
   await handleModelSettingsCallback(provider.ctx);
@@ -90,7 +103,8 @@ await test("with no role set, the panel still opens and works, with no model cal
   const saved = ownerCtx(pick!.callback_data!);
   await handleModelSettingsCallback(saved.ctx);
   assert.deepEqual(getRoleModel(AADI), { provider: "anthropic", modelId: "test-model-y" });
-  assert.match(saved.shown.edits[0]!, /Saved: Aadi Orchestrator, primary → Anthropic \/ test-model-y/);
+  assert.match(saved.shown.edits[0]!, /Saved: Aadi Orchestrator, main → Anthropic \/ test-model-y/);
+  assert.match(saved.shown.edits[0]!, /Now: set: Anthropic \/ test-model-y/);
   assert.equal(modelSettingsLog(1)[0]?.model_id, "test-model-y", "the change is logged");
   assert.equal(calls, 0, "the panel never calls a model");
 });
@@ -123,7 +137,7 @@ await test("a typed id is saved exactly as sent", async () => {
   const message = ownerCtx();
   assert.equal(await handleTypedModelInput(message.ctx, typed), true);
   assert.deepEqual(getRoleModel(AADI), { provider: "anthropic", modelId: typed });
-  assert.match(message.shown.replies[0]!, new RegExp(`Saved: Aadi Orchestrator, primary → Anthropic / ${typed.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}`));
+  assert.match(message.shown.replies[0]!, new RegExp(`Saved: Aadi Orchestrator, main → Anthropic / ${typed.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}`));
   assert.equal(await handleTypedModelInput(ownerCtx().ctx, "a later message"), false, "only the one next message is read");
 });
 
@@ -144,17 +158,67 @@ await test("an agent with no primary model answers in code, with no model call",
   setRoleModel("agent.aadi.fallback", "openai", "test-model-z", "test");
   const reply = await runAgent("what's on today?", { skipHistory: true, saveUserMessage: false, saveAssistantMessage: false });
   assert.equal(reply, noModelMessage(AADI));
-  assert.equal(reply, "No model set for Aadi Orchestrator, primary. Open Settings → Models.");
+  assert.equal(reply, "No model set for Aadi Orchestrator, main. Open Settings → Models.");
   assert.equal(calls, 0, "no model call, and the fallback never stands in");
   clearRoleModel("agent.aadi.fallback", "test");
 });
 
-await test("a system role with no model is a NoModelError, never another model", async () => {
-  clearRoleModel("documents", "test");
+await test("every job is its own role; an empty one is a NoModelError, never another job's model", async () => {
+  const jobIds = Object.values(JOB);
+  assert.equal(new Set(jobIds).size, jobIds.length, "no two jobs share a role");
+  for (const id of jobIds) {
+    assert.equal(MODEL_ROLES.find((role) => role.id === id)?.group, "jobs", `${id} is listed under Jobs`);
+  }
+  assert.equal(MODEL_ROLES.some((role) => role.id === "background" || role.id === "documents"), false, "no catch-all role");
+  setRoleModel(JOB.documentAnalysis, "anthropic", "test-model-a", "test");
+  clearRoleModel(JOB.documentReading, "test");
   await assert.rejects(
-    complete({ role: "documents", system: { cacheable: "x" }, messages: [{ role: "user", content: "x" }], tools: [] }),
-    (error: unknown) => error instanceof NoModelError && error.message === "No model set for Documents. Open Settings → Models.",
+    complete({ role: JOB.documentReading, system: { cacheable: "x" }, messages: [{ role: "user", content: "x" }], tools: [] }),
+    (error: unknown) => error instanceof NoModelError && error.message === "No model set for Document reading. Open Settings → Models.",
   );
+});
+
+await test("a job that runs the agent loop uses its own role, never Aadi's", async () => {
+  const keys: string[] = [];
+  setCompleteForTests(async (params: CompleteParams) => {
+    keys.push(params.route?.models[0]?.key ?? "none");
+    return modelReply({ text: "ok" });
+  });
+  setRoleModel(AADI, "anthropic", "test-model-y", "test");
+  clearRoleModel(JOB.morningBrief, "test");
+  const unset = await runAgent("brief", { skipHistory: true, saveUserMessage: false, saveAssistantMessage: false, modelRole: JOB.morningBrief });
+  assert.equal(unset, "No model set for Morning brief. Open Settings → Models.");
+  assert.deepEqual(keys, [], "an empty job answers in code; Aadi's model doesn't stand in");
+  setRoleModel(JOB.morningBrief, "openai", "test-model-b", "test");
+  await runAgent("brief", { skipHistory: true, saveUserMessage: false, saveAssistantMessage: false, modelRole: JOB.morningBrief });
+  assert.deepEqual(keys, ["openai:test-model-b"]);
+});
+
+await test("scripts/set-model.ts saves an exact id through the same validated, logged write", async () => {
+  setModelCatalogForTests(async (provider) =>
+    provider === "openai" ? ["test-model-q", "test-model-s"] : provider === "anthropic" ? ["test-model-r", "test-model-s"] : [],
+  );
+  const named = await setModelFromCommand("agent.email.fallback", " test-model-q ", { provider: "gemini" });
+  assert.ok(named.ok, named.text);
+  assert.deepEqual(getRoleModel("agent.email.fallback"), { provider: "gemini", modelId: "test-model-q" });
+  assert.equal(named.text, "Saved: Email Agent, backup → Gemini / test-model-q. It applies from the next call.");
+  assert.deepEqual(
+    { role: modelSettingsLog(1)[0]?.role, model: modelSettingsLog(1)[0]?.model_id, source: modelSettingsLog(1)[0]?.source },
+    { role: "agent.email.fallback", model: "test-model-q", source: "set-model" },
+    "logged like a panel change",
+  );
+  const found = await setModelFromCommand("agent.sales.primary", "test-model-q");
+  assert.ok(found.ok && found.provider === "openai", "the one provider whose live list has the id");
+  const ambiguous = await setModelFromCommand("agent.sales.primary", "test-model-s");
+  assert.equal(ambiguous.ok, false, "two providers list it: nothing is guessed");
+  const missing = await setModelFromCommand("agent.sales.primary", "test-model-none");
+  assert.equal(missing.ok, false, "no list has it and no provider was named");
+  assert.deepEqual(getRoleModel("agent.sales.primary"), { provider: "openai", modelId: "test-model-q" }, "a refused call changes nothing");
+  const single = await setModelFromCommand("voice.stt", "test-stt-model");
+  assert.ok(single.ok && single.provider === "sarvam", "a role with one provider needs no flag");
+  assert.equal((await setModelFromCommand("voice.stt", "test-stt-model", { provider: "openai" })).ok, false, "a provider the role can't use is refused");
+  assert.equal((await setModelFromCommand("background", "test-model-a")).ok, false, "an unknown role is refused");
+  assert.equal(Object.keys(JOB).length > 0 && (await setModelFromCommand(JOB.notes, "test-model-a", { provider: "anthropic" })).ok, true);
 });
 
 await test("with no checker model, the reply goes out under \"Not double-checked:\"", async () => {
@@ -193,15 +257,27 @@ await test(".env seeds the roles once, on the first start only", () => {
     "agent.aadi.fallback=anthropic/test-model-b",
     "agent.aadi.primary=anthropic/test-model-a",
     "agent.knowledge.primary=kimi/test-model-k",
-    "background=anthropic/test-model-b",
     "local=ollama/test-local-model",
-  ], "only roles whose model id .env itself holds; a slot with no id in .env, and auto, seed nothing");
+  ], "only roles whose model id .env itself holds; a slot with no id in .env, and auto, seed nothing; no job is seeded");
+  // The old Telegram picks win per agent, as they did; a picked slot with no id in .env seeds nothing.
+  const picks = {
+    knowledge: { primary: "deepseek:reasoner", fallbacks: "auto" },
+    email: { primary: "anthropic:sonnet", fallbacks: ["gemini:flash"] },
+  };
+  assert.deepEqual(planEnvSeed(env, picks).roles.map((entry) => `${entry.role}=${entry.provider}/${entry.modelId}`).sort(), [
+    "agent.aadi.fallback=anthropic/test-model-b",
+    "agent.aadi.primary=anthropic/test-model-a",
+    "agent.email.primary=anthropic/test-model-a",
+    "local=ollama/test-local-model",
+  ]);
   assert.deepEqual(plan.prices.map((price) => `${price.provider}/${price.modelId}:${price.inputCost}/${price.outputCost}`), ["anthropic/test-model-a:2/10"]);
 
   resetModelSettingsForTests({ seeded: false });
+  setSetting(OLD_AGENT_PICKER_SETTING, JSON.stringify(picks));
   const first = seedModelSettingsFromEnv(env);
   assert.equal(first.already, false);
   assert.deepEqual(getRoleModel(AADI), { provider: "anthropic", modelId: "test-model-a" });
+  assert.equal(getRoleModel("agent.knowledge.primary"), undefined, "his Telegram pick, not AGENT_MODELS, decides");
   assert.ok(getSetting(MODEL_SETTINGS_SEED_MARKER));
   assert.deepEqual(getModelOptions("anthropic", "test-model-a"), { inputCost: 2, outputCost: 10 });
 

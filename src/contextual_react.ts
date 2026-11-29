@@ -1,4 +1,5 @@
 import { completeBackground } from "./llm.js";
+import { JOB } from "./model_settings.js";
 import { assertTestSeam } from "./test_seam.js";
 import {
   applyTelegramReaction,
@@ -176,6 +177,7 @@ export function setPickContextualEmojiForTests(
 
 async function defaultPickContextualEmoji(text: string): Promise<PickerResult> {
   const result = await completeBackground({
+    role: JOB.reactions,
     system: { cacheable: PICKER_SYSTEM },
     messages: [{ role: "user", content: text.slice(0, 2000) }],
     tools: [],

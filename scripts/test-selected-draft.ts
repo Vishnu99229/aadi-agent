@@ -9,6 +9,9 @@ import { bot } from "../src/bot.ts";
 import { setGoogleAccountForTests, type LoadedGoogleAccount } from "../src/google/auth.ts";
 import { setGmailClientForTests } from "../src/google/mail.ts";
 import { setCompleteForTests, setRouteModelCompleteForTests, type CompleteParams, type CompleteResult } from "../src/llm.ts";
+import { JOB, setRoleModel } from "../src/model_settings.ts";
+// A selected-draft edit and a draft rewrite run on the draft-revision job's own model.
+setRoleModel(JOB.draftRevision, "anthropic", "test-model-a", "test");
 import { claimCommandSend, conversationParticipants, db, getClosedEmailContext, getPendingAction, reconcileClosedEmail, settleDraftDelivery, transitionPendingAction } from "../src/db.ts";
 import { handler as confirmDraft } from "../src/tools/confirm_send_pending_draft.ts";
 import { handler as draftNewEmail } from "../src/tools/draft_new_email.ts";

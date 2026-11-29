@@ -5,7 +5,7 @@ import {
   type CompleteResult,
   type LlmContentPart,
 } from "./llm.js";
-import { DOCUMENTS_ROLE, getRoleModel, isLlmProvider } from "./model_settings.js";
+import { getRoleModel, isLlmProvider, JOB } from "./model_settings.js";
 import { specFor } from "./models/registry.js";
 
 const MAX_PDF_PAGES = 50;
@@ -216,7 +216,7 @@ function documentComplete(params: {
   jsonSchema?: Record<string, unknown>;
 }): Promise<CompleteResult> {
   return completeWithCreditFallback({
-    role: DOCUMENTS_ROLE,
+    role: JOB.documentAnalysis,
     task: "document",
     cacheTtl: "5m",
     maxTokens: SUMMARY_MAX_TOKENS,
@@ -414,7 +414,7 @@ async function transcribePdfChunk(
   pagesProcessed: number,
 ): Promise<{ text: string; usage: DocumentAnalysisUsage }> {
   const result = await completeWithCreditFallback({
-    role: DOCUMENTS_ROLE,
+    role: JOB.documentReading,
     task: "document",
     cacheTtl: "5m",
     maxTokens: SUMMARY_MAX_TOKENS,
@@ -556,9 +556,9 @@ export async function analyzePdf(
   return withPages(merged, pagesProcessed, truncated, parts.some((part) => part.fallback_summary));
 }
 
-/** True when the documents role's model can read photos (decided by its provider). */
+/** True when the photo-reading job's model can see images (decided by its provider). */
 export function documentsReadImages(): boolean {
-  const model = getRoleModel(DOCUMENTS_ROLE);
+  const model = getRoleModel(JOB.photoReading);
   return model !== undefined && isLlmProvider(model.provider) && specFor(model.provider, model.modelId).supportsVision;
 }
 
@@ -583,7 +583,7 @@ export async function analyzeImage(
     },
   ];
   const result = await complete({
-    role: DOCUMENTS_ROLE,
+    role: JOB.photoReading,
     tools: [],
     task: "document",
     system: {

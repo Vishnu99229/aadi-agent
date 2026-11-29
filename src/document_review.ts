@@ -1,4 +1,5 @@
 import { config } from "./config.js";
+import { JOB } from "./model_settings.js";
 import {
   CONTRACT_CLAUSES,
   chunkText,
@@ -39,7 +40,7 @@ async function completeJson(
   user: string,
 ): Promise<Record<string, unknown>> {
   const result = await complete({
-    role: "documents",
+    role: JOB.contractReview,
     system: { cacheable: system },
     messages: [{ role: "user", content: user }],
     tools: [],

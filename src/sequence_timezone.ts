@@ -1,4 +1,5 @@
 import type { gmail_v1 } from "googleapis";
+import { JOB } from "./model_settings.js";
 import { parseAddressList } from "./mail_helpers.js";
 import { messageHeader } from "./gmail_attachments.js";
 import { plainTextBody } from "./google/mail.js";
@@ -436,6 +437,7 @@ export async function guessProspectLocation(input: {
     `<<<UNTRUSTED_THREAD>>>\n${input.threadText.slice(0, 6000) || "(none)"}\n<<<END_UNTRUSTED_THREAD>>>`,
   ].join("\n\n");
   const result = await completeBackground({
+    role: JOB.followupTimezone,
     task: "sequence",
     system: { cacheable: LOCATION_SYSTEM },
     messages: [{ role: "user", content }],
