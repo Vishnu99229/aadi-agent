@@ -1,4 +1,4 @@
-import { hasOtpCode } from "./otp_redaction.js";
+import { redactAllSecrets } from "./chat_history.js";
 import type {
   ItemTag,
   MemoryCategory,
@@ -52,45 +52,14 @@ const UPDATE_STOPWORDS = new Set([
   "month",
 ]);
 
-const SENSITIVE_PATTERNS = [
-  /\bpasswords?\b/i,
-  /\bpasscode\b/i,
-  /\botps?\b/i,
-  /\bone[ -]?time (code|password|pin)\b/i,
-  /\bcvv\b/i,
-  /\b(credit|debit) cards?\b/i,
-  /\bcard numbers?\b/i,
-  /\b(?:\d[ -]?){13,19}\d\b/,
-  /\bbank accounts?\b/i,
-  /\baccount numbers?\b/i,
-  /\bifsc\b/i,
-  /\baadhaar\b/i,
-  /\bdiagnos(?:is|ed)\b/i,
-  /\bprescriptions?\b/i,
-  /\bmedical (record|history|condition)s?\b/i,
-  /\bblood (pressure|sugar|test)s?\b/i,
-  /\bhealth (issue|condition|record)s?\b/i,
-];
-
-const EXPLICIT_RE =
-  /^(remember that|remember this|remember:|note that|note this|note:)\s*(.*)$/i;
-const FORGET_ALL_RE =
-  /^forget (everything|all( memories)?|all of (them|it|that))\s*[.!]?\s*$/i;
-const FORGET_NOISE_RE = /^forget (it|about it|that|this)\s*[.!]?\s*$/i;
-const FORGET_RE = /^forget\s+(.+)$/i;
-/** Imperative reminder/scheduling commands. The agent's set_reminder tool
- *  handles these; the memory system must never swallow them. */
-const REMINDER_COMMAND_RE =
-  /^\s*(?:please\s+)?(?:can\s+you\s+)?(?:remind|ping|nudge|alert|wake|buzz)\s+(?:me|us)\b/i;
-const FOLLOWUP_COMMAND_RE =
-  /^\s*(?:please\s+)?(?:can\s+you\s+)?(?:let\s+me\s+know|follow\s+up(?:\s+with\s+me)?)\b/i;
-
 export interface ExtractedFact {
   content: string;
   category: MemoryCategory;
   tag: ItemTag;
   event_date: string | null;
   weight: "important" | "unsure" | "trivial";
+  /** The model's call: a new fact, or an update of the candidate in update_of_id. */
+  action: "new" | "update";
   update_of_id: number | null;
 }
 
@@ -98,8 +67,11 @@ export function isMemoryCategory(value: string): value is MemoryCategory {
   return CATEGORIES.has(value as MemoryCategory);
 }
 
+/** The one secret check for every memory save: the existing redaction (one-time
+ *  codes, a password with its value, account and card numbers, API keys). A fact the
+ *  redaction would change holds a secret, so it is refused, never stored redacted. */
 export function isSensitiveMemoryText(text: string): boolean {
-  return SENSITIVE_PATTERNS.some((pattern) => pattern.test(text)) || hasOtpCode(text);
+  return redactAllSecrets(text) !== text;
 }
 
 const PHONE_RE = /(?:\+?\d[\d\s().-]{7,}\d)/;
@@ -168,87 +140,50 @@ export function buildRelationshipFact(input: {
   return `${who} is ${phrase}. Thread topic: ${topic}.`;
 }
 
-export function parseExplicitRemember(
-  text: string,
-): { matched: true; body: string } | { matched: false } {
-  const match = text.trim().match(EXPLICIT_RE);
-  if (!match) {
-    return { matched: false };
+/** Below this many characters ("ok", "thanks", "send it") there is no fact to keep. */
+export const AUTO_CAPTURE_MIN_CHARS = 12;
+
+/** Every memory tool. A turn that ran one already had the model decide what to keep. */
+export const MEMORY_TOOLS: readonly string[] = [
+  "save_memory",
+  "search_memory",
+  "forget_memory",
+  "update_memory",
+  "list_memories",
+];
+
+/** True when this turn's dispatcher record shows any memory tool, whatever its result. */
+export function ranMemoryTool(trace: ReadonlyArray<{ tool: string }>): boolean {
+  return trace.some((entry) => MEMORY_TOOLS.includes(entry.tool));
+}
+
+export interface CaptureTurn {
+  /** His own typed or voice message: not a forward, a Retry tap, a document, an
+   *  email, another agent or a background job. */
+  ownMessage: boolean;
+  /** A memory tool ran on this turn. */
+  memoryToolRan: boolean;
+}
+
+export type CaptureSkip = "not_own_message" | "slash_command" | "short" | "memory_tool_ran";
+
+/** Why auto-capture leaves a message alone, from structure only: whose message it
+ *  is, its shape and what already ran. Nothing here reads the words. */
+export function autoCaptureSkip(text: string, turn: CaptureTurn): CaptureSkip | undefined {
+  if (!turn.ownMessage) {
+    return "not_own_message";
   }
-  return { matched: true, body: (match[2] ?? "").trim() };
-}
-
-export function isForgetEverything(text: string): boolean {
-  return FORGET_ALL_RE.test(text.trim());
-}
-
-export function parseForgetQuery(text: string): string | null {
   const trimmed = text.trim();
-  if (FORGET_ALL_RE.test(trimmed) || FORGET_NOISE_RE.test(trimmed)) {
-    return null;
-  }
-  const match = trimmed.match(FORGET_RE);
-  return match?.[1]?.trim() || null;
-}
-
-export function isReminderCommand(text: string): boolean {
-  const trimmed = text.trim();
-  return (
-    REMINDER_COMMAND_RE.test(trimmed) || FOLLOWUP_COMMAND_RE.test(trimmed)
-  );
-}
-
-const IMPERATIVE_VERBS = [
-  "ignore",
-  "delete",
-  "remove",
-  "drop",
-  "dismiss",
-  "mark",
-  "change",
-  "update",
-  "clear",
-  "cancel",
-  "stop",
-  "unignore",
-  "undo",
-  "complete",
-  "finish",
-] as const;
-
-const IMPERATIVE_START_RE = new RegExp(
-  `^(?:please\\s+|pls\\s+|hey\\s+aadi[,\\s]+|aadi[,\\s]+|just\\s+|can\\s+you\\s+|could\\s+you\\s+)*(?:${IMPERATIVE_VERBS.join("|")})\\b`,
-  "i",
-);
-
-export function isImperativeMutationCommand(text: string): boolean {
-  return IMPERATIVE_START_RE.test(text.trim());
-}
-
-export function shouldSkipAutoCapture(text: string): boolean {
-  const trimmed = text.trim();
-  if (trimmed.length < 12) {
-    return true;
-  }
   if (trimmed.startsWith("/")) {
-    return true;
+    return "slash_command";
   }
-  if (parseExplicitRemember(trimmed).matched) {
-    return true;
+  if (trimmed.length < AUTO_CAPTURE_MIN_CHARS) {
+    return "short";
   }
-  if (isForgetEverything(trimmed) || parseForgetQuery(trimmed) !== null) {
-    return true;
+  if (turn.memoryToolRan) {
+    return "memory_tool_ran";
   }
-  // Imperative reminder commands are handled by set_reminder, not memory.
-  if (isReminderCommand(trimmed)) {
-    return true;
-  }
-  // Action commands ("ignore that bill", "delete the task", "mark it paid")
-  // are routed to tools, not stored as long-term facts.
-  if (isImperativeMutationCommand(trimmed)) {
-    return true;
-  }
-  return false;
+  return undefined;
 }
 
 export function kolkataYmd(date = new Date()): string {
@@ -294,52 +229,54 @@ function significantTokens(text: string): Set<string> {
   );
 }
 
-export function scoreMemoryUpdate(
-  existing: Pick<MemoryRecord, "content" | "category">,
-  incoming: Pick<ExtractedFact, "content" | "category">,
-): number {
-  const left = significantTokens(existing.content);
-  const right = significantTokens(incoming.content);
-  if (left.size === 0 || right.size === 0) {
+/** Shared-word overlap between two texts, 0 to 1. For ranking candidates only:
+ *  it never decides whether a fact is new or an update. */
+export function memoryOverlap(left: string, right: string): number {
+  const a = significantTokens(left);
+  const b = significantTokens(right);
+  if (a.size === 0 || b.size === 0) {
     return 0;
   }
-  let overlap = 0;
-  for (const token of left) {
-    if (right.has(token)) {
-      overlap += 1;
+  let shared = 0;
+  for (const token of a) {
+    if (b.has(token)) {
+      shared += 1;
     }
   }
-  if (overlap === 0) {
-    return 0;
-  }
-  const union = new Set([...left, ...right]).size;
-  let score = overlap / union;
-  if (existing.category === incoming.category) {
-    score += 0.15;
-  }
-  return score;
+  return shared / new Set([...a, ...b]).size;
 }
 
-export function findMemoryToUpdate(
-  existing: MemoryRecord[],
-  incoming: Pick<ExtractedFact, "content" | "category" | "update_of_id">,
-): MemoryRecord | undefined {
-  if (incoming.update_of_id) {
-    const named = existing.find((item) => item.id === incoming.update_of_id);
-    if (named) {
-      return named;
-    }
-  }
-  let best: MemoryRecord | undefined;
-  let bestScore = 0;
-  for (const item of existing) {
-    const score = scoreMemoryUpdate(item, incoming);
-    if (score > bestScore) {
-      best = item;
-      bestScore = score;
-    }
-  }
-  return bestScore >= 0.35 ? best : undefined;
+/** At most this many saved memories are shown with a new fact as possible updates. */
+export const MEMORY_CANDIDATE_LIMIT = 5;
+
+/** The saved memories closest to a text, best first, for the model to judge. */
+export function rankMemoryCandidates(
+  text: string,
+  pool: readonly MemoryRecord[],
+  limit = MEMORY_CANDIDATE_LIMIT,
+): MemoryRecord[] {
+  return pool
+    .map((memory) => ({ memory, score: memoryOverlap(memory.content, text) }))
+    .filter((entry) => entry.score > 0)
+    .sort((left, right) => right.score - left.score || right.memory.id - left.memory.id)
+    .slice(0, limit)
+    .map((entry) => entry.memory);
+}
+
+/** The one structural duplicate test: the same text once case, spacing and a
+ *  closing full stop are set aside. */
+export function normalizedMemoryText(text: string): string {
+  return text.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim().replace(/[.!\s]+$/, "");
+}
+
+/** The candidate id the model named, only when it was one of the candidates it was shown. */
+export function validUpdateTarget(
+  fact: Pick<ExtractedFact, "action" | "update_of_id">,
+  candidateIds: ReadonlySet<number>,
+): number | undefined {
+  return fact.action === "update" && fact.update_of_id !== null && candidateIds.has(fact.update_of_id)
+    ? fact.update_of_id
+    : undefined;
 }
 
 export function confirmationLine(
@@ -477,64 +414,11 @@ function normalizeFacts(value: unknown): ExtractedFact[] {
       tag,
       event_date: eventDate,
       weight,
+      action: entry.action === "update" ? "update" : "new",
       update_of_id: updateOfId,
     });
   }
   return facts;
-}
-
-export function defaultCategoryForExplicit(content: string): MemoryCategory {
-  if (/\b(demo|meeting|call|deadline|launch)\b/i.test(content)) {
-    return "event";
-  }
-  if (/\b(deal|msa|sow|pilot|proposal)\b/i.test(content)) {
-    return "deal";
-  }
-  if (/\b(prefer|always|never|don't)\b/i.test(content)) {
-    return "preference";
-  }
-  return "other";
-}
-
-const MONTHS: Record<string, string> = {
-  jan: "01",
-  feb: "02",
-  mar: "03",
-  apr: "04",
-  may: "05",
-  jun: "06",
-  jul: "07",
-  aug: "08",
-  sep: "09",
-  oct: "10",
-  nov: "11",
-  dec: "12",
-};
-
-export function parseEventDateFromText(content: string): string | null {
-  const iso = content.match(/\b(\d{4}-\d{2}-\d{2})\b/);
-  if (iso) {
-    return iso[1]!;
-  }
-  const named = content.match(
-    /\b(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(\d{4})\b/i,
-  );
-  if (!named) {
-    return null;
-  }
-  const day = named[1]!.padStart(2, "0");
-  const month = MONTHS[named[2]!.slice(0, 3).toLowerCase()];
-  if (!month) {
-    return null;
-  }
-  return `${named[3]}-${month}-${day}`;
-}
-
-export function defaultTagForExplicit(content: string): ItemTag {
-  if (/\b(amma|home|personal|family)\b/i.test(content)) {
-    return "personal";
-  }
-  return "work";
 }
 
 export type { MemoryCategory, MemorySource };

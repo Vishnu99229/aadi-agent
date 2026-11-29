@@ -1,51 +1,44 @@
 import type { LlmTool } from "../llm.js";
-import { deleteMemory, getMemory, searchMemories } from "../db.js";
-import { formatMemoryLine } from "../memory_logic.js";
+import { forgetMemoriesFromTool, offerForgetEverything, OWN_MESSAGE_ONLY } from "../memory.js";
+import type { ToolTurn } from "./index.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "forget_memory",
   description:
-    "Delete one memory by id, or by search when exactly one match. Never delete all.",
+    "Forget memories Vishnu asks you to forget, in his own message, in whatever words he uses. Pass the ids of the memories he means (from context or search_memory). One clearly matching id is deleted. When several memories could be what he means, pass all of them: he gets a card with a Forget button for each and nothing is deleted. When he answers a list you just showed him (\"both\", \"the first two\", \"1 and 3\"), pass the ids from that list: those are deleted. For everything, pass everything: true; he confirms on a card before anything is deleted.",
   inputSchema: {
     type: "object",
     properties: {
-      id: { type: "number", description: "Memory id when known." },
-      query: {
-        type: "string",
-        description: "Search text when the id is not known.",
+      memory_ids: {
+        type: "array",
+        items: { type: "integer" },
+        description: "Ids of the memories to forget (the #id on each memory line).",
+      },
+      everything: {
+        type: "boolean",
+        description: "True only when he asks to forget all memories.",
       },
     },
     required: [],
   },
 };
 
-export function handler(input: unknown): string {
-  const values = input as { id?: unknown; query?: unknown };
-  if (
-    typeof values.id === "number" &&
-    Number.isSafeInteger(values.id) &&
-    values.id > 0
-  ) {
-    if (!getMemory(values.id)) {
-      throw new Error(`Memory ${values.id} was not found.`);
-    }
-    deleteMemory(values.id);
-    return JSON.stringify({ forgotten: values.id });
+export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
+  // Set by the dispatcher from the turn's grant, never by a caller: his own chat turn only.
+  if (turn.ownTurn !== true || !turn.confirmation) {
+    return OWN_MESSAGE_ONLY;
   }
-  if (typeof values.query !== "string" || !values.query.trim()) {
-    throw new Error("Pass id or query.");
+  const values = input as { memory_ids?: unknown; everything?: unknown };
+  const chatId = turn.confirmation.chatId;
+  if (values.everything === true) {
+    return offerForgetEverything(chatId);
   }
-  const matches = searchMemories(values.query.trim(), 10);
-  if (matches.length === 0) {
-    return "No matching memories.";
+  if (!Array.isArray(values.memory_ids) || values.memory_ids.length === 0) {
+    throw new Error("Pass memory_ids, or everything: true.");
   }
-  if (matches.length > 1) {
-    return `Several memories matched; ask Vishnu which to forget:\n${matches
-      .map((item) => formatMemoryLine(item))
-      .join("\n")}`;
+  if (!values.memory_ids.every((id) => typeof id === "number" && Number.isSafeInteger(id) && id > 0)) {
+    throw new Error("memory_ids must be positive integer ids.");
   }
-  const memory = matches[0]!;
-  deleteMemory(memory.id);
-  return JSON.stringify({ forgotten: memory.id });
+  return forgetMemoriesFromTool({ memoryIds: values.memory_ids as number[], chatId });
 }

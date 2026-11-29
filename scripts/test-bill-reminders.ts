@@ -8,44 +8,12 @@ import {
   getReminders,
   transitionBillStatus,
 } from "../src/db.ts";
-import { isReminderCommand, shouldSkipAutoCapture } from "../src/memory_logic.ts";
 
 if (process.env.AADI_DB_PATH !== ":memory:") {
   console.error(
     "test-bill-reminders.ts must run with AADI_DB_PATH=:memory: to avoid writing to the live db.",
   );
   process.exit(1);
-}
-
-// ---- isReminderCommand gate (Part 3 belt-and-braces) ----
-for (const line of [
-  "Remind me to call Priya tomorrow",
-  "remind me at 5pm about the demo",
-  "Please remind me on Friday",
-  "Can you remind me about the SOW",
-  "Ping me at 10am",
-  "nudge me when it's done",
-  "Let me know on Monday",
-  "Follow up with me next week",
-]) {
-  assert(
-    isReminderCommand(line),
-    `expected imperative detector to catch: ${JSON.stringify(line)}`,
-  );
-  assert(
-    shouldSkipAutoCapture(line),
-    `expected auto-capture to skip: ${JSON.stringify(line)}`,
-  );
-}
-for (const line of [
-  "I'll remind him myself when he gets back",
-  "The reminder for Priya was sent",
-  "Pinged the client about pricing",
-]) {
-  assert(
-    !isReminderCommand(line),
-    `imperative detector should NOT fire for: ${JSON.stringify(line)}`,
-  );
 }
 
 // ---- Automatic bill reminders (Part 2) ----

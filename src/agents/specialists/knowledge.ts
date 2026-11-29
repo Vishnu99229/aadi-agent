@@ -27,14 +27,14 @@ export const knowledgeAgent: SpecialistDefinition = {
     { name: "web_search", effect: "read", retry: "safe", remoteExposed: true },
     // Public GitHub release data only: nothing of Vishnu's, so other agents may ask for it.
     { name: "latest_release", effect: "read", retry: "safe", remoteExposed: true },
-    { name: "search_memories", effect: "read", retry: "safe" },
+    { name: "search_memory", effect: "read", retry: "safe" },
     { name: "list_memories", effect: "read", retry: "safe" },
     { name: "search_history", effect: "read", retry: "safe" },
     { name: "search_notes", effect: "read", retry: "safe" },
     // Notes, past chat, memories, documents, Drive and Gmail in one read: a local run gets mail search through it.
     { name: "search_everywhere", effect: "read", retry: "safe" },
     { name: "learn_qa_bank", effect: "write", retry: "never" },
-    { name: "remember", effect: "write", retry: "never" },
+    { name: "save_memory", effect: "write", retry: "never" },
     { name: "update_memory", effect: "write", retry: "never" },
     { name: "forget_memory", effect: "write", retry: "never" },
   ],

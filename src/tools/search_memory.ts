@@ -4,15 +4,15 @@ import { formatMemoryLine } from "../memory_logic.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
-  name: "search_memories",
+  name: "search_memory",
   description:
-    "Search long-term memories by keywords. Relevant memories are often already in context; use this when you need a broader search or a specific id.",
+    "Search long-term memories. Each line starts with the memory's #id. Relevant memories are often already in context; use this for a broader search, or to find the ids before forget_memory.",
   inputSchema: {
     type: "object",
     properties: {
       query: {
         type: "string",
-        description: "Keywords to search. Omit to list the most recent memories.",
+        description: "What to look for. Omit to list the most recent memories.",
       },
     },
     required: [],

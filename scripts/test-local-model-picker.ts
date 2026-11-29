@@ -156,7 +156,7 @@ setCompleteForTests(async (params) => {
 const toolLog: string[] = [];
 setToolInterceptorForTests((call) => {
   toolLog.push(call.name);
-  return call.name === "search_memories" ? "Jeff: prefers morning calls." : "ok";
+  return call.name === "search_memory" ? "Jeff: prefers morning calls." : "ok";
 });
 
 function knowledgeTurn(text: string, extra: Partial<RunAgentOptions> = {}): Promise<string> {
@@ -248,7 +248,7 @@ passed.push("enforced where the model is resolved: every locked agent with a sto
 
 // ---------------------------------------------------------------- a local answer, with its footer
 await withOllama(
-  [{ tools: [{ name: "search_memories", arguments: { query: "Jeff" } }] }, { content: "Jeff prefers morning calls." }],
+  [{ tools: [{ name: "search_memory", arguments: { query: "Jeff" } }] }, { content: "Jeff prefers morning calls." }],
   async (url, bodies) => {
     setLocalAgentModelConfigForTests({ model: MODEL, url });
     cloudCalls = [];
@@ -265,9 +265,9 @@ await withOllama(
     assert(offered.join(",") === READ_TOOLS.join(","), `only Knowledge's read tools are offered (${offered.join(",")})`);
     assert(first.messages[0]?.role === "system", "the agent's prompt goes as the system message");
     const second = bodies[1]!.messages;
-    assert(second.some((message) => message.role === "assistant" && message.tool_calls?.[0]?.function.name === "search_memories"), "the tool call is sent back");
-    assert(second.some((message) => message.role === "tool" && message.tool_name === "search_memories" && message.content === "Jeff: prefers morning calls."), "with its result as role tool");
-    assert(toolLog.join(",") === "search_memories", `the read tool ran (${toolLog.join(",")})`);
+    assert(second.some((message) => message.role === "assistant" && message.tool_calls?.[0]?.function.name === "search_memory"), "the tool call is sent back");
+    assert(second.some((message) => message.role === "tool" && message.tool_name === "search_memory" && message.content === "Jeff: prefers morning calls."), "with its result as role tool");
+    assert(toolLog.join(",") === "search_memory", `the read tool ran (${toolLog.join(",")})`);
     assert(report.backend === `local:${MODEL}`, `the run is recorded as local (${report.backend})`);
     const saved = getRecentMessages(10);
     assert(saved.filter((message) => message.role === "user" && message.content === text).length === 1, "the turn is saved once");
@@ -284,7 +284,7 @@ await withOllama(["hang"], async (url, bodies) => {
   const reply = await knowledgeTurn("Summarise the pricing document.");
   assert(reply === `Cloud answer.\n\n${NOTE.slow}`, `too slow: cloud answers with a note (${JSON.stringify(reply)})`);
   assert(bodies.length === 1 && Date.now() - started < 3_000, "after one laptop call that ran out of time");
-  assert(cloudCalls.length > 0 && cloudCalls.every((call) => call.agent === "knowledge" && call.tools.includes("remember")), "on Knowledge's cloud model with its normal tools");
+  assert(cloudCalls.length > 0 && cloudCalls.every((call) => call.agent === "knowledge" && call.tools.includes("save_memory")), "on Knowledge's cloud model with its normal tools");
 });
 passed.push("timeout: the laptop is given up on and Knowledge's cloud model answers, with '(answered by cloud: laptop too slow)'");
 
@@ -296,24 +296,24 @@ passed.push("timeout: the laptop is given up on and Knowledge's cloud model answ
   const reply = await knowledgeTurn("Summarise the pricing document.");
   assert(reply === `Cloud answer.\n\n${NOTE.unreachable}`, `unreachable: cloud answers with a note (${JSON.stringify(reply)})`);
   assert(Date.now() - started < 3_000, "without waiting out the connect timeout");
-  assert(cloudCalls.length > 0 && cloudCalls.every((call) => call.agent === "knowledge" && call.tools.includes("remember")), "on Knowledge's cloud model with its normal tools");
+  assert(cloudCalls.length > 0 && cloudCalls.every((call) => call.agent === "knowledge" && call.tools.includes("save_memory")), "on Knowledge's cloud model with its normal tools");
 }
 passed.push("unreachable: Knowledge's cloud model answers, with '(answered by cloud: laptop unreachable)'");
 
 // ---------------------------------------------------------------- memory writes go to cloud
-await withOllama([{ tools: [{ name: "remember", arguments: { fact: "Jeff prefers mornings" } }] }], async (url, bodies) => {
+await withOllama([{ tools: [{ name: "save_memory", arguments: { fact: "Jeff prefers mornings", category: "person" } }] }], async (url, bodies) => {
   setLocalAgentModelConfigForTests({ model: MODEL, url });
   cloudCalls = [];
   toolLog.length = 0;
   const reply = await knowledgeTurn("Look up Jeff's details.");
-  assert(bodies.length === 1, "the laptop answered once, with a call to remember");
+  assert(bodies.length === 1, "the laptop answered once, with a call to save_memory");
   assert(toolLog.length === 0, `nothing ran from the local run (${toolLog.join(",")})`);
   assert(reply === `Cloud answer.\n\n${NOTE.memory}`, `the turn reran on cloud with the note (${JSON.stringify(reply)})`);
-  assert(cloudCalls.length > 0 && cloudCalls.every((call) => call.agent === "knowledge" && call.tools.includes("remember")), "with Knowledge's normal tools");
+  assert(cloudCalls.length > 0 && cloudCalls.every((call) => call.agent === "knowledge" && call.tools.includes("save_memory")), "with Knowledge's normal tools");
 });
-// No word rule sends "remember" to cloud: the laptop model only has read tools, and
+// No word rule sends a memory write to cloud: the laptop model only has read tools, and
 // its call to a write stops the run before the call runs (above).
-passed.push("memory writes: a local call to remember is stopped before it runs and the turn reruns on cloud");
+passed.push("memory writes: a local call to save_memory is stopped before it runs and the turn reruns on cloud");
 
 // ---------------------------------------------------------------- a delegated read runs local
 await withOllama([{ content: "Jeff prefers mornings." }], async (url, bodies) => {
@@ -324,7 +324,7 @@ await withOllama([{ content: "Jeff prefers mornings." }], async (url, bodies) =>
   assert(done.state === "completed" && /^Jeff prefers mornings\./.test(done.text ?? "") && FOOTER.test(done.text ?? ""), `a delegated read answers locally (${JSON.stringify(done.text)})`);
   const offered = (bodies[0]?.tools ?? []).map((tool) => tool.function.name);
   assert(READ_TOOLS.every((name) => offered.includes(name)) && offered.includes("report_result") && !offered.includes("escalate_to_aadi"), `with its read tools and the task tools (${offered.join(",")})`);
-  assert(!offered.some((name) => ["remember", "update_memory", "forget_memory", "learn_qa_bank", "ignore_item"].includes(name)), "and no write tool");
+  assert(!offered.some((name) => ["save_memory", "update_memory", "forget_memory", "learn_qa_bank", "ignore_item"].includes(name)), "and no write tool");
   assert(cloudCalls.length === 0, "no cloud call");
 });
 passed.push("delegated goal: Knowledge's read goal runs on the laptop with only read and task tools");
@@ -343,7 +343,7 @@ passed.push("delegated goal: Knowledge's read goal runs on the laptop with only 
     assert(out.value?.kind === "specialist" && out.value.agentId === "knowledge", "a one-domain Knowledge turn");
     assert(bodies.length === 1 && (bodies[0]?.tools ?? []).some((tool) => tool.function.name === "escalate_to_aadi"), "the laptop was offered escalate_to_aadi and called it");
     assert(reply === `Cloud answer.\n\n${NOTE.tool}`, `the turn reran on cloud (${JSON.stringify(reply)})`);
-    assert(cloudCalls[0]?.agent === "knowledge" && cloudCalls[0].tools.includes("escalate_to_aadi") && cloudCalls[0].tools.includes("remember"), "as Knowledge with its normal tools, which can hand back to Aadi");
+    assert(cloudCalls[0]?.agent === "knowledge" && cloudCalls[0].tools.includes("escalate_to_aadi") && cloudCalls[0].tools.includes("save_memory"), "as Knowledge with its normal tools, which can hand back to Aadi");
   });
 }
 passed.push("escalate_to_aadi from a local run: the turn reruns on Knowledge's cloud model, which can hand back to Aadi");

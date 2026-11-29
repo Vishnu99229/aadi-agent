@@ -100,7 +100,7 @@ function assert(condition: boolean, message: string): void {
     "forwarded turns may read_document",
   );
   const writeTools = [
-    "remember",
+    "save_memory",
     "add_task",
     "set_reminder",
     "create_meeting",

@@ -45,8 +45,8 @@ import * as latestRelease from "./latest_release.js";
 import * as learnQa from "./learn_qa.js";
 import * as listMemories from "./list_memories.js";
 import * as proposeCalendarEvent from "./propose_calendar_event.js";
-import * as remember from "./remember.js";
-import * as searchMemories from "./search_memories.js";
+import * as saveMemory from "./save_memory.js";
+import * as searchMemory from "./search_memory.js";
 import * as searchQa from "./search_qa.js";
 import * as webSearch from "./web_search.js";
 import * as updateMemory from "./update_memory.js";
@@ -154,14 +154,14 @@ const modules = {
   remove_sales_fact: removeSalesFact,
   remove_date: removeDate,
   read_email: readEmail,
-  remember,
+  save_memory: saveMemory,
   resume_item: resumeItem,
   read_sheet: readSheet,
   search_drive: searchDrive,
   search_history: searchHistory,
   search_emails: searchEmails,
   search_everywhere: searchEverywhere,
-  search_memories: searchMemories,
+  search_memory: searchMemory,
   search_notes: searchNotes,
   search_qa_bank: searchQa,
   web_search: webSearch,
@@ -217,13 +217,13 @@ export const TOOL_ORDER = [
   "remove_account",
   "remove_date",
   "read_email",
-  "remember",
+  "save_memory",
   "resume_item",
   "read_sheet",
   "search_drive",
   "search_emails",
   "search_everywhere",
-  "search_memories",
+  "search_memory",
   "search_notes",
   "search_qa_bank",
   "web_search",
@@ -313,7 +313,7 @@ export const FORWARDED_TOOLS = [
   "read_sheet",
   "search_drive",
   "search_emails",
-  "search_memories",
+  "search_memory",
   "search_notes",
   "search_qa_bank",
   "web_search",

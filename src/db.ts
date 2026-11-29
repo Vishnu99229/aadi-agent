@@ -427,6 +427,22 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_memories_category
     ON memories (category);
 
+  -- Every earlier version of a memory, written by updateMemory before it changes
+  -- anything, so an update never loses the old fact. Forgetting a memory forgets these too.
+  CREATE TABLE IF NOT EXISTS memory_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    memory_id INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    category TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    event_date TEXT,
+    source TEXT NOT NULL,
+    replaced_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_memory_history_memory
+    ON memory_history (memory_id, id DESC);
+
   CREATE TABLE IF NOT EXISTS pending_memory_confirms (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     content TEXT NOT NULL,
@@ -4059,6 +4075,18 @@ export interface MemoryInput {
   source: MemorySource;
 }
 
+/** One earlier version of a memory, kept when an update replaced it. */
+export interface MemoryHistoryRecord {
+  id: number;
+  memory_id: number;
+  content: string;
+  category: MemoryCategory;
+  tag: ItemTag;
+  event_date: string | null;
+  source: MemorySource;
+  replaced_at: string;
+}
+
 export interface PendingMemoryConfirm {
   id: number;
   content: string;
@@ -4126,6 +4154,8 @@ export function countMemories(): number {
   return row.n;
 }
 
+/** Changes a memory. The version it replaces goes into memory_history first, in the
+ *  same transaction, so no update loses the old fact. */
 export function updateMemory(
   id: number,
   update: {
@@ -4136,33 +4166,82 @@ export function updateMemory(
     source?: MemorySource;
   },
 ): MemoryRecord | undefined {
-  const current = getMemory(id);
-  if (!current) {
+  const changed = db.transaction((): boolean => {
+    const current = getMemory(id);
+    if (!current) {
+      return false;
+    }
+    const next = {
+      content: update.content ?? current.content,
+      category: update.category ?? current.category,
+      tag: update.tag ?? current.tag,
+      eventDate: update.eventDate === undefined ? current.event_date : update.eventDate,
+      source: update.source ?? current.source,
+    };
+    if (
+      next.content !== current.content ||
+      next.category !== current.category ||
+      next.tag !== current.tag ||
+      next.eventDate !== current.event_date
+    ) {
+      db.prepare(
+        `INSERT INTO memory_history (memory_id, content, category, tag, event_date, source)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run(current.id, current.content, current.category, current.tag, current.event_date, current.source);
+    }
+    db.prepare(
+      `UPDATE memories
+       SET content = ?,
+           category = ?,
+           tag = ?,
+           event_date = ?,
+           source = ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+    ).run(next.content, next.category, next.tag, next.eventDate, next.source, id);
+    return true;
+  }).immediate();
+  if (!changed) {
     return undefined;
   }
-  db.prepare(
-    `UPDATE memories
-     SET content = ?,
-         category = ?,
-         tag = ?,
-         event_date = ?,
-         source = ?,
-         updated_at = CURRENT_TIMESTAMP
-     WHERE id = ?`,
-  ).run(
-    update.content ?? current.content,
-    update.category ?? current.category,
-    update.tag ?? current.tag,
-    update.eventDate === undefined ? current.event_date : update.eventDate,
-    update.source ?? current.source,
-    id,
-  );
   console.log(`Memory ${id}: updated`);
   return getMemory(id);
 }
 
+/** A memory's earlier versions, newest first. */
+export function memoryHistory(memoryId: number): MemoryHistoryRecord[] {
+  return db
+    .prepare(
+      `SELECT id, memory_id, content, category, tag, event_date, source, replaced_at
+       FROM memory_history WHERE memory_id = ? ORDER BY id DESC`,
+    )
+    .all(memoryId) as MemoryHistoryRecord[];
+}
+
+/** Puts an earlier version back. The version it replaces is kept in history too. */
+export function restoreMemoryVersion(historyId: number): MemoryRecord | undefined {
+  const version = db
+    .prepare(
+      `SELECT id, memory_id, content, category, tag, event_date, source, replaced_at
+       FROM memory_history WHERE id = ?`,
+    )
+    .get(historyId) as MemoryHistoryRecord | undefined;
+  if (!version) {
+    return undefined;
+  }
+  return updateMemory(version.memory_id, {
+    content: version.content,
+    category: version.category,
+    tag: version.tag,
+    eventDate: version.event_date,
+  });
+}
+
 export function deleteMemory(id: number): boolean {
-  const result = db.prepare(`DELETE FROM memories WHERE id = ?`).run(id);
+  const result = db.transaction(() => {
+    db.prepare(`DELETE FROM memory_history WHERE memory_id = ?`).run(id);
+    return db.prepare(`DELETE FROM memories WHERE id = ?`).run(id);
+  })();
   if (result.changes === 1) {
     console.log(`Memory ${id}: deleted`);
   }
@@ -4170,7 +4249,10 @@ export function deleteMemory(id: number): boolean {
 }
 
 export function deleteAllMemories(): number {
-  const result = db.prepare(`DELETE FROM memories`).run();
+  const result = db.transaction(() => {
+    db.prepare(`DELETE FROM memory_history`).run();
+    return db.prepare(`DELETE FROM memories`).run();
+  })();
   console.log(`Memories: deleted count=${result.changes}`);
   return result.changes;
 }

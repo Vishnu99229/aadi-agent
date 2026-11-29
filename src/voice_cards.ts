@@ -13,6 +13,10 @@ export interface VoiceCard {
   posted?: boolean;
   emailCard?: EmailOperationError["evidence"];
   writeUnconfirmed?: boolean;
+  /** Its buttons are valid only beside its whole text (a Forget button for each memory
+   *  it lists). It never rides a voice note under a shortened caption: it goes as a
+   *  message of its own instead. */
+  wholeText?: boolean;
 }
 
 interface Collector {
@@ -73,7 +77,17 @@ export async function postCard(api: Api, chatId: number, card: VoiceCard): Promi
 /** At most this much of a card's own text goes in a caption. */
 export const CARD_CAPTION_CHARS = 450;
 
-export function shortCardText(text: string): string {
+/** A card's text as a caption, shortened to fit. A whole-text card is never shortened:
+ *  it gets its whole text when that fits, and "" (no caption) when it doesn't. */
+export function shortCardText(text: string, options: { wholeText?: boolean } = {}): string {
   const clean = text.trim();
-  return clean.length <= CARD_CAPTION_CHARS ? clean : `${clean.slice(0, CARD_CAPTION_CHARS - 1)}…`;
+  if (clean.length <= CARD_CAPTION_CHARS) {
+    return clean;
+  }
+  return options.wholeText ? "" : `${clean.slice(0, CARD_CAPTION_CHARS - 1)}…`;
+}
+
+/** A card may put its buttons on a voice note only with every line those buttons need. */
+export function canRideVoiceNote(card: VoiceCard): boolean {
+  return card.wholeText !== true || (card.caption !== "" && card.caption === card.text.trim());
 }

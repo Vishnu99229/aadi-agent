@@ -197,7 +197,7 @@ async function testPersistToolRows(): Promise<void> {
     }
     return modelReply({
       text: "",
-      tools: [{ name: "remember", input: { text: "Priya prefers Tuesday" } }],
+      tools: [{ name: "save_memory", input: { fact: "Priya prefers Tuesday", category: "person" } }],
     });
   });
   setToolInterceptorForTests(() => "Remembered: Priya prefers Tuesday.");
@@ -210,7 +210,7 @@ async function testPersistToolRows(): Promise<void> {
   assert(roles.includes("tool"), "tool row saved");
   assert(roles.includes("assistant"), "assistant row saved");
   const tool = stored.find((row) => row.role === "tool");
-  assert(tool?.tool_name === "remember", `tool_name=${tool?.tool_name}`);
+  assert(tool?.tool_name === "save_memory", `tool_name=${tool?.tool_name}`);
   const userIndex = stored.findIndex((row) => row.role === "user");
   const toolIndex = stored.findIndex((row) => row.role === "tool");
   assert(userIndex < toolIndex, "tool row is after the user row");

@@ -803,12 +803,13 @@ export async function runOwnerTurn(modelText: string, options: OwnerTurnOptions)
     success: failure === undefined && report.succeeded !== false,
     error: failure === undefined ? undefined : failure instanceof Error ? failure.name : "UnknownError",
   });
-  if (failure !== undefined) {
-    throw failure;
-  }
+  // Filled in on a failure too: what ran before it is still what ran.
   if (routeOut) {
     routeOut.value = route;
     routeOut.report = report;
+  }
+  if (failure !== undefined) {
+    throw failure;
   }
   // After the loop saved its reply, so the line reaches Vishnu and not the history.
   reply = withLocalStepLine(reply, meter.localModel);

@@ -1,5 +1,5 @@
-import { InlineKeyboard, type Api, type Context } from "grammy";
-import { JOB } from "./model_settings.js";
+import { Api, InlineKeyboard, type Context } from "grammy";
+import { getRoleModel, JOB } from "./model_settings.js";
 import { config } from "./config.js";
 import {
   createMemory,
@@ -27,13 +27,18 @@ import {
   type AccountRecord,
 } from "./account_logic.js";
 import { completeBackground } from "./llm.js";
-import { routeMiss, type PreRouteResult } from "./pre_route.js";
+import { assertTestSeam } from "./test_seam.js";
+import {
+  installCaptionEditFallback,
+  installNetworkRetry,
+  installOutgoingTextGuard,
+  TELEGRAM_MESSAGE_LIMIT,
+} from "./telegram_io.js";
+import { holdForVoiceNote, postCard, shortCardText, type VoiceCard } from "./voice_cards.js";
 import {
   addDaysYmd,
+  autoCaptureSkip,
   confirmationLine,
-  defaultCategoryForExplicit,
-  defaultTagForExplicit,
-  findMemoryToUpdate,
   formatMemoryContextBlock,
   groupedMemoryText,
   hasEquivalentRelationshipMemory,
@@ -41,70 +46,104 @@ import {
   relationshipFactIsSafe,
   kolkataYmd,
   looksLikeDatedEvent,
-  parseEventDateFromText,
+  MEMORY_CANDIDATE_LIMIT,
+  normalizedMemoryText,
   parseExtractedFacts,
-  parseExplicitRemember,
+  rankMemoryCandidates,
   reminderAtNine,
-  shouldSkipAutoCapture,
+  validUpdateTarget,
+  type CaptureTurn,
   type ExtractedFact,
 } from "./memory_logic.js";
 
-const SENSITIVE_REFUSAL =
-  "I don't store passwords, OTPs, card or account numbers, or health details.";
+/** Why the secret redaction refused a fact (memory_logic.ts isSensitiveMemoryText). */
+export const SENSITIVE_REFUSAL =
+  "Not saved: it holds a code, password, account or card number, and I don't keep those.";
 
-/** Tracks the forget-memory inline list we last offered Vishnu, so a short
- *  follow-up like "both" or "1 and 2" can be routed directly to the delete
- *  path without going through the agent (which has hallucinated names in
- *  that gap). Single-owner single-process state is fine. */
-const PENDING_FORGET_TTL_MS = 2 * 60 * 1000;
-let pendingForget:
-  | { memoryIds: number[]; expiresAt: number }
-  | undefined;
+/** What a memory write tool answers on any turn that isn't his own message. */
+export const OWN_MESSAGE_ONLY =
+  "Not changed: memories are saved, changed or forgotten only from Vishnu's own typed or voice message.";
 
-export function rememberPendingForgetBatch(memoryIds: number[]): void {
-  if (memoryIds.length <= 1) {
-    pendingForget = undefined;
-    return;
+let telegram: Api | undefined;
+
+export function setMemoryTestHooks(hooks: { telegram?: Api }): void {
+  assertTestSeam("setMemoryTestHooks");
+  telegram = hooks.telegram;
+}
+
+function memoryApi(): Api {
+  if (!telegram) {
+    telegram = new Api(config.telegramBotToken);
+    installNetworkRetry(telegram);
+    installCaptionEditFallback(telegram);
+    installOutgoingTextGuard(telegram);
   }
-  pendingForget = {
-    memoryIds: [...memoryIds],
-    expiresAt: Date.now() + PENDING_FORGET_TTL_MS,
-  };
+  return telegram;
 }
 
-export function clearPendingForgetBatch(): void {
-  pendingForget = undefined;
+/** A memory card with buttons: on Aadi's voice note on a spoken turn, otherwise a
+ *  message of its own. False when Telegram refused it. */
+async function showMemoryCard(chatId: number, text: string, keyboard: InlineKeyboard): Promise<boolean> {
+  const card = { text, caption: shortCardText(text), keyboard };
+  if (holdForVoiceNote(card)) {
+    return true;
+  }
+  try {
+    await postCard(memoryApi(), chatId, card);
+    return true;
+  } catch (error) {
+    const errorType = error instanceof Error ? error.name : "UnknownError";
+    console.error(`Memory card failed (${errorType}).`);
+    return false;
+  }
 }
 
-/** If `text` is an unambiguous "do them all" / "do these specific numbers"
- *  reply to the last forget-memory list, return the memory IDs to delete and
- *  clear the pending state. Otherwise return undefined. */
-export function matchPendingForgetBatch(text: string): number[] | undefined {
-  if (!pendingForget || Date.now() > pendingForget.expiresAt) {
-    pendingForget = undefined;
+/**
+ * The memories Aadi last showed on a forget card in each chat. Several ids are
+ * deleted together only when every one was on that card: his answer in words
+ * ("both", "the first two") is the model's to resolve from the list it showed,
+ * and this keeps the result to what he saw. Memory only: after a restart the
+ * card is simply shown again.
+ */
+const SHOWN_FORGET_TTL_MS = 10 * 60 * 1000;
+const shownForget = new Map<number, { ids: Set<number>; expiresAt: number }>();
+
+function shownForgetIds(chatId: number, now = Date.now()): ReadonlySet<number> | undefined {
+  const shown = shownForget.get(chatId);
+  if (!shown || shown.expiresAt <= now) {
+    shownForget.delete(chatId);
     return undefined;
   }
-  const trimmed = text.trim().toLowerCase().replace(/[.!]+$/, "");
-  if (!trimmed) return undefined;
-  const allPhrase =
-    /^(both|both of (them|those)|all|all of (them|those)|all of the above|everything|do all|forget (both|all|them all))$/.test(
-      trimmed,
-    );
-  if (allPhrase) {
-    const ids = pendingForget.memoryIds;
-    pendingForget = undefined;
-    return ids;
+  return shown.ids;
+}
+
+/** Adds memories to the chat's shown list once the message listing them is posted. */
+function addShownForget(chatId: number, ids: readonly number[]): void {
+  const now = Date.now();
+  const shown = shownForget.get(chatId);
+  const live = shown && shown.expiresAt > now ? shown.ids : new Set<number>();
+  for (const id of ids) {
+    live.add(id);
   }
-  // Numeric: "1 and 2", "#1, #2", "1,2", "1 2". Every number must match a
-  // pending ID (not a positional index) so we never delete a surprise row.
-  const numbers = [...trimmed.matchAll(/#?(\d+)/g)].map((m) => Number(m[1]));
-  if (numbers.length < 2) return undefined;
-  if (!/^[#\d\s,and]+$/.test(trimmed)) return undefined;
-  const pendingSet = new Set(pendingForget.memoryIds);
-  if (!numbers.every((n) => pendingSet.has(n))) return undefined;
-  const ids = [...new Set(numbers)];
-  pendingForget = undefined;
-  return ids;
+  shownForget.set(chatId, { ids: live, expiresAt: now + SHOWN_FORGET_TTL_MS });
+}
+
+function dropFromShownForget(chatId: number | undefined, ids: readonly number[]): void {
+  const shown = chatId === undefined ? undefined : shownForget.get(chatId);
+  if (!shown) {
+    return;
+  }
+  for (const id of ids) {
+    shown.ids.delete(id);
+  }
+  if (shown.ids.size === 0) {
+    shownForget.delete(chatId!);
+  }
+}
+
+export function clearShownForgetForTests(): void {
+  assertTestSeam("clearShownForgetForTests");
+  shownForget.clear();
 }
 
 export function memoriesForRequest(userText: string): {
@@ -134,12 +173,35 @@ export function memoriesMatchingText(haystack: string): MemoryRecord[] {
   return searchMemories(haystack, 8);
 }
 
+/** The saved memories closest to a text (word overlap ranks them, nothing more),
+ *  for the model to judge whether a fact is new or changes one of them. */
+export function memoryCandidates(text: string): MemoryRecord[] {
+  return rankMemoryCandidates(text, searchMemories(text, 15), MEMORY_CANDIDATE_LIMIT);
+}
+
+/** A saved memory with exactly this text, once normalised: the one duplicate code
+ *  refuses by itself. */
+export function identicalMemory(text: string): MemoryRecord | undefined {
+  const target = normalizedMemoryText(text);
+  return target ? listMemories().find((memory) => normalizedMemoryText(memory.content) === target) : undefined;
+}
+
+type Persisted =
+  | { outcome: "created" | "updated"; memory: MemoryRecord }
+  | { outcome: "duplicate"; memory: MemoryRecord };
+
+/**
+ * Writes one fact. Code never merges on its own: it updates only the memory id it
+ * is handed (the model's choice, already checked against what it was shown), and
+ * otherwise saves the fact as new, unless the identical text is already saved.
+ * An update keeps the old version in memory_history (db.ts updateMemory).
+ */
 function persistFact(
   fact: ExtractedFact,
   source: MemorySource,
-  existing: MemoryRecord[],
-): { memory: MemoryRecord; updated: boolean } {
-  const target = findMemoryToUpdate(existing, fact);
+  updateOfId?: number,
+): Persisted {
+  const target = updateOfId === undefined ? undefined : getMemory(updateOfId);
   if (target) {
     const memory = updateMemory(target.id, {
       content: fact.content,
@@ -148,7 +210,11 @@ function persistFact(
       eventDate: fact.event_date,
       source,
     })!;
-    return { memory, updated: true };
+    return { outcome: "updated", memory };
+  }
+  const same = identicalMemory(fact.content);
+  if (same) {
+    return { outcome: "duplicate", memory: same };
   }
   const memory = createMemory({
     content: fact.content,
@@ -157,39 +223,49 @@ function persistFact(
     eventDate: fact.event_date,
     source,
   });
-  return { memory, updated: false };
+  return { outcome: "created", memory };
 }
 
-export function saveExplicitMemory(rawFact: string): {
-  ok: true;
-  text: string;
-  memory: MemoryRecord;
-  updated: boolean;
-} | { ok: false; text: string } {
-  if (isSensitiveMemoryText(rawFact)) {
-    return { ok: false, text: SENSITIVE_REFUSAL };
+/**
+ * What save_memory saved in each of his turns, so update_memory can remove that
+ * new save when the model decides the fact was an update of an older memory.
+ * Only a save from the same turn can be removed this way.
+ */
+const SAVED_THIS_TURN_TTL_MS = 10 * 60 * 1000;
+const savedThisTurn = new Map<string, { ids: Set<number>; at: number }>();
+
+function turnKey(confirmation: { chatId: number; messageId: number }): string {
+  return `${confirmation.chatId}:${confirmation.messageId}`;
+}
+
+function noteSavedThisTurn(confirmation: { chatId: number; messageId: number }, id: number): void {
+  const now = Date.now();
+  for (const [key, entry] of savedThisTurn) {
+    if (now - entry.at > SAVED_THIS_TURN_TTL_MS) {
+      savedThisTurn.delete(key);
+    }
   }
-  const fact: ExtractedFact = {
-    content: rawFact.replace(/\.*$/, "").trim(),
-    category: defaultCategoryForExplicit(rawFact),
-    tag: defaultTagForExplicit(rawFact),
-    event_date: parseEventDateFromText(rawFact),
-    weight: "important",
-    update_of_id: null,
-  };
-  const existing = searchMemories(fact.content, 15);
-  const { memory, updated } = persistFact(fact, "explicit", existing);
-  return {
-    ok: true,
-    text: confirmationLine(updated ? "Updated" : "Noted", memory.content, memory.tag),
-    memory,
-    updated,
-  };
+  const key = turnKey(confirmation);
+  const entry = savedThisTurn.get(key) ?? { ids: new Set<number>(), at: now };
+  entry.ids.add(id);
+  savedThisTurn.set(key, entry);
 }
 
+/** Removes a memory save_memory created in this same turn. False for any other id. */
+export function dropSavedThisTurn(
+  confirmation: { chatId: number; messageId: number },
+  id: number,
+): boolean {
+  const entry = savedThisTurn.get(turnKey(confirmation));
+  if (!entry?.ids.has(id)) {
+    return false;
+  }
+  entry.ids.delete(id);
+  return deleteMemory(id);
+}
+
+/** A dated plan, event or deal still ahead gets a "Set a reminder" button. */
 function offerKeyboard(memory: MemoryRecord): InlineKeyboard | undefined {
-  const keyboard = new InlineKeyboard();
-  let used = false;
   if (
     looksLikeDatedEvent({
       category: memory.category,
@@ -198,24 +274,9 @@ function offerKeyboard(memory: MemoryRecord): InlineKeyboard | undefined {
     memory.event_date &&
     memory.event_date >= kolkataYmd()
   ) {
-    keyboard.text("Set a reminder", `mem:remind:${memory.id}`);
-    used = true;
+    return new InlineKeyboard().text("Set a reminder", `mem:remind:${memory.id}`);
   }
-  const accounts = findAccountsInText(
-    decodedAccounts(),
-    memory.content,
-  ) as AccountRecord[];
-  if (memory.category === "deal" && accounts[0]) {
-    if (used) {
-      keyboard.row();
-    }
-    keyboard.text(
-      `Update ${accounts[0].name}`.slice(0, 64),
-      `mem:acct:${memory.id}`,
-    );
-    used = true;
-  }
-  return used ? keyboard : undefined;
+  return undefined;
 }
 
 async function sendConfirmation(
@@ -227,49 +288,25 @@ async function sendConfirmation(
   await ctx.reply(text, keyboard ? { reply_markup: keyboard } : undefined);
 }
 
-export async function handleExplicitRemember(
-  ctx: Context,
+async function extractFactsFromMessage(
   userText: string,
-): Promise<boolean> {
-  const parsed = parseExplicitRemember(userText);
-  if (!parsed.matched) {
-    return false;
-  }
-  if (!parsed.body) {
-    await ctx.reply("What should I remember?");
-    return true;
-  }
-  const result = saveExplicitMemory(parsed.body);
-  if (!result.ok) {
-    await ctx.reply(result.text);
-    return true;
-  }
-  await sendConfirmation(ctx, result.text, result.memory);
-  return true;
-}
-
-async function extractFactsFromMessage(userText: string): Promise<ExtractedFact[]> {
-  const candidates = searchMemories(userText, 10).map((item) => ({
-    id: item.id,
-    category: item.category,
-    tag: item.tag,
-    event_date: item.event_date,
-  }));
+  candidates: readonly MemoryRecord[],
+): Promise<ExtractedFact[]> {
   const response = await completeBackground({
     role: JOB.memoryAutosave,
     system: {
       cacheable: `You extract long-term facts from Vishnu's Telegram message for Aadi.
-Return JSON only: {"facts":[{"content":"one clear fact","category":"deal|plan|event|person|preference|other","tag":"work|personal","event_date":"YYYY-MM-DD or null","weight":"important|unsure|trivial","update_of_id":null or id}]}
+Return JSON only: {"facts":[{"content":"one clear fact","category":"deal|plan|event|person|preference|other","tag":"work|personal","event_date":"YYYY-MM-DD or null","weight":"important|unsure|trivial","action":"new|update","update_of_id":null or a candidate id}]}
 Important: deals and status, plans, upcoming demos/meetings, deadlines, decisions, commitments, key people and roles. Save those.
 Unsure: might matter but could be casual.
 Trivial: small talk, questions with no new fact, thanks, scheduling a one-off lookup. Ignore. Return [].
 Do NOT extract facts from purely imperative scheduling or reminder commands ("Remind me to call Priya at 5pm", "Ping me tomorrow", "Let me know next week"). Those are handled by the reminder tool, not the memory system. Return [].
 Do NOT extract facts from requests for Aadi to do something now: draft, write, send or reply to an email, look something up, summarise a document. "Aadi plans to email X" is never a fact. Return [].
-Do NOT extract facts from commands that modify Aadi's database — "ignore that bill", "delete the task", "remove the Jio reminder", "mark it paid", "change the stage to closed", "clear my follow-ups", etc. Those are tool calls, not long-term facts. Return []. Only extract durable facts and preferences (deals, people, plans, decisions).
+Do NOT extract facts from commands that modify Aadi's database — "ignore that bill", "delete the task", "remove the Jio reminder", "mark it paid", "change the stage to closed", "clear my follow-ups", "forget that note", etc. Those are tool calls, not long-term facts. Return []. Only extract durable facts and preferences (deals, people, plans, decisions).
 Never invent. Never include passwords, OTPs, card/account numbers, or health details (omit those).
 Never store mood, tone, or how Vishnu sounded. Those belong only in the rolling conversation summary.
 event_date only for a specific calendar day, Asia/Kolkata, YYYY-MM-DD.
-If the message updates a candidate memory, set update_of_id to that id.
+candidates are saved memories that may be related. For each fact decide: "action":"update" with update_of_id set to a candidate's id only when the fact is that same memory, changed (a demo moved, a stage changed); otherwise "action":"new" and update_of_id null. A different person, deal or thing is new even when the words are similar. The old text of an updated memory is kept.
 At most 2 facts. Prefer one. Content under 140 characters.`,
     },
     messages: [
@@ -278,7 +315,13 @@ At most 2 facts. Prefer one. Content under 140 characters.`,
         content: JSON.stringify({
           today: kolkataYmd(),
           message: userText,
-          candidates,
+          candidates: candidates.map((item) => ({
+            id: item.id,
+            content: item.content,
+            category: item.category,
+            tag: item.tag,
+            event_date: item.event_date,
+          })),
         }),
       },
     ],
@@ -292,21 +335,33 @@ At most 2 facts. Prefer one. Content under 140 characters.`,
   return parseExtractedFacts(response.textParts.join("\n"));
 }
 
-/** Background capture after a chat turn. Silent: it saves, it never messages
- *  Vishnu. Wrong memories are undone from /memory or "forget X". */
-export async function captureFromUserMessage(userText: string): Promise<void> {
-  if (shouldSkipAutoCapture(userText)) {
+/**
+ * Background capture after one of his chat turns. Silent: it saves at most two
+ * facts and never messages Vishnu; a wrong one is undone from /memory or by
+ * asking Aadi to forget it. It runs only on his own message, skips by structure
+ * alone (autoCaptureSkip), and makes no model call while memory_autosave is unset.
+ */
+export async function captureFromUserMessage(userText: string, turn: CaptureTurn): Promise<void> {
+  const skip = autoCaptureSkip(userText, turn);
+  if (skip) {
+    console.log(`Memory capture: skipped (${skip})`);
     return;
   }
+  if (!getRoleModel(JOB.memoryAutosave)) {
+    console.log(`Memory capture: skipped (${JOB.memoryAutosave} is not set)`);
+    return;
+  }
+  // The same kind of candidates save_memory shows the model, with their ids.
+  const candidates = memoryCandidates(userText);
   let facts: ExtractedFact[];
   try {
-    facts = await extractFactsFromMessage(userText);
+    facts = await extractFactsFromMessage(userText, candidates);
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Memory capture failed (${errorType}).`);
     return;
   }
-  const existing = searchMemories(userText, 15);
+  const candidateIds = new Set(candidates.map((item) => item.id));
   const toSave = [
     ...facts.filter((item) => item.weight === "important"),
     ...facts.filter((item) => item.weight === "unsure"),
@@ -314,10 +369,13 @@ export async function captureFromUserMessage(userText: string): Promise<void> {
     .filter((item) => !isSensitiveMemoryText(item.content))
     .slice(0, 2);
   for (const fact of toSave) {
-    const { memory, updated } = persistFact(fact, "auto", existing);
-    console.log(
-      `Memory ${memory.id}: auto-${updated ? "updated" : "saved"} (${fact.weight})`,
-    );
+    // An update only of a memory it was shown; any other id is saved as new.
+    const target = validUpdateTarget(fact, candidateIds);
+    if (fact.action === "update" && target === undefined) {
+      console.log(`Memory capture: update_of_id was not a candidate; saving as new`);
+    }
+    const saved = persistFact(fact, "auto", target);
+    console.log(`Memory ${saved.memory.id}: auto-${saved.outcome} (${fact.weight})`);
   }
 }
 
@@ -397,18 +455,19 @@ export async function handleMemoryConfirmCallback(
     tag: pending.tag,
     event_date: pending.event_date,
     weight: "important",
+    action: pending.update_of_id ? "update" : "new",
     update_of_id: pending.update_of_id,
   };
-  const existing = fact.update_of_id
-    ? ([getMemory(fact.update_of_id)].filter(Boolean) as MemoryRecord[])
-    : searchMemories(fact.content, 15);
-  const { memory, updated } = persistFact(fact, "confirmed", existing);
-  await ctx.answerCallbackQuery(updated ? "Updated" : "Noted");
-  await sendConfirmation(
-    ctx,
-    confirmationLine(updated ? "Updated" : "Noted", memory.content, memory.tag),
-    memory,
-  );
+  // The card he said Yes to named the memory it updates, if any; nothing else is merged.
+  const saved = persistFact(fact, "confirmed", pending.update_of_id ?? undefined);
+  if (saved.outcome === "duplicate") {
+    await ctx.answerCallbackQuery("Already saved");
+    await ctx.reply(`Already saved: ${saved.memory.content} (#${saved.memory.id})`);
+    return;
+  }
+  const kind = saved.outcome === "updated" ? "Updated" : "Noted";
+  await ctx.answerCallbackQuery(kind);
+  await sendConfirmation(ctx, confirmationLine(kind, saved.memory.content, saved.memory.tag), saved.memory);
 }
 
 export async function handleMemoryForgetCallback(
@@ -416,7 +475,7 @@ export async function handleMemoryForgetCallback(
   memoryId: number,
 ): Promise<void> {
   const existed = deleteMemory(memoryId);
-  clearPendingForgetBatch();
+  dropFromShownForget(ctx.chat?.id, [memoryId]);
   await ctx.answerCallbackQuery(existed ? "Forgotten" : "Already gone");
   if (existed) {
     await ctx.reply(`Forgotten #${memoryId}.`);
@@ -539,69 +598,226 @@ export async function sendMemoryList(ctx: Context): Promise<void> {
   }
 }
 
-export async function handleForgetQuery(
-  ctx: Context,
-  query: string,
-): Promise<PreRouteResult | "completed"> {
-  const matches = searchMemories(query, 10);
-  if (matches.length === 0) {
-    return routeMiss("The forget command found no matching memory. No memory was deleted.", { scope: "read_only" });
-  }
-  if (matches.length === 1) {
-    const memory = matches[0]!;
-    deleteMemory(memory.id);
-    clearPendingForgetBatch();
-    return { kind: "handled", text: `Forgotten #${memory.id}.` };
-  }
+function forgetKeyboard(memories: readonly MemoryRecord[]): InlineKeyboard {
   const keyboard = new InlineKeyboard();
-  for (const [index, memory] of matches.entries()) {
+  for (const [index, memory] of memories.entries()) {
     if (index > 0) {
       keyboard.row();
     }
     keyboard.text(`Forget #${memory.id}`, `mem:forget:${memory.id}`);
   }
-  rememberPendingForgetBatch(matches.map((item) => item.id));
-  await ctx.reply(
-    `Several memories matched:\n${matches.map((item) => `#${item.id} ${item.content}`).join("\n")}`,
-    { reply_markup: keyboard },
-  );
-  return "completed";
+  return keyboard;
 }
 
-export async function askForgetEverything(ctx: Context): Promise<void> {
-  await ctx.reply("Delete all memories? This cannot be undone.", {
-    reply_markup: new InlineKeyboard()
-      .text("Delete all", "mem:wipe:yes")
-      .text("Keep them", "mem:wipe:no"),
+const FORGET_HEADING = "Several memories matched:";
+const FORGET_MORE_HEADING = "More that matched:";
+
+function forgetLine(memory: MemoryRecord): string {
+  return `#${memory.id} ${memory.content}`;
+}
+
+function forgetCardText(memories: readonly MemoryRecord[], first: boolean): string {
+  return [first ? FORGET_HEADING : FORGET_MORE_HEADING, ...memories.map(forgetLine)].join("\n");
+}
+
+/**
+ * The forget list as cards that each fit one Telegram message, in order. Every card
+ * lists whole memory lines and carries exactly their Forget buttons. A memory whose
+ * line can't fit in one message gets no card and no button.
+ */
+export function forgetCardGroups(memories: readonly MemoryRecord[]): {
+  groups: MemoryRecord[][];
+  tooLong: MemoryRecord[];
+} {
+  const groups: MemoryRecord[][] = [];
+  const tooLong: MemoryRecord[] = [];
+  for (const memory of memories) {
+    // Checked under the longer heading, so it fits on any card.
+    if (forgetCardText([memory], true).length > TELEGRAM_MESSAGE_LIMIT) {
+      tooLong.push(memory);
+      continue;
+    }
+    const last = groups.at(-1);
+    if (last && forgetCardText([...last, memory], groups.length === 1).length <= TELEGRAM_MESSAGE_LIMIT) {
+      last.push(memory);
+    } else {
+      groups.push([memory]);
+    }
+  }
+  return { groups, tooLong };
+}
+
+/**
+ * Shows the forget list. A card held for a spoken turn's voice note rides it only when
+ * its whole text fits the caption (voice_reply.ts deliverVoiceTurn); otherwise it is
+ * posted as a message of its own. A memory joins the chat's shown list only once the
+ * message listing it is posted, so no button and no batch delete ever stands for a
+ * memory he was not shown in full.
+ */
+async function showForgetCards(chatId: number, memories: readonly MemoryRecord[]): Promise<{
+  shown: MemoryRecord[];
+  notShown: MemoryRecord[];
+  held: boolean;
+}> {
+  // A new list replaces the last one.
+  shownForget.delete(chatId);
+  const { groups, tooLong } = forgetCardGroups(memories);
+  const shown: MemoryRecord[] = [];
+  const notShown: MemoryRecord[] = [...tooLong];
+  let held = false;
+  for (const [index, group] of groups.entries()) {
+    const text = forgetCardText(group, index === 0);
+    const ids = group.map((memory) => memory.id);
+    const card: VoiceCard = {
+      text,
+      caption: shortCardText(text, { wholeText: true }),
+      keyboard: forgetKeyboard(group),
+      wholeText: true,
+      onPosted: () => addShownForget(chatId, ids),
+    };
+    if (holdForVoiceNote(card)) {
+      held = true;
+      shown.push(...group);
+      continue;
+    }
+    try {
+      await postCard(memoryApi(), chatId, card);
+      shown.push(...group);
+    } catch (error) {
+      const errorType = error instanceof Error ? error.name : "UnknownError";
+      console.error(`Memory forget card failed (${errorType}): ${ids.length} memories not shown.`);
+      notShown.push(...group);
+    }
+  }
+  return { shown, notShown, held };
+}
+
+/**
+ * forget_memory, after the dispatcher has checked the turn is his own message.
+ * The model passes the ids it means. One memory is deleted and confirmed. Several
+ * are deleted together only when every one was on the forget card just shown in
+ * this chat (his answer to that list); otherwise they go on cards with a Forget
+ * button each and nothing is deleted.
+ */
+export async function forgetMemoriesFromTool(input: {
+  memoryIds: readonly number[];
+  chatId: number;
+}): Promise<string> {
+  const ids = [...new Set(input.memoryIds)];
+  const found = ids
+    .map((id) => getMemory(id))
+    .filter((memory): memory is MemoryRecord => memory !== undefined);
+  const missing = ids.filter((id) => !found.some((memory) => memory.id === id));
+  if (found.length === 0) {
+    return `Not deleted: no memory has ${ids.length === 1 ? "that id" : "those ids"} (${ids.map((id) => `#${id}`).join(", ")}). Nothing was changed.`;
+  }
+  const shown = shownForgetIds(input.chatId);
+  const fromCard = shown !== undefined && found.every((memory) => shown.has(memory.id));
+  if (found.length === 1 || fromCard) {
+    const removed = found.filter((memory) => deleteMemory(memory.id)).map((memory) => memory.id);
+    dropFromShownForget(input.chatId, removed);
+    if (removed.length === 0) {
+      return "Not deleted: those memories were already gone. Nothing was changed.";
+    }
+    return JSON.stringify({
+      forgotten: removed,
+      ...(missing.length > 0 ? { already_gone: missing } : {}),
+      text: `Forgotten ${removed.map((id) => `#${id}`).join(" and ")}.`,
+    });
+  }
+  const shownCards = await showForgetCards(input.chatId, found);
+  // In card order, so his answer in words ("the second one") can be resolved next turn.
+  const listed = (memories: readonly MemoryRecord[]) => memories.map((memory) => ({ id: memory.id, memory: memory.content }));
+  if (shownCards.shown.length === 0) {
+    return JSON.stringify({
+      forgotten: [],
+      not_shown: listed(shownCards.notShown),
+      hint: `Nothing was deleted. The card could not be posted, so there are no Forget buttons: give him this list and ask which.\n${found.map(forgetLine).join("\n")}`,
+    });
+  }
+  return JSON.stringify({
+    forgotten: [],
+    shown_for_choice: listed(shownCards.shown),
+    ...(shownCards.notShown.length > 0 ? { not_shown: listed(shownCards.notShown) } : {}),
+    hint: `Nothing was deleted. Vishnu ${shownCards.held ? "will see" : "was shown"} these memories with a Forget button each. Ask which in one short line and don't repeat the list.${
+      shownCards.notShown.length > 0 ? " The ones in not_shown have no button: tell him those in words." : ""
+    }`,
   });
 }
 
-export function saveMemoryFromTool(input: {
+/** "Forget everything": the confirm card only. Nothing is deleted until he taps Delete all. */
+export async function offerForgetEverything(chatId: number): Promise<string> {
+  const posted = await showMemoryCard(
+    chatId,
+    "Delete all memories? This cannot be undone.",
+    new InlineKeyboard().text("Delete all", "mem:wipe:yes").text("Keep them", "mem:wipe:no"),
+  );
+  return posted
+    ? JSON.stringify({
+        forgotten: [],
+        hint: "Nothing was deleted. Vishnu was asked to confirm with Delete all or Keep them. Say so in one short line.",
+      })
+    : "Not shown: the confirm card could not be posted. Nothing was deleted.";
+}
+
+/**
+ * save_memory, after the dispatcher has checked the turn is his own message. The
+ * model wrote the fact and chose its category. Every save passes the secret
+ * redaction first; a fact it flags is refused with a short reason. The fact is
+ * saved as new, never merged: the closest saved memories come back with their
+ * ids, and the model decides whether it was really an update (update_memory with
+ * replaces_saved_id). Only the identical text is refused as already saved.
+ */
+export async function saveMemoryFromTool(input: {
   content: string;
   category: MemoryRecord["category"];
   tag: ItemTag;
   eventDate?: string | null;
-}): string {
-  if (isSensitiveMemoryText(input.content)) {
-    throw new Error(SENSITIVE_REFUSAL);
+  confirmation: { chatId: number; messageId: number };
+}): Promise<string> {
+  const content = input.content.trim();
+  if (isSensitiveMemoryText(content)) {
+    return SENSITIVE_REFUSAL;
   }
-  const fact: ExtractedFact = {
-    content: input.content.trim(),
+  const same = identicalMemory(content);
+  if (same) {
+    return JSON.stringify({
+      already_saved: same.id,
+      text: `Already saved: ${same.content} (#${same.id})`,
+      hint: "Nothing new was saved. Tell him it is already saved.",
+    });
+  }
+  // Found before the save, so the new memory is never its own candidate.
+  const similar = memoryCandidates(content);
+  const memory = createMemory({
+    content,
     category: input.category,
     tag: input.tag,
-    event_date: input.eventDate ?? null,
-    weight: "important",
-    update_of_id: null,
-  };
-  const { memory, updated } = persistFact(
-    fact,
-    "explicit",
-    searchMemories(fact.content, 15),
-  );
+    eventDate: input.eventDate ?? null,
+    source: "explicit",
+  });
+  noteSavedThisTurn(input.confirmation, memory.id);
+  const line = confirmationLine("Noted", memory.content, memory.tag);
+  if (similar.length > 0) {
+    return JSON.stringify({
+      id: memory.id,
+      saved_as: "new",
+      tag: memory.tag,
+      category: memory.category,
+      text: line,
+      similar: similar.map((item) => ({ id: item.id, memory: item.content })),
+      hint: `Saved as new memory #${memory.id}. If one of the similar memories is this same fact, now changed, call update_memory with that memory's id, the new fact as new_fact and replaces_saved_id ${memory.id}; its old text is kept in history. A different person, deal or thing stays new: do nothing more.`,
+    });
+  }
+  // The reminder button only when no update can still replace this save.
+  const keyboard = offerKeyboard(memory);
+  const posted = keyboard ? await showMemoryCard(input.confirmation.chatId, line, keyboard) : false;
   return JSON.stringify({
     id: memory.id,
-    updated,
+    saved_as: "new",
     tag: memory.tag,
     category: memory.category,
+    text: line,
+    ...(posted ? { hint: "Vishnu was shown this line with a Set a reminder button. Answer in one short line and don't repeat it." } : {}),
   });
 }
