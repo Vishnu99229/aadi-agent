@@ -1873,19 +1873,46 @@ export interface AwaitingEmbedMessage {
   created_at: string;
 }
 
-export function listMessagesAwaitingEmbedding(limit: number): AwaitingEmbedMessage[] {
+/**
+ * Messages the current embeddings model hasn't embedded yet: never embedded, or
+ * embedded with another model or scheme (a re-index after the model changed).
+ * Never-embedded ones come first, so new messages don't wait behind a re-index.
+ */
+export function listMessagesAwaitingEmbedding(
+  limit: number,
+  current: { model: string; scheme: string },
+): AwaitingEmbedMessage[] {
   const safeLimit = Math.max(0, Math.floor(limit));
   return db
     .prepare(
       `SELECT m.id, m.role, m.content, m.created_at
        FROM messages m
        LEFT JOIN message_embeddings e ON e.message_id = m.id
-       WHERE e.message_id IS NULL
-         AND m.role IN ('user', 'assistant')
-       ORDER BY m.id ASC
+       WHERE m.role IN ('user', 'assistant')
+         AND (e.message_id IS NULL OR e.model <> ? OR e.scheme <> ?)
+       ORDER BY (e.message_id IS NOT NULL) ASC, m.id ASC
        LIMIT ?`,
     )
-    .all(safeLimit) as AwaitingEmbedMessage[];
+    .all(current.model, current.scheme, safeLimit) as AwaitingEmbedMessage[];
+}
+
+/** How far the current embeddings model has got: done of total, and rows still from another model. */
+export function embeddingIndexCounts(current: { model: string; scheme: string }): {
+  done: number;
+  total: number;
+  stale: number;
+} {
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS total,
+              COALESCE(SUM(CASE WHEN e.model = ? AND e.scheme = ? THEN 1 ELSE 0 END), 0) AS done,
+              COALESCE(SUM(CASE WHEN e.message_id IS NOT NULL AND (e.model <> ? OR e.scheme <> ?) THEN 1 ELSE 0 END), 0) AS stale
+       FROM messages m
+       LEFT JOIN message_embeddings e ON e.message_id = m.id
+       WHERE m.role IN ('user', 'assistant')`,
+    )
+    .get(current.model, current.scheme, current.model, current.scheme) as { total: number; done: number; stale: number };
+  return { done: row.done, total: row.total, stale: row.stale };
 }
 
 export interface SearchableEmbedding {
@@ -1926,10 +1953,14 @@ export function insertMessageEmbedding(row: {
   vector: Buffer | null;
   skipReason: string | null;
 }): void {
+  // One row per message: a re-embed with a new model replaces the old row.
   db.prepare(
     `INSERT INTO message_embeddings (
        message_id, created_at, model, scheme, dims, vector, skip_reason
-     ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(message_id) DO UPDATE SET
+       created_at = excluded.created_at, model = excluded.model, scheme = excluded.scheme,
+       dims = excluded.dims, vector = excluded.vector, skip_reason = excluded.skip_reason`,
   ).run(
     row.messageId,
     row.createdAt,

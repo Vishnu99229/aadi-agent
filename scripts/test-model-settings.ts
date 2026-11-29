@@ -27,7 +27,8 @@ import {
 } from "../src/model_settings.ts";
 import { handleModelSettingsCallback, handleTypedModelInput, sendModelSettingsPanel } from "../src/model_settings_panel.ts";
 import { NOT_CHECKED_LABEL, NOTHING_CHANGED_TEXT, setReplyCheckerForTests } from "../src/reply_checker.ts";
-import { getSetting, setSetting } from "../src/db.ts";
+import { clearMessages, CONVERSATION_SUMMARY_UNTIL_KEY, getSetting, saveMessage, setSetting } from "../src/db.ts";
+import { setHistoryLimitsForTests } from "../src/chat_history.ts";
 import { setModelFromCommand } from "../src/set_model.ts";
 import { modelReply } from "./fakes.ts";
 
@@ -240,6 +241,35 @@ await test("with no checker model, the reply goes out under \"Not double-checked
   });
   assert.equal(reply, `${NOTHING_CHANGED_TEXT}\n\n${NOT_CHECKED_LABEL}\nHere is the answer.`);
   assert.deepEqual(checkerCalls, [], "the checker's fallback never stands in for an unset primary");
+});
+
+await test("an unset agent answers in code before its history is folded: no model call of any kind", async () => {
+  const calls: string[] = [];
+  setCompleteForTests(async (params: CompleteParams) => {
+    calls.push(params.role ?? params.route?.agentId ?? "?");
+    return modelReply({ text: "A short summary." });
+  });
+  setHistoryLimitsForTests({ keepMax: 4, fold: 2 });
+  try {
+    clearMessages();
+    for (let index = 0; index < 12; index += 1) {
+      saveMessage(index % 2 === 0 ? "user" : "assistant", `older message ${index} about the pricing review`);
+    }
+    setRoleModel(JOB.conversationSummary, "anthropic", "test-model-b", "test");
+    clearRoleModel(AADI, "test");
+    const until = getSetting(CONVERSATION_SUMMARY_UNTIL_KEY);
+    const reply = await runAgent("what did we decide?", { saveUserMessage: false, saveAssistantMessage: false });
+    assert.equal(reply, noModelMessage(AADI));
+    assert.deepEqual(calls, [], "no summary, checker or agent call");
+    assert.equal(getSetting(CONVERSATION_SUMMARY_UNTIL_KEY), until, "the long history was not folded");
+    // The same history with Aadi set is folded first, so the check above means something.
+    setRoleModel(AADI, "anthropic", "test-model-y", "test");
+    await runAgent("what did we decide?", { saveUserMessage: false, saveAssistantMessage: false });
+    assert.ok(calls.includes(JOB.conversationSummary), `with Aadi set, the fold calls the summary model (${calls.join(", ")})`);
+  } finally {
+    setHistoryLimitsForTests(undefined);
+    clearMessages();
+  }
 });
 
 await test(".env seeds the roles once, on the first start only", () => {

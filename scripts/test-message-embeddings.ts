@@ -1,11 +1,17 @@
 import {
   clearMessages,
+  db,
   getRecentMessages,
   insertMessageEmbedding,
+  listMessagesAwaitingEmbedding,
+  listSearchableEmbeddings,
   saveMessage,
 } from "../src/db.ts";
 import {
+  blobToFloats,
   EMBED_DIMS,
+  embeddingProgress,
+  embeddingProgressLine,
   embedScheme,
   HISTORY_KEEP_MAX,
   SEARCH_HISTORY_NO_MATCH,
@@ -131,11 +137,65 @@ async function testNoMatch(): Promise<void> {
   assert(output === SEARCH_HISTORY_NO_MATCH, `no-match text was ${output}`);
 }
 
+/** A new Message search model re-indexes: old rows are queued, re-embedded in a batch and replaced. */
+async function testModelChangeReindex(): Promise<void> {
+  clearMessages();
+  setRoleModel("embeddings", "gemini", EMBED_MODEL, "test");
+  const NEW_MODEL = "test-embed-model-b";
+  const NEW_SCHEME = embedScheme(NEW_MODEL);
+  const seen: Array<{ model: string; count: number }> = [];
+  setBatchEmbedForTests(async (texts, model) => {
+    seen.push({ model, count: texts.length });
+    return { vectors: texts.map(() => axis(model === NEW_MODEL ? 1 : 0)), tokens: texts.length };
+  });
+  saveMessage("user", "the pricing review moved to Tuesday afternoon for everyone");
+  saveMessage("assistant", "Noted, the pricing review is now on Tuesday afternoon");
+  saveMessage("user", "and the vendor contract renewal is due next Friday");
+  saveMessage("user", "ok");
+  const ids = getRecentMessages(10).map((row) => row.id);
+  type Row = { message_id: number; model: string; scheme: string; vector: Buffer | null; skip_reason: string | null };
+  const rows = (): Row[] =>
+    db.prepare("SELECT message_id, model, scheme, vector, skip_reason FROM message_embeddings ORDER BY message_id").all() as Row[];
+
+  const first = await runMessageEmbed();
+  assert(first.embedded === 3 && first.skippedShort === 1, `first index ${first.embedded}/${first.skippedShort}`);
+  assert(rows().length === 4 && rows().every((row) => row.model === EMBED_MODEL), "indexed on the first model");
+
+  setRoleModel("embeddings", "gemini", NEW_MODEL, "test");
+  const queued = listMessagesAwaitingEmbedding(10, { model: NEW_MODEL, scheme: NEW_SCHEME }).map((row) => row.id);
+  assert(queued.length === 4 && ids.every((id) => queued.includes(id)), `every old-model message is queued again (${queued.join(",")})`);
+  const started = embeddingProgress();
+  assert(started?.stale === 4 && started.done === 0 && started.total === 4, `progress at the start ${JSON.stringify(started)}`);
+  assert(
+    embeddingProgressLine() === `Re-index: 0 of 4 re-indexed. Search uses only ${NEW_MODEL} vectors meanwhile.`,
+    `progress line ${embeddingProgressLine()}`,
+  );
+  assert(listSearchableEmbeddings(NEW_MODEL, NEW_SCHEME, 0).length === 0, "search uses no old-model vectors meanwhile");
+
+  seen.length = 0;
+  const second = await runMessageEmbed();
+  assert(second.embedded === 3 && second.skippedShort === 1, `re-index ${second.embedded}/${second.skippedShort}`);
+  assert(seen.length === 1 && seen[0]!.model === NEW_MODEL && seen[0]!.count === 3, `one batch on the new model ${JSON.stringify(seen)}`);
+  const after = rows();
+  assert(after.length === 4, `old rows replaced, not added to (${after.length})`);
+  assert(after.every((row) => row.model === NEW_MODEL && row.scheme === NEW_SCHEME), "every row is now the new model's");
+  const vectors = after.filter((row) => row.vector !== null);
+  assert(vectors.length === 3 && vectors.every((row) => blobToFloats(row.vector!)[1] === 1), "with the new model's vectors");
+  assert(after.filter((row) => row.skip_reason === "short").length === 1, "the short one is marked again, for the new model");
+  assert(listSearchableEmbeddings(NEW_MODEL, NEW_SCHEME, 0).length === 3, "search finds the re-indexed messages");
+  assert(listMessagesAwaitingEmbedding(10, { model: NEW_MODEL, scheme: NEW_SCHEME }).length === 0, "nothing is left to re-index");
+  const finished = embeddingProgress();
+  assert(finished?.stale === 0 && finished.done === 4 && finished.total === 4, `progress at the end ${JSON.stringify(finished)}`);
+  assert(embeddingProgressLine() === "Index: all 4 messages embedded.", `final line ${embeddingProgressLine()}`);
+  setRoleModel("embeddings", "gemini", EMBED_MODEL, "test");
+}
+
 async function main(): Promise<void> {
   try {
     await testRedactedEmbedAndSkippedTools();
     await testSearchRedactsAndIgnoresOtherModels();
     await testNoMatch();
+    await testModelChangeReindex();
     console.log("test-message-embeddings: ok");
   } finally {
     setBatchEmbedForTests(undefined);

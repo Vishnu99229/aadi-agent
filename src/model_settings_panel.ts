@@ -1,5 +1,6 @@
 import { InlineKeyboard, type Context } from "grammy";
 import { config } from "./config.js";
+import { embeddingProgress, embeddingProgressLine, requestEmbeddingReindex } from "./embeddings.js";
 import { listProviderModels, cachedProviderModels, providerHasKey, type CatalogKind } from "./model_catalog.js";
 import {
   clearRoleModel,
@@ -62,6 +63,24 @@ export function roleStatus(role: ModelRoleDef): string {
   return model ? `set: ${MODEL_PROVIDER_LABELS[model.provider]} / ${model.modelId}` : `empty — ${role.empty}`;
 }
 
+/** On the Message search row while its model change is being re-indexed. */
+function reindexNote(role: ModelRoleDef): string {
+  if (role.id !== EMBEDDINGS_ROLE) {
+    return "";
+  }
+  const progress = embeddingProgress();
+  return progress && progress.stale > 0 ? ` (${progress.done} of ${progress.total} re-indexed)` : "";
+}
+
+/** Saves through the one validated, logged write; a Message search change starts its re-index. */
+function saveRole(role: ModelRoleDef, provider: ModelProvider, modelId: string): void {
+  const before = getRoleModel(role.id);
+  setRoleModel(role.id, provider, modelId, "telegram");
+  if (role.id === EMBEDDINGS_ROLE && (!before || before.provider !== provider || before.modelId !== modelId)) {
+    requestEmbeddingReindex();
+  }
+}
+
 function clip(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 }
@@ -87,7 +106,7 @@ function sectionView(group: string): { text: string; keyboard: InlineKeyboard } 
   const lines = [`Models: ${section.label}`, section.intro, ""];
   const keyboard = new InlineKeyboard();
   for (const role of MODEL_ROLES.filter((item) => item.group === section.id)) {
-    lines.push(clip(`• ${role.label}: ${roleStatus(role)}`, ROW_MAX));
+    lines.push(clip(`• ${role.label}: ${roleStatus(role)}${reindexNote(role)}`, ROW_MAX));
     keyboard.text(role.label, `mset:r:${roleIndex(role.id)}`).row();
   }
   lines.push("", "Pick one to set it.");
@@ -106,6 +125,12 @@ function roleView(role: ModelRoleDef, note = ""): { text: string; keyboard: Inli
   }
   if (usable.length === 0) {
     lines.push(`No key is set for ${role.providers.map((item) => MODEL_PROVIDER_LABELS[item]).join(" or ")}.`);
+  }
+  if (model && role.id === EMBEDDINGS_ROLE) {
+    const progress = embeddingProgressLine();
+    if (progress) {
+      lines.push(progress);
+    }
   }
   if (model) {
     const options = getModelOptions(model.provider, model.modelId);
@@ -249,7 +274,7 @@ export async function handleModelSettingsCallback(ctx: Context): Promise<void> {
       await show(ctx, roleView(role, `Nothing was saved: ${problem}`), true);
       return;
     }
-    setRoleModel(role.id, b, modelId, "telegram");
+    saveRole(role, b, modelId);
     await show(ctx, roleView(role, savedText(role, b, modelId)), true);
     return;
   }
@@ -304,7 +329,7 @@ export async function handleTypedModelInput(ctx: Context, text: string): Promise
       await ctx.reply(`Nothing was saved: ${problem}`, { reply_markup: roleView(role).keyboard });
       return true;
     }
-    setRoleModel(role.id, waiting.provider, modelId, "telegram");
+    saveRole(role, waiting.provider, modelId);
     await ctx.reply(savedText(role, waiting.provider, modelId), { reply_markup: roleView(role).keyboard });
     return true;
   }

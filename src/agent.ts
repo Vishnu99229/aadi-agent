@@ -657,11 +657,39 @@ async function runAgentLoop(
   }
   // Aadi's own prompt is read only when Aadi's loop runs (or a specialist hands back).
   const readAadiPrompt = async (): Promise<string> => (await readFile(promptUrl, "utf8")).trim();
-  const basePrompt = specialist ? await specialist.prompt() : await readAadiPrompt();
   const report = options.report;
   if (report) {
     report.agentId = specialist?.definition.id ?? "aadi";
   }
+  // A job's run (the brief, a draft edit) reasons on that job's own role; every
+  // other run on an agent's own models: the specialist's, or Aadi's for documents
+  // and forwards. Nothing else is ever used.
+  const modelAgentId = options.modelAgent ?? specialist?.definition.id ?? "aadi";
+  let resolved: ResolvedAgentModel = options.modelRole
+    ? resolveJobModel(options.modelRole, { tier: options.modelTier })
+    : resolveAgentModel(modelAgentId, { tier: options.modelTier });
+  const routeFor = (value: ResolvedAgentModel): ModelRoute => ({ agentId: value.agentId, models: value.models });
+  let route = routeFor(resolved);
+  /** What the run asked for first: the route's first model key. */
+  let primaryKey: string = local ? `local:${local.model.model}` : (route.models[0]?.key ?? resolved.primaryRole);
+  if (report) {
+    report.backend = primaryKey;
+    report.modelAgent = resolved.agentId;
+    report.primaryModel = primaryKey;
+  }
+  console.log(
+    `agent model: agent=${resolved.agentId} tier=${resolved.tier} route=[${resolved.models.map((spec) => spec.key).join(", ")}]${resolved.skipped.length > 0 ? ` skipped=[${resolved.skipped.map((item) => `${item.key}:${item.reason}`).join("; ")}]` : ""}${local ? ` local=${local.model.model}` : ""}`,
+  );
+  if (!local && !resolved.primarySet) {
+    // Never another model in its place, and checked before history is loaded or
+    // folded: he is told, in code, with no model call of any kind.
+    console.log(`agent model: ${resolved.primaryRole} is not set; answered in code.`);
+    if (saveUserMessage) {
+      saveMessage("user", userText);
+    }
+    return saveReply(noModelMessage(resolved.primaryRole), saveAssistantMessage);
+  }
+  const basePrompt = specialist ? await specialist.prompt() : await readAadiPrompt();
   const recentUpload = recentUploadLine();
   const memories = memoryContextLine(userText);
   // A specialist's own turn gets only what the request needs from the chat,
@@ -726,30 +754,6 @@ async function runAgentLoop(
   const collectedText: string[] = [];
   const task = options.task ?? "chat";
   const startedAt = Date.now();
-  // A job's run (the brief, a draft edit) reasons on that job's own role; every
-  // other run on an agent's own models: the specialist's, or Aadi's for documents
-  // and forwards. Nothing else is ever used.
-  const modelAgentId = options.modelAgent ?? specialist?.definition.id ?? "aadi";
-  let resolved: ResolvedAgentModel = options.modelRole
-    ? resolveJobModel(options.modelRole, { tier: options.modelTier })
-    : resolveAgentModel(modelAgentId, { tier: options.modelTier });
-  const routeFor = (value: ResolvedAgentModel): ModelRoute => ({ agentId: value.agentId, models: value.models });
-  let route = routeFor(resolved);
-  /** What the run asked for first: the route's first model key. */
-  let primaryKey: string = local ? `local:${local.model.model}` : (route.models[0]?.key ?? resolved.primaryRole);
-  if (report) {
-    report.backend = primaryKey;
-    report.modelAgent = resolved.agentId;
-    report.primaryModel = primaryKey;
-  }
-  console.log(
-    `agent model: agent=${resolved.agentId} tier=${resolved.tier} route=[${resolved.models.map((spec) => spec.key).join(", ")}]${resolved.skipped.length > 0 ? ` skipped=[${resolved.skipped.map((item) => `${item.key}:${item.reason}`).join("; ")}]` : ""}${local ? ` local=${local.model.model}` : ""}`,
-  );
-  if (!local && !resolved.primarySet) {
-    // Never another model in its place: he is told, in code, with no model call.
-    console.log(`agent model: ${resolved.primaryRole} is not set; answered in code.`);
-    return saveReply(noModelMessage(resolved.primaryRole), saveAssistantMessage);
-  }
   let effort = resolved.effort;
   const toolsUsed = new Set<string>();
   const guardText = options.guardText ?? userText;
