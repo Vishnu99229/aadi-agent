@@ -1858,7 +1858,7 @@ for (const file of toolFiles) {
       return modelReply({ text: "You forwarded a labelled message." });
     }
     return modelReply({
-      tools: [{ name: "remember", input: { content: "forwarded-secret-fact" } }],
+      tools: [{ name: "save_memory", input: { fact: "forwarded-secret-fact", category: "other" } }],
     });
   });
   await runAgent(labelled, {

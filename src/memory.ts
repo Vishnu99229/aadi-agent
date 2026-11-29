@@ -1,5 +1,5 @@
-import { InlineKeyboard, type Api, type Context } from "grammy";
-import { JOB } from "./model_settings.js";
+import { Api, InlineKeyboard, type Context } from "grammy";
+import { getRoleModel, JOB } from "./model_settings.js";
 import { config } from "./config.js";
 import {
   createMemory,
@@ -27,12 +27,13 @@ import {
   type AccountRecord,
 } from "./account_logic.js";
 import { completeBackground } from "./llm.js";
-import { routeMiss, type PreRouteResult } from "./pre_route.js";
+import { assertTestSeam } from "./test_seam.js";
+import { installCaptionEditFallback, installNetworkRetry, installOutgoingTextGuard } from "./telegram_io.js";
+import { holdForVoiceNote, postCard, shortCardText } from "./voice_cards.js";
 import {
   addDaysYmd,
+  autoCaptureSkip,
   confirmationLine,
-  defaultCategoryForExplicit,
-  defaultTagForExplicit,
   findMemoryToUpdate,
   formatMemoryContextBlock,
   groupedMemoryText,
@@ -41,70 +42,93 @@ import {
   relationshipFactIsSafe,
   kolkataYmd,
   looksLikeDatedEvent,
-  parseEventDateFromText,
   parseExtractedFacts,
-  parseExplicitRemember,
   reminderAtNine,
-  shouldSkipAutoCapture,
+  type CaptureTurn,
   type ExtractedFact,
 } from "./memory_logic.js";
 
-const SENSITIVE_REFUSAL =
-  "I don't store passwords, OTPs, card or account numbers, or health details.";
+/** Why the secret redaction refused a fact (memory_logic.ts isSensitiveMemoryText). */
+export const SENSITIVE_REFUSAL =
+  "Not saved: it holds a code, password, account or card number, and I don't keep those.";
 
-/** Tracks the forget-memory inline list we last offered Vishnu, so a short
- *  follow-up like "both" or "1 and 2" can be routed directly to the delete
- *  path without going through the agent (which has hallucinated names in
- *  that gap). Single-owner single-process state is fine. */
-const PENDING_FORGET_TTL_MS = 2 * 60 * 1000;
-let pendingForget:
-  | { memoryIds: number[]; expiresAt: number }
-  | undefined;
+/** What a memory write tool answers on any turn that isn't his own message. */
+export const OWN_MESSAGE_ONLY =
+  "Not changed: memories are saved, changed or forgotten only from Vishnu's own typed or voice message.";
 
-export function rememberPendingForgetBatch(memoryIds: number[]): void {
-  if (memoryIds.length <= 1) {
-    pendingForget = undefined;
-    return;
+let telegram: Api | undefined;
+
+export function setMemoryTestHooks(hooks: { telegram?: Api }): void {
+  assertTestSeam("setMemoryTestHooks");
+  telegram = hooks.telegram;
+}
+
+function memoryApi(): Api {
+  if (!telegram) {
+    telegram = new Api(config.telegramBotToken);
+    installNetworkRetry(telegram);
+    installCaptionEditFallback(telegram);
+    installOutgoingTextGuard(telegram);
   }
-  pendingForget = {
-    memoryIds: [...memoryIds],
-    expiresAt: Date.now() + PENDING_FORGET_TTL_MS,
-  };
+  return telegram;
 }
 
-export function clearPendingForgetBatch(): void {
-  pendingForget = undefined;
+/** A memory card with buttons: on Aadi's voice note on a spoken turn, otherwise a
+ *  message of its own. False when Telegram refused it. */
+async function showMemoryCard(chatId: number, text: string, keyboard: InlineKeyboard): Promise<boolean> {
+  const card = { text, caption: shortCardText(text), keyboard };
+  if (holdForVoiceNote(card)) {
+    return true;
+  }
+  try {
+    await postCard(memoryApi(), chatId, card);
+    return true;
+  } catch (error) {
+    const errorType = error instanceof Error ? error.name : "UnknownError";
+    console.error(`Memory card failed (${errorType}).`);
+    return false;
+  }
 }
 
-/** If `text` is an unambiguous "do them all" / "do these specific numbers"
- *  reply to the last forget-memory list, return the memory IDs to delete and
- *  clear the pending state. Otherwise return undefined. */
-export function matchPendingForgetBatch(text: string): number[] | undefined {
-  if (!pendingForget || Date.now() > pendingForget.expiresAt) {
-    pendingForget = undefined;
+/**
+ * The memories Aadi last showed on a forget card in each chat. Several ids are
+ * deleted together only when every one was on that card: his answer in words
+ * ("both", "the first two") is the model's to resolve from the list it showed,
+ * and this keeps the result to what he saw. Memory only: after a restart the
+ * card is simply shown again.
+ */
+const SHOWN_FORGET_TTL_MS = 10 * 60 * 1000;
+const shownForget = new Map<number, { ids: Set<number>; expiresAt: number }>();
+
+function shownForgetIds(chatId: number, now = Date.now()): ReadonlySet<number> | undefined {
+  const shown = shownForget.get(chatId);
+  if (!shown || shown.expiresAt <= now) {
+    shownForget.delete(chatId);
     return undefined;
   }
-  const trimmed = text.trim().toLowerCase().replace(/[.!]+$/, "");
-  if (!trimmed) return undefined;
-  const allPhrase =
-    /^(both|both of (them|those)|all|all of (them|those)|all of the above|everything|do all|forget (both|all|them all))$/.test(
-      trimmed,
-    );
-  if (allPhrase) {
-    const ids = pendingForget.memoryIds;
-    pendingForget = undefined;
-    return ids;
+  return shown.ids;
+}
+
+function noteShownForget(chatId: number, ids: readonly number[]): void {
+  shownForget.set(chatId, { ids: new Set(ids), expiresAt: Date.now() + SHOWN_FORGET_TTL_MS });
+}
+
+function dropFromShownForget(chatId: number | undefined, ids: readonly number[]): void {
+  const shown = chatId === undefined ? undefined : shownForget.get(chatId);
+  if (!shown) {
+    return;
   }
-  // Numeric: "1 and 2", "#1, #2", "1,2", "1 2". Every number must match a
-  // pending ID (not a positional index) so we never delete a surprise row.
-  const numbers = [...trimmed.matchAll(/#?(\d+)/g)].map((m) => Number(m[1]));
-  if (numbers.length < 2) return undefined;
-  if (!/^[#\d\s,and]+$/.test(trimmed)) return undefined;
-  const pendingSet = new Set(pendingForget.memoryIds);
-  if (!numbers.every((n) => pendingSet.has(n))) return undefined;
-  const ids = [...new Set(numbers)];
-  pendingForget = undefined;
-  return ids;
+  for (const id of ids) {
+    shown.ids.delete(id);
+  }
+  if (shown.ids.size === 0) {
+    shownForget.delete(chatId!);
+  }
+}
+
+export function clearShownForgetForTests(): void {
+  assertTestSeam("clearShownForgetForTests");
+  shownForget.clear();
 }
 
 export function memoriesForRequest(userText: string): {
@@ -160,36 +184,8 @@ function persistFact(
   return { memory, updated: false };
 }
 
-export function saveExplicitMemory(rawFact: string): {
-  ok: true;
-  text: string;
-  memory: MemoryRecord;
-  updated: boolean;
-} | { ok: false; text: string } {
-  if (isSensitiveMemoryText(rawFact)) {
-    return { ok: false, text: SENSITIVE_REFUSAL };
-  }
-  const fact: ExtractedFact = {
-    content: rawFact.replace(/\.*$/, "").trim(),
-    category: defaultCategoryForExplicit(rawFact),
-    tag: defaultTagForExplicit(rawFact),
-    event_date: parseEventDateFromText(rawFact),
-    weight: "important",
-    update_of_id: null,
-  };
-  const existing = searchMemories(fact.content, 15);
-  const { memory, updated } = persistFact(fact, "explicit", existing);
-  return {
-    ok: true,
-    text: confirmationLine(updated ? "Updated" : "Noted", memory.content, memory.tag),
-    memory,
-    updated,
-  };
-}
-
+/** A dated plan, event or deal still ahead gets a "Set a reminder" button. */
 function offerKeyboard(memory: MemoryRecord): InlineKeyboard | undefined {
-  const keyboard = new InlineKeyboard();
-  let used = false;
   if (
     looksLikeDatedEvent({
       category: memory.category,
@@ -198,24 +194,9 @@ function offerKeyboard(memory: MemoryRecord): InlineKeyboard | undefined {
     memory.event_date &&
     memory.event_date >= kolkataYmd()
   ) {
-    keyboard.text("Set a reminder", `mem:remind:${memory.id}`);
-    used = true;
+    return new InlineKeyboard().text("Set a reminder", `mem:remind:${memory.id}`);
   }
-  const accounts = findAccountsInText(
-    decodedAccounts(),
-    memory.content,
-  ) as AccountRecord[];
-  if (memory.category === "deal" && accounts[0]) {
-    if (used) {
-      keyboard.row();
-    }
-    keyboard.text(
-      `Update ${accounts[0].name}`.slice(0, 64),
-      `mem:acct:${memory.id}`,
-    );
-    used = true;
-  }
-  return used ? keyboard : undefined;
+  return undefined;
 }
 
 async function sendConfirmation(
@@ -225,27 +206,6 @@ async function sendConfirmation(
 ): Promise<void> {
   const keyboard = offerKeyboard(memory);
   await ctx.reply(text, keyboard ? { reply_markup: keyboard } : undefined);
-}
-
-export async function handleExplicitRemember(
-  ctx: Context,
-  userText: string,
-): Promise<boolean> {
-  const parsed = parseExplicitRemember(userText);
-  if (!parsed.matched) {
-    return false;
-  }
-  if (!parsed.body) {
-    await ctx.reply("What should I remember?");
-    return true;
-  }
-  const result = saveExplicitMemory(parsed.body);
-  if (!result.ok) {
-    await ctx.reply(result.text);
-    return true;
-  }
-  await sendConfirmation(ctx, result.text, result.memory);
-  return true;
 }
 
 async function extractFactsFromMessage(userText: string): Promise<ExtractedFact[]> {
@@ -265,7 +225,7 @@ Unsure: might matter but could be casual.
 Trivial: small talk, questions with no new fact, thanks, scheduling a one-off lookup. Ignore. Return [].
 Do NOT extract facts from purely imperative scheduling or reminder commands ("Remind me to call Priya at 5pm", "Ping me tomorrow", "Let me know next week"). Those are handled by the reminder tool, not the memory system. Return [].
 Do NOT extract facts from requests for Aadi to do something now: draft, write, send or reply to an email, look something up, summarise a document. "Aadi plans to email X" is never a fact. Return [].
-Do NOT extract facts from commands that modify Aadi's database — "ignore that bill", "delete the task", "remove the Jio reminder", "mark it paid", "change the stage to closed", "clear my follow-ups", etc. Those are tool calls, not long-term facts. Return []. Only extract durable facts and preferences (deals, people, plans, decisions).
+Do NOT extract facts from commands that modify Aadi's database — "ignore that bill", "delete the task", "remove the Jio reminder", "mark it paid", "change the stage to closed", "clear my follow-ups", "forget that note", etc. Those are tool calls, not long-term facts. Return []. Only extract durable facts and preferences (deals, people, plans, decisions).
 Never invent. Never include passwords, OTPs, card/account numbers, or health details (omit those).
 Never store mood, tone, or how Vishnu sounded. Those belong only in the rolling conversation summary.
 event_date only for a specific calendar day, Asia/Kolkata, YYYY-MM-DD.
@@ -292,10 +252,20 @@ At most 2 facts. Prefer one. Content under 140 characters.`,
   return parseExtractedFacts(response.textParts.join("\n"));
 }
 
-/** Background capture after a chat turn. Silent: it saves, it never messages
- *  Vishnu. Wrong memories are undone from /memory or "forget X". */
-export async function captureFromUserMessage(userText: string): Promise<void> {
-  if (shouldSkipAutoCapture(userText)) {
+/**
+ * Background capture after one of his chat turns. Silent: it saves at most two
+ * facts and never messages Vishnu; a wrong one is undone from /memory or by
+ * asking Aadi to forget it. It runs only on his own message, skips by structure
+ * alone (autoCaptureSkip), and makes no model call while memory_autosave is unset.
+ */
+export async function captureFromUserMessage(userText: string, turn: CaptureTurn): Promise<void> {
+  const skip = autoCaptureSkip(userText, turn);
+  if (skip) {
+    console.log(`Memory capture: skipped (${skip})`);
+    return;
+  }
+  if (!getRoleModel(JOB.memoryAutosave)) {
+    console.log(`Memory capture: skipped (${JOB.memoryAutosave} is not set)`);
     return;
   }
   let facts: ExtractedFact[];
@@ -416,7 +386,7 @@ export async function handleMemoryForgetCallback(
   memoryId: number,
 ): Promise<void> {
   const existed = deleteMemory(memoryId);
-  clearPendingForgetBatch();
+  dropFromShownForget(ctx.chat?.id, [memoryId]);
   await ctx.answerCallbackQuery(existed ? "Forgotten" : "Already gone");
   if (existed) {
     await ctx.reply(`Forgotten #${memoryId}.`);
@@ -539,54 +509,96 @@ export async function sendMemoryList(ctx: Context): Promise<void> {
   }
 }
 
-export async function handleForgetQuery(
-  ctx: Context,
-  query: string,
-): Promise<PreRouteResult | "completed"> {
-  const matches = searchMemories(query, 10);
-  if (matches.length === 0) {
-    return routeMiss("The forget command found no matching memory. No memory was deleted.", { scope: "read_only" });
-  }
-  if (matches.length === 1) {
-    const memory = matches[0]!;
-    deleteMemory(memory.id);
-    clearPendingForgetBatch();
-    return { kind: "handled", text: `Forgotten #${memory.id}.` };
-  }
+function forgetKeyboard(memories: readonly MemoryRecord[]): InlineKeyboard {
   const keyboard = new InlineKeyboard();
-  for (const [index, memory] of matches.entries()) {
+  for (const [index, memory] of memories.entries()) {
     if (index > 0) {
       keyboard.row();
     }
     keyboard.text(`Forget #${memory.id}`, `mem:forget:${memory.id}`);
   }
-  rememberPendingForgetBatch(matches.map((item) => item.id));
-  await ctx.reply(
-    `Several memories matched:\n${matches.map((item) => `#${item.id} ${item.content}`).join("\n")}`,
-    { reply_markup: keyboard },
-  );
-  return "completed";
+  return keyboard;
 }
 
-export async function askForgetEverything(ctx: Context): Promise<void> {
-  await ctx.reply("Delete all memories? This cannot be undone.", {
-    reply_markup: new InlineKeyboard()
-      .text("Delete all", "mem:wipe:yes")
-      .text("Keep them", "mem:wipe:no"),
+/**
+ * forget_memory, after the dispatcher has checked the turn is his own message.
+ * The model passes the ids it means. One memory is deleted and confirmed. Several
+ * are deleted together only when every one was on the forget card just shown in
+ * this chat (his answer to that list); otherwise they go on a card with a Forget
+ * button each and nothing is deleted.
+ */
+export async function forgetMemoriesFromTool(input: {
+  memoryIds: readonly number[];
+  chatId: number;
+}): Promise<string> {
+  const ids = [...new Set(input.memoryIds)];
+  const found = ids
+    .map((id) => getMemory(id))
+    .filter((memory): memory is MemoryRecord => memory !== undefined);
+  const missing = ids.filter((id) => !found.some((memory) => memory.id === id));
+  if (found.length === 0) {
+    return `Not deleted: no memory has ${ids.length === 1 ? "that id" : "those ids"} (${ids.map((id) => `#${id}`).join(", ")}). Nothing was changed.`;
+  }
+  const shown = shownForgetIds(input.chatId);
+  const fromCard = shown !== undefined && found.every((memory) => shown.has(memory.id));
+  if (found.length === 1 || fromCard) {
+    const removed = found.filter((memory) => deleteMemory(memory.id)).map((memory) => memory.id);
+    dropFromShownForget(input.chatId, removed);
+    if (removed.length === 0) {
+      return "Not deleted: those memories were already gone. Nothing was changed.";
+    }
+    return JSON.stringify({
+      forgotten: removed,
+      ...(missing.length > 0 ? { already_gone: missing } : {}),
+      text: `Forgotten ${removed.map((id) => `#${id}`).join(" and ")}.`,
+    });
+  }
+  const text = `Several memories matched:\n${found.map((memory) => `#${memory.id} ${memory.content}`).join("\n")}`;
+  noteShownForget(input.chatId, found.map((memory) => memory.id));
+  const posted = await showMemoryCard(input.chatId, text, forgetKeyboard(found));
+  return JSON.stringify({
+    forgotten: [],
+    // In card order, so his answer in words ("the second one") can be resolved next turn.
+    shown_for_choice: found.map((memory) => ({ id: memory.id, memory: memory.content })),
+    hint: posted
+      ? "Nothing was deleted. Vishnu was shown these memories with a Forget button each. Ask which in one short line and don't repeat the list."
+      : `Nothing was deleted. The card could not be posted: give him this list and ask which.\n${text}`,
   });
 }
 
-export function saveMemoryFromTool(input: {
+/** "Forget everything": the confirm card only. Nothing is deleted until he taps Delete all. */
+export async function offerForgetEverything(chatId: number): Promise<string> {
+  const posted = await showMemoryCard(
+    chatId,
+    "Delete all memories? This cannot be undone.",
+    new InlineKeyboard().text("Delete all", "mem:wipe:yes").text("Keep them", "mem:wipe:no"),
+  );
+  return posted
+    ? JSON.stringify({
+        forgotten: [],
+        hint: "Nothing was deleted. Vishnu was asked to confirm with Delete all or Keep them. Say so in one short line.",
+      })
+    : "Not shown: the confirm card could not be posted. Nothing was deleted.";
+}
+
+/**
+ * save_memory, after the dispatcher has checked the turn is his own message. The
+ * model wrote the fact and chose its category. Every save passes the secret
+ * redaction first; a fact it flags is refused with a short reason.
+ */
+export async function saveMemoryFromTool(input: {
   content: string;
   category: MemoryRecord["category"];
   tag: ItemTag;
   eventDate?: string | null;
-}): string {
-  if (isSensitiveMemoryText(input.content)) {
-    throw new Error(SENSITIVE_REFUSAL);
+  chatId?: number;
+}): Promise<string> {
+  const content = input.content.trim();
+  if (isSensitiveMemoryText(content)) {
+    return SENSITIVE_REFUSAL;
   }
   const fact: ExtractedFact = {
-    content: input.content.trim(),
+    content,
     category: input.category,
     tag: input.tag,
     event_date: input.eventDate ?? null,
@@ -598,10 +610,17 @@ export function saveMemoryFromTool(input: {
     "explicit",
     searchMemories(fact.content, 15),
   );
+  const line = confirmationLine(updated ? "Updated" : "Noted", memory.content, memory.tag);
+  const keyboard = offerKeyboard(memory);
+  const posted = keyboard && input.chatId !== undefined
+    ? await showMemoryCard(input.chatId, line, keyboard)
+    : false;
   return JSON.stringify({
     id: memory.id,
     updated,
     tag: memory.tag,
     category: memory.category,
+    text: line,
+    ...(posted ? { hint: "Vishnu was shown this line with a Set a reminder button. Answer in one short line and don't repeat it." } : {}),
   });
 }

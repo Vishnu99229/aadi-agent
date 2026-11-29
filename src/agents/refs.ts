@@ -8,7 +8,7 @@ import type { ContextRef } from "./types.js";
  *   calendar:<account>:<event-id>@<date> read with list_events on that date
  *   account:<name>                       read with account_status
  *   document:<id>                        read with read_document
- *   memory:<query>                       read with search_memories
+ *   memory:<query>                       read with search_memory
  *   draft:<draft-id>                     read with read_draft
  *   build:<id>                           read with get_build
  *   contact:<name>                       read with resolve_contact
@@ -94,7 +94,7 @@ export function readerFor(ref: ParsedRef): { tool: string; input: Record<string,
     case "document":
       return /^\d+$/.test(ref.id) ? { tool: "read_document", input: { id: Number(ref.id) } } : undefined;
     case "memory":
-      return { tool: "search_memories", input: { query: ref.id } };
+      return { tool: "search_memory", input: { query: ref.id } };
     case "draft":
       return { tool: "read_draft", input: { draft_id: ref.id } };
     case "build":

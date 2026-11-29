@@ -52,7 +52,7 @@ const expectOwner: Record<string, string> = {
   send_email: "email", start_sequence: "email", cancel_scheduled_send: "email", draft_reply: "email", search_emails: "email",
   book_meeting: "calendar", list_events: "calendar", delete_calendar_event: "calendar",
   add_account: "sales", list_sales_facts: "sales",
-  read_document: "knowledge", web_search: "knowledge", remember: "knowledge", read_sheet: "knowledge",
+  read_document: "knowledge", web_search: "knowledge", save_memory: "knowledge", read_sheet: "knowledge",
   set_reminder: "operations", add_task: "operations", mark_bill_paid: "operations",
   get_current_time: "aadi",
 };
@@ -255,7 +255,7 @@ assert((await asRemote("web_search", { query: "a2a" })).ran, "another agent's re
 for (const [name, input] of [
   ["search_emails", { query: "from:bob" }],
   ["list_events", {}],
-  ["search_memories", { query: "bank" }],
+  ["search_memory", { query: "bank" }],
   ["add_task", { text: "x", tag: "work" }],
   ["send_email", mail],
 ] as Array<[string, Record<string, unknown>]>) {

@@ -1,6 +1,8 @@
 import type { LlmTool } from "../llm.js";
 import { getMemory, updateMemory } from "../db.js";
 import { isMemoryCategory, isSensitiveMemoryText } from "../memory_logic.js";
+import { OWN_MESSAGE_ONLY, SENSITIVE_REFUSAL } from "../memory.js";
+import type { ToolTurn } from "./index.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -26,7 +28,11 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   },
 };
 
-export function handler(input: unknown): string {
+export function handler(input: unknown, turn: ToolTurn): string {
+  // Set by the dispatcher from the turn's grant, never by a caller: his own chat turn only.
+  if (turn.ownTurn !== true) {
+    return OWN_MESSAGE_ONLY;
+  }
   const values = input as {
     id?: unknown;
     content?: unknown;
@@ -44,10 +50,9 @@ export function handler(input: unknown): string {
   if (!getMemory(values.id)) {
     throw new Error(`Memory ${values.id} was not found.`);
   }
+  // The same secret redaction every save passes.
   if (typeof values.content === "string" && isSensitiveMemoryText(values.content)) {
-    throw new Error(
-      "I don't store passwords, OTPs, card or account numbers, or health details.",
-    );
+    return SENSITIVE_REFUSAL;
   }
   const updated = updateMemory(values.id, {
     content: typeof values.content === "string" ? values.content.trim() : undefined,

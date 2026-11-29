@@ -1,6 +1,6 @@
 import { Bot, InlineKeyboard, Keyboard, type Api, type Context } from "grammy";
 import { isDraftCardOnly } from "./draft_confirm.js";
-import { defaultToolNames, runAgent } from "./agent.js";
+import { defaultToolNames, runAgent, type RunReport } from "./agent.js";
 import { issueGrant, revokeGrant } from "./agents/auth.js";
 import { listWorkflows } from "./agents/store.js";
 import type { CardButton } from "./agents/helpers.js";
@@ -13,7 +13,7 @@ import {
   pickContactOption,
   type ContactAnswer,
 } from "./contact_questions.js";
-import { runCapability, runOwnerTurn, tryDirectAnswer } from "./agents/orchestrator.js";
+import { runCapability, runOwnerTurn, tryDirectAnswer, type Route } from "./agents/orchestrator.js";
 import { parseSettingPhrase } from "./settings_logic.js";
 import {
   applyOwnerContextTurn,
@@ -73,7 +73,6 @@ import {
   getRecentMessages,
   claimTelegramMessage,
   clearMessages,
-  deleteMemory,
   getMeetingBrief,
   getSetting,
   pruneProcessedMessages,
@@ -164,22 +163,15 @@ import {
 } from "./meeting_book.js";
 import { meetingFromBrief } from "./mom.js";
 import {
-  askForgetEverything,
   captureFromUserMessage,
-  handleExplicitRemember,
   handleForgetAllCallback,
-  handleForgetQuery,
   handleMemoryAccountCallback,
   handleMemoryConfirmCallback,
   handleMemoryForgetCallback,
   handleMemoryReminderCallback,
-  matchPendingForgetBatch,
   sendMemoryList,
 } from "./memory.js";
-import {
-  isForgetEverything,
-  parseForgetQuery,
-} from "./memory_logic.js";
+import { ranMemoryTool } from "./memory_logic.js";
 import { quotedMessageText, withQuotedContext } from "./reply_context.js";
 import {
   installCaptionEditFallback,
@@ -1737,38 +1729,8 @@ async function handleUserText(
     }
     return;
   }
-  // If the last thing Aadi showed was a forget-memory list and Vishnu
-  // replied with an unambiguous batch answer like "both" or "1 and 2",
-  // delete those memories directly. Prevents the agent loop from
-  // mis-reading the reply as a reference to an older email thread.
-  const pendingForget = recovery || groundedTurn ? undefined : matchPendingForgetBatch(userText);
-  if (pendingForget) {
-    const removed: number[] = [];
-    for (const memoryId of pendingForget) {
-      if (deleteMemory(memoryId)) {
-        removed.push(memoryId);
-      }
-    }
-    if (removed.length === 0) {
-      recovery = routeMiss("Those selected memories were already gone. Nothing was deleted.", { scope: "read_only" });
-    } else {
-      const list = removed.map((id) => `#${id}`).join(" and ");
-      await ctx.reply(`Forgotten ${list}.`);
-      return;
-    }
-  }
-  if (!groundedTurn && !recovery && await handleExplicitRemember(ctx, userText)) {
-    return;
-  }
-  if (!groundedTurn && !recovery && isForgetEverything(userText)) {
-    await askForgetEverything(ctx);
-    return;
-  }
-  const forgetQuery = recovery || groundedTurn ? undefined : parseForgetQuery(userText);
-  if (forgetQuery) {
-    const result = await handleForgetQuery(ctx, forgetQuery);
-    if (result === "completed" || await handleResult(result)) return;
-  }
+  // Remembering and forgetting are the model's call, through the memory tools
+  // (save_memory, search_memory, forget_memory). Nothing here reads his words for them.
 
   if (!groundedTurn && !recovery && ctx.chat) {
     try {
@@ -1825,6 +1787,9 @@ async function handleUserText(
     sourceAddress,
   ].filter(Boolean).join("\n") || undefined;
   const contactMark = contactQuestionMark(ctx.chat?.id);
+  // What the turn ran, from the dispatcher's own record: auto-capture skips a turn
+  // whose model already used a memory tool.
+  const routed: { value?: Route; report?: RunReport } = {};
   // Some questions one agent can answer by itself, with no model call.
   if (!groundedTurn && !recovery && confirmation) {
     const grant = issueGrant({ source: "owner_chat", confirmation, ownerText: userText });
@@ -1868,6 +1833,7 @@ async function handleUserText(
         sendConfirmation: confirmation,
         ctx: reactionCtx,
         reactions: session,
+        route: routed,
         ...(spoken ? { voiceAnswer: "spoken" as const } : inWriting ? { voiceAnswer: "written" as const } : {}),
       });
       const notice = recovery?.notice;
@@ -1882,7 +1848,12 @@ async function handleUserText(
       replyButtons: () => contactQuestionAsked(ctx.chat?.id, contactMark)?.buttons ?? [],
     },
   );
-  void captureFromUserMessage(userText).catch((error: unknown) => {
+  // Only his own typed or voice message: `confirmation` is unset for a forward and a
+  // Retry tap, and documents, email, A2A and jobs never reach this handler.
+  void captureFromUserMessage(userText, {
+    ownMessage: confirmation !== undefined,
+    memoryToolRan: ranMemoryTool(routed.report?.tools ?? []),
+  }).catch((error: unknown) => {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Memory capture failed (${errorType}).`);
   });
