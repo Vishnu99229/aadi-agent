@@ -1,11 +1,11 @@
 import { config } from "./config.js";
-import type { LlmBackend, LlmMessage, LlmTool, ModelRoute, ToolCall } from "./llm.js";
+import type { LlmMessage, LlmTool, ModelRoute, ToolCall } from "./llm.js";
 import { resolveAgentModel, type ReasoningTier, type ResolvedAgentModel } from "./models/agent_models.js";
 import type { LocalAgentModel } from "./models/local_agent_models.js";
 import { completeOnLocalModel, LocalModelUnavailable } from "./local_agent_backend.js";
 import { historyForSpecialist, type ContextMeasure } from "./agents/context.js";
 import { readFile } from "node:fs/promises";
-import { getTaskBackend, getTaskEffort, type ModelTask } from "./chat_backend.js";
+import { noModelMessage } from "./model_settings.js";
 import { contactQuestionAsked, contactQuestionMark } from "./contact_questions.js";
 import { draftBodyFromCall, shortenDraftReply } from "./draft_confirm.js";
 import {
@@ -75,10 +75,20 @@ import {
   stubLongToolOutputs,
 } from "./chat_history.js";
 import { maybeShadowFoldSummary } from "./local_model.js";
-import { modelForLegacyBackend } from "./models/registry.js";
 import { assertTestSeam } from "./test_seam.js";
 
 const TIME_ZONE = "Asia/Kolkata";
+
+/** What a run is for: usage logging and whether its reply is checked. Never which model. */
+export type ModelTask =
+  | "chat"
+  | "brief"
+  | "documents"
+  | "meetings"
+  | "drafting"
+  | "command"
+  | "background"
+  | "vision";
 const MAX_ITERATIONS = 8;
 
 const COMMAND_ONLY_TOOLS: ReadonlySet<string> = new Set([
@@ -333,8 +343,6 @@ function saveAssistantReply(reply: string, saveAssistantMessage: boolean): strin
 export interface RunAgentOptions {
   saveUserMessage?: boolean;
   saveAssistantMessage?: boolean;
-  /** Per-job backend. Overrides task if both are set. */
-  backend?: LlmBackend;
   /** Persisted /model task. Omitted = chat. */
   task?: ModelTask;
   /** usage_log task. Omitted = derived from task. */
@@ -385,10 +393,9 @@ async function summariseOlderMessages(
   older: StoredMessage[],
   previous: string,
 ): Promise<FoldSummaryResult> {
-  const chatBackend = getTaskBackend("chat");
   const input = buildSummarizerInput(older, previous);
   const result = await complete({
-    backend: chatBackend,
+    role: "background",
     effort: "low",
     cacheTtl: "5m",
     task: "other",
@@ -407,11 +414,8 @@ async function summariseOlderMessages(
   const summary = redactAllSecrets(
     result.textParts.join("\n").trim() || previous,
   );
-  const cloudBackend = result.servedBy ?? chatBackend;
-  const cloudModel =
-    result.servedModel ??
-    modelForLegacyBackend(chatBackend)?.modelId ??
-    chatBackend;
+  const cloudBackend = result.servedBy ?? "background";
+  const cloudModel = result.servedModel ?? cloudBackend;
   return { summary, input, cloudBackend, cloudModel };
 }
 
@@ -552,7 +556,7 @@ function withLine(reply: string, line: string): string {
 function localPlan(
   options: RunAgentOptions,
 ): { model: LocalAgentModel; readTools: Set<string> } | undefined {
-  if (options.backend || options.toolNames || !options.modelAgent || options.agentId !== options.modelAgent) {
+  if (options.toolNames || !options.modelAgent || options.agentId !== options.modelAgent) {
     return undefined;
   }
   const model = resolveAgentModel(options.modelAgent, { tier: options.modelTier }).local;
@@ -717,35 +721,28 @@ async function runAgentLoop(
   const collectedText: string[] = [];
   const task = options.task ?? "chat";
   const startedAt = Date.now();
-  // An agent's reasoning runs on that agent's own models. Everything else
-  // (briefs, documents, background work) keeps its system model.
-  let resolved: ResolvedAgentModel | undefined =
-    options.modelAgent && !options.backend
-      ? resolveAgentModel(options.modelAgent, { tier: options.modelTier })
-      : undefined;
-  const legacyBackend: LlmBackend = options.backend ?? getTaskBackend(task);
-  const routeFor = (value: ResolvedAgentModel | undefined): ModelRoute | undefined =>
-    value && value.models.length > 0 ? { agentId: value.agentId, models: value.models } : undefined;
+  // Every run reasons on an agent's own models: the specialist's, or Aadi's for
+  // briefs, notes, documents and forwards. Nothing else is ever used.
+  const modelAgentId = options.modelAgent ?? specialist?.definition.id ?? "aadi";
+  let resolved: ResolvedAgentModel = resolveAgentModel(modelAgentId, { tier: options.modelTier });
+  const routeFor = (value: ResolvedAgentModel): ModelRoute => ({ agentId: value.agentId, models: value.models });
   let route = routeFor(resolved);
-  /** What the run asked for first: a backend name, or the route's first model key. */
-  let primaryKey: string = local ? `local:${local.model.model}` : (route?.models[0]?.key ?? legacyBackend);
-  const backend = legacyBackend;
+  /** What the run asked for first: the route's first model key. */
+  let primaryKey: string = local ? `local:${local.model.model}` : (route.models[0]?.key ?? resolved.primaryRole);
   if (report) {
     report.backend = primaryKey;
-    report.modelAgent = route ? options.modelAgent : undefined;
+    report.modelAgent = resolved.agentId;
     report.primaryModel = primaryKey;
   }
-  if (resolved) {
-    console.log(
-      `agent model: agent=${resolved.agentId} mode=${resolved.mode} tier=${resolved.tier} route=[${resolved.models.map((spec) => spec.key).join(", ")}]${resolved.skipped.length > 0 ? ` skipped=[${resolved.skipped.map((item) => `${item.key}:${item.reason}`).join("; ")}]` : ""}${resolved.safetyNet ? " safety_net=true" : ""}${local ? ` local=${local.model.model}` : ""}`,
-    );
+  console.log(
+    `agent model: agent=${resolved.agentId} tier=${resolved.tier} route=[${resolved.models.map((spec) => spec.key).join(", ")}]${resolved.skipped.length > 0 ? ` skipped=[${resolved.skipped.map((item) => `${item.key}:${item.reason}`).join("; ")}]` : ""}${local ? ` local=${local.model.model}` : ""}`,
+  );
+  if (!local && !resolved.primarySet) {
+    // Never another model in its place: he is told, in code, with no model call.
+    console.log(`agent model: ${resolved.primaryRole} is not set; answered in code.`);
+    return saveReply(noModelMessage(resolved.primaryRole), saveAssistantMessage);
   }
-  let effort =
-    route
-      ? resolved!.effort
-      : backend === "claude" || backend === "haiku"
-        ? getTaskEffort(task)
-        : undefined;
+  let effort = resolved.effort;
   const toolsUsed = new Set<string>();
   const guardText = options.guardText ?? userText;
   const defaults = defaultToolNames(config.sendOnCommandEnabled);
@@ -848,7 +845,7 @@ async function runAgentLoop(
     if (route) {
       resolved = resolveAgentModel("aadi");
       route = routeFor(resolved);
-      primaryKey = route?.models[0]?.key ?? legacyBackend;
+      primaryKey = route.models[0]?.key ?? resolved.primaryRole;
       effort = resolved.effort;
       if (report) {
         report.modelAgent = "aadi";
@@ -1026,7 +1023,7 @@ async function runAgentLoop(
           system,
           tools: iterationTools,
           messages,
-          ...(route ? { route } : { backend }),
+          route,
           task: options.usageTask ?? usageTaskForAgent(options.task),
           effort,
         });

@@ -194,7 +194,7 @@ export function computeRecommendations(now = Date.now()): Recommendation[] {
   const stats = pairStats(fromIso, toIso);
   for (const agentId of MODEL_AGENT_IDS) {
     const setting = getAgentModelSetting(agentId);
-    if (setting.primary === AUTO) {
+    if (!setting.primary) {
       continue;
     }
     const current = stats.find((item) => item.agentId === agentId && item.model === setting.primary);
@@ -284,9 +284,7 @@ export function decideRecommendation(id: number, accept: boolean, now = Date.now
   if (!accept) {
     return { ok: true, message: `Kept ${label} on ${settingLabel(row.currentModel)}.` };
   }
-  const setting = getAgentModelSetting(row.agentId);
-  const fallbacks = setting.fallbacks === AUTO ? AUTO : [row.currentModel, ...setting.fallbacks.filter((key) => key !== row.suggestedModel)].slice(0, 2);
-  setAgentModelSetting(row.agentId as ModelAgentId, { primary: row.suggestedModel, fallbacks });
+  setAgentModelSetting(row.agentId as ModelAgentId, { primary: row.suggestedModel, fallbacks: [row.currentModel] });
   return { ok: true, message: `${label} now uses ${settingLabel(row.suggestedModel)}, with ${settingLabel(row.currentModel)} as its fallback.` };
 }
 

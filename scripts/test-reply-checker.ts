@@ -15,6 +15,7 @@ import { config } from "../src/config.ts";
 import { db, recordImmediateDraftSend, saveMessage } from "../src/db.ts";
 import { recordEmailOutcome } from "../src/email_outcomes.ts";
 import { LlmChainError, setCompleteForTests, type CompleteParams } from "../src/llm.ts";
+import { setRoleModel } from "../src/model_settings.ts";
 import { newTurnMeter, recordTurn } from "../src/metrics.ts";
 import { FORMAT_PROBLEM_TEXT, isRawPayload, RawTextBlockedError } from "../src/raw_text_guard.ts";
 import {
@@ -93,6 +94,9 @@ async function replay(
     return "Done.";
   });
   if (options.checks) {
+    // The checker's own roles, as Settings → Models would hold them.
+    setRoleModel("checker.primary", "anthropic", "test-model-b", "test");
+    setRoleModel("checker.fallback", "gemini", "test-model-a", "test");
     setReplyCheckerForTests("model");
   }
   const checks = [...(options.checks ?? [])];
@@ -111,7 +115,7 @@ async function replay(
     return modelReply(steps.shift()!);
   });
   const reply = await runAgent(ownerText, {
-    backend: "claude", report, guardText: ownerText,
+    report, guardText: ownerText,
     saveUserMessage: false, saveAssistantMessage: false,
     sendConfirmation: { chatId: 1, messageId: 1953 },
   });
@@ -151,7 +155,7 @@ await test("\"the email to Bharat is sent\" with no send this turn: flagged, ret
   assert(retry.tools.length > 0 && retry.tools.every((tool) => tool.type === "function" && toolOwnership(tool.name)?.effect === "read"), "no write tool on the retry");
   // The checker is its own model route, with a schema and a deadline.
   const checkCall = result.checkerCalls[0]!;
-  assert.equal(checkCall.route?.models[0]?.key, "anthropic:haiku");
+  assert.equal(checkCall.route?.models[0]?.key, "anthropic:test-model-b");
   assert.equal(checkCall.tools.length, 0);
   assert.ok(checkCall.jsonSchema);
   assert.ok((checkCall.timeoutMs ?? Infinity) <= CHECKER_TIMEOUT_MS);
@@ -228,7 +232,7 @@ await test("checker down: outcome lines first, then the reply under \"Not double
   const result = await replay("What's new?", [{ text }], { checks: ["throw", "throw"] });
   assert.equal(result.reply, `${NOTHING_CHANGED_TEXT}\n\n${NOT_CHECKED_LABEL}\n${text}`);
   assert.equal(result.checkerCalls.length, 2, "Haiku, then the Gemini Flash fallback");
-  assert.deepEqual(result.checkerCalls.map((call) => call.route?.models[0]?.key), ["anthropic:haiku", "gemini:flash"]);
+  assert.deepEqual(result.checkerCalls.map((call) => call.route?.models[0]?.key), ["anthropic:test-model-b", "gemini:test-model-a"]);
   assert.deepEqual(result.report.replyChecks?.map((entry) => `${entry.verdict}:${entry.action}`), ["unavailable:sent_unchecked"]);
 
   reset();
@@ -330,8 +334,8 @@ await test("a finished job never shows a tool's raw output", () => {
 
 await test("a provider 400 with a JSON body becomes a fixed message", async () => {
   const settled = await settleChatWork(async () => {
-    throw new LlmChainError('All models for aadi failed: [anthropic:sonnet:400 {"type":"error","error":{"message":"bad"}}]', [
-      { provider: "anthropic", model: "anthropic:sonnet", outcome: "other" },
+    throw new LlmChainError('All models for aadi failed: [anthropic:test-model-a:400 {"type":"error","error":{"message":"bad"}}]', [
+      { provider: "anthropic", model: "anthropic:test-model-a", outcome: "other" },
     ]);
   }, 1_000);
   assert.equal(settled.status, "failed");

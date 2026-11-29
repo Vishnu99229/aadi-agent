@@ -1,7 +1,7 @@
 import type { gmail_v1 } from "googleapis";
 import { accountMatchesEmail } from "./account_logic.js";
 import { decodedAccounts } from "./accounts.js";
-import { apiEffortForTask, getTaskBackend, type ChatBackend } from "./chat_backend.js";
+import { agentRoute } from "./models/agent_models.js";
 import {
   getSalesSequence,
   getSalesSequenceStep,
@@ -455,29 +455,11 @@ export function writerInput(input: {
   ].join("\n\n");
 }
 
-function modelIdForDraftingBackend(backend: ChatBackend): string {
-  if (backend === "haiku") {
-    return config.backgroundModel;
-  }
-  if (backend === "claude") {
-    return config.claudeModel;
-  }
-  if (backend === "gemini") {
-    return config.geminiModel;
-  }
-  if (backend === "deepseek") {
-    return config.deepseekModel;
-  }
-  return backend;
-}
-
+/** Sequence emails are the Email Agent's writing, on its own models. */
 async function writeDraft(input: Parameters<typeof writerInput>[0]): Promise<string> {
-  const backend = getTaskBackend("drafting");
   const result = await complete({
-    backend,
-    model: modelIdForDraftingBackend(backend),
+    route: agentRoute("email"),
     task: "sequence",
-    effort: apiEffortForTask("drafting"),
     system: { cacheable: WRITER_SYSTEM },
     messages: [{ role: "user", content: writerInput(input) }],
     tools: [],

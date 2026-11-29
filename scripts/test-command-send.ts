@@ -27,7 +27,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bot } from "../src/bot.ts";
 import { buildMorningBrief } from "../src/brief.ts";
-import { getTaskBackend, setTaskBackend } from "../src/chat_backend.ts";
 import { formatHealthReport, HEALTH_JOBS } from "../src/scheduler.ts";
 import {
   handleScheduledSendCallback,
@@ -490,7 +489,7 @@ mail({ threadId: "ravi-old", from: "Ravi K <ravi.k@sandlogic.com>", to: ME, subj
   assert(told[before]!.markup === undefined, "with no card");
   assert(draftsCreated.length === 0, "no draft");
   const call = writerCalls[writerCalls.length - 1]!;
-  assert(call.backend === getTaskBackend("command") && call.noFallback === true, "the Command backend only, no fallback");
+  assert(call.route?.agentId === "email" && call.route.models[0]?.key === "anthropic:test-model-a", "written on the Email Agent's own model");
   assert(call.tools.length === 0, "the writer has no tools");
 }
 
@@ -1249,7 +1248,7 @@ function clearScheduled(): void {
   assert(sends[count]!.subject === "Quick hello", "with the subject on his list");
   assert(sends[count]!.to.includes(`${name.toLowerCase()}@co${personCounter}.example`), "to the right person");
   const call = writerCalls[writerBefore]!;
-  assert(call.backend === getTaskBackend("command") && call.noFallback === true, "written on the Command backend at fire time");
+  assert(call.route?.agentId === "email", "written on the Email Agent's model at fire time");
   assert(JSON.stringify(call.messages).includes("New since then"), "and it sees what changed");
   assert(!told.some((entry) => entry.text.startsWith("Send email")), "no noise");
   const done = getScheduledSend(row.id)!;

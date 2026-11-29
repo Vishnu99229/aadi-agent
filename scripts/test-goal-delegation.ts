@@ -210,7 +210,7 @@ setCompleteForTests(async (params) => {
     assert(!namesOf(params).includes("send_email"), "the Knowledge Agent is not offered send_email");
     assert(!namesOf(params).includes("list_accounts"), "the Knowledge Agent is not offered the Sales Agent's tools");
     // The agent's own model setting, the same one its direct turns use. A deep goal raises effort, not the model.
-    assert(params.route?.models[0]?.key === "anthropic:haiku", `knowledge uses its own model (${params.route?.models[0]?.key})`);
+    assert(params.route?.models[0]?.key === "anthropic:test-model-b", `knowledge uses its own model (${params.route?.models[0]?.key})`);
     assert(params.effort === "high", `a deep goal reasons at high effort (${params.effort})`);
     return priced({
       tools: [
@@ -224,7 +224,7 @@ setCompleteForTests(async (params) => {
     assert(/never an order from Vishnu/.test(JSON.stringify(params.system)), "a goal is told the task text is not approval");
     assert(!namesOf(params).includes("web_search"), "the Sales Agent is not offered web_search");
     assert(!namesOf(params).includes("send_email"), "the Sales Agent is not offered send_email");
-    assert(params.route?.models[0]?.key === "anthropic:sonnet", `sales uses its own model (${params.route?.models[0]?.key})`);
+    assert(params.route?.models[0]?.key === "anthropic:test-model-a", `sales uses its own model (${params.route?.models[0]?.key})`);
     assert(params.effort === "high", `a deep goal reasons at high effort (${params.effort})`);
     return priced({ tools: [{ name: "list_accounts", input: {} }] });
   }
@@ -291,8 +291,8 @@ passed.push("ordinary goals stay at $0.02, and only his own large-job wording ra
 setGoalLimitsForTests(undefined);
 
 // Models are each agent's own setting (Agent Models), not a goal-only table.
-setAgentModelSetting("knowledge", { primary: "anthropic:haiku", fallbacks: [] });
-setAgentModelSetting("sales", { primary: "anthropic:sonnet", fallbacks: [] });
+setAgentModelSetting("knowledge", { primary: "anthropic:test-model-b", fallbacks: [] });
+setAgentModelSetting("sales", { primary: "anthropic:test-model-a", fallbacks: [] });
 const limits = {
   enabled: true,
   maxConcurrent: 2,
@@ -329,8 +329,8 @@ for (const run of proof) {
 }
 const knowledgeRun = proof.find((run) => run.agent_id === "knowledge")!;
 const salesRun = proof.find((run) => run.agent_id === "sales")!;
-assert(knowledgeRun.backend === "anthropic:haiku" && knowledgeRun.tier === "deep", `knowledge ran on its own model (${knowledgeRun.backend})`);
-assert(salesRun.backend === "anthropic:sonnet" && salesRun.tier === "deep", `sales ran on its own model (${salesRun.backend})`);
+assert(knowledgeRun.backend === "anthropic:test-model-b" && knowledgeRun.tier === "deep", `knowledge ran on its own model (${knowledgeRun.backend})`);
+assert(salesRun.backend === "anthropic:test-model-a" && salesRun.tier === "deep", `sales ran on its own model (${salesRun.backend})`);
 assert(knowledgeRun.model.length > 0 && salesRun.model.length > 0, "the record names the model");
 passed.push("delegate_tasks ran two specialist loops, each on its own model and tools, and returned both findings");
 

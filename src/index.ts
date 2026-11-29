@@ -92,6 +92,9 @@ await logGoogleAccounts();
 {
   const { initMetrics } = await import("./metrics.js");
   const { agentModelSummary } = await import("./models/agent_models.js");
+  const { seedModelSettingsFromEnv } = await import("./model_settings.js");
+  // Seeds from .env on the very first start only, and logs which roles; a no-op after.
+  seedModelSettingsFromEnv();
   console.log(`Measurements counting since ${initMetrics()}.`);
   console.log(`Agent models: ${agentModelSummary().join(" ")}`);
 }

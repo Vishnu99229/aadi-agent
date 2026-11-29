@@ -73,7 +73,7 @@ async function withFakeOllama<T>(
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
-            model: "gemma4:e2b",
+            model: "test-local-model",
             message: { role: "assistant", content },
             done: true,
           }),
@@ -117,7 +117,7 @@ async function testCallLocalChatPayload(): Promise<void> {
     setLocalModelConfigForTests({
       enabled: true,
       url: baseUrl,
-      model: "gemma4:e2b",
+      model: "test-local-model",
     });
     const result = await callLocalChat({
       system: SUMMARISE_SYSTEM,
@@ -132,7 +132,7 @@ async function testCallLocalChatPayload(): Promise<void> {
       messages: { role: string; content: string }[];
       options: { num_predict: number };
     };
-    assert(body.model === "gemma4:e2b", `model=${body.model}`);
+    assert(body.model === "test-local-model", `model=${body.model}`);
     assert(body.stream === false, "stream must be false");
     assert(body.think === false, "think must be false");
     assert(body.options.num_predict === LOCAL_NUM_PREDICT, "num_predict 500");
@@ -153,7 +153,7 @@ async function testShadowStoresRedactedAndCloudMeta(): Promise<void> {
     setLocalModelConfigForTests({
       enabled: true,
       url: baseUrl,
-      model: "gemma4:e2b",
+      model: "test-local-model",
     });
     resetLocalModelShadowForTests();
     const input = buildSummarizerInput(
@@ -172,7 +172,7 @@ async function testShadowStoresRedactedAndCloudMeta(): Promise<void> {
       input,
       cloudSummary: "Cloud fold about Tuesday.",
       cloudBackend: "gemini",
-      cloudModel: "gemini-3.6-flash",
+      cloudModel: "test-model-c",
       untilId: 42,
     });
     await waitForRuns(1);
@@ -181,7 +181,7 @@ async function testShadowStoresRedactedAndCloudMeta(): Promise<void> {
     assert(row.until_id === 42, `until_id=${row.until_id}`);
     assert(row.cloud_backend === "gemini", `cloud_backend=${row.cloud_backend}`);
     assert(
-      row.cloud_model === "gemini-3.6-flash",
+      row.cloud_model === "test-model-c",
       `cloud_model=${row.cloud_model}`,
     );
     assert(row.cloud_summary === "Cloud fold about Tuesday.", "cloud summary stored");
@@ -213,7 +213,7 @@ async function testHangDoesNotDelayHistoryForAgent(): Promise<void> {
     setLocalModelConfigForTests({
       enabled: true,
       url: baseUrl,
-      model: "gemma4:e2b",
+      model: "test-local-model",
       // Keep production default (180s) so the hang proves we do not await it.
       totalTimeoutMs: 180_000,
     });
@@ -227,7 +227,7 @@ async function testHangDoesNotDelayHistoryForAgent(): Promise<void> {
               text: "Cloud fold summary for hang test.",
             }),
             servedBy: "gemini",
-            servedModel: "gemini-3.6-flash",
+            servedModel: "test-model-c",
           };
         }
         return modelReply({ text: '{"facts":[]}' });
@@ -278,7 +278,7 @@ async function testNoShadowWhenCloudFails(): Promise<void> {
     setLocalModelConfigForTests({
       enabled: true,
       url: baseUrl,
-      model: "gemma4:e2b",
+      model: "test-local-model",
     });
     resetLocalModelShadowForTests();
     setCompleteForTests(async (params) => {
@@ -311,7 +311,7 @@ async function testOneAtATime(): Promise<void> {
     setLocalModelConfigForTests({
       enabled: true,
       url: baseUrl,
-      model: "gemma4:e2b",
+      model: "test-local-model",
       totalTimeoutMs: 2_000,
     });
     resetLocalModelShadowForTests();
@@ -319,7 +319,7 @@ async function testOneAtATime(): Promise<void> {
       input: "first",
       cloudSummary: "a",
       cloudBackend: "gemini",
-      cloudModel: "gemini-3.6-flash",
+      cloudModel: "test-model-c",
       untilId: 1,
     });
     const hitDeadline = Date.now() + 500;
@@ -330,7 +330,7 @@ async function testOneAtATime(): Promise<void> {
       input: "second",
       cloudSummary: "b",
       cloudBackend: "gemini",
-      cloudModel: "gemini-3.6-flash",
+      cloudModel: "test-model-c",
       untilId: 2,
     });
     await sleep(50);

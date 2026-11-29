@@ -1,5 +1,6 @@
 import { complete } from "./llm.js";
-import { getModel, type ModelSpec } from "./models/registry.js";
+import { CHECKER_FALLBACK_ROLE, CHECKER_PRIMARY_ROLE, getRoleModel, isLlmProvider } from "./model_settings.js";
+import { specFor, type ModelSpec } from "./models/registry.js";
 import { assertTestSeam, inTestRun } from "./test_seam.js";
 
 /**
@@ -53,8 +54,6 @@ export interface ReplyCheckRecord {
 }
 
 export const CHECKER_TIMEOUT_MS = 8_000;
-const DEFAULT_CHECKER = "anthropic:haiku";
-const FALLBACK_CHECKER = "gemini:flash";
 const MAX_ISSUES = 3;
 const MAX_ISSUE_CHARS = 200;
 const MAX_NOTE_CHARS = 160;
@@ -108,16 +107,23 @@ export function setReplyCheckerForTests(value: CheckerOverride | "model" | undef
   override = value;
 }
 
+/** The checker's primary and fallback roles, as set in Settings → Models. None set: no check. */
 export function checkerModels(): ModelSpec[] {
-  const wanted = process.env.CHECKER_MODEL?.trim() || DEFAULT_CHECKER;
-  const keys = [wanted, FALLBACK_CHECKER].filter((key, index, all) => all.indexOf(key) === index);
-  return keys.flatMap((key) => {
-    const spec = getModel(key);
-    if (!spec) {
-      console.warn(`reply check: unknown model ${key}; skipped.`);
+  const out: ModelSpec[] = [];
+  // A fallback never stands in for a primary that is not set.
+  if (!getRoleModel(CHECKER_PRIMARY_ROLE)) {
+    return out;
+  }
+  for (const role of [CHECKER_PRIMARY_ROLE, CHECKER_FALLBACK_ROLE]) {
+    const model = getRoleModel(role);
+    if (model && isLlmProvider(model.provider)) {
+      const spec = specFor(model.provider, model.modelId);
+      if (!out.some((item) => item.key === spec.key)) {
+        out.push(spec);
+      }
     }
-    return spec ? [spec] : [];
-  });
+  }
+  return out;
 }
 
 function withoutCodeFence(text: string): string {

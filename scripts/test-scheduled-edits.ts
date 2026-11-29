@@ -280,7 +280,7 @@ setCommandEmailTestHooks({ telegram });
 setApprovalsTestHooks({ telegram, gmailFor: (account) => (account === "personal" ? personalGmail : gmail) });
 
 // ---- models: the Email Agent rewrites, the Command writer writes at send time ----
-setAgentModelSetting("email", { primary: "anthropic:haiku", fallbacks: [] });
+setAgentModelSetting("email", { primary: "anthropic:test-model-b", fallbacks: [] });
 /** What the Email Agent was shown, newest last. */
 const agentFacts: string[] = [];
 const KYC_DRAFT =

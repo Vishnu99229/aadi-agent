@@ -13,27 +13,21 @@ import type {
   ChatCompletionMessageParam,
   ChatCompletionTool,
 } from "openai/resources/chat/completions";
-import { getTaskBackend } from "./chat_backend.js";
 import { config } from "./config.js";
-import { assertLocalModelAllowed } from "./local_llm_guard.js";
 import {
-  flagLlmBackend,
   flagProvider,
-  getFallbackChain,
-  isBackendUsable,
   isCreditOrAuthError,
   modelUnavailableReason,
   shortBackendReason,
-  type LlmBackend,
 } from "./llm_fallback.js";
+import { getRoleModel, isLlmProvider, NoModelError } from "./model_settings.js";
 import { buildResponsesRequest, parseResponsesOutput } from "./models/openai_responses.js";
-import { availableModels, modelForLegacyBackend, providerApiKey, type ModelSpec, type ProviderId } from "./models/registry.js";
+import { listModels, providerApiKey, specFor, type ModelSpec } from "./models/registry.js";
 import { circuitAllows, classifyFailure, recordCall, setCircuitProbe, type CallOutcome } from "./models/circuit.js";
 import { acquire, providerPool } from "./governor.js";
 import { assertTestSeam } from "./test_seam.js";
 import {
   estimateLlmCostUsd,
-  isHaiku55Model,
   logTokenUsage,
   type EffortLevel,
   type UsageTask,
@@ -118,10 +112,6 @@ export type LlmTool =
       name: string;
       description: string;
       inputSchema: ToolInputSchema;
-    }
-  | {
-      type: "web_search";
-      maxUses?: number;
     };
 
 export interface LlmSystemPrompt {
@@ -145,45 +135,39 @@ export type LlmStopReason =
   | "refusal"
   | "other";
 
-export type { LlmBackend } from "./llm_fallback.js";
-
 export interface CompleteParams {
   system: LlmSystemPrompt;
   messages: LlmMessage[];
   tools: LlmTool[];
-  /** Override the default chat model (used for background classification). */
+  /** The exact model id, set by completeWithModel from the role's model. Never a default. */
   model?: string;
   /**
-   * Per-call backend. When omitted, uses the persisted chat-task /model choice.
+   * The role whose model answers (model_settings.ts): background, documents, and
+   * so on. A role with no model fails with NoModelError; nothing stands in.
    */
-  backend?: LlmBackend;
+  role?: string;
   maxTokens?: number;
   timeoutMs?: number;
   /** Logged to usage_log (counts only). */
   task?: UsageTask;
-  /** Haiku 5.5 / Sonnet 5.5 output_config.effort. Omitted: Haiku low, Sonnet API default. */
+  /** Reasoning effort. A model's own effort setting wins over this; omitted, the provider decides. */
   effort?: EffortLevel;
   /** Prompt-cache TTL. Omitted: 1h for chat-like tasks, 5m for one-burst jobs. */
   cacheTtl?: "5m" | "1h";
   skipUsageLog?: boolean;
-  /** Only the named backend: fail rather than fall back to another model. */
-  noFallback?: boolean;
   /**
    * Structured output. Anthropic uses output_config.format json_schema.
    * DeepSeek only supports response_format json_object (not json_schema);
    * the schema is then placed in the prompt. See api-docs.deepseek.com/guides/json_mode.
    */
   jsonSchema?: Record<string, unknown>;
-  /** Make the model call this tool on this step instead of answering in text:
-   *  code decides the tool must run, the model only fills in its input. Sent to
-   *  OpenAI-compatible backends (DeepSeek, Gemini, local) only: Claude Sonnet 5.5
-   *  rejects forced tool use with a 400, so on Claude this is ignored and the
-   *  caller's own check has to cover it. */
+  /** Make the model call this tool on this step instead of answering in text.
+   *  Sent only to providers whose API takes a forced tool_choice (see the
+   *  provider capabilities in models/registry.ts). */
   toolChoice?: ToolChoice;
   /**
-   * An agent's own models. When set it replaces backend: the models are tried
-   * in order, each through its provider's adapter, and nothing outside the
-   * route is used unless a message needs a capability none of them has.
+   * The models to try, in order (a role's primary, then its fallback). Each runs
+   * through its provider's adapter, and nothing outside the route is ever used.
    */
   route?: ModelRoute;
 }
@@ -210,11 +194,6 @@ export class LlmChainError extends Error {
 
 function unusableOutcome(reason: string): CallOutcome {
   return reason === "circuit open" ? "server" : "auth";
-}
-
-/** Backends that take a forced tool call. */
-export function backendForcesTools(backend: LlmBackend): boolean {
-  return backend !== "claude" && backend !== "haiku" && backend !== "deepseek-reasoner";
 }
 
 /** The OpenAI-compatible tool_choice (DeepSeek, Gemini, local) for a forced call. */
@@ -310,13 +289,6 @@ export function resetProviderClientsForTests(): void {
   assertTestSeam("resetProviderClientsForTests");
   clients.clear();
 }
-
-const localLlm = new OpenAI({
-  apiKey: "ollama",
-  baseURL: config.localLlmBaseUrl,
-  timeout: 15 * 60 * 1000,
-});
-
 
 function withEstimatedCost(
   usage: Omit<LlmUsage, "estimatedCostUsd">,
@@ -427,27 +399,13 @@ function buildClaudeMessageCreateParams(
     tools: withToolsCacheBreakpoint(tools, cacheTtl),
   };
   const format = jsonSchemaFormat(jsonSchema);
-  if (!isHaiku55Model(model) && !effort && !format) {
+  if (!effort && !format) {
     return base;
-  }
-  const haikuEffort = effort ?? "low";
-  if (isHaiku55Model(model) && haikuEffort === "low") {
-    return {
-      ...base,
-      thinking: { type: "disabled" },
-      output_config: {
-        effort: "low",
-        ...(format ? { format } : {}),
-      },
-    };
   }
   return {
     ...base,
-    ...(isHaiku55Model(model) ? { thinking: { type: "adaptive" as const } } : {}),
     output_config: {
-      ...(effort || isHaiku55Model(model)
-        ? { effort: effort ?? haikuEffort }
-        : {}),
+      ...(effort ? { effort } : {}),
       ...(format ? { format } : {}),
     },
   };
@@ -598,17 +556,6 @@ function withLatestMessageCacheBreakpoint(
 
 function toAnthropicTools(tools: LlmTool[]): AnthropicTool[] {
   return tools.map((tool): AnthropicTool => {
-    if (tool.type === "web_search") {
-      // Direct calling: 20260318 defaults allowed_callers to code_execution,
-      // which 400s on models without programmatic tool calling.
-      return {
-        type: "web_search_20250305",
-        name: "web_search",
-        max_uses: tool.maxUses,
-        allowed_callers: ["direct"],
-      };
-    }
-
     return {
       name: tool.name,
       description: tool.description,
@@ -675,9 +622,12 @@ async function completeWithClaude(
     throw new Error("Claude client is not configured.");
   }
 
-  const model = params.model ?? config.claudeModel;
+  const model = params.model;
+  if (!model) {
+    throw new Error("No model id for this Claude call.");
+  }
   const cacheTtl = params.cacheTtl ?? cacheTtlForTask(params.task);
-  const effort = params.effort ?? (isHaiku55Model(model) ? "low" : undefined);
+  const effort = params.effort;
   const messages = toAnthropicMessages(params.messages);
   const tools = toAnthropicTools(params.tools);
   const usage: Omit<LlmUsage, "estimatedCostUsd"> = {
@@ -864,7 +814,7 @@ export function toOpenRouterMessages(
 }
 
 function isDeepSeekLabel(label: string): boolean {
-  return label === "deepseek" || label === "deepseek-reasoner";
+  return label === "deepseek";
 }
 
 /** DeepSeek JSON Output: json_object only; prompt must contain "json" and an example.
@@ -1071,7 +1021,8 @@ function missingKey(provider: string, envName: string): Error {
 
 /** One call to one model, through its provider's adapter. */
 export async function completeWithModel(spec: ModelSpec, params: CompleteParams): Promise<CompleteResult> {
-  const call = { ...params, model: spec.modelId };
+  // A model's own effort setting wins over what the caller asked for.
+  const call = { ...params, model: spec.modelId, effort: spec.effort ?? params.effort };
   switch (spec.provider) {
     case "anthropic":
       return completeWithClaude(call);
@@ -1094,8 +1045,9 @@ export async function completeWithModel(spec: ModelSpec, params: CompleteParams)
       if (!client) {
         throw missingKey("deepseek", "DEEPSEEK_API_KEY");
       }
-      return completeWithOpenAiCompatible(client, call, spec.modelId, spec.thinking ? "deepseek-reasoner" : "deepseek", {
-        thinking: spec.thinking === true,
+      // DeepSeek thinks only when this model's own effort is set to high in Settings.
+      return completeWithOpenAiCompatible(client, call, spec.modelId, "deepseek", {
+        thinking: spec.effort === "high",
         forcesTools: spec.forcesTools,
       });
     }
@@ -1112,66 +1064,6 @@ export async function completeWithModel(spec: ModelSpec, params: CompleteParams)
 let fakeComplete:
   | ((params: CompleteParams) => Promise<CompleteResult>)
   | undefined;
-let namedBackendOverride:
-  | ((backend: LlmBackend, params: CompleteParams) => Promise<CompleteResult>)
-  | undefined;
-
-async function completeWithNamedBackend(
-  backend: LlmBackend,
-  params: CompleteParams,
-): Promise<CompleteResult> {
-  if (namedBackendOverride) {
-    return namedBackendOverride(backend, params);
-  }
-  if (backend === "claude" || backend === "haiku") {
-    const model =
-      params.model ??
-      (backend === "haiku" ? config.backgroundModel : config.claudeModel);
-    return completeWithClaude({ ...params, model });
-  }
-  if (backend === "gemini") {
-    const gemini = geminiClient();
-    if (!gemini) {
-      throw new Error(
-        "gemini requires GEMINI_API_KEY in .env (add it locally; Aadi never writes .env).",
-      );
-    }
-    return completeWithOpenAiCompatible(
-      gemini,
-      params,
-      config.geminiModel,
-      "gemini",
-    );
-  }
-  if (backend === "deepseek" || backend === "deepseek-reasoner") {
-    const deepseek = deepseekClient();
-    if (!deepseek) {
-      throw new Error(
-        "deepseek requires DEEPSEEK_API_KEY in .env (add it locally; Aadi never writes .env).",
-      );
-    }
-    const model =
-      params.model ??
-      (backend === "deepseek-reasoner"
-        ? config.deepseekReasonerModel
-        : config.deepseekModel);
-    return completeWithOpenAiCompatible(
-      deepseek,
-      params,
-      model,
-      backend,
-      { thinking: backend === "deepseek-reasoner" },
-    );
-  }
-  await assertLocalModelAllowed();
-  return completeWithOpenAiCompatible(
-    localLlm,
-    params,
-    config.localLlmModel,
-    "local-gemma",
-  );
-}
-
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -1180,7 +1072,7 @@ export function isAnthropicCreditError(error: unknown): boolean {
   return /credit balance is too low/i.test(errorText(error));
 }
 
-export { getFallbackChain, isCreditOrAuthError } from "./llm_fallback.js";
+export { isCreditOrAuthError } from "./llm_fallback.js";
 
 export function setCompleteForTests(
   fake: ((params: CompleteParams) => Promise<CompleteResult>) | undefined,
@@ -1217,22 +1109,6 @@ export function setRouteModelCompleteForTests(
 ): void {
   assertTestSeam("setRouteModelCompleteForTests");
   routeModelOverride = fake;
-}
-
-/** The provider a backend name calls. */
-function providerOfBackend(backend: LlmBackend): ProviderId | "local" {
-  switch (backend) {
-    case "claude":
-    case "haiku":
-      return "anthropic";
-    case "gemini":
-      return "gemini";
-    case "deepseek":
-    case "deepseek-reasoner":
-      return "deepseek";
-    default:
-      return "local";
-  }
 }
 
 /** A tool call whose arguments didn't parse is the provider's formatting, not the tool's. */
@@ -1286,9 +1162,10 @@ function circuitOpenFor(spec: ModelSpec): boolean {
 // available model, a two-word prompt, no tools.
 setCircuitProbe(async (key) => {
   const provider = key.startsWith("model:") ? key.split(":")[1] : key;
+  // Only models a role is set to are ever probed; nothing outside the settings is called.
   const spec = key.startsWith("model:")
-    ? availableModels().find((item) => `model:${item.key}` === key)
-    : availableModels(provider as ProviderId).sort((left, right) => left.cost.outputCostPerMillion - right.cost.outputCostPerMillion)[0];
+    ? listModels().find((item) => `model:${item.key}` === key)
+    : listModels().find((item) => item.provider === provider);
   if (!spec) {
     return false;
   }
@@ -1320,10 +1197,17 @@ function modelFits(spec: ModelSpec, needs: { image: boolean; pdf: boolean; json:
 async function completeOnRoute(params: CompleteParams): Promise<CompleteResult> {
   const route = params.route!;
   const needs = { image: messagesHaveImage(params), pdf: messagesHavePdf(params), json: Boolean(params.jsonSchema) };
+  if (route.models.length === 0) {
+    throw new LlmChainError(`No usable model for ${route.agentId}.`, []);
+  }
   const fitting = route.models.filter((spec) => modelFits(spec, needs));
   if (fitting.length === 0) {
-    console.log(`LLM: agent=${route.agentId} route has no model for this content; using the system chain.`);
-    return complete({ ...params, route: undefined, backend: undefined });
+    // Never another model: the role's own models can't read this content.
+    console.log(`LLM: ${route.agentId} has no set model that can read this content.`);
+    throw new LlmChainError(
+      `No model set for ${route.agentId} can read ${needs.pdf ? "PDFs" : "images"} (${route.models.map((spec) => spec.key).join(", ") || "none"}).`,
+      [],
+    );
   }
   const failures: string[] = [];
   const structured: ProviderFailure[] = [];
@@ -1366,15 +1250,6 @@ async function completeOnRoute(params: CompleteParams): Promise<CompleteResult> 
   throw new LlmChainError(`All models for ${route.agentId} failed: [${failures.join("; ")}]`, structured);
 }
 
-export function setNamedBackendCompleteForTests(
-  fake:
-    | ((backend: LlmBackend, params: CompleteParams) => Promise<CompleteResult>)
-    | undefined,
-): void {
-  assertTestSeam("setNamedBackendCompleteForTests");
-  namedBackendOverride = fake;
-}
-
 export async function complete(
   params: CompleteParams,
 ): Promise<CompleteResult> {
@@ -1385,62 +1260,22 @@ export async function complete(
       ? { ...result, servedBy: params.route.models[0].key, servedModel: params.route.models[0].modelId }
       : result;
   }
-  if (params.route && params.route.models.length > 0) {
+  if (params.route) {
     return completeOnRoute(params);
   }
-  const primary = params.backend ?? getTaskBackend("chat");
-  const chain = params.noFallback
-    ? [primary]
-    : getFallbackChain(primary, {
-        hasImage: messagesHaveImage(params),
-        hasPdf: messagesHavePdf(params),
-      });
-  if (chain.length === 0) {
-    throw new LlmChainError("All LLM backends failed: none usable", []);
+  if (params.role) {
+    return completeOnRoute({ ...params, route: routeForRole(params.role) });
   }
-  const failures: string[] = [];
-  const structured: ProviderFailure[] = [];
-  const openSkipped: LlmBackend[] = [];
-  for (const backend of chain) {
-    if (!isBackendUsable(backend)) {
-      continue;
-    }
-    const provider = providerOfBackend(backend);
-    const last = backend === chain[chain.length - 1];
-    if (provider !== "local" && !circuitAllows(provider) && !(last && openSkipped.length === chain.length - 1)) {
-      openSkipped.push(backend);
-      failures.push(`${backend}:circuit open`);
-      structured.push({ provider, model: backend, outcome: "server" });
-      continue;
-    }
-    try {
-      const result = await governedCall(provider === "local" ? "local" : provider, modelForLegacyBackend(backend)?.key, () =>
-        completeWithNamedBackend(backend, {
-          ...params,
-          backend,
-          model: backend === primary ? params.model : undefined,
-          jsonSchema: params.jsonSchema,
-          effort:
-            backend === "claude" || backend === "haiku"
-              ? params.effort
-              : undefined,
-        }),
-      );
-      if (failures.length > 0) {
-        console.error(`LLM: using ${backend}.`);
-      }
-      return { ...result, servedBy: backend, servedModel: modelForLegacyBackend(backend)?.modelId ?? params.model };
-    } catch (error) {
-      const reason = shortBackendReason(error);
-      console.error(`Backend ${backend} failed (${reason}); trying next.`);
-      if (isCreditOrAuthError(error)) {
-        flagLlmBackend(backend, reason);
-      }
-      failures.push(`${backend}:${reason}`);
-      structured.push({ provider, model: backend, outcome: classifyFailure(error) });
-    }
+  throw new Error("complete() needs a role or a route: there is no default model.");
+}
+
+/** The one model a system role is set to. No model set: NoModelError, never a stand-in. */
+export function routeForRole(role: string): ModelRoute {
+  const model = getRoleModel(role);
+  if (!model || !isLlmProvider(model.provider)) {
+    throw new NoModelError(role);
   }
-  throw new LlmChainError(`All LLM backends failed: [${failures.join("; ")}]`, structured);
+  return { agentId: role, models: [specFor(model.provider, model.modelId)] };
 }
 
 /** Same cascade as complete(); kept so job/document callers stay stable. */
@@ -1451,12 +1286,11 @@ export async function completeWithCreditFallback(
 }
 
 export async function completeBackground(
-  params: Omit<CompleteParams, "model" | "backend">,
+  params: Omit<CompleteParams, "model" | "role" | "route">,
 ): Promise<CompleteResult> {
   return complete({
     ...params,
-    backend: getTaskBackend("background"),
-    model: undefined,
+    role: "background",
     task: params.task ?? "classification",
     effort: params.effort ?? "low",
   });

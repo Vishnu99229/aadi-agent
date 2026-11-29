@@ -4,7 +4,6 @@ function ensureTestEnv(): void {
   process.env.LLM_PROVIDER ??= "claude";
   process.env.TELEGRAM_BOT_TOKEN ??= "test-token";
   process.env.OWNER_TELEGRAM_ID ??= "1";
-  process.env.CLAUDE_MODEL ??= "claude-sonnet-5-5";
   process.env.ANTHROPIC_API_KEY ??= "test-key";
   process.env.BRIEF_TIME ??= "08:00";
 }
@@ -22,9 +21,7 @@ const {
   msUntilDeepSeekOffPeak,
   ratesForModel,
 } = await import("../src/usage.ts");
-const { applyTaskBackend, getTaskBackend } = await import(
-  "../src/chat_backend.ts"
-);
+const { setModelPrice } = await import("../src/model_settings.ts");
 
 function assert(condition: boolean, message: string): void {
   if (!condition) {
@@ -32,17 +29,25 @@ function assert(condition: boolean, message: string): void {
   }
 }
 
-const haikuCheap = ratesForModel("claude-haiku-5-5", 1_000);
-assert(haikuCheap.inputCostPerMillion === 0.1, "haiku ≤100K input $0.10");
-assert(haikuCheap.outputCostPerMillion === 0.5, "haiku ≤100K output $0.50");
-assert(haikuCheap.cacheCreationCostPerMillion === 0.125, "haiku 5m write");
-assert(haikuCheap.cacheCreation1hCostPerMillion === 0.2, "haiku 1h write");
-assert(haikuCheap.cacheReadCostPerMillion === 0.01, "haiku cache read");
+// No price set: the cost is unknown, never guessed from the model id.
+assert(ratesForModel("test-model-a") === undefined, "no price set: no rates");
+assert(
+  estimateLlmCostUsd({ inputTokens: 1_000_000, outputTokens: 1_000_000 }, "test-model-a") === 0,
+  "no price set: the estimate is 0 (unknown)",
+);
 
-const haikuLong = ratesForModel("claude-haiku-5-5", 100_001);
-assert(haikuLong.inputCostPerMillion === 0.5, "haiku >100K input $0.50");
-assert(haikuLong.outputCostPerMillion === 2.5, "haiku >100K output $2.50");
-assert(haikuLong.cacheReadCostPerMillion === 0.05, "haiku >100K cache read");
+// A price set in Settings → Models is the only price.
+setModelPrice("anthropic", "test-model-a", { inputCost: 2, outputCost: 10, cacheReadCost: 0.1, cacheWriteCost: 2.5 }, "test");
+const priced = ratesForModel("test-model-a");
+assert(priced?.inputCostPerMillion === 2 && priced.outputCostPerMillion === 10, "the set price is used");
+assert(priced?.cacheReadCostPerMillion === 0.1 && priced.cacheCreationCostPerMillion === 2.5, "with its cache prices");
+const uncached = estimateLlmCostUsd({ inputTokens: 1_000_000, outputTokens: 0 }, "test-model-a");
+assert(Math.abs(uncached - 2) < 1e-9, `1M input at $2 is $2, got ${uncached}`);
+const cached = estimateLlmCostUsd(
+  { inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 1_000_000, inputIncludesCacheTokens: true },
+  "test-model-a",
+);
+assert(Math.abs(cached - 0.1) < 1e-9, `1M cache read at $0.10 is $0.10, got ${cached}`);
 
 const peakTue = new Date("2026-10-20T03:00:00.000Z");
 const offPeakTue = new Date("2026-10-20T05:00:00.000Z");
@@ -82,14 +87,14 @@ assert(
   "deepseek and deepseek-flash cost the same",
 );
 
-const sonnet = ratesForModel("claude-sonnet-5-5", 8_000);
+const sonnet = ratesForModel("test-model-a", 8_000);
 assert(sonnet.inputCostPerMillion === 2, "sonnet input");
 assert(sonnet.cacheCreation1hCostPerMillion === 4, "sonnet 1h write");
 assert(sonnet.cacheReadCostPerMillion === 0.1, "sonnet cache read 5%");
 
 const uncached = estimateLlmCostUsd(
   { inputTokens: 1_000_000, outputTokens: 0 },
-  "claude-sonnet-5-5",
+  "test-model-a",
 );
 assert(Math.abs(uncached - 2) < 1e-9, `sonnet 1M input is $2, got ${uncached}`);
 
@@ -100,7 +105,7 @@ const cached = estimateLlmCostUsd(
     cacheWriteTokens: 0,
     cacheReadTokens: 1_000_000,
   },
-  "claude-sonnet-5-5",
+  "test-model-a",
 );
 assert(Math.abs(cached - 0.1) < 1e-9, `sonnet 1M cache read is $0.10, got ${cached}`);
 
@@ -119,7 +124,7 @@ try {
   insertUsageLog({
     timestamp: stamps[0]!,
     task: "chat",
-    model: "claude-sonnet-5-5",
+    model: "test-model-a",
     input_tokens: 900,
     cache_write_tokens: 100,
     cache_read_tokens: 4000,
@@ -129,7 +134,7 @@ try {
   insertUsageLog({
     timestamp: stamps[1]!,
     task: "chat",
-    model: "claude-haiku-5-5",
+    model: "test-model-b",
     input_tokens: 200,
     cache_write_tokens: 0,
     cache_read_tokens: 800,
@@ -139,7 +144,7 @@ try {
   insertUsageLog({
     timestamp: stamps[2]!,
     task: "brief",
-    model: "claude-sonnet-5-5",
+    model: "test-model-a",
     input_tokens: 5000,
     cache_write_tokens: 2000,
     cache_read_tokens: 0,
@@ -149,8 +154,8 @@ try {
 
   const report = formatCostReport(now);
   assert(report.includes("Today"), "report today");
-  assert(report.includes("claude-sonnet-5-5"), "sonnet in report");
-  assert(report.includes("claude-haiku-5-5"), "haiku in report");
+  assert(report.includes("test-model-a: 1 calls, $"), `a priced model shows its cost (${report})`);
+  assert(report.includes("test-model-b: 1 calls, 1080 tokens, cost not set"), `an unpriced model shows tokens only (${report})`);
   assert(report.includes("cache hit"), "cache hit rate");
   assert(report.includes("Last 7 days"), "seven days");
   assert(report.includes("This month"), "month");
@@ -160,10 +165,5 @@ try {
   }
 }
 
-const before = getTaskBackend("chat");
-const switched = applyTaskBackend("chat", "haiku");
-assert(switched.switched, "haiku switch");
-assert(getTaskBackend("chat") === "haiku", "chat is haiku");
-applyTaskBackend("chat", before);
 
 console.log("Usage and cost checks passed.");

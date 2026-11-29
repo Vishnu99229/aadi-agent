@@ -12,7 +12,7 @@ import { validateSchema } from "./schema.js";
 import { capsForTask, goalLimits, goalMeter } from "./goal_policy.js";
 import { recordGoalRun } from "./store.js";
 import { getAgentModelSetting, isReasoningTier, resolveAgentModel } from "../models/agent_models.js";
-import { getModel, modelForLegacyBackend } from "../models/registry.js";
+import { getModel } from "../models/registry.js";
 import { recordAgentRun } from "../metrics.js";
 import { formatTaskForAgent, measureTask } from "./context.js";
 import { taskMessage } from "./protocol.js";
@@ -231,7 +231,7 @@ async function runGoal(
     tier,
     backend: served,
     ...(served !== backend ? { requested_backend: backend } : {}),
-    model: getModel(served)?.modelId ?? modelForLegacyBackend(served)?.modelId ?? served,
+    model: getModel(served)?.modelId ?? served,
     llm_calls: report.llmCalls,
     input_tokens: report.totalInputTokens,
     output_tokens: report.outputTokens,

@@ -6,8 +6,7 @@ import {
 } from "../src/db.ts";
 import {
   EMBED_DIMS,
-  EMBED_MODEL,
-  EMBED_SCHEME,
+  embedScheme,
   HISTORY_KEEP_MAX,
   SEARCH_HISTORY_NO_MATCH,
   documentEmbedText,
@@ -16,6 +15,13 @@ import {
   searchHistory,
   setBatchEmbedForTests,
 } from "../src/embeddings.ts";
+
+import { clearRoleModel, setRoleModel } from "../src/model_settings.ts";
+
+// The embeddings role, as Settings → Models would hold it (a fake id).
+const EMBED_MODEL = "test-embed-model";
+const EMBED_SCHEME = embedScheme(EMBED_MODEL);
+setRoleModel("embeddings", "gemini", EMBED_MODEL, "test");
 
 function assert(condition: boolean, message: string): void {
   if (!condition) {
@@ -93,8 +99,8 @@ async function testSearchRedactsAndIgnoresOtherModels(): Promise<void> {
   insertMessageEmbedding({
     messageId: otherId,
     createdAt: "2026-10-01 12:00:00",
-    model: "gemini-embedding-001",
-    scheme: "gemini-embedding-001/768/other",
+    model: "test-embed-old",
+    scheme: "test-embed-old/768/other",
     dims: EMBED_DIMS,
     vector: floatsToBlob(axis(0)),
     skipReason: null,
@@ -137,3 +143,10 @@ async function main(): Promise<void> {
 }
 
 await main();
+
+// No embeddings model set: nothing is embedded, and search by meaning finds nothing.
+clearRoleModel("embeddings", "test");
+{
+  const unset = await runMessageEmbed();
+  assert(unset.status === "no_model" && unset.embedded === 0, `no embeddings model: the job does nothing (${unset.status})`);
+}

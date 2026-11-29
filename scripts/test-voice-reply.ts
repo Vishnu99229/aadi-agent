@@ -4,7 +4,7 @@ process.env.AADI_DB_PATH ??= ":memory:";
 process.env.LLM_PROVIDER ??= "claude";
 process.env.TELEGRAM_BOT_TOKEN ??= "test-token";
 process.env.OWNER_TELEGRAM_ID ??= "1";
-process.env.CLAUDE_MODEL ??= "claude-sonnet-5-5";
+process.env.CLAUDE_MODEL ??= "test-model-a";
 process.env.ANTHROPIC_API_KEY ??= "test-key";
 process.env.BRIEF_TIME ??= "08:00";
 process.env.SARVAM_API_KEY ??= "test-sarvam-key";
@@ -32,6 +32,12 @@ import {
   voiceRepliesEnabled,
   wantsItInWriting,
 } from "../src/voice_reply.ts";
+import { clearRoleModel, setRoleModel } from "../src/model_settings.ts";
+
+// The text-to-speech roles, as Settings → Models would hold them (fake ids).
+setRoleModel("voice.tts.en", "sarvam", "test-tts-en", "test");
+setRoleModel("voice.tts.hi", "sarvam", "test-tts-hi", "test");
+setRoleModel("voice.tts.ml", "sarvam", "test-tts-ml", "test");
 
 function assert(condition: boolean, message: string): void {
   if (!condition) {
@@ -367,10 +373,43 @@ assert(voiceRepliesEnabled() === false || true, "toggle helper reachable");
     await synthesizeSpeech("hello", lang);
   }
   const voice = (index: number) => `${bodies[index]!.model} ${bodies[index]!.speaker} ${bodies[index]!.language_code} ${bodies[index]!.pace}`;
-  assert(voice(0) === "bulbul:v4-flash sanchita_en_companion en-IN 1", `English voice, got ${voice(0)}`);
-  assert(voice(1) === "bulbul:v4-flash shubh_hi_customer hi-IN 1", `Hindi voice, got ${voice(1)}`);
-  assert(voice(2) === "bulbul:v3 shubh ml-IN 1", `Malayalam voice, got ${voice(2)}`);
+  assert(voice(0) === "test-tts-en sanchita_en_companion en-IN 1", `English voice, got ${voice(0)}`);
+  assert(voice(1) === "test-tts-hi shubh_hi_customer hi-IN 1", `Hindi voice, got ${voice(1)}`);
+  assert(voice(2) === "test-tts-ml shubh ml-IN 1", `Malayalam voice, got ${voice(2)}`);
   console.log("voices: ok");
+}
+
+{
+  // No voice model for the language: the reply goes as text, and Sarvam is never called.
+  clearRoleModel("voice.tts.en", "test");
+  let calls = 0;
+  setVoiceReplyTestHooks({
+    fetch: async () => {
+      calls += 1;
+      return new Response(JSON.stringify({ audios: [Buffer.from("x").toString("base64")] }), { status: 200 });
+    },
+  });
+  const texts: string[] = [];
+  const outcome = await deliverVoiceTurn({
+    api: {} as Api,
+    chatId: 1,
+    replyText: "Your meeting is at five.",
+    sourceText: "when is my meeting",
+    sendText: async (text) => {
+      texts.push(text);
+    },
+    postCard: async () => undefined,
+  });
+  assert(outcome.sentText && !outcome.sentVoice && texts[0] === "Your meeting is at five." && calls === 0, `unset voice model: text reply (${JSON.stringify(outcome)} calls=${calls})`);
+  let threw = false;
+  try {
+    await synthesizeSpeech("hello", "en");
+  } catch (error) {
+    threw = error instanceof Error && error.message === "No model set for Voice reply, English. Open Settings → Models.";
+  }
+  assert(threw, "synthesizeSpeech names the unset role");
+  setRoleModel("voice.tts.en", "sarvam", "test-tts-en", "test");
+  console.log("unset voice model: ok");
 }
 
 console.log("test-voice-reply: all passed");

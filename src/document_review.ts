@@ -1,4 +1,3 @@
-import { apiEffortForTask, getTaskBackend } from "./chat_backend.js";
 import { config } from "./config.js";
 import {
   CONTRACT_CLAUSES,
@@ -40,15 +39,12 @@ async function completeJson(
   user: string,
 ): Promise<Record<string, unknown>> {
   const result = await complete({
-    backend: config.deepseekApiKey
-      ? "deepseek-reasoner"
-      : getTaskBackend("documents"),
+    role: "documents",
     system: { cacheable: system },
     messages: [{ role: "user", content: user }],
     tools: [],
     maxTokens: 4096,
     task: "contract_review",
-    effort: config.deepseekApiKey ? undefined : apiEffortForTask("documents"),
     cacheTtl: "5m",
   });
   const text = result.textParts.join("\n");

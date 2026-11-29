@@ -114,9 +114,9 @@ async function testThrownEmptyTimeout(): Promise<void> {
   // A provider 400 with a JSON body: the message names the provider and class, never the body.
   const body = '400 {"type":"error","error":{"type":"invalid_request_error","message":"messages.1: bad"}}';
   const provider = await settleChatWork(async () => {
-    throw new LlmChainError(`All models for aadi failed: [anthropic:sonnet:${body}]`, [
-      { provider: "anthropic", model: "anthropic:sonnet", outcome: "other" },
-      { provider: "gemini", model: "gemini:flash", outcome: "rate_limit" },
+    throw new LlmChainError(`All models for aadi failed: [anthropic:test-model-a:${body}]`, [
+      { provider: "anthropic", model: "anthropic:test-model-a", outcome: "other" },
+      { provider: "gemini", model: "gemini:test-model-a", outcome: "rate_limit" },
     ]);
   }, 1_000);
   assert(provider.status === "failed", "a provider failure is failed");

@@ -16,7 +16,6 @@ export const REQUIRED_ENV_VARS = [
   "OWNER_TELEGRAM_ID",
   "BRIEF_TIME",
   "ANTHROPIC_API_KEY",
-  "CLAUDE_MODEL",
 ] as const;
 
 export function envValue(name: string): string {

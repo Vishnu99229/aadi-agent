@@ -1,5 +1,6 @@
 import { config } from "../config.js";
 import { getSetting, setSetting } from "../db.js";
+import { getRoleModel, LOCAL_ROLE, noModelMessage } from "../model_settings.js";
 import { assertTestSeam } from "../test_seam.js";
 
 /**
@@ -19,9 +20,6 @@ export const LOCAL_ALLOWED_AGENTS: ReadonlySet<string> = new Set(["knowledge"]);
 export const LOCAL_LOCKED_TEXT = "Locked: this agent sends, books or changes things.";
 export const LOCAL_SECTION_TITLE = "Local models (laptop)";
 export const LOCAL_MODEL_LABEL = "slow, laptop";
-/** Shown, never selectable. */
-export const LOCAL_SEARCH_MODEL = "bge-m3";
-export const LOCAL_SEARCH_MODEL_TEXT = "search model, not in use";
 
 export const LOCAL_AGENT_CONNECT_TIMEOUT_MS = 3_000;
 export const LOCAL_AGENT_TOTAL_TIMEOUT_MS = 120_000;
@@ -41,9 +39,13 @@ export function setLocalAgentModelConfigForTests(next: Partial<LocalAgentModel> 
   overrides = next;
 }
 
-/** The one local model the picker offers: LOCAL_MODEL_NAME (gemma4:e2b). */
+/** The laptop model the local role is set to, or "" when it is not set. */
 export function selectableLocalModel(): string {
-  return overrides?.model ?? config.localModelName;
+  if (overrides?.model !== undefined) {
+    return overrides.model;
+  }
+  const model = getRoleModel(LOCAL_ROLE);
+  return model?.provider === "ollama" ? model.modelId : "";
 }
 
 export function localModelAllowed(agentId: string): boolean {
@@ -70,7 +72,8 @@ function readStored(): Record<string, string> {
 
 /** True when this agent has the laptop model switched on and may use it. */
 export function localModelOn(agentId: string): boolean {
-  return localModelAllowed(agentId) && readStored()[agentId] === selectableLocalModel();
+  const model = selectableLocalModel();
+  return model !== "" && localModelAllowed(agentId) && readStored()[agentId] === model;
 }
 
 /**
@@ -81,8 +84,11 @@ export function toggleLocalModel(agentId: string, model = selectableLocalModel()
   if (!localModelAllowed(agentId)) {
     return { refused: LOCAL_LOCKED_TEXT };
   }
+  if (!selectableLocalModel()) {
+    return { refused: noModelMessage(LOCAL_ROLE) };
+  }
   if (model !== selectableLocalModel()) {
-    return { refused: model === LOCAL_SEARCH_MODEL ? `${LOCAL_SEARCH_MODEL} is a search model and can't answer.` : `${model} can't be picked.` };
+    return { refused: `${model} can't be picked.` };
   }
   const stored = readStored();
   const on = stored[agentId] !== model;

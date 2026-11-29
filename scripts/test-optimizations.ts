@@ -355,7 +355,7 @@ passed.push("global scheduler: priority queue (foreground > a2a > delegated > ba
 // ---------------------------------------------------------------- circuit breakers
 resetCircuitsForTests({ consecutiveFailures: 3, cooldownMs: 60 });
 clearLlmBackendFlagsForTests();
-setAgentModelSetting("calendar", { primary: "gemini:flash", fallbacks: ["openai:fast"] });
+setAgentModelSetting("calendar", { primary: "gemini:test-model-a", fallbacks: ["openai:test-model-b"] });
 let probeResult = true;
 let probes = 0;
 setCircuitProbe(async () => {
@@ -378,7 +378,7 @@ for (let index = 0; index < 3; index += 1) {
 assert(circuitState("gemini") === "OPEN", `three failures in a row open Gemini's circuit (${circuitState("gemini")})`);
 served.length = 0;
 const routed = await delegate({ agentId: "calendar", capability: "goal", input: { goal: "check while open" }, grant: owner("check") });
-assert(routed.text === "answered by openai:fast" && !served.includes("gemini:flash"), `new work goes to the fallback without trying Gemini (${served.join(",")})`);
+assert(routed.text === "answered by openai:test-model-b" && !served.includes("gemini:test-model-a"), `new work goes to the fallback without trying Gemini (${served.join(",")})`);
 assert(/gemini OPEN/.test(formatProviderHealth()) && formatAgentHealthLines().some((line) => /providers:.*gemini OPEN/.test(line)), "provider health shows it in /health");
 await sleep(80);
 probeResult = false;
@@ -393,7 +393,7 @@ await sleep(10);
 assert(probes === 2 && circuitState("gemini") === "CLOSED", `a successful probe closes it (${circuitState("gemini")})`);
 served.length = 0;
 const healthy = await delegate({ agentId: "calendar", capability: "goal", input: { goal: "healthy again" }, grant: owner("check") });
-assert(healthy.text === "answered by gemini:flash", "and Gemini takes the agent's work again");
+assert(healthy.text === "answered by gemini:test-model-a", "and Gemini takes the agent's work again");
 // Slow, malformed and formatting failures count too.
 resetCircuitsForTests({ minSamples: 4, failureRate: 0.5 });
 recordCall("deepseek", "ok", 100);
@@ -442,32 +442,33 @@ passed.push("corrections: clear corrections, retries and complaints tied to the 
 
 // ---------------------------------------------------------------- recommendations
 resetAgentModelSettings();
+setAgentModelSetting("knowledge", { primary: "kimi:test-model-a", fallbacks: [] });
 const insert = db.prepare(
   `INSERT INTO metric_agent_runs (created_at, agent_id, kind, primary_model, served_model, fallback, model_calls, input_tokens, output_tokens, cost_usd, latency_ms, tool_calls, tool_errors, outcome)
    VALUES (?, 'knowledge', 'goal', ?, ?, 0, 2, 900, 120, ?, ?, 2, 0, ?)`,
 );
 const now = new Date().toISOString();
 for (let index = 0; index < 25; index += 1) {
-  insert.run(now, "kimi:main", "kimi:main", 0.0018, 8200, index === 0 ? "failed" : "completed");
+  insert.run(now, "kimi:test-model-a", "kimi:test-model-a", 0.0018, 8200, index === 0 ? "failed" : "completed");
 }
 for (let index = 0; index < 20; index += 1) {
-  insert.run(now, "kimi:main", "gemini:flash", 0.0007, 3100, index === 0 ? "failed" : "completed");
+  insert.run(now, "kimi:test-model-a", "gemini:test-model-a", 0.0007, 3100, index === 0 ? "failed" : "completed");
 }
 const before = getAgentModelSetting("knowledge").primary;
 const recs = computeRecommendations();
 const rec = recs.find((item) => item.agentId === "knowledge");
-assert(rec !== undefined && rec.currentModel === "kimi:main" && rec.suggestedModel === "gemini:flash", `Gemini is recommended for Knowledge (${JSON.stringify(recs.map((item) => item.suggestedModel))})`);
+assert(rec !== undefined && rec.currentModel === "kimi:test-model-a" && rec.suggestedModel === "gemini:test-model-a", `Gemini is recommended for Knowledge (${JSON.stringify(recs.map((item) => item.suggestedModel))})`);
 assert(/faster and cheaper/.test(rec!.reason), `because it is faster and cheaper at similar success (${rec!.reason})`);
 assert(getAgentModelSetting("knowledge").primary === before, "computing recommendations changes nothing");
 const text = formatRecommendations(recs);
 assert(/Knowledge Agent/.test(text) && /Current: Kimi/.test(text) && /Recommendation: consider Gemini/.test(text) && /tap Accept/.test(text), "the text shows both models and asks for his decision");
 const rejected = decideRecommendation(rec!.id, false);
-assert(rejected.ok && getAgentModelSetting("knowledge").primary === "kimi:main", "Reject keeps the model");
+assert(rejected.ok && getAgentModelSetting("knowledge").primary === "kimi:test-model-a", "Reject keeps the model");
 assert(!computeRecommendations().some((item) => item.agentId === "knowledge"), "and the same suggestion isn't made again in the window");
 db.prepare(`UPDATE model_recommendations SET status = 'open', decided_at = NULL WHERE id = ?`).run(rec!.id);
 const accepted = decideRecommendation(rec!.id, true);
 const after = getAgentModelSetting("knowledge");
-assert(accepted.ok && after.primary === "gemini:flash" && Array.isArray(after.fallbacks) && after.fallbacks[0] === "kimi:main", `Accept switches it, keeping Kimi as the fallback (${JSON.stringify(after)})`);
+assert(accepted.ok && after.primary === "gemini:test-model-a" && Array.isArray(after.fallbacks) && after.fallbacks[0] === "kimi:test-model-a", `Accept switches it, keeping Kimi as the fallback (${JSON.stringify(after)})`);
 assert(listRecommendations("accepted").length === 1, "and the decision is recorded");
 // The Telegram buttons go through the same decision, and /agents offers them.
 const botSource = readFileSync("src/bot.ts", "utf8");

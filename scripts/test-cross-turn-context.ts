@@ -135,10 +135,10 @@ setApprovalsTestHooks({ telegram, gmailFor: () => gmail });
 const modelsUsed: string[] = [];
 let lastFacts = "";
 let failPrimary = false;
-setAgentModelSetting("email", { primary: "anthropic:haiku", fallbacks: ["anthropic:sonnet"] });
+setAgentModelSetting("email", { primary: "anthropic:test-model-b", fallbacks: ["anthropic:test-model-a"] });
 setRouteModelCompleteForTests(async (spec, params) => {
   modelsUsed.push(spec.key);
-  if (failPrimary && spec.key === "anthropic:haiku") {
+  if (failPrimary && spec.key === "anthropic:test-model-b") {
     throw new Error("primary down");
   }
   const facts = params.messages.map((message) => (typeof message.content === "string" ? message.content : "")).join("\n");
@@ -247,7 +247,7 @@ const say = (text: string, now = NOW) =>
   assert.match(card.text, /raghavendra\.kv@tenxpipe\.com/i);
   assert.match(card.text, /Epicode can look at your dialer/i);
   assert.doesNotMatch(card.text, /Raghavendra wants dialer and automated flows like KYC/);
-  assert.equal(modelsUsed[0], "anthropic:haiku");
+  assert.equal(modelsUsed[0], "anthropic:test-model-b");
   assert.match(card.text, /Vishnu Rajan/);
   assert.match(card.text, /Epicode/);
   assert.doesNotMatch(card.text, /BotCompose/);
@@ -564,7 +564,7 @@ const say = (text: string, now = NOW) =>
   const ready = applyOwnerContextTurn(chat, "It's about the dialer.", 3, NOW);
   assert.equal(ready.publishDraft, true);
   assert.equal((await publishReadyDraft(chat, NOW)).posted, true);
-  assert.deepEqual(modelsUsed.slice(0, 2), ["anthropic:haiku", "anthropic:sonnet"]);
+  assert.deepEqual(modelsUsed.slice(0, 2), ["anthropic:test-model-b", "anthropic:test-model-a"]);
   failPrimary = false;
   resetAgentModelSettings();
 }
