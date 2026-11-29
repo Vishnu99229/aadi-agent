@@ -1,4 +1,5 @@
 import { Api, InlineKeyboard, type Context } from "grammy";
+import { JOB } from "./model_settings.js";
 import type { gmail_v1 } from "googleapis";
 import { accountMatchesEmail } from "./account_logic.js";
 import { decodedAccounts } from "./accounts.js";
@@ -315,6 +316,7 @@ export async function classifySalesPitch(
       body: message.payload ? plainTextBody(message.payload) : "",
     }));
   const result = await completeBackground({
+    role: JOB.followupPitch,
     task: "sequence",
     system: { cacheable: PITCH_SYSTEM },
     messages: [{ role: "user", content: pitchClassifierInput(lines) }],

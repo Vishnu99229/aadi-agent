@@ -51,13 +51,8 @@ import {
 } from "./contextual_react.js";
 import { findAccountByName } from "./account_logic.js";
 import { decodedAccounts } from "./accounts.js";
-import {
-  getTaskBackend,
-  getTaskEffort,
-  modelDisplayName,
-  supportsEffort,
-  type ModelTask,
-} from "./chat_backend.js";
+import type { ModelTask } from "./agent.js";
+import { JOB, NoModelError } from "./model_settings.js";
 import {
   consumeDraftEdit,
   hasPendingDraftEdit,
@@ -95,8 +90,7 @@ import {
   handleBillDuplicateCallback,
 } from "./bills.js";
 import { handlePromiseDuplicateCallback } from "./promises.js";
-import { handleModelCallback, sendModelPanel } from "./model_panel.js";
-import { handleAgentModelCallback, sendAgentModelsPanel } from "./agent_model_panel.js";
+import { handleModelSettingsCallback, handleTypedModelInput, sendModelSettingsPanel } from "./model_settings_panel.js";
 import {
   handleIgnorePanelCallback,
   sendIgnoredItemsPanel,
@@ -527,7 +521,7 @@ function menuKeyboard(): InlineKeyboard {
 }
 
 function menuCaption(): string {
-  // Aadi talks to Vishnu on Aadi's own model (Agent Models), not a task setting.
+  // Aadi talks to Vishnu on the model set for Aadi in Settings → Models.
   const now = resolveAgentModel("aadi").models[0];
   return `Aadi — talks on ${modelLabel(now)}.`;
 }
@@ -650,9 +644,7 @@ async function replyFromAgent(
 
 function settingsKeyboard(): InlineKeyboard {
   return new InlineKeyboard()
-    .text("Agent models", "settings:agents")
-    .row()
-    .text("Advanced models", "settings:model")
+    .text("Models", "settings:models")
     .row()
     .text("Ignored items", "settings:ignored")
     .row()
@@ -755,10 +747,9 @@ bot.command("menu", async (ctx) => {
   await sendMenu(ctx);
 });
 
-// Older name for /settings model. Kept working, no longer in the menu. It now
-// opens Agent Models; the per-task models are behind its Advanced button.
+// Older name for /settings models. Kept working, no longer in the menu.
 bot.command("model", async (ctx) => {
-  await sendAgentModelsPanel(ctx);
+  await sendModelSettingsPanel(ctx);
 });
 
 /**
@@ -825,12 +816,8 @@ bot.command("voice", async (ctx) => {
 /** Model choice, voice replies and the quick-action keyboard, in one place. */
 bot.command("settings", async (ctx) => {
   const [topic, value] = commandArgument(ctx, "settings").toLowerCase().split(/\s+/);
-  if (topic === "agents" || topic === "agent") {
-    await sendAgentModelsPanel(ctx);
-    return;
-  }
-  if (topic === "model" || topic === "models" || topic === "advanced") {
-    await sendModelPanel(ctx);
+  if (topic === "agents" || topic === "agent" || topic === "model" || topic === "models" || topic === "advanced") {
+    await sendModelSettingsPanel(ctx);
     return;
   }
   if (topic === "voice" && (value === "on" || value === "off")) {
@@ -848,15 +835,11 @@ bot.command("settings", async (ctx) => {
   await sendSettingsPanel(ctx);
 });
 
-bot.callbackQuery(/^settings:(agents|model|voice|keyboard|ignored)$/, async (ctx) => {
+bot.callbackQuery(/^settings:(agents|model|models|voice|keyboard|ignored)$/, async (ctx) => {
   const action = ctx.match[1];
   await ctx.answerCallbackQuery().catch(() => undefined);
-  if (action === "agents") {
-    await sendAgentModelsPanel(ctx);
-    return;
-  }
-  if (action === "model") {
-    await sendModelPanel(ctx);
+  if (action === "agents" || action === "model" || action === "models") {
+    await sendModelSettingsPanel(ctx);
     return;
   }
   if (action === "ignored") {
@@ -1155,12 +1138,14 @@ bot.callbackQuery(/^meet:(wrap|remind|skip):(\d+)$/, async (ctx) => {
   await handleMeetingCallback(ctx, operation, briefId);
 });
 
-bot.callbackQuery(/^md:/, async (ctx) => {
-  await handleModelCallback(ctx);
+bot.callbackQuery(/^mset:/, async (ctx) => {
+  await handleModelSettingsCallback(ctx);
 });
 
-bot.callbackQuery(/^am:/, async (ctx) => {
-  await handleAgentModelCallback(ctx, sendModelPanel);
+// Buttons on panels from before Settings → Models open the new panel.
+bot.callbackQuery(/^(md|am):/, async (ctx) => {
+  await ctx.answerCallbackQuery().catch(() => undefined);
+  await sendModelSettingsPanel(ctx);
 });
 
 bot.callbackQuery(/^cmdsend:(?:hold|cancelsched|confirmsched):/, async (ctx) => {
@@ -1205,7 +1190,7 @@ bot.callbackQuery(/^menu:(model|brief|sequences|outbox|settings|bills|tasks|keyb
 
   try {
     if (action === "model") {
-      await sendAgentModelsPanel(ctx);
+      await sendModelSettingsPanel(ctx);
       return;
     }
     if (action === "brief") {
@@ -1370,6 +1355,7 @@ Call update_draft exactly once with the draft ID above and the complete revised 
       saveUserMessage: false,
       task: "drafting",
       reactions: session,
+      modelRole: JOB.draftRevision,
     }),
   );
   if (chatId !== undefined) {
@@ -1912,6 +1898,11 @@ bot.on("message:voice", async (ctx) => {
   try {
     transcript = await whileTyping(ctx, () => transcribeTelegramVoice(ctx));
   } catch (error) {
+    if (error instanceof NoModelError) {
+      // Never another model: he is told in code which role to set.
+      await ctx.reply(error.message);
+      return;
+    }
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Voice transcription failed (${errorType}).`);
     await ctx.reply(
@@ -2023,7 +2014,7 @@ bot.on("message:photo", async (ctx) => {
     } catch (error) {
       const errorType = error instanceof Error ? error.name : "UnknownError";
       console.error(`Document photo failed (${errorType}).`);
-      await ctx.reply(IMAGE_READ_ERROR);
+      await ctx.reply(error instanceof NoModelError ? error.message : IMAGE_READ_ERROR);
     }
     return;
   }
@@ -2050,7 +2041,7 @@ bot.on("message:photo", async (ctx) => {
     } catch (error) {
       const errorType = error instanceof Error ? error.name : "UnknownError";
       console.error(`Document photo failed (${errorType}).`);
-      await ctx.reply(IMAGE_READ_ERROR);
+      await ctx.reply(error instanceof NoModelError ? error.message : IMAGE_READ_ERROR);
     }
     return;
   }
@@ -2059,13 +2050,17 @@ bot.on("message:photo", async (ctx) => {
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Document photo failed (${errorType}).`);
-    await ctx.reply(IMAGE_READ_ERROR);
+    await ctx.reply(error instanceof NoModelError ? error.message : IMAGE_READ_ERROR);
   }
 });
 
 bot.on("message:text", async (ctx) => {
   try {
     const text = ctx.message.text;
+    // After "Type an ID" in Settings → Models, his own next message is that id, whole.
+    if (allowInboundCommands(ctx.message) && await handleTypedModelInput(ctx, text)) {
+      return;
+    }
     if (await tryGratitudeReaction(ctx, text)) {
       return;
     }

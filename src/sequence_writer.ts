@@ -1,7 +1,7 @@
 import type { gmail_v1 } from "googleapis";
+import { JOB } from "./model_settings.js";
 import { accountMatchesEmail } from "./account_logic.js";
 import { decodedAccounts } from "./accounts.js";
-import { apiEffortForTask, getTaskBackend, type ChatBackend } from "./chat_backend.js";
 import {
   getSalesSequence,
   getSalesSequenceStep,
@@ -413,6 +413,7 @@ async function ensureOriginalAsk(
     return sequence.original_ask;
   }
   const result = await completeBackground({
+    role: JOB.followupAsk,
     task: "sequence",
     system: { cacheable: ASK_SYSTEM },
     messages: [
@@ -455,29 +456,11 @@ export function writerInput(input: {
   ].join("\n\n");
 }
 
-function modelIdForDraftingBackend(backend: ChatBackend): string {
-  if (backend === "haiku") {
-    return config.backgroundModel;
-  }
-  if (backend === "claude") {
-    return config.claudeModel;
-  }
-  if (backend === "gemini") {
-    return config.geminiModel;
-  }
-  if (backend === "deepseek") {
-    return config.deepseekModel;
-  }
-  return backend;
-}
-
+/** Sequence emails, on the follow-up-writing job's own model. */
 async function writeDraft(input: Parameters<typeof writerInput>[0]): Promise<string> {
-  const backend = getTaskBackend("drafting");
   const result = await complete({
-    backend,
-    model: modelIdForDraftingBackend(backend),
+    role: JOB.followupWriting,
     task: "sequence",
-    effort: apiEffortForTask("drafting"),
     system: { cacheable: WRITER_SYSTEM },
     messages: [{ role: "user", content: writerInput(input) }],
     tools: [],

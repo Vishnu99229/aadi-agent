@@ -46,7 +46,7 @@ setToolInterceptorForTests(undefined);
 const SHRIRAM_THREAD = "SLIC KYC – Details Required from Shriram (Flows, SMS Templates, APIs)";
 const MUNIL_THREAD = "Epicode <> Talkdesk - exploring a telephony and dialer partnership";
 const ALL_SOURCES = "Sources checked: Notes, Chat history, Memories, Documents, Drive, Gmail";
-const MODEL = "gemma4:e2b";
+const MODEL = "test-local-model";
 
 // ---------------------------------------------------------------- data
 createNote("Pinnacle weekly", "Sumeet", "work", "Went over the DLT templates for Shriram Life.", null);
@@ -294,7 +294,7 @@ await withOllama(
     assert(WRITES.length > 0 && WRITES.every((name) => !offered.includes(name)) && !offered.includes("ignore_item"), `and no write tool (${offered.join(",")})`);
     const result = bodies[1]?.messages.find((message) => message.role === "tool" && message.tool_name === "search_everywhere");
     assert(result?.content?.includes(SHRIRAM_THREAD) === true, "search_everywhere ran and its result went back to the laptop, mail included");
-    assert(/\n\n\(gemma4:e2b, local, \d+s\)$/.test(reply) && cloudCalls.length === 0, `answered locally (${reply})`);
+    assert(/\n\n\(test-local-model, local, \d+s\)$/.test(reply) && cloudCalls.length === 0, `answered locally (${reply})`);
   },
 );
 await withOllama([{ tools: [{ name: "search_emails", arguments: { query: "Shriram BRD" } }] }], async (url, bodies) => {

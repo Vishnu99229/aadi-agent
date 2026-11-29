@@ -1,9 +1,9 @@
 import { addressesFromReference } from "./email_references.js";
+import { JOB, NoModelError } from "./model_settings.js";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { InlineKeyboard, type Context } from "grammy";
-import { getTaskBackend } from "./chat_backend.js";
 import { config } from "./config.js";
 import {
   createDocument,
@@ -45,6 +45,9 @@ export const DOCUMENT_READ_ERROR =
   "I couldn't read that file properly, try sending it again.";
 
 export function documentFailureReply(error: unknown): string {
+  if (error instanceof NoModelError) {
+    return error.message;
+  }
   const text = error instanceof Error ? error.message : String(error);
   if (isAnthropicCreditError(error)) {
     return "I extracted the file but couldn't analyse it: Anthropic credit is too low.";
@@ -527,7 +530,7 @@ async function analyzeExtractedImageText(
   userPrompt?: string,
 ): Promise<{ analysis: DocumentAnalysis; reply: string }> {
   const result = await complete({
-    backend: getTaskBackend("chat"),
+    role: JOB.photoReading,
     tools: [],
     task: "document",
     system: {

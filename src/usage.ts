@@ -1,4 +1,4 @@
-import { config, type ModelCostRates } from "./config.js";
+import type { ModelCostRates } from "./config.js";
 import { registryRatesForModelId } from "./models/registry.js";
 import {
   insertUsageLog,
@@ -7,7 +7,6 @@ import {
 } from "./db.js";
 
 const TIME_ZONE = "Asia/Kolkata";
-const HAIKU_LONG_CONTEXT_TOKENS = 100_000;
 
 export const USAGE_TASKS = [
   "chat",
@@ -44,18 +43,6 @@ export interface TokenUsage {
 
 export function isUsageTask(value: string): value is UsageTask {
   return (USAGE_TASKS as readonly string[]).includes(value);
-}
-
-export function isHaiku55Model(model: string): boolean {
-  return /haiku-5-5/i.test(model);
-}
-
-export function isDeepSeekModel(model: string): boolean {
-  return (
-    model === "deepseek" ||
-    /deepseek/i.test(model) ||
-    model === config.deepseekModel
-  );
 }
 
 /**
@@ -101,63 +88,27 @@ export function promptLengthTokens(usage: TokenUsage): number {
   return usage.inputTokens + cacheWrite + cacheRead;
 }
 
-function with1hWriteRate(rates: ModelCostRates): ModelCostRates {
-  if (rates.cacheCreation1hCostPerMillion > 0) {
-    return rates;
-  }
-  return {
-    ...rates,
-    cacheCreation1hCostPerMillion: rates.inputCostPerMillion * 2,
-  };
+/**
+ * The price set for this model in Settings → Models, or undefined: then its
+ * cost is unknown and usage shows its tokens only. Nothing is priced from its id.
+ */
+export function ratesForModel(model: string): ModelCostRates | undefined {
+  return registryRatesForModelId(model);
 }
 
-export function ratesForModel(
-  model: string,
-  promptTokens: number,
-  now = new Date(),
-): ModelCostRates {
-  // OpenAI, Kimi, Opus and MODELS_EXTRA are priced by the model registry.
-  const fromRegistry = registryRatesForModelId(model);
-  if (fromRegistry) {
-    return with1hWriteRate(fromRegistry);
-  }
-  if (isHaiku55Model(model) || model === config.backgroundModel) {
-    const base = with1hWriteRate(config.backgroundCostRates);
-    if (promptTokens <= HAIKU_LONG_CONTEXT_TOKENS) {
-      return base;
-    }
-    return {
-      inputCostPerMillion: base.inputCostPerMillion * 5,
-      outputCostPerMillion: base.outputCostPerMillion * 5,
-      cacheCreationCostPerMillion: base.cacheCreationCostPerMillion * 5,
-      cacheCreation1hCostPerMillion: base.cacheCreation1hCostPerMillion * 5,
-      cacheReadCostPerMillion: base.cacheReadCostPerMillion * 5,
-    };
-  }
-  if (/gemini/i.test(model) || model === config.geminiModel) {
-    return with1hWriteRate(config.geminiCostRates);
-  }
-  if (isDeepSeekModel(model)) {
-    const base = with1hWriteRate(config.deepseekCostRates);
-    if (isDeepSeekOffPeak(now)) {
-      return base;
-    }
-    return {
-      inputCostPerMillion: base.inputCostPerMillion * 2,
-      outputCostPerMillion: base.outputCostPerMillion * 2,
-      cacheCreationCostPerMillion: base.cacheCreationCostPerMillion * 2,
-      cacheCreation1hCostPerMillion: base.cacheCreation1hCostPerMillion * 2,
-      cacheReadCostPerMillion: base.cacheReadCostPerMillion * 2,
-    };
-  }
-  return with1hWriteRate(config.chatCostRates);
+export function modelHasPrice(model: string): boolean {
+  return ratesForModel(model) !== undefined;
 }
 
+/** Zero when the model has no price set: the cost is unknown, not free. */
 export function estimateLlmCostUsd(
   usage: TokenUsage,
   model: string,
 ): number {
-  const rates = ratesForModel(model, promptLengthTokens(usage));
+  const rates = ratesForModel(model);
+  if (!rates) {
+    return 0;
+  }
   const cacheWrite = usage.cacheWriteTokens ?? 0;
   const cacheWrite1h = Math.min(usage.cacheWrite1hTokens ?? 0, cacheWrite);
   const cacheWrite5m = cacheWrite - cacheWrite1h;
@@ -349,8 +300,14 @@ function summarize(rows: UsageLogRow[]): string[] {
     for (const model of [...byModel.keys()].sort()) {
       const modelRows = byModel.get(model) ?? [];
       const modelCost = modelRows.reduce((sum, row) => sum + row.cost_usd, 0);
+      const tokens = modelRows.reduce(
+        (sum, row) => sum + row.input_tokens + row.cache_write_tokens + row.cache_read_tokens + row.output_tokens,
+        0,
+      );
       lines.push(
-        `    ${model}: ${modelRows.length} calls, ${money(modelCost)}`,
+        modelHasPrice(model)
+          ? `    ${model}: ${modelRows.length} calls, ${money(modelCost)}`
+          : `    ${model}: ${modelRows.length} calls, ${tokens} tokens, cost not set`,
       );
     }
   }
@@ -367,7 +324,7 @@ export function formatCostReport(now = new Date()): string {
     sections.push("");
   }
   sections.push(
-    "Cache hit rate is cache_read ÷ (uncached input + cache writes + cache reads). Counts only; no message content is stored.",
+    "Cache hit rate is cache_read ÷ (uncached input + cache writes + cache reads). Counts only; no message content is stored. A model with no price in Settings → Models shows tokens only; its cost is not in the totals.",
   );
   return sections.join("\n").trim();
 }

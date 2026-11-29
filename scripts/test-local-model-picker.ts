@@ -1,5 +1,5 @@
 /**
- * The laptop model in the agent picker: gemma4:e2b for the Knowledge Agent only,
+ * The laptop model in the agent picker: test-local-model for the Knowledge Agent only,
  * on its read tools, with the cloud models answering when the laptop can't.
  *
  * A fake Ollama server on 127.0.0.1 plays the laptop, the cloud model and every
@@ -17,13 +17,14 @@ import {
   setToolInterceptorForTests,
   type RunAgentOptions,
 } from "../src/agent.ts";
-import { handleAgentModelCallback } from "../src/agent_model_panel.ts";
+import { handleModelSettingsCallback } from "../src/model_settings_panel.ts";
 import { issueGrant } from "../src/agents/auth.ts";
 import { delegate } from "../src/agents/engine.ts";
 import { setGoalLimitsForTests } from "../src/agents/goal_policy.ts";
 import { specialistFor } from "../src/agents/index.ts";
 import { pickRoute, runOwnerTurn, type Route } from "../src/agents/orchestrator.ts";
 import { getRecentMessages, getSetting, setSetting } from "../src/db.ts";
+import { LOCAL_ROLE, MODEL_ROLES } from "../src/model_settings.ts";
 import { setCompleteForTests, type CompleteParams, type CompleteResult } from "../src/llm.ts";
 import { initMetrics } from "../src/metrics.ts";
 import { MODEL_AGENT_IDS, resolveAgentModel } from "../src/models/agent_models.ts";
@@ -56,7 +57,7 @@ console.error = () => undefined;
 const passed: string[] = [];
 initMetrics();
 
-const MODEL = "gemma4:e2b";
+const MODEL = "test-local-model";
 const K = MODEL_AGENT_IDS.indexOf("knowledge");
 const READ_TOOLS = specialistFor("knowledge")!
   .definition.tools.filter((tool) => tool.effect === "read")
@@ -68,7 +69,7 @@ const NOTE = {
   memory: "(answered by cloud: needed a memory write)",
   tool: "(answered by cloud: needed a tool the laptop model can't use)",
 };
-const FOOTER = /\n\n\(gemma4:e2b, local, \d+s\)$/;
+const FOOTER = /\n\n\(test-local-model, local, \d+s\)$/;
 
 // ---------------------------------------------------------------- fakes
 type OllamaStep = { content?: string; tools?: Array<{ name: string; arguments?: unknown }> } | "hang";
@@ -179,71 +180,47 @@ assert(LOCAL_AGENT_CONNECT_TIMEOUT_MS === 3_000 && LOCAL_AGENT_TOTAL_TIMEOUT_MS 
 assert(READ_TOOLS.length === 15 && READ_TOOLS.includes("search_everywhere"), `Knowledge has 15 read tools, search_everywhere included (${READ_TOOLS.length})`);
 passed.push("rules: 3 s connect, 120 s total, 15 read tools");
 
-// ---------------------------------------------------------------- the picker
-const edits: string[] = [];
-const answers: string[] = [];
-let keyboard: Array<Array<{ text: string; callback_data?: string }>> = [];
-function tap(data: string): Context {
-  return {
-    callbackQuery: { data },
-    answerCallbackQuery: async (text?: string) => {
-      answers.push(text ?? "");
-      return true;
-    },
-    editMessageText: async (text: string, options?: { reply_markup?: { inline_keyboard: typeof keyboard } }) => {
-      edits.push(text);
-      keyboard = options?.reply_markup?.inline_keyboard ?? [];
-      return true;
-    },
-    editMessageReplyMarkup: async () => true,
-  } as unknown as Context;
-}
-const openAdvanced = async () => undefined;
-const buttons = () => keyboard.flat();
-const noSearchModelButton = () => buttons().every((button) => !/bge/i.test(`${button.text} ${button.callback_data ?? ""}`));
-
-await handleAgentModelCallback(tap("am:h"), openAdvanced);
-assert(
-  edits.at(-1)!.includes(`Local models (laptop)\n${MODEL} (slow, laptop): Knowledge Agent only. Off.\nbge-m3: search model, not in use`),
-  `the home screen has the laptop section (${edits.at(-1)})`,
-);
-assert(noSearchModelButton(), "bge-m3 has no button on the home screen");
-await handleAgentModelCallback(tap(`am:a:${K}`), openAdvanced);
-assert(/Local models \(laptop\)\ngemma4:e2b \(slow, laptop\): off\.\nbge-m3: search model, not in use/.test(edits.at(-1)!), `Knowledge's screen shows both local models (${edits.at(-1)})`);
-assert(buttons().some((button) => button.text === `${MODEL} (slow, laptop)` && button.callback_data === `am:lm:${K}`), "gemma4:e2b is a button for Knowledge");
-assert(noSearchModelButton(), "bge-m3 is only a line of text");
-
-// bge-m3 can't be picked: not by a crafted button, not by the API, and a stored one is ignored.
-await handleAgentModelCallback(tap(`am:lm:${K}:bge-m3`), openAdvanced);
-assert(/bge-m3/.test(answers.at(-1)!) && !getSetting(LOCAL_AGENT_SETTING), `a crafted bge-m3 tap is refused and nothing is saved (${answers.at(-1)})`);
-assert("refused" in toggleLocalModel("knowledge", "bge-m3"), "toggleLocalModel refuses bge-m3");
-setSetting(LOCAL_AGENT_SETTING, JSON.stringify({ knowledge: "bge-m3" }));
-assert(localModelForAgent("knowledge") === undefined && resolveAgentModel("knowledge").local === undefined, "a stored bge-m3 still runs on cloud");
-setSetting(LOCAL_AGENT_SETTING, "{}");
-passed.push("bge-m3: shown as a line, never a button; a crafted tap, the API and a stored value are all refused");
-
-await handleAgentModelCallback(tap(`am:lm:${K}`), openAdvanced);
-assert(answers.at(-1) === `${MODEL} on` && getSetting(LOCAL_AGENT_SETTING) === JSON.stringify({ knowledge: MODEL }), "tapping gemma4:e2b switches Knowledge to it, under its own key");
-assert(buttons().some((button) => button.text === `✅ ${MODEL} (slow, laptop)`) && /gemma4:e2b \(slow, laptop\): on\./.test(edits.at(-1)!), "and the screen shows it on");
-assert(getSetting("agent_models_v1") === undefined || getSetting("agent_models_v1") === null, "agent_models_v1 is not written");
-await handleAgentModelCallback(tap("am:h"), openAdvanced);
-assert(/Knowledge Agent only\. On for Knowledge Agent\./.test(edits.at(-1)!), "the home screen says it is on");
-for (const [index, agent] of MODEL_AGENT_IDS.entries()) {
-  if (agent === "knowledge") {
-    continue;
+// ---------------------------------------------------------------- the laptop toggle (Settings → Models → Local model)
+{
+  setLocalAgentModelConfigForTests({ model: MODEL });
+  const edits: string[] = [];
+  const replies: string[] = [];
+  let keyboard: Array<Array<{ text: string; callback_data?: string }>> = [];
+  const tap = (data: string): Context =>
+    ({
+      chat: { id: 1 },
+      callbackQuery: { data },
+      answerCallbackQuery: async () => true,
+      editMessageText: async (text: string, options?: { reply_markup?: { inline_keyboard: typeof keyboard } }) => {
+        edits.push(text);
+        keyboard = options?.reply_markup?.inline_keyboard ?? [];
+        return true;
+      },
+      reply: async (text: string) => {
+        replies.push(text);
+        return {};
+      },
+    }) as unknown as Context;
+  // The toggle sits on the local-model job's own screen.
+  await handleModelSettingsCallback(tap(`mset:r:${MODEL_ROLES.findIndex((role) => role.id === LOCAL_ROLE)}`));
+  assert(keyboard.flat().some((button) => button.callback_data === "mset:l:knowledge" && /off/.test(button.text)), "the Local model screen has Knowledge's laptop toggle, off");
+  await handleModelSettingsCallback(tap("mset:l:knowledge"));
+  assert(localModelForAgent("knowledge")?.model === MODEL && getSetting(LOCAL_AGENT_SETTING) === JSON.stringify({ knowledge: MODEL }), "tapping it switches Knowledge to the laptop, under its own key");
+  assert(keyboard.flat().some((button) => button.callback_data === "mset:l:knowledge" && /on/.test(button.text)), "and the screen shows it on");
+  for (const agent of MODEL_AGENT_IDS.filter((id) => id !== "knowledge")) {
+    const refused = toggleLocalModel(agent);
+    assert("refused" in refused && refused.refused === LOCAL_LOCKED_TEXT, `${agent} is locked in code`);
+    await handleModelSettingsCallback(tap(`mset:l:${agent}`));
+    assert(replies.at(-1) === LOCAL_LOCKED_TEXT && localModelForAgent(agent) === undefined, `a crafted toggle for ${agent} is refused`);
   }
-  await handleAgentModelCallback(tap(`am:a:${index}`), openAdvanced);
-  assert(buttons().some((button) => button.text === `🔒 ${LOCAL_LOCKED_TEXT}` && button.callback_data === `am:ll:${index}`), `${agent} shows the button locked`);
-  assert(!buttons().some((button) => button.callback_data?.startsWith("am:lm:")), `${agent} has no gemma4:e2b toggle`);
-  assert(edits.at(-1)!.includes(`${MODEL}: ${LOCAL_LOCKED_TEXT}`), `${agent}'s screen says why`);
-  await handleAgentModelCallback(tap(`am:ll:${index}`), openAdvanced);
-  assert(answers.at(-1) === LOCAL_LOCKED_TEXT, `tapping the lock on ${agent} explains it`);
-  await handleAgentModelCallback(tap(`am:lm:${index}`), openAdvanced);
-  assert(answers.at(-1) === LOCAL_LOCKED_TEXT && getSetting(LOCAL_AGENT_SETTING) === JSON.stringify({ knowledge: MODEL }), `a crafted toggle for ${agent} is refused`);
+  assert("refused" in toggleLocalModel("knowledge", "some-other-model"), "only the local role's model can be switched on");
+  await handleModelSettingsCallback(tap("mset:l:knowledge"));
+  assert(getSetting(LOCAL_AGENT_SETTING) === "{}" && localModelForAgent("knowledge") === undefined, "tapping it again switches back to cloud");
+  setLocalAgentModelConfigForTests({ model: "" });
+  assert("refused" in toggleLocalModel("knowledge") && localModelForAgent("knowledge") === undefined, "with no local model set, nothing switches on");
+  setLocalAgentModelConfigForTests({ model: MODEL });
 }
-await handleAgentModelCallback(tap(`am:lm:${K}`), openAdvanced);
-assert(answers.at(-1) === "Back to the cloud models" && getSetting(LOCAL_AGENT_SETTING) === "{}" && localModelForAgent("knowledge") === undefined, "tapping it again switches back to cloud");
-passed.push("picker: gemma4:e2b toggles for Knowledge; the other six agents are locked, in the buttons and in code");
+passed.push("laptop toggle: Knowledge switches on and off in Settings → Models; the other six agents are locked, in the buttons and in code");
 
 // ---------------------------------------------------------------- a locked agent set to local still runs on cloud
 const cloudRoutes = Object.fromEntries(MODEL_AGENT_IDS.map((id) => [id, resolveAgentModel(id).models.map((spec) => spec.key).join(">")]));
@@ -434,12 +411,13 @@ passed.push("escalate_to_aadi from a local run: the turn reruns on Knowledge's c
   assert(fellBack === "Summary for Vishnu." && occurrences(fellBack) === 0, `no line when every local attempt fell back (${JSON.stringify(fellBack)})`);
   cloudPlay = undefined;
 }
-passed.push("job: a Knowledge step answered locally adds '(includes a step answered by gemma4:e2b, local)' once to Aadi's final reply, not to history; a fallback adds nothing");
+passed.push("job: a Knowledge step answered locally adds '(includes a step answered by test-local-model, local)' once to Aadi's final reply, not to history; a fallback adds nothing");
 
 // ---------------------------------------------------------------- the choice survives a restart
 {
   const dir = mkdtempSync(join(tmpdir(), "aadi-local-models-"));
-  const env = { ...process.env, AADI_DB_PATH: join(dir, "local.db") };
+  // A fresh database seeds the local role from LOCAL_MODEL_NAME on its first read.
+  const env = { ...process.env, AADI_DB_PATH: join(dir, "local.db"), LOCAL_MODEL_NAME: MODEL };
   const child = (mode: string): Promise<string> =>
     new Promise((resolve, reject) => {
       const proc = spawn(process.execPath, ["--import", "tsx", "scripts/local-model-picker-child.ts", mode], { env, stdio: ["ignore", "pipe", "pipe"] });

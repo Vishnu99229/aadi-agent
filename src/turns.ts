@@ -1,5 +1,6 @@
 import { InlineKeyboard } from "grammy";
 import { LlmChainError } from "./llm.js";
+import { NoModelError } from "./model_settings.js";
 import type { CallOutcome } from "./models/circuit.js";
 import { PROVIDER_LABELS, type ProviderId } from "./models/registry.js";
 import { assertTestSeam } from "./test_seam.js";
@@ -38,6 +39,7 @@ export type FailureClass = "rate limit" | "credit" | "timeout" | "server error" 
 export type TurnFailureCause =
   | { kind: "timeout" }
   | { kind: "empty" }
+  | { kind: "no_model"; message: string }
   | { kind: "error"; provider?: string; reason: FailureClass };
 
 export const NOTHING_CHANGED_ON_FAILURE = "Nothing was sent or changed.";
@@ -64,6 +66,9 @@ function providerName(provider: string): string {
 
 /** The provider and reason class of a failed turn, from the structured chain error. */
 export function failureCause(error: unknown): TurnFailureCause {
+  if (error instanceof NoModelError) {
+    return { kind: "no_model", message: error.message };
+  }
   if (error instanceof LlmChainError) {
     const first = error.failures[0];
     return first
@@ -75,6 +80,10 @@ export function failureCause(error: unknown): TurnFailureCause {
 
 /** A fixed message: what failed and whether anything changed. Never raw provider text. */
 export function formatTurnFailure(cause: TurnFailureCause, changed = false): string {
+  if (cause.kind === "no_model") {
+    // Never another model: which role to set, in code.
+    return `${cause.message} ${changed ? MAY_HAVE_CHANGED_ON_FAILURE : NOTHING_CHANGED_ON_FAILURE}`;
+  }
   const what =
     cause.kind === "timeout"
       ? "the reply timed out"

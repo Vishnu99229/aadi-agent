@@ -1,4 +1,5 @@
 import type { Api } from "grammy";
+import { JOB } from "./model_settings.js";
 import { config } from "./config.js";
 import { listDocuments, searchNotes } from "./db.js";
 import { messageHeader } from "./gmail_attachments.js";
@@ -134,6 +135,7 @@ export async function runMwfAudit(api: Api, now = new Date()): Promise<void> {
   ].join("\n");
 
   const result = await completeBackground({
+    role: JOB.taskAudit,
     task: "classification",
     system: { cacheable: AUDIT_SYSTEM },
     messages: [{ role: "user", content }],

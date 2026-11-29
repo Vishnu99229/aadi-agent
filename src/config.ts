@@ -295,12 +295,11 @@ const partnerDomains = (
   .map((item) => item.trim().toLowerCase())
   .filter((item) => item.includes("."));
 
-export const WEB_SEARCH_PROVIDERS = ["deepseek", "gemini", "claude"] as const;
+export const WEB_SEARCH_PROVIDERS = ["deepseek", "gemini"] as const;
 export type WebSearchProvider = (typeof WEB_SEARCH_PROVIDERS)[number];
 const DEFAULT_WEB_SEARCH_ORDER: WebSearchProvider[] = [
   "deepseek",
   "gemini",
-  "claude",
 ];
 
 function isWebSearchProvider(value: string): value is WebSearchProvider {
@@ -320,7 +319,7 @@ function parseWebSearchOrder(
     .filter(isWebSearchProvider);
   if (parsed.length === 0) {
     console.error(
-      'WEB_SEARCH_ORDER must be a comma-separated list of deepseek, gemini, claude.',
+      'WEB_SEARCH_ORDER must be a comma-separated list of deepseek, gemini.',
     );
     process.exit(1);
   }
@@ -336,7 +335,7 @@ function parseWebSearchProvider(
   }
   if (!isWebSearchProvider(value)) {
     console.error(
-      'WEB_SEARCH_PROVIDER must be deepseek, gemini, or claude when set.',
+      'WEB_SEARCH_PROVIDER must be deepseek or gemini when set.',
     );
     process.exit(1);
   }
@@ -365,96 +364,9 @@ export interface ModelCostRates {
   inputCostPerMillion: number;
   outputCostPerMillion: number;
   cacheCreationCostPerMillion: number;
-  /** 1-hour cache writes; 2× base input when unset in env. */
+  /** 1-hour cache writes. */
   cacheCreation1hCostPerMillion: number;
   cacheReadCostPerMillion: number;
-}
-
-/** Claude Sonnet 5.5 — platform.claude.com/docs/en/about-claude/pricing */
-const SONNET_55_COST_DEFAULTS: ModelCostRates = {
-  inputCostPerMillion: 2,
-  outputCostPerMillion: 10,
-  cacheCreationCostPerMillion: 2.5,
-  cacheCreation1hCostPerMillion: 4,
-  cacheReadCostPerMillion: 0.1,
-};
-
-/** Claude Haiku 5.5 (prompts up to 100K tokens) */
-const HAIKU_55_COST_DEFAULTS: ModelCostRates = {
-  inputCostPerMillion: 0.1,
-  outputCostPerMillion: 0.5,
-  cacheCreationCostPerMillion: 0.125,
-  cacheCreation1hCostPerMillion: 0.2,
-  cacheReadCostPerMillion: 0.01,
-};
-
-/** Gemini 3.6 Flash — ai.google.dev/pricing (OpenAI-compat). */
-const GEMINI_FLASH_COST_DEFAULTS: ModelCostRates = {
-  inputCostPerMillion: 0.075,
-  outputCostPerMillion: 0.3,
-  cacheCreationCostPerMillion: 0,
-  cacheCreation1hCostPerMillion: 0,
-  cacheReadCostPerMillion: 0,
-};
-
-const ZERO_COST_RATES: ModelCostRates = {
-  inputCostPerMillion: 0,
-  outputCostPerMillion: 0,
-  cacheCreationCostPerMillion: 0,
-  cacheCreation1hCostPerMillion: 0,
-  cacheReadCostPerMillion: 0,
-};
-
-function readRate(name: string, fallback: number): number {
-  const rawValue = process.env[name]?.trim();
-  if (!rawValue) {
-    return fallback;
-  }
-
-  const value = Number(rawValue);
-  if (!Number.isFinite(value) || value < 0) {
-    console.error(`${name} must be a non-negative number.`);
-    process.exit(1);
-  }
-
-  return value;
-}
-
-/** DeepSeek Flash off-peak (api-docs.deepseek.com/quick_start/pricing). Peak is 2×. */
-const DEEPSEEK_FLASH_OFFPEAK_DEFAULTS: ModelCostRates = {
-  inputCostPerMillion: 0.15,
-  outputCostPerMillion: 0.6,
-  cacheCreationCostPerMillion: 0,
-  cacheCreation1hCostPerMillion: 0,
-  cacheReadCostPerMillion: 0.003,
-};
-
-function readCostRates(
-  prefix: "LLM" | "BACKGROUND" | "GEMINI" | "DEEPSEEK",
-  defaults: ModelCostRates,
-): ModelCostRates {
-  return {
-    inputCostPerMillion: readRate(
-      `${prefix}_INPUT_COST_PER_MILLION`,
-      defaults.inputCostPerMillion,
-    ),
-    outputCostPerMillion: readRate(
-      `${prefix}_OUTPUT_COST_PER_MILLION`,
-      defaults.outputCostPerMillion,
-    ),
-    cacheCreationCostPerMillion: readRate(
-      `${prefix}_CACHE_CREATION_COST_PER_MILLION`,
-      defaults.cacheCreationCostPerMillion,
-    ),
-    cacheCreation1hCostPerMillion: readRate(
-      `${prefix}_CACHE_CREATION_1H_COST_PER_MILLION`,
-      defaults.cacheCreation1hCostPerMillion,
-    ),
-    cacheReadCostPerMillion: readRate(
-      `${prefix}_CACHE_READ_COST_PER_MILLION`,
-      defaults.cacheReadCostPerMillion,
-    ),
-  };
 }
 
 export type AgentRouting = "off" | "fast" | "full";
@@ -472,8 +384,6 @@ function readAgentRouting(): AgentRouting {
 
 export type GoalTier = "light" | "standard" | "deep";
 export const GOAL_TIERS: readonly GoalTier[] = ["light", "standard", "deep"];
-const GOAL_BACKENDS = ["claude", "haiku", "gemini", "deepseek"] as const;
-export type GoalBackend = (typeof GOAL_BACKENDS)[number];
 
 export interface GoalDelegationConfig {
   /** Off: delegate_tasks still runs named capabilities, but no specialist gets a goal loop. */
@@ -497,22 +407,6 @@ export interface GoalDelegationConfig {
   largeGoalBudgetUsd: number;
 }
 
-/** "light=gemini,deep=claude" → { light: "gemini", deep: "claude" }. */
-function readBackendMap(name: string, keyPattern: RegExp): Record<string, GoalBackend> {
-  const out: Record<string, GoalBackend> = {};
-  for (const entry of (process.env[name] ?? "").split(",")) {
-    const [rawKey, rawValue] = entry.split("=").map((part) => part?.trim().toLowerCase() ?? "");
-    if (!rawKey && !rawValue) {
-      continue;
-    }
-    if (!rawKey || !keyPattern.test(rawKey) || !(GOAL_BACKENDS as readonly string[]).includes(rawValue ?? "")) {
-      throw new Error(`${name}: "${entry.trim()}" must be key=${GOAL_BACKENDS.join("|")}.`);
-    }
-    out[rawKey] = rawValue as GoalBackend;
-  }
-  return out;
-}
-
 function readPositive(name: string, fallback: number, options: { integer?: boolean; max?: number } = {}): number {
   const raw = process.env[name]?.trim();
   if (!raw) {
@@ -523,15 +417,6 @@ function readPositive(name: string, fallback: number, options: { integer?: boole
     throw new Error(`${name} must be a positive ${options.integer ? "whole number" : "number"}.`);
   }
   return options.max !== undefined ? Math.min(value, options.max) : value;
-}
-
-// Older settings, still checked so a typo fails at startup. A goal now uses its
-// agent's own model (src/models/agent_models.ts). AGENT_GOAL_AGENT_BACKENDS is
-// read there as that agent's default for every path; a tier no longer picks a
-// model outside Auto, so AGENT_GOAL_BACKENDS is only warned about.
-readBackendMap("AGENT_GOAL_AGENT_BACKENDS", /^[a-z][a-z0-9_-]{0,30}$/);
-if (Object.keys(readBackendMap("AGENT_GOAL_BACKENDS", /^(light|standard|deep)$/)).length > 0) {
-  console.warn("AGENT_GOAL_BACKENDS is ignored: each agent's model is set in /settings -> Agent models or AGENT_MODELS.");
 }
 
 function readGoalDelegation(): GoalDelegationConfig {
@@ -702,36 +587,16 @@ export const config = {
   skipInternalRecurring,
   llmProvider: provider,
   anthropicApiKey: process.env.ANTHROPIC_API_KEY ?? "",
-  claudeModel: process.env.CLAUDE_MODEL ?? "",
-  backgroundModel:
-    process.env.BACKGROUND_MODEL?.trim() || "claude-haiku-5-5",
+  // No model ids here: every model is a role in Settings → Models (model_settings.ts).
   geminiApiKey: process.env.GEMINI_API_KEY?.trim() ?? "",
-  // 1.5 Flash is shut down. OpenAI-compat docs currently show gemini-3.8-flash;
-  // that id 503'd with high demand on a new key, so the code default is 3.6 Flash
-  // (still production, image+PDF). Override with GEMINI_MODEL.
-  geminiModel: process.env.GEMINI_MODEL?.trim() || "gemini-3.6-flash",
   deepseekApiKey: process.env.DEEPSEEK_API_KEY?.trim() ?? "",
-  // Current DeepSeek API ids (api-docs.deepseek.com). Legacy deepseek-chat /
-  // deepseek-reasoner names are retired; override via env if needed.
-  deepseekModel: process.env.DEEPSEEK_MODEL?.trim() || "deepseek-flash",
-  deepseekReasonerModel:
-    process.env.DEEPSEEK_REASONER_MODEL?.trim() || "deepseek-flash",
   sarvamApiKey: process.env.SARVAM_API_KEY?.trim() ?? "",
   /** Default for spoken replies after owner voice notes; /voice on|off overrides. */
   voiceRepliesEnabled: parseBool(process.env.VOICE_REPLIES_ENABLED, false),
-  localLlmBaseUrl:
-    process.env.LOCAL_LLM_BASE_URL?.trim() || "http://127.0.0.1:11434/v1",
-  localLlmModel: process.env.LOCAL_LLM_MODEL?.trim() || "gemma4:e4b",
-  /** Shadow-only Ollama fold summaries. Never used for replies or tools. */
+  /** Shadow-only Ollama fold summaries, on the local role's model. Never used for replies or tools. */
   localModelEnabled: parseBool(process.env.LOCAL_MODEL_ENABLED, false),
   localModelUrl:
     process.env.LOCAL_MODEL_URL?.trim() || "http://100.107.110.118:11434",
-  localModelName: process.env.LOCAL_MODEL_NAME?.trim() || "gemma4:e2b",
-  chatCostRates: readCostRates("LLM", SONNET_55_COST_DEFAULTS),
-  backgroundCostRates: readCostRates("BACKGROUND", HAIKU_55_COST_DEFAULTS),
-  geminiCostRates: readCostRates("GEMINI", GEMINI_FLASH_COST_DEFAULTS),
-  deepseekCostRates: readCostRates("DEEPSEEK", DEEPSEEK_FLASH_OFFPEAK_DEFAULTS),
-  localCostRates: ZERO_COST_RATES,
   backupPassword: process.env.BACKUP_PASSWORD?.trim() ?? "",
   googleVisionApiKey: process.env.GOOGLE_VISION_API_KEY?.trim() ?? "",
   cursorApiKey: process.env.CURSOR_API_KEY?.trim() ?? "",

@@ -1,15 +1,16 @@
-import { getTaskBackend } from "./chat_backend.js";
 import {
   completeWithCreditFallback,
   type CompleteParams,
   type CompleteResult,
 } from "./llm.js";
 
+/** A big-job model call, on the job's own role (planning or steps). */
 export async function completeForJob(
-  params: Omit<CompleteParams, "backend"> & { backend?: CompleteParams["backend"] },
+  params: Omit<CompleteParams, "role" | "route">,
+  role: string,
 ): Promise<CompleteResult> {
   return completeWithCreditFallback({
     ...params,
-    backend: params.backend ?? getTaskBackend("documents"),
+    role,
   });
 }

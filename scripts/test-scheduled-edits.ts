@@ -22,6 +22,7 @@ import {
 import { setGoogleAccountForTests, type LoadedGoogleAccount } from "../src/google/auth.ts";
 import { setGmailClientForTests } from "../src/google/mail.ts";
 import { setCompleteForTests, setRouteModelCompleteForTests, type CompleteParams, type CompleteResult } from "../src/llm.ts";
+import { JOB, setRoleModel } from "../src/model_settings.ts";
 import { setAgentModelSetting } from "../src/models/agent_models.ts";
 import { handleScheduledSendCallback, runScheduledSendTick } from "../src/scheduled_sends.ts";
 import { handler as draftNewEmail } from "../src/tools/draft_new_email.ts";
@@ -280,7 +281,10 @@ setCommandEmailTestHooks({ telegram });
 setApprovalsTestHooks({ telegram, gmailFor: (account) => (account === "personal" ? personalGmail : gmail) });
 
 // ---- models: the Email Agent rewrites, the Command writer writes at send time ----
-setAgentModelSetting("email", { primary: "anthropic:haiku", fallbacks: [] });
+setAgentModelSetting("email", { primary: "anthropic:test-model-b", fallbacks: [] });
+for (const job of [JOB.draftRevision, JOB.commandEmail, JOB.followupWriting]) {
+  setRoleModel(job, "anthropic", "test-model-b", "test");
+}
 /** What the Email Agent was shown, newest last. */
 const agentFacts: string[] = [];
 const KYC_DRAFT =

@@ -1,4 +1,5 @@
 import type { gmail_v1 } from "googleapis";
+import { JOB } from "./model_settings.js";
 import {
   InlineKeyboard,
   type Api,
@@ -262,6 +263,7 @@ async function extractPromise(
     .replace(/[\u0000-\u001f\u007f]/g, " ")
     .slice(0, MAX_BODY_CHARS);
   const response = await completeBackground({
+    role: JOB.promiseTracking,
     system: { cacheable: EXTRACTION_SYSTEM },
     messages: [
       {

@@ -1,5 +1,6 @@
 import { RELEASE_QUESTION } from "../../release_logic.js";
 import { extractFields } from "../helpers.js";
+import { JOB } from "../../model_settings.js";
 import type { SpecialistDefinition, Stoppable } from "../specialist.js";
 import { InputRequiredSignal } from "../types.js";
 
@@ -104,6 +105,7 @@ export const knowledgeAgent: SpecialistDefinition = {
           currency: string | null;
           due_date: string | null;
         }>(ctx, {
+          role: JOB.billFromDocument,
           instruction:
             "This is the text of a bill. Give the biller's name, the total amount due as a number, the currency code (INR if it is rupees), and the payment due date as YYYY-MM-DD.",
           data: text,

@@ -1,4 +1,5 @@
 import type { LlmTool } from "../llm.js";
+import { JOB } from "../model_settings.js";
 import { createQaBankEntry, getDocument } from "../db.js";
 import { completeBackground } from "../llm.js";
 
@@ -81,6 +82,7 @@ export async function handler(input: unknown): Promise<string> {
     text.length > MAX_EXTRACT_CHARS ? text.slice(0, MAX_EXTRACT_CHARS) : text;
 
   const response = await completeBackground({
+    role: JOB.qaLearning,
     system: {
       cacheable: `You extract Question and Answer pairs from questionnaires, RFPs, security reviews and completed response documents.
 Rules:

@@ -32,6 +32,9 @@ import { setDomainLookupForTests } from "../src/email_grounding.ts";
 import { setGoogleAccountForTests, type LoadedGoogleAccount } from "../src/google/auth.ts";
 import { setGmailClientForTests } from "../src/google/mail.ts";
 import { setCompleteForTests, type CompleteParams, type CompleteResult } from "../src/llm.ts";
+import { JOB, setRoleModel } from "../src/model_settings.ts";
+// A selected-draft edit and a draft rewrite run on the draft-revision job's own model.
+setRoleModel(JOB.draftRevision, "anthropic", "test-model-a", "test");
 import { recentSendsFor, setRecentSendGuardForTests } from "../src/recent_sends.ts";
 import { noteRepliedPeople, resolvePersonFromFacts } from "../src/recipient_facts.ts";
 import { cardReason, decideSendAction, recentSendLine } from "../src/security/send_decision.ts";

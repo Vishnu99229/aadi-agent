@@ -2,13 +2,13 @@ process.env.AADI_DB_PATH = ":memory:";
 process.env.LLM_PROVIDER = "claude";
 process.env.TELEGRAM_BOT_TOKEN = "test-token";
 process.env.OWNER_TELEGRAM_ID = "1";
-process.env.CLAUDE_MODEL = "claude-sonnet-test";
-process.env.BACKGROUND_MODEL = "claude-haiku-test";
+process.env.CLAUDE_MODEL = "test-model-a";
+process.env.BACKGROUND_MODEL = "test-model-b";
 process.env.ANTHROPIC_API_KEY = "test-key";
 process.env.DEEPSEEK_API_KEY = "test-deepseek";
 process.env.GEMINI_API_KEY = "test-gemini";
 process.env.BRIEF_TIME = "08:00";
-process.env.WEB_SEARCH_ORDER = "deepseek,gemini,claude";
+process.env.WEB_SEARCH_ORDER = "deepseek,gemini";
 process.env.WEB_SEARCH_DAILY_CAP = "100";
 
 function assert(condition: boolean, message: string): void {
@@ -19,10 +19,7 @@ function assert(condition: boolean, message: string): void {
 
 const { runAgent, setToolInterceptorForTests } = await import("../src/agent.ts");
 const { setCompleteForTests } = await import("../src/llm.ts");
-const {
-  clearLlmBackendFlagsForTests,
-  flagLlmBackend,
-} = await import("../src/llm_fallback.ts");
+const { clearLlmBackendFlagsForTests } = await import("../src/llm_fallback.ts");
 const { setReplyCheckerForTests, UNCONFIRMED_TEXT } = await import("../src/reply_checker.ts");
 const {
   formatSearchToolResult,
@@ -52,12 +49,12 @@ function callsLog(): { calls: string[]; reset: () => void } {
 
 async function testOrderAndPrimary(): Promise<void> {
   assert(
-    getSearchOrder().join(",") === "deepseek,gemini,claude",
+    getSearchOrder().join(",") === "deepseek,gemini",
     `default order: ${getSearchOrder().join(",")}`,
   );
   process.env.WEB_SEARCH_PROVIDER = "gemini";
   assert(
-    getSearchOrder().join(",") === "gemini,deepseek,claude",
+    getSearchOrder().join(",") === "gemini,deepseek",
     `pin gemini first: ${getSearchOrder().join(",")}`,
   );
   delete process.env.WEB_SEARCH_PROVIDER;
@@ -70,10 +67,6 @@ async function testOrderAndPrimary(): Promise<void> {
     },
     gemini: async () => {
       log.calls.push("gemini");
-      throw new Error("should not run");
-    },
-    claude: async () => {
-      log.calls.push("claude");
       throw new Error("should not run");
     },
   });
@@ -94,66 +87,10 @@ async function testPrimaryFailsThenGemini(): Promise<void> {
       log.calls.push("gemini");
       return { hits: [hindu], answer: "Nifty closed higher." };
     },
-    claude: async () => {
-      log.calls.push("claude");
-      throw new Error("should not run");
-    },
   });
   const outcome = await searchWeb("Nifty close");
   assert(outcome.ok && outcome.provider === "gemini", "falls to gemini");
   assert(log.calls.join(",") === "deepseek,gemini", `cascade: ${log.calls.join(",")}`);
-}
-
-async function testGeminiFailsThenClaude(): Promise<void> {
-  const log = callsLog();
-  setSearchProvidersForTests({
-    deepseek: async () => {
-      log.calls.push("deepseek");
-      return { hits: [] };
-    },
-    gemini: async () => {
-      log.calls.push("gemini");
-      throw new Error("503");
-    },
-    claude: async () => {
-      log.calls.push("claude");
-      return { hits: [bbc], answer: "Spain won Euro 2024." };
-    },
-  });
-  const outcome = await searchWeb("Euro 2024");
-  assert(outcome.ok && outcome.provider === "claude", "falls to claude");
-  assert(
-    log.calls.join(",") === "deepseek,gemini,claude",
-    `full cascade: ${log.calls.join(",")}`,
-  );
-}
-
-async function testClaudeSkippedWhenCreditFlagged(): Promise<void> {
-  clearLlmBackendFlagsForTests();
-  flagLlmBackend("claude", "credit too low");
-  const log = callsLog();
-  setSearchProvidersForTests({
-    deepseek: async () => {
-      log.calls.push("deepseek");
-      throw new Error("402");
-    },
-    gemini: async () => {
-      log.calls.push("gemini");
-      throw new Error("401");
-    },
-    claude: async () => {
-      log.calls.push("claude");
-      return { hits: [bbc] };
-    },
-  });
-  const outcome = await searchWeb("headline");
-  assert(!outcome.ok && outcome.reason === "no_results", "all fail when claude skipped");
-  assert(!log.calls.includes("claude"), `claude not called: ${log.calls.join(",")}`);
-  assert(
-    outcome.attempts.some((row) => row.provider === "claude" && row.status === "skipped"),
-    "claude marked skipped",
-  );
-  clearLlmBackendFlagsForTests();
 }
 
 async function testAllFailClearMessage(): Promise<void> {
@@ -161,9 +98,6 @@ async function testAllFailClearMessage(): Promise<void> {
     deepseek: async () => ({ hits: [] }),
     gemini: async () => {
       throw new Error("503");
-    },
-    claude: async () => {
-      throw new Error("skipped:credit");
     },
   });
   const outcome = await searchWeb("invented news");
@@ -212,7 +146,6 @@ async function testAgentBlocksInventedSearch(): Promise<void> {
   setSearchProvidersForTests({
     deepseek: async () => ({ hits: [] }),
     gemini: async () => ({ hits: [] }),
-    claude: async () => ({ hits: [] }),
   });
   setCompleteForTests(async (params) => {
     if (params.tools.length === 0) {
@@ -257,10 +190,6 @@ async function testAgentUsesPrimaryAndCites(): Promise<void> {
       log.calls.push("gemini");
       throw new Error("should not run");
     },
-    claude: async () => {
-      log.calls.push("claude");
-      throw new Error("should not run");
-    },
   });
   setCompleteForTests(async (params) => {
     if (params.tools.length === 0) {
@@ -290,8 +219,6 @@ async function testAgentUsesPrimaryAndCites(): Promise<void> {
 async function main(): Promise<void> {
   await testOrderAndPrimary();
   await testPrimaryFailsThenGemini();
-  await testGeminiFailsThenClaude();
-  await testClaudeSkippedWhenCreditFlagged();
   await testAllFailClearMessage();
   await testDailyCap();
   await testCitationsAppended();

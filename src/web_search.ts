@@ -1,12 +1,11 @@
 import { config, type WebSearchProvider } from "./config.js";
 import { getSetting, setSetting } from "./db.js";
-import { anthropicCreditBlocked } from "./llm_fallback.js";
+import { getRoleModel, WEB_SEARCH_ROLE } from "./model_settings.js";
 import { assertTestSeam } from "./test_seam.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 const SETTING_PREFIX = "web_search_count:";
 const DEEPSEEK_SEARCH_URL = "https://api.deepseek.com/v1/tools/search";
-const ANTHROPIC_MESSAGES_URL = "https://api.anthropic.com/v1/messages";
 const MAX_QUERY_CHARS = 128;
 const RESULT_COUNT = 5;
 
@@ -46,7 +45,6 @@ export type SearchProviderFn = (query: string) => Promise<{
 const providers: Record<SearchProviderName, SearchProviderFn> = {
   deepseek: searchDeepSeek,
   gemini: searchGemini,
-  claude: searchClaude,
 };
 
 let testProviders: Partial<Record<SearchProviderName, SearchProviderFn>> | undefined;
@@ -100,14 +98,14 @@ export function getSearchOrder(): SearchProviderName[] {
     .split(/[\s,]+/)
     .map((part) => part.trim().toLowerCase())
     .filter((part): part is SearchProviderName =>
-      part === "deepseek" || part === "gemini" || part === "claude",
+      part === "deepseek" || part === "gemini",
     );
   const order =
     fromEnv.length > 0 ? fromEnv : [...config.webSearchOrder];
   const pinRaw =
     process.env.WEB_SEARCH_PROVIDER?.trim().toLowerCase() ||
     config.webSearchProvider;
-  if (pinRaw === "deepseek" || pinRaw === "gemini" || pinRaw === "claude") {
+  if (pinRaw === "deepseek" || pinRaw === "gemini") {
     return [pinRaw, ...order.filter((name) => name !== pinRaw)];
   }
   return order;
@@ -222,8 +220,14 @@ async function searchDeepSeek(query: string): Promise<{
   };
 }
 
-function geminiGenerateUrl(): string {
-  return `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(config.geminiModel)}:generateContent`;
+/** The web search role's Gemini model, or undefined when it is not set. */
+function webSearchModel(): string | undefined {
+  const model = getRoleModel(WEB_SEARCH_ROLE);
+  return model?.provider === "gemini" ? model.modelId : undefined;
+}
+
+function geminiGenerateUrl(model: string): string {
+  return `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 }
 
 async function searchGemini(query: string): Promise<{
@@ -232,6 +236,11 @@ async function searchGemini(query: string): Promise<{
 }> {
   if (!config.geminiApiKey) {
     throw new Error("skipped:no_key");
+  }
+  const model = webSearchModel();
+  if (!model) {
+    // Never another model: Gemini search only runs on the model he set for web search.
+    throw new Error("skipped:no_model");
   }
   const payload = {
     contents: [
@@ -250,7 +259,7 @@ async function searchGemini(query: string): Promise<{
   let json: unknown;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const response = await postJson(
-      geminiGenerateUrl(),
+      geminiGenerateUrl(model),
       {
         "x-goog-api-key": config.geminiApiKey,
         "Content-Type": "application/json",
@@ -302,95 +311,6 @@ async function searchGemini(query: string): Promise<{
   return { hits, answer: answer || undefined };
 }
 
-async function searchClaude(query: string): Promise<{
-  hits: SearchHit[];
-  answer?: string;
-}> {
-  if (!config.anthropicApiKey) {
-    throw new Error("skipped:no_key");
-  }
-  if (anthropicCreditBlocked()) {
-    throw new Error("skipped:credit");
-  }
-  const { status, json } = await postJson(
-    ANTHROPIC_MESSAGES_URL,
-    {
-      "x-api-key": config.anthropicApiKey,
-      "anthropic-version": "2023-06-01",
-      "content-type": "application/json",
-    },
-    {
-      model: config.claudeModel,
-      max_tokens: 1024,
-      tools: [
-        {
-          type: "web_search_20250305",
-          name: "web_search",
-          allowed_callers: ["direct"],
-          max_uses: 3,
-        },
-      ],
-      messages: [
-        {
-          role: "user",
-          content: `Search the web for: ${query}. Reply with a short factual summary and the source titles and URLs.`,
-        },
-      ],
-    },
-    45_000,
-  );
-  if (status !== 200) {
-    throw new Error(errorCode(status, json));
-  }
-  const content = Array.isArray((json as { content?: unknown }).content)
-    ? ((json as { content: Array<Record<string, unknown>> }).content)
-    : [];
-  const hits: SearchHit[] = [];
-  const texts: string[] = [];
-  for (const block of content) {
-    if (block.type === "text" && typeof block.text === "string") {
-      texts.push(block.text);
-      const citations = Array.isArray(block.citations) ? block.citations : [];
-      for (const citation of citations) {
-        if (!citation || typeof citation !== "object") {
-          continue;
-        }
-        const row = citation as Record<string, unknown>;
-        hits.push(
-          ...asHits([
-            {
-              title: row.title,
-              url: row.url,
-              snippet: "",
-            },
-          ]),
-        );
-      }
-    }
-    if (block.type === "web_search_tool_result" && Array.isArray(block.content)) {
-      for (const item of block.content) {
-        if (!item || typeof item !== "object") {
-          continue;
-        }
-        const row = item as Record<string, unknown>;
-        hits.push(
-          ...asHits([
-            {
-              title: row.title,
-              url: row.url,
-              snippet: typeof row.page_age === "string" ? row.page_age : "",
-            },
-          ]),
-        );
-      }
-    }
-  }
-  const unique = asHits(hits);
-  return {
-    hits: unique,
-    answer: texts.join("\n").trim() || undefined,
-  };
-}
 
 async function runProvider(
   name: SearchProviderName,
@@ -429,16 +349,6 @@ export async function searchWeb(
         provider,
         status: "skipped",
         reason: "forced",
-      };
-      attempts.push(attempt);
-      logAttempt(attempt);
-      continue;
-    }
-    if (provider === "claude" && anthropicCreditBlocked()) {
-      const attempt: SearchAttempt = {
-        provider,
-        status: "skipped",
-        reason: "credit",
       };
       attempts.push(attempt);
       logAttempt(attempt);

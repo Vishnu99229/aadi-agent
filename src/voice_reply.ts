@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { InputFile, type Api, type InlineKeyboard } from "grammy";
 import { config } from "./config.js";
 import { getSetting, setSetting } from "./db.js";
+import { getRoleModel, NoModelError, voiceTtsRole } from "./model_settings.js";
 import { assertTestSeam } from "./test_seam.js";
 import { logLlmUsage } from "./usage.js";
 import type { VoiceCard } from "./voice_cards.js";
@@ -28,8 +29,8 @@ const TTS_PACE = 1.0;
 
 export type VoiceReplyLang = "en" | "hi" | "ml";
 
+/** A voice, without its model: the model is the language's text-to-speech role. */
 export interface VoicePersona {
-  model: string;
   speaker: string;
   language_code: string;
   pace: number;
@@ -38,19 +39,16 @@ export interface VoicePersona {
 /** Named constants — Stage A confirmed. */
 export const VOICE_PERSONAS: Record<VoiceReplyLang, VoicePersona> = {
   en: {
-    model: "bulbul:v4-flash",
     speaker: "sanchita_en_companion",
     language_code: "en-IN",
     pace: TTS_PACE,
   },
   hi: {
-    model: "bulbul:v4-flash",
     speaker: "shubh_hi_customer",
     language_code: "hi-IN",
     pace: TTS_PACE,
   },
   ml: {
-    model: "bulbul:v3",
     speaker: "shubh",
     language_code: "ml-IN",
     pace: TTS_PACE,
@@ -195,11 +193,21 @@ interface SarvamTtsResponse {
   request_id?: unknown;
 }
 
+/** The language's text-to-speech role, or undefined: then the reply goes as text. */
+export function ttsModel(lang: VoiceReplyLang): string | undefined {
+  const model = getRoleModel(voiceTtsRole(lang));
+  return model?.provider === "sarvam" ? model.modelId : undefined;
+}
+
 export async function synthesizeSpeech(
   text: string,
   lang: VoiceReplyLang,
 ): Promise<{ audio: Buffer; model: string }> {
   const persona = VOICE_PERSONAS[lang];
+  const model = ttsModel(lang);
+  if (!model) {
+    throw new NoModelError(voiceTtsRole(lang));
+  }
   const response = await ttsFetch(SARVAM_TTS_URL, {
     method: "POST",
     headers: {
@@ -208,7 +216,7 @@ export async function synthesizeSpeech(
     },
     body: JSON.stringify({
       text,
-      model: persona.model,
+      model,
       speaker: persona.speaker,
       language_code: persona.language_code,
       pace: persona.pace,
@@ -229,7 +237,7 @@ export async function synthesizeSpeech(
   }
   return {
     audio: Buffer.from(parts.join(""), "base64"),
-    model: persona.model,
+    model,
   };
 }
 
@@ -251,6 +259,11 @@ export async function sendSpokenReply(input: {
     return undefined;
   }
   const lang = detectVoiceLanguage(input.sourceText);
+  if (!ttsModel(lang)) {
+    // No voice model for this language: the reply goes as text, never on another model.
+    console.log(`Voice reply skipped: no model set for ${voiceTtsRole(lang)}.`);
+    return undefined;
+  }
   const tempDirectory = await mkdtemp(join(tmpdir(), "aadi-tts-"));
   const audioPath = join(tempDirectory, "reply.mp3");
   try {

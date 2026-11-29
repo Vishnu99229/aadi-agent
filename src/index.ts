@@ -92,6 +92,18 @@ await logGoogleAccounts();
 {
   const { initMetrics } = await import("./metrics.js");
   const { agentModelSummary } = await import("./models/agent_models.js");
+  const { seedModelSettingsFromEnv } = await import("./model_settings.js");
+  // Seeds from .env on the very first start only, and logs which roles; a no-op after.
+  seedModelSettingsFromEnv();
+  // Once: recommendations from before Settings → Models are marked expired (logged
+  // with a count), and only runs recorded from here on are measured.
+  const { expireLegacyRecommendations } = await import("./models/evaluation.js");
+  try {
+    expireLegacyRecommendations();
+  } catch (error) {
+    // Never stops the bot: recommendations retry the step when next asked for.
+    console.error(`Model recommendations cutover failed (${error instanceof Error ? error.name : "UnknownError"}).`);
+  }
   console.log(`Measurements counting since ${initMetrics()}.`);
   console.log(`Agent models: ${agentModelSummary().join(" ")}`);
 }

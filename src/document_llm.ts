@@ -1,19 +1,17 @@
-import { getTaskBackend, getTaskEffort } from "./chat_backend.js";
-import { config } from "./config.js";
 import type { DocumentActionItem, ItemTag } from "./db.js";
 import {
   complete,
   completeWithCreditFallback,
   type CompleteResult,
-  type LlmBackend,
   type LlmContentPart,
 } from "./llm.js";
-import { getFallbackChain } from "./llm_fallback.js";
-import { isHaiku55Model } from "./usage.js";
+import { getRoleModel, isLlmProvider, JOB } from "./model_settings.js";
+import { specFor } from "./models/registry.js";
 
 const MAX_PDF_PAGES = 50;
-const HAIKU_PDF_PAGES_PER_CALL = 15;
-const HAIKU_TEXT_CHUNK_CHARS = 32_000;
+/** Pages per call and characters per text chunk: the same for every model. */
+const PDF_PAGES_PER_CALL = 15;
+const TEXT_CHUNK_CHARS = 32_000;
 const SUMMARY_MAX_TOKENS = 8192;
 
 export interface DocumentAnalysisUsage {
@@ -86,11 +84,6 @@ Do not dump the full document. Keep each string short. Never invent figures or d
 
 const fallbackPrompt = `Summarize this document for Vishnu in short plain-text bullets: what it is, key dates, amounts, and anything needing his action. Plain text only, no JSON. Never invent figures or dates not present.`;
 
-function documentsModel(): string {
-  return getTaskBackend("documents") === "claude"
-    ? config.claudeModel
-    : config.backgroundModel;
-}
 
 export function sanitizeActionItems(raw: unknown): DocumentActionItem[] {
   if (!Array.isArray(raw)) {
@@ -223,9 +216,8 @@ function documentComplete(params: {
   jsonSchema?: Record<string, unknown>;
 }): Promise<CompleteResult> {
   return completeWithCreditFallback({
-    backend: getTaskBackend("documents"),
+    role: JOB.documentAnalysis,
     task: "document",
-    effort: getTaskEffort("documents"),
     cacheTtl: "5m",
     maxTokens: SUMMARY_MAX_TOKENS,
     tools: [],
@@ -422,9 +414,8 @@ async function transcribePdfChunk(
   pagesProcessed: number,
 ): Promise<{ text: string; usage: DocumentAnalysisUsage }> {
   const result = await completeWithCreditFallback({
-    backend: getTaskBackend("documents"),
+    role: JOB.documentReading,
     task: "document",
-    effort: getTaskEffort("documents"),
     cacheTtl: "5m",
     maxTokens: SUMMARY_MAX_TOKENS,
     tools: [],
@@ -463,10 +454,7 @@ export async function transcribePdfVisibleText(
   pdfBytes: Uint8Array,
   pagesProcessed: number,
 ): Promise<{ text: string; usage: DocumentAnalysisUsage }> {
-  const model = documentsModel();
-  const batchSize = isHaiku55Model(model)
-    ? HAIKU_PDF_PAGES_PER_CALL
-    : MAX_PDF_PAGES;
+  const batchSize = PDF_PAGES_PER_CALL;
   if (pagesProcessed <= batchSize) {
     return transcribePdfChunk(pdfBytes, pagesProcessed);
   }
@@ -529,9 +517,7 @@ export async function analyzePdf(
   pagesProcessed: number,
   truncated: boolean,
 ): Promise<DocumentAnalysis> {
-  const model = documentsModel();
-  const batchSize =
-    isHaiku55Model(model) ? HAIKU_PDF_PAGES_PER_CALL : MAX_PDF_PAGES;
+  const batchSize = PDF_PAGES_PER_CALL;
   if (pagesProcessed <= batchSize) {
     return analyzeContent(
       [
@@ -570,9 +556,10 @@ export async function analyzePdf(
   return withPages(merged, pagesProcessed, truncated, parts.some((part) => part.fallback_summary));
 }
 
-/** Photos: Gemini first (OpenAI-compat image_url). Haiku only if Anthropic is usable. DeepSeek has no vision. Scanned PDFs still need Anthropic document blocks. */
-export function imageVisionBackends(): LlmBackend[] {
-  return getFallbackChain("gemini", { hasImage: true });
+/** True when the photo-reading job's model can see images (decided by its provider). */
+export function documentsReadImages(): boolean {
+  const model = getRoleModel(JOB.photoReading);
+  return model !== undefined && isLlmProvider(model.provider) && specFor(model.provider, model.modelId).supportsVision;
 }
 
 function parseJsonObject(text: string): unknown {
@@ -596,7 +583,7 @@ export async function analyzeImage(
     },
   ];
   const result = await complete({
-    backend: getTaskBackend("vision"),
+    role: JOB.photoReading,
     tools: [],
     task: "document",
     system: {
@@ -655,8 +642,7 @@ export async function analyzeText(
   pagesProcessed = 0,
   truncated = false,
 ): Promise<DocumentAnalysis> {
-  const model = documentsModel();
-  if (!isHaiku55Model(model) || body.length <= HAIKU_TEXT_CHUNK_CHARS) {
+  if (body.length <= TEXT_CHUNK_CHARS) {
     return analyzeContent(
       [
         {
@@ -671,7 +657,7 @@ export async function analyzeText(
     );
   }
   const { chunkText } = await import("./document_review_logic.js");
-  const chunks = chunkText(body, HAIKU_TEXT_CHUNK_CHARS, 400);
+  const chunks = chunkText(body, TEXT_CHUNK_CHARS, 400);
   const parts = [];
   for (const [index, chunk] of chunks.entries()) {
     const part = await analyzeContent(

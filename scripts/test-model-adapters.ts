@@ -198,7 +198,7 @@ async function twoSteps(key: string, extra: Partial<CompleteParams> = {}): Promi
 const passed: string[] = [];
 
 // ---- OpenAI: Responses API ----
-const openai = await twoSteps("openai:strong", { toolChoice: { name: "get_current_time" }, effort: "medium" });
+const openai = await twoSteps("openai:test-model-a", { toolChoice: { name: "get_current_time" }, effort: "medium" });
 assert(requests.some((item) => item.path === "/openai/v1/responses"), "OpenAI goes to the Responses API, not Chat Completions");
 assert(openai.first.model === "gpt-test-strong" && openai.first.store === false, "the configured model id, stateless");
 assert(String(openai.first.instructions).includes("You are a test agent.") && String(openai.first.instructions).includes("Today is a test."), "system prompt as instructions");
@@ -216,31 +216,33 @@ assert(openai.firstResult.usage.inputTokens === 100 && openai.firstResult.usage.
 passed.push("OpenAI adapter: Responses API, function tools, forced tool, reasoning items carried, usage and cost");
 
 // ---- Anthropic: Messages API ----
-const claude = await twoSteps("anthropic:sonnet", { toolChoice: { name: "get_current_time" } });
+const claude = await twoSteps("anthropic:test-model-a", { toolChoice: { name: "get_current_time" } });
 assert(requests.some((item) => item.path === "/anthropic/v1/messages"), "Claude goes to the Messages API");
-assert(claude.first.model === getModel("anthropic:sonnet")!.modelId && claude.first.tool_choice === undefined, "its model id, and no forced tool (Claude rejects it)");
+assert(claude.first.model === getModel("anthropic:test-model-a")!.modelId && claude.first.tool_choice === undefined, "its model id, and no forced tool (Claude rejects it)");
 assert(JSON.stringify(claude.second.messages).includes("tool_result") && claude.text === "Claude read the time.", "the tool result goes back and the answer is read");
 passed.push("Claude adapter: Messages API, tool use, no forced tool_choice");
 
 // ---- Gemini: OpenAI-compatible ----
-const gemini = await twoSteps("gemini:flash", { toolChoice: { name: "get_current_time" }, effort: "high" });
-assert(gemini.first.model === getModel("gemini:flash")!.modelId && gemini.first.reasoning_effort === "high", "its model id and the agent's effort");
+const gemini = await twoSteps("gemini:test-model-a", { toolChoice: { name: "get_current_time" }, effort: "high" });
+assert(gemini.first.model === getModel("gemini:test-model-a")!.modelId && gemini.first.reasoning_effort === "high", "its model id and the agent's effort");
 assert(JSON.stringify(gemini.first.tool_choice) === JSON.stringify({ type: "function", function: { name: "get_current_time" } }), "a forced tool");
 assert(JSON.stringify(gemini.second.messages).includes("sig-from-gemini"), "Gemini's thought signature goes back on the next step");
 assert(gemini.text === "gemini read: 12:00 IST", "and the answer is read");
 passed.push("Gemini adapter: OpenAI-compatible, effort, forced tool, thought signature carried");
 
 // ---- DeepSeek: OpenAI-compatible ----
-const deepseek = await twoSteps("deepseek:flash");
-assert(deepseek.first.model === getModel("deepseek:flash")!.modelId && JSON.stringify(deepseek.first.thinking) === '{"type":"disabled"}', "its model id, thinking off");
+const deepseek = await twoSteps("deepseek:test-model-a");
+assert(deepseek.first.model === getModel("deepseek:test-model-a")!.modelId && JSON.stringify(deepseek.first.thinking) === '{"type":"disabled"}', "its model id, thinking off");
 assert(deepseek.text === "deepseek read: 12:00 IST", "the answer is read");
-const reasoner = await completeWithModel(getModel("deepseek:reasoner")!, params([{ role: "user", content: "think" }], { toolChoice: "required" }));
+const { setModelEffort } = await import("../src/model_settings.ts");
+setModelEffort("deepseek", "test-model-b", "high");
+const reasoner = await completeWithModel(getModel("deepseek:test-model-b")!, params([{ role: "user", content: "think" }], { toolChoice: "required" }));
 const reasonerBody = requests.at(-1)!.body;
-assert(JSON.stringify(reasonerBody.thinking) === '{"type":"enabled"}' && reasonerBody.tool_choice === undefined && reasoner.toolCalls.length === 1, "the thinking slot turns thinking on and drops forced tools");
-passed.push("DeepSeek adapter: OpenAI-compatible, thinking off by default and on for the thinking slot");
+assert(JSON.stringify(reasonerBody.thinking) === '{"type":"enabled"}' && reasonerBody.tool_choice === undefined && reasoner.toolCalls.length === 1, "effort high on the model turns thinking on and drops forced tools");
+passed.push("DeepSeek adapter: OpenAI-compatible, thinking off by default and on when the model's effort is high");
 
 // ---- Kimi: OpenAI-compatible ----
-const kimi = await twoSteps("kimi:main", { toolChoice: { name: "get_current_time" } });
+const kimi = await twoSteps("kimi:test-model-a", { toolChoice: { name: "get_current_time" } });
 assert(requests.some((item) => item.path === "/kimi/chat/completions"), "Kimi goes to its OpenAI-compatible endpoint");
 assert(kimi.first.model === "kimi-test" && kimi.first.tool_choice === undefined, "its model id, and no forced tool_choice");
 const kimiAssistant = (kimi.second.messages as Array<Record<string, unknown>>).find((message) => message.role === "assistant")!;
@@ -250,7 +252,7 @@ assert(requests.filter((item) => item.path.startsWith("/kimi")).every((item) => 
 passed.push("Kimi adapter: OpenAI-compatible through the shared loop, reasoning carried, no forced tool");
 
 // ---- provider state never crosses providers ----
-const crossed = await completeWithModel(getModel("gemini:flash")!, params([
+const crossed = await completeWithModel(getModel("gemini:test-model-a")!, params([
   { role: "user", content: "What time is it?" },
   { role: "assistant", textParts: [], toolCalls: openai.firstResult.toolCalls, providerItems: openai.firstResult.providerItems },
   { role: "tool", toolCallId: openai.firstResult.toolCalls[0]!.id, content: "12:00 IST" },
@@ -262,27 +264,27 @@ passed.push("provider state stays with its provider when a turn moves between th
 openaiFails = true;
 const routed = await complete(
   params([{ role: "user", content: "What time is it?" }], {
-    route: { agentId: "email", models: [getModel("openai:fast")!, getModel("gemini:flash")!] },
+    route: { agentId: "email", models: [getModel("openai:test-model-b")!, getModel("gemini:test-model-a")!] },
   }),
 );
-assert(routed.servedBy === "gemini:flash" && routed.servedModel === getModel("gemini:flash")!.modelId, `OpenAI's 401 falls through to Gemini (${routed.servedBy})`);
+assert(routed.servedBy === "gemini:test-model-a" && routed.servedModel === getModel("gemini:test-model-a")!.modelId, `OpenAI's 401 falls through to Gemini (${routed.servedBy})`);
 assert(isProviderFlagged("openai"), "and pauses OpenAI");
 const skip = requests.length;
-const again = await complete(params([{ role: "user", content: "Again?" }], { route: { agentId: "email", models: [getModel("openai:fast")!, getModel("gemini:flash")!] } }));
-assert(again.servedBy === "gemini:flash" && !requests.slice(skip).some((item) => item.path.startsWith("/openai")), "a paused provider is not called again");
+const again = await complete(params([{ role: "user", content: "Again?" }], { route: { agentId: "email", models: [getModel("openai:test-model-b")!, getModel("gemini:test-model-a")!] } }));
+assert(again.servedBy === "gemini:test-model-a" && !requests.slice(skip).some((item) => item.path.startsWith("/openai")), "a paused provider is not called again");
 clearLlmBackendFlagsForTests();
 openaiFails = false;
 delete process.env.KIMI_API_KEY;
 resetProviderClientsForTests();
-const noKey = await complete(params([{ role: "user", content: "Hi" }], { route: { agentId: "knowledge", models: [getModel("kimi:main")!, getModel("deepseek:flash")!] } }));
-assert(noKey.servedBy === "deepseek:flash", `a provider with no key is skipped without a call (${noKey.servedBy})`);
+const noKey = await complete(params([{ role: "user", content: "Hi" }], { route: { agentId: "knowledge", models: [getModel("kimi:test-model-a")!, getModel("deepseek:test-model-a")!] } }));
+assert(noKey.servedBy === "deepseek:test-model-a", `a provider with no key is skipped without a call (${noKey.servedBy})`);
 const image = await complete({
   system: { cacheable: "x" },
   messages: [{ role: "user", content: [{ type: "image", mediaType: "image/png", data: "iVBORw0KGgo=" }, { type: "text", text: "what is this" }] }],
   tools: [],
-  route: { agentId: "operations", models: [getModel("deepseek:flash")!, getModel("openai:fast")!] },
+  route: { agentId: "operations", models: [getModel("deepseek:test-model-a")!, getModel("openai:test-model-b")!] },
 });
-assert(image.servedBy === "openai:fast", `an image skips a model that can't see (${image.servedBy})`);
+assert(image.servedBy === "openai:test-model-b", `an image skips a model that can't see (${image.servedBy})`);
 passed.push("route: auth failure pauses the provider, no key is skipped, an image skips models without vision");
 
 server.close();

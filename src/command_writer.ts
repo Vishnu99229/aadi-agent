@@ -1,5 +1,5 @@
 import type { gmail_v1 } from "googleapis";
-import { getTaskBackend } from "./chat_backend.js";
+import { JOB } from "./model_settings.js";
 import { searchMemories } from "./db.js";
 import { searchHistory } from "./embeddings.js";
 import { messageHeader } from "./gmail_attachments.js";
@@ -186,8 +186,8 @@ export async function writeCommandEmail(
     ? await senderNameOnThread(input.gmail, input.threadId, input.recipientAddresses[0] ?? "")
     : undefined;
   const result = await complete({
-    backend: getTaskBackend("command"),
-    noFallback: true,
+    // His command emails, on the command-email job's own model.
+    role: JOB.commandEmail,
     task: "command_send",
     effort: "high",
     system: { cacheable: COMMAND_WRITER_SYSTEM },

@@ -1,4 +1,5 @@
 import { completeForJob } from "./job_llm.js";
+import { JOB } from "./model_settings.js";
 import {
   JOB_MAX_STEPS,
   fallbackPlanFromOwnerMessage,
@@ -101,7 +102,7 @@ export async function planJobFromOwnerMessage(
         content: `Vishnu's request:\n<owner_message>\n${ownerText}\n</owner_message>\n\nAttached document metadata (not the text): ${meta}`,
       },
     ],
-  });
+  }, JOB.jobPlanning);
   const rawText = result.textParts.join("\n");
   let parsed: unknown = {};
   try {

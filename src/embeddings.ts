@@ -1,4 +1,6 @@
 import { config } from "./config.js";
+import { EMBEDDINGS_ROLE, getRoleModel } from "./model_settings.js";
+import { registryRatesForModelId } from "./models/registry.js";
 import {
   HISTORY_KEEP_MAX,
   TOOL_STUB_MIN_CHARS,
@@ -6,6 +8,7 @@ import {
   redactAllSecrets,
 } from "./chat_history.js";
 import {
+  embeddingIndexCounts,
   insertMessageEmbedding,
   listMessagesAwaitingEmbedding,
   listSearchableEmbeddings,
@@ -18,17 +21,25 @@ import { logLlmUsage } from "./usage.js";
 import { assertTestSeam } from "./test_seam.js";
 import { kolkataDateKey } from "./web_search.js";
 
-export const EMBED_MODEL = "gemini-embedding-2";
 export const EMBED_DIMS = 768;
-/** Stored on every row. Search compares model and scheme together. */
-export const EMBED_SCHEME = "gemini-embedding-2/768/doc-prefix-v1";
+
+/** The embeddings role's Gemini model, or undefined: then nothing is embedded or searched by meaning. */
+export function embedModel(): string | undefined {
+  const model = getRoleModel(EMBEDDINGS_ROLE);
+  return model?.provider === "gemini" ? model.modelId : undefined;
+}
+
+/** Stored on every row. Search compares model and scheme together, so a new model starts fresh. */
+export function embedScheme(model: string): string {
+  return `${model}/${EMBED_DIMS}/doc-prefix-v1`;
+}
 export const EMBED_MIN_CHARS = 15;
 export { HISTORY_KEEP_MAX };
 export const EMBED_BATCH_LIMIT = 16;
 export const EMBED_SCAN_LIMIT = 500;
 export const EMBED_INTERVAL_MS = 5 * 60 * 1000;
-/** Paid-tier text price. https://ai.google.dev/gemini-api/docs/pricing */
-export const EMBED_TEXT_USD_PER_MILLION = 0.2;
+/** Batches per job run while a backlog (a re-index) remains; one when caught up. */
+export const EMBED_PASSES_PER_RUN = 4;
 /**
  * Phone probes: unrelated tops were cricket 0.630, biryani 0.604, Delhi
  * weather 0.580. A real YouTube-bill query scored 0.876 and 0.790, then
@@ -39,8 +50,9 @@ export const SEARCH_HISTORY_DEFAULT_LIMIT = 8;
 export const SEARCH_HISTORY_MAX_LIMIT = 20;
 export const SEARCH_HISTORY_NO_MATCH = "No matching past conversation found";
 
-const EMBED_URL =
-  "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2:batchEmbedContents";
+function embedUrl(model: string): string {
+  return `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:batchEmbedContents`;
+}
 const TOKEN_SETTING_PREFIX = "embed_tokens:";
 
 export function documentEmbedText(redacted: string): string {
@@ -109,15 +121,16 @@ export interface HistoryHit {
 /** Scores stored rows. Does not write. Excludes the newest kept history rows. */
 export async function scoreHistory(query: string, limit: number): Promise<HistoryHit[]> {
   const redacted = redactForEmbed(query.trim());
-  if (!redacted || (!config.geminiApiKey && !batchEmbedForTests)) {
+  const model = embedModel();
+  if (!redacted || !model || (!config.geminiApiKey && !batchEmbedForTests)) {
     return [];
   }
-  const batch = await batchEmbed([queryEmbedText(redacted)]);
+  const batch = await batchEmbed([queryEmbedText(redacted)], model);
   const queryVector = batch.vectors[0];
   if (!queryVector) {
     return [];
   }
-  const rows = listSearchableEmbeddings(EMBED_MODEL, EMBED_SCHEME, HISTORY_KEEP_MAX);
+  const rows = listSearchableEmbeddings(model, embedScheme(model), HISTORY_KEEP_MAX);
   const ranked = rows
     .map((row) => ({
       score: cosine(queryVector, blobToFloats(row.vector)),
@@ -148,7 +161,7 @@ export interface MessageEmbedResult {
   embedded: number;
   skippedShort: number;
   tokens: number;
-  status: "ok" | "no_key" | "daily_cap" | "http";
+  status: "ok" | "no_key" | "no_model" | "daily_cap" | "http";
   httpStatus?: number;
   ms: number;
 }
@@ -166,12 +179,12 @@ function addTokensToday(now: Date, tokens: number): void {
   setSetting(`${TOKEN_SETTING_PREFIX}${kolkataDateKey(now)}`, String(next));
 }
 
-function markSkipped(row: AwaitingEmbedMessage): void {
+function markSkipped(row: AwaitingEmbedMessage, model: string): void {
   insertMessageEmbedding({
     messageId: row.id,
     createdAt: row.created_at,
-    model: EMBED_MODEL,
-    scheme: EMBED_SCHEME,
+    model,
+    scheme: embedScheme(model),
     dims: EMBED_DIMS,
     vector: null,
     skipReason: "short",
@@ -183,7 +196,7 @@ interface EmbedBatch {
   tokens: number;
 }
 
-type BatchEmbedFn = (texts: readonly string[]) => Promise<EmbedBatch>;
+type BatchEmbedFn = (texts: readonly string[], model: string) => Promise<EmbedBatch>;
 let batchEmbedForTests: BatchEmbedFn | undefined;
 
 export function setBatchEmbedForTests(fn: BatchEmbedFn | undefined): void {
@@ -191,11 +204,11 @@ export function setBatchEmbedForTests(fn: BatchEmbedFn | undefined): void {
   batchEmbedForTests = fn;
 }
 
-async function batchEmbed(texts: readonly string[]): Promise<EmbedBatch> {
+async function batchEmbed(texts: readonly string[], model: string): Promise<EmbedBatch> {
   if (batchEmbedForTests) {
-    return batchEmbedForTests(texts);
+    return batchEmbedForTests(texts, model);
   }
-  const response = await fetch(EMBED_URL, {
+  const response = await fetch(embedUrl(model), {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -203,7 +216,7 @@ async function batchEmbed(texts: readonly string[]): Promise<EmbedBatch> {
     },
     body: JSON.stringify({
       requests: texts.map((text) => ({
-        model: `models/${EMBED_MODEL}`,
+        model: `models/${model}`,
         content: { parts: [{ text }] },
         output_dimensionality: EMBED_DIMS,
       })),
@@ -253,7 +266,13 @@ function httpStatus(error: unknown): number | undefined {
 
 export async function runMessageEmbed(now = new Date()): Promise<MessageEmbedResult> {
   const started = Date.now();
-  const rows = listMessagesAwaitingEmbedding(EMBED_SCAN_LIMIT);
+  const model = embedModel();
+  if (!model) {
+    console.log("message-embed: status=no_model (Settings → Models → Embeddings)");
+    return { embedded: 0, skippedShort: 0, tokens: 0, status: "no_model", ms: Date.now() - started };
+  }
+  // Never embedded, or embedded with another model or scheme: a model change re-indexes.
+  const rows = listMessagesAwaitingEmbedding(EMBED_SCAN_LIMIT, { model, scheme: embedScheme(model) });
   const shorts: AwaitingEmbedMessage[] = [];
   const ready: Array<{ row: AwaitingEmbedMessage; text: string }> = [];
   for (const row of rows) {
@@ -267,7 +286,7 @@ export async function runMessageEmbed(now = new Date()): Promise<MessageEmbedRes
     }
   }
   for (const row of shorts) {
-    markSkipped(row);
+    markSkipped(row, model);
   }
 
   const finish = (
@@ -278,13 +297,15 @@ export async function runMessageEmbed(now = new Date()): Promise<MessageEmbedRes
       skippedShort: shorts.length,
       ms: Date.now() - started,
     };
+    const counts = embeddingIndexCounts({ model, scheme: embedScheme(model) });
+    const reindex = counts.stale > 0 ? ` reindex=${counts.done}/${counts.total}` : "";
     if (result.status === "http") {
       console.log(
-        `message-embed: provider=gemini status=${result.httpStatus ?? "error"} embedded=0 skipped_short=${result.skippedShort}`,
+        `message-embed: provider=gemini status=${result.httpStatus ?? "error"} embedded=0 skipped_short=${result.skippedShort}${reindex}`,
       );
     } else {
       console.log(
-        `message-embed: status=${result.status} embedded=${result.embedded} skipped_short=${result.skippedShort} tokens=${result.tokens} ms=${result.ms}`,
+        `message-embed: status=${result.status} embedded=${result.embedded} skipped_short=${result.skippedShort} tokens=${result.tokens} ms=${result.ms}${reindex}`,
       );
     }
     return result;
@@ -315,7 +336,7 @@ export async function runMessageEmbed(now = new Date()): Promise<MessageEmbedRes
 
   let batch: EmbedBatch;
   try {
-    batch = await batchEmbed(chosen.map((item) => item.text));
+    batch = await batchEmbed(chosen.map((item) => item.text), model);
   } catch (error) {
     const status = httpStatus(error);
     return finish({
@@ -331,8 +352,8 @@ export async function runMessageEmbed(now = new Date()): Promise<MessageEmbedRes
     insertMessageEmbedding({
       messageId: item.row.id,
       createdAt: item.row.created_at,
-      model: EMBED_MODEL,
-      scheme: EMBED_SCHEME,
+      model,
+      scheme: embedScheme(model),
       dims: EMBED_DIMS,
       vector: floatsToBlob(batch.vectors[i]!),
       skipReason: null,
@@ -341,18 +362,87 @@ export async function runMessageEmbed(now = new Date()): Promise<MessageEmbedRes
   addTokensToday(now, batch.tokens);
   logLlmUsage({
     task: "embedding",
-    model: EMBED_MODEL,
+    model,
     inputTokens: batch.tokens,
     cacheWriteTokens: 0,
     cacheReadTokens: 0,
     outputTokens: 0,
-    costUsd: (batch.tokens * EMBED_TEXT_USD_PER_MILLION) / 1_000_000,
+    // Unknown (0) until a price is set for this model in Settings.
+    costUsd: (batch.tokens * (registryRatesForModelId(model)?.inputCostPerMillion ?? 0)) / 1_000_000,
   });
   return finish({ embedded: chosen.length, tokens: batch.tokens, status: "ok" });
 }
 
+export interface EmbeddingProgress {
+  model: string;
+  /** Messages embedded (or marked too short) with the current model and scheme. */
+  done: number;
+  total: number;
+  /** Messages whose only row is still from another model: a re-index is under way. */
+  stale: number;
+}
+
+/** Undefined when no embeddings model is set. */
+export function embeddingProgress(): EmbeddingProgress | undefined {
+  const model = embedModel();
+  return model ? { model, ...embeddingIndexCounts({ model, scheme: embedScheme(model) }) } : undefined;
+}
+
+/** For Settings → Models: "x of y re-indexed" while a re-index runs. */
+export function embeddingProgressLine(): string | undefined {
+  const progress = embeddingProgress();
+  if (!progress) {
+    return undefined;
+  }
+  if (progress.stale > 0) {
+    return `Re-index: ${progress.done} of ${progress.total} re-indexed. Search uses only ${progress.model} vectors meanwhile.`;
+  }
+  return progress.done < progress.total
+    ? `Index: ${progress.done} of ${progress.total} messages embedded.`
+    : `Index: all ${progress.total} messages embedded.`;
+}
+
+let jobRegistered = false;
+let inFlight: Promise<void> | undefined;
+
+/** One job run: batches until caught up, at most EMBED_PASSES_PER_RUN; never two at once. */
+function embedPass(): Promise<void> {
+  inFlight ??= (async () => {
+    try {
+      for (let pass = 0; pass < EMBED_PASSES_PER_RUN; pass += 1) {
+        const result = await runMessageEmbed();
+        if (result.status !== "ok" || result.embedded < EMBED_BATCH_LIMIT) {
+          break;
+        }
+      }
+    } finally {
+      inFlight = undefined;
+    }
+  })();
+  return inFlight;
+}
+
+/**
+ * After the Message search model changed: start the re-index now rather than
+ * at the next tick. Messages still on the old model are queued by the job
+ * itself, so a change made anywhere (the panel, set-model) is picked up anyway.
+ */
+export function requestEmbeddingReindex(): void {
+  const progress = embeddingProgress();
+  if (progress) {
+    console.log(`message-embed: model is ${progress.model}; re-index started (${progress.done} of ${progress.total} done).`);
+  }
+  if (!jobRegistered) {
+    return;
+  }
+  void embedPass().catch((error: unknown) => {
+    console.error(`message-embed: re-index pass failed (${error instanceof Error ? error.name : "UnknownError"}).`);
+  });
+}
+
 export function registerMessageEmbed(): IntervalJob {
+  jobRegistered = true;
   return everyMs("message-embed", EMBED_INTERVAL_MS, async () => {
-    await runMessageEmbed();
+    await embedPass();
   }, { runImmediately: true });
 }

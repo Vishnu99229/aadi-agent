@@ -3,9 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Context } from "grammy";
 import { config } from "./config.js";
+import { getRoleModel, NoModelError, VOICE_STT_ROLE } from "./model_settings.js";
 
 const SARVAM_STT_URL = "https://api.sarvam.ai/speech-to-text";
-const SARVAM_MODEL = "saaras:v4";
 const MAX_VOICE_SECONDS = 30;
 const MAX_TELEGRAM_FILE_BYTES = 20 * 1024 * 1024;
 
@@ -55,19 +55,29 @@ async function downloadTelegramVoice(
   await writeFile(destination, audio);
 }
 
+/** The speech-to-text role's Sarvam model. Not set: NoModelError, never another model. */
+function sttModel(): string {
+  const model = getRoleModel(VOICE_STT_ROLE);
+  if (model?.provider !== "sarvam") {
+    throw new NoModelError(VOICE_STT_ROLE);
+  }
+  return model.modelId;
+}
+
 async function transcribeAudio(filePath: string): Promise<string> {
+  const model = sttModel();
   const audio = await readFile(filePath);
   const form = new FormData();
 
-  // Telegram voice notes are OGG/Opus, which Sarvam accepts directly. Saaras
-  // v4 is the current recommended model. "unknown" enables language detection,
-  // while codemix preserves mixed English/Indic speech in readable scripts.
+  // Telegram voice notes are OGG/Opus, which Sarvam accepts directly. "unknown"
+  // enables language detection, while codemix preserves mixed English/Indic
+  // speech in readable scripts.
   form.append(
     "file",
     new Blob([new Uint8Array(audio)], { type: "audio/ogg" }),
     "voice.ogg",
   );
-  form.append("model", SARVAM_MODEL);
+  form.append("model", model);
   form.append("mode", "codemix");
   form.append("language_code", "unknown");
 
@@ -91,6 +101,8 @@ async function transcribeAudio(filePath: string): Promise<string> {
 }
 
 export async function transcribeTelegramVoice(ctx: Context): Promise<string> {
+  // Checked before anything is downloaded: no model set means no transcription.
+  sttModel();
   const duration = ctx.message?.voice?.duration;
   if (typeof duration !== "number") {
     throw new Error("The Telegram update does not contain a voice note.");

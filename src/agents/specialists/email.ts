@@ -1,6 +1,7 @@
 import { matchAnswer, whichQuestion, type Contact } from "../../contact_logic.js";
 import { resolveContact } from "../../contacts.js";
 import { buttonRows, extractFields } from "../helpers.js";
+import { JOB } from "../../model_settings.js";
 import type { CapabilityContext, SpecialistDefinition, Stoppable } from "../specialist.js";
 import { InputRequiredSignal } from "../types.js";
 
@@ -176,6 +177,7 @@ export const emailAgent: SpecialistDefinition = {
           ...(latest.account === "work" || latest.account === "personal" ? { account: latest.account } : {}),
         });
         const fields = await extractFields<{ confirmed_time: string | null; summary: string | null }>(ctx, {
+          role: JOB.checkReply,
           instruction:
             "This is an email reply. Did the sender confirm one specific meeting time? Give confirmed_time as ISO 8601 with the +05:30 offset only if they clearly agreed to one exact date and time; otherwise null. Give summary as one short sentence saying what they replied.",
           data: `Date header: ${latest.date ?? ""}\n${body}`,

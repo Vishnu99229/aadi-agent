@@ -3,7 +3,7 @@ import "dotenv/config";
 process.env.LLM_PROVIDER ??= "claude";
 process.env.TELEGRAM_BOT_TOKEN ??= "test-token";
 process.env.OWNER_TELEGRAM_ID ??= "1";
-process.env.CLAUDE_MODEL ??= "claude-haiku-4-5";
+process.env.CLAUDE_MODEL ??= "test-model-a";
 process.env.ANTHROPIC_API_KEY ??= "test-key";
 process.env.BRIEF_TIME ??= "08:00";
 process.env.GEMINI_API_KEY ??= "test-key";

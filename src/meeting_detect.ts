@@ -1,4 +1,5 @@
 import { completeBackground } from "./llm.js";
+import { JOB } from "./model_settings.js";
 
 export const SENDER_TYPES = [
   "prospect_enquiry",
@@ -292,6 +293,7 @@ export async function detectMeetingRequest(input: {
 }): Promise<MeetingDetection> {
   const legacy = input.system === DETECT_SYSTEM_LEGACY;
   const result = await completeBackground({
+    role: JOB.meetingDetection,
     system: { cacheable: input.system ?? DETECT_SYSTEM },
     messages: [
       {
@@ -325,6 +327,7 @@ export async function mapReplyToSlot(input: {
   body: string;
 }): Promise<MeetingReplyMapping> {
   const result = await completeBackground({
+    role: JOB.meetingDetection,
     system: { cacheable: REPLY_SYSTEM },
     messages: [
       {
@@ -353,6 +356,7 @@ export async function draftOpeningLine(input: {
   body: string;
 }): Promise<string> {
   const result = await completeBackground({
+    role: JOB.meetingDetection,
     system: { cacheable: OPENING_SYSTEM },
     messages: [
       {

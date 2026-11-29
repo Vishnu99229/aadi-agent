@@ -32,6 +32,7 @@ import {
 } from "../src/db.ts";
 import { setApprovalsTestHooks, handleApprovalCallback, retireOwnerDraft } from "../src/approvals.ts";
 import { setRouteModelCompleteForTests } from "../src/llm.ts";
+import { JOB, setRoleModel } from "../src/model_settings.ts";
 import { resetAgentModelSettings, setAgentModelSetting } from "../src/models/agent_models.ts";
 import { attendeesForEmailDraft, attendeesForNewMeeting, noteCalendarReference, resetOwnerCalendarTestHooks, reviseReferencedMeeting, setOwnerCalendarTestHooks } from "../src/owner_calendar.ts";
 import { handler as draftNewEmail } from "../src/tools/draft_new_email.ts";
@@ -135,10 +136,12 @@ setApprovalsTestHooks({ telegram, gmailFor: () => gmail });
 const modelsUsed: string[] = [];
 let lastFacts = "";
 let failPrimary = false;
-setAgentModelSetting("email", { primary: "anthropic:haiku", fallbacks: ["anthropic:sonnet"] });
+setAgentModelSetting("email", { primary: "anthropic:test-model-b", fallbacks: ["anthropic:test-model-a"] });
+// Drafts are written on the draft-revision job's own model, not the Email Agent's.
+setRoleModel(JOB.draftRevision, "anthropic", "test-model-b", "test");
 setRouteModelCompleteForTests(async (spec, params) => {
   modelsUsed.push(spec.key);
-  if (failPrimary && spec.key === "anthropic:haiku") {
+  if (failPrimary && spec.key === "anthropic:test-model-b") {
     throw new Error("primary down");
   }
   const facts = params.messages.map((message) => (typeof message.content === "string" ? message.content : "")).join("\n");
@@ -247,7 +250,7 @@ const say = (text: string, now = NOW) =>
   assert.match(card.text, /raghavendra\.kv@tenxpipe\.com/i);
   assert.match(card.text, /Epicode can look at your dialer/i);
   assert.doesNotMatch(card.text, /Raghavendra wants dialer and automated flows like KYC/);
-  assert.equal(modelsUsed[0], "anthropic:haiku");
+  assert.equal(modelsUsed[0], "anthropic:test-model-b");
   assert.match(card.text, /Vishnu Rajan/);
   assert.match(card.text, /Epicode/);
   assert.doesNotMatch(card.text, /BotCompose/);
@@ -563,8 +566,12 @@ const say = (text: string, now = NOW) =>
   applyOwnerContextTurn(chat, "raghavendra.kv@tenxpipe.com", 2, NOW);
   const ready = applyOwnerContextTurn(chat, "It's about the dialer.", 3, NOW);
   assert.equal(ready.publishDraft, true);
-  assert.equal((await publishReadyDraft(chat, NOW)).posted, true);
-  assert.deepEqual(modelsUsed.slice(0, 2), ["anthropic:haiku", "anthropic:sonnet"]);
+  // A job has one model: when it fails, no other model writes in its place.
+  assert.equal((await publishReadyDraft(chat, NOW)).posted, false);
+  assert.ok(
+    modelsUsed.length > 0 && modelsUsed.every((key) => key === "anthropic:test-model-b"),
+    `only the job's own model was tried (${modelsUsed.join(", ")})`,
+  );
   failPrimary = false;
   resetAgentModelSettings();
 }

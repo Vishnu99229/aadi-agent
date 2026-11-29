@@ -3,6 +3,7 @@ import { URL } from "node:url";
 import { config } from "./config.js";
 import { SUMMARISE_SYSTEM, redactAllSecrets } from "./chat_history.js";
 import { insertLocalModelRun, latestLocalModelRun } from "./db.js";
+import { getRoleModel, LOCAL_ROLE } from "./model_settings.js";
 import { assertTestSeam } from "./test_seam.js";
 
 export const LOCAL_CONNECT_TIMEOUT_MS = 3_000;
@@ -44,8 +45,13 @@ function baseUrl(): string {
   return (overridesForTests?.url ?? config.localModelUrl).replace(/\/$/, "");
 }
 
+/** The local role's model; "" when it is not set, and then nothing runs locally. */
 function modelName(): string {
-  return overridesForTests?.model ?? config.localModelName;
+  if (overridesForTests?.model !== undefined) {
+    return overridesForTests.model;
+  }
+  const model = getRoleModel(LOCAL_ROLE);
+  return model?.provider === "ollama" ? model.modelId : "";
 }
 
 function fetchImpl(): typeof fetch {
@@ -61,7 +67,7 @@ export function formatLocalModelHealthLine(now = new Date()): string {
     return "local-model: off";
   }
   const latest = latestLocalModelRun();
-  const target = `${modelName()} @ ${baseUrl()}`;
+  const target = `${modelName() || "(local model not set)"} @ ${baseUrl()}`;
   if (!latest) {
     return `local-model: shadow ${target} (no runs yet)`;
   }
@@ -193,6 +199,9 @@ export function maybeShadowFoldSummary(params: ShadowFoldParams): void {
 
 async function runShadowFold(params: ShadowFoldParams): Promise<void> {
   const localModel = modelName();
+  if (!localModel) {
+    return;
+  }
   const started = nowMs();
   try {
     const result = await callLocalChat({
