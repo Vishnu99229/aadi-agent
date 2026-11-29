@@ -4,7 +4,7 @@ import type { Api, Context } from "grammy";
 import type { gmail_v1 } from "googleapis";
 import { handleApprovalCallback, queueDraftApproval, resendDraftCard, sendPendingDraftByText, setApprovalsTestHooks } from "../src/approvals.ts";
 import { clearPendingAction } from "../src/action_context.ts";
-import { defaultToolNames, runAgent } from "../src/agent.ts";
+import { defaultToolNames, newRunReport, runAgent } from "../src/agent.ts";
 import { issueGrant, revokeGrant } from "../src/agents/auth.ts";
 import { dispatchTool, newTurnContext, closeTurnContext, takeWorkflowToolRuns } from "../src/agents/dispatch.ts";
 import { startWorkflow } from "../src/agents/engine.ts";
@@ -2804,21 +2804,21 @@ await expectCancelled("delete_task", async (row) => {
   const from = "Recovery <recovery@reliable.example>";
   const body = "Hi,\n\nHere is the note.";
   const original = mail({ threadId: "tool-recovery-thread", from, to: ME, subject, body, at: Date.now() });
-  const dispatch = (name: string, input: unknown, userText: string, modelCalled = true) => {
+  const dispatch = (name: string, input: unknown, userText: string) => {
     // His message comes after every card it may confirm: above the newest processed
     // message, which earlier blocks push past any fixed base.
     const confirmation = { chatId: 91, messageId: Math.max(latestProcessedMessageId(), 250_000) + nextTurn() };
     const grant = issueGrant({ source: "owner_chat", confirmation, ownerText: userText });
     const ctx = newTurnContext({ title: "Email recovery test", grant });
     const send = (tool: string, args: unknown) => dispatchTool({ id: `call-${nextTurn()}`, name: tool, input: args, execution: "client" },
-      { iteration: 1, calledTools: [tool], confirmation, userText, modelCalled }, ctx);
+      { iteration: 1, calledTools: [tool], confirmation, userText, modelCalled: true }, ctx);
     const result = send(name, input);
     return { result, send, journal: ctx.emailTurn, close: () => { closeTurnContext(ctx); revokeGrant(grant.ref); } };
   };
   const expectRecovery = async (
-    name: string, input: unknown, words: string, reason: string, readsOnly: boolean, modelCalled = true,
+    name: string, input: unknown, words: string, reason: string, readsOnly: boolean,
   ) => {
-    const call = dispatch(name, input, words, modelCalled);
+    const call = dispatch(name, input, words);
     try {
       const output = await call.result;
       const info = output.emailRecovery;
@@ -2927,28 +2927,53 @@ await expectCancelled("delete_task", async (row) => {
   users.messages.list = (async (input: { q?: string }) => input.q?.includes("in:sent")
     ? { data: { messages: [{ id: outreach.id, threadId: outreach.threadId }] } } : list(input as never)) as typeof list;
   try {
+    const sequenceCommand = `Start 3 follow-ups for ${prospect}`;
+    const sequenceArgs = { prospect, total_steps: 3 };
+    const sequenceTurn = () => ({ chatId: 92, messageId: 250_000 + nextTurn() });
+    const noActionReport = newRunReport();
+    const noActionText = "I haven't set up the follow-ups.";
+    const cardsBefore = told.length;
+    const sendsBefore = sends.length;
+    const draftSendsBefore = draftsSent.length;
+    chatScript = () => modelReply({ text: noActionText });
+    const noAction = await runAgent(sequenceCommand, {
+      skipHistory: true, sendConfirmation: sequenceTurn(), report: noActionReport,
+    });
+    assert(noAction === noActionText && noActionReport.llmCalls === 1 && noActionReport.tools.length === 0,
+      `a model reply with no tool call stays a no-action turn: ${noAction}`);
+    assert(getSalesSequenceByThread(outreach.threadId) === undefined && told.length === cardsBefore &&
+      sends.length === sendsBefore && draftsSent.length === draftSendsBefore,
+      "the owner request alone creates no sequence, card or email");
+
     await expectRecovery("start_sequence", { prospect: "" }, "Start a sequence for them", "input_needed", false);
     telegramFails.send = true;
     try {
-      const unknown = await expectRecovery("start_sequence", { prospect }, `Start 3 follow-ups for ${prospect}`, "write_unconfirmed", true, false);
+      const unknown = await expectRecovery("start_sequence", { ...sequenceArgs, preview: true },
+        `Show me a Start card for 3 follow-ups for ${prospect}`, "write_unconfirmed", true);
       assert(unknown.emailRecovery?.state.sequence_status === "proposed" && getSalesSequenceByThread(outreach.threadId)?.status === "proposed",
         "an unconfirmed card stays proposed and never enrolls");
     } finally {
       telegramFails.send = false;
     }
 
-    chatScript = (params) => {
-      if (params.messages.some(m => m.role === "assistant" && m.toolCalls.some(call => call.id.startsWith("code_start_sequence_")))) {
-        return modelReply({ text: "You can review the suggested follow-ups." });
-      }
-      return modelReply({ text: "I will do that." });
-    };
-    const fallback = await runAgent(`Start 3 follow-ups for ${prospect}`, { backend: "claude", skipHistory: true, sendConfirmation: { chatId: 92, messageId: 250_000 + nextTurn() } });
-    assert(fallback.includes("Start card posted for") && fallback.endsWith("You can review the suggested follow-ups."), "the fallback adds the card outcome before the model's prose");
+    const previewText = "You can review the suggested follow-ups.";
+    chatScript = params => params.messages.at(-1)?.role === "tool" ? modelReply({ text: previewText })
+      : modelReply({ tools: [{ name: "start_sequence", input: { ...sequenceArgs, preview: true } }] });
+    const preview = await runAgent(`Show me a Start card for 3 follow-ups for ${prospect}`, {
+      skipHistory: true, sendConfirmation: sequenceTurn(),
+    });
+    const proposed = getSalesSequenceByThread(outreach.threadId);
+    assert(told.length === cardsBefore + 1 && buttons(told[cardsBefore]!).some(button => button.text === "Start"),
+      "the model's explicit preview posts one Start card");
+    assert(proposed?.status === "proposed" && listSalesSequenceSteps(proposed.id).length === 0,
+      "the preview leaves the sequence proposed with no enrolled steps");
+    assert(preview.startsWith("Start card posted for") && preview.endsWith(`\n\n${previewText}`),
+      `the confirmed card outcome comes before the model's prose: ${preview}`);
+
     chatScript = params => params.messages.at(-1)?.role === "tool" ? modelReply({ text: "The original discussion was about a partnership." })
-      : modelReply({ tools: [{ name: "start_sequence", input: { prospect } }] });
-    const enrolled = await runAgent(`Start 3 follow-ups for ${prospect}`, {
-      backend: "claude", skipHistory: true, sendConfirmation: { chatId: 92, messageId: 250_000 + nextTurn() },
+      : modelReply({ tools: [{ name: "start_sequence", input: sequenceArgs }] });
+    const enrolled = await runAgent(sequenceCommand, {
+      skipHistory: true, sendConfirmation: sequenceTurn(),
     });
     assert(getSalesSequenceByThread(outreach.threadId)?.status === "active" &&
       enrolled.split("\n").filter(line => line.startsWith("Started 3 follow-ups to")).length === 1 &&
@@ -3069,7 +3094,7 @@ await expectCancelled("delete_task", async (row) => {
     if (++steps === 1) return modelReply({ tools: [{ name: "draft_new_email", input: { ...first, subject: "Before model failure" } }] });
     throw new Error("model failed after Gmail and Telegram acknowledged their writes");
   };
-  const failed = await runAgent("Draft a note", { skipHistory: true, toolNames: ["draft_new_email"], backend: "claude" });
+  const failed = await runAgent("Draft a note", { skipHistory: true, toolNames: ["draft_new_email"] });
   assert(failed.includes("Draft created for outcome-one@reliable.example on 'Before model failure'."), "the outcome survives the model failure");
 
   const confirmation = { chatId: 94, messageId: 250_000 + nextTurn() };
