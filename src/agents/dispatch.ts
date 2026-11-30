@@ -1,7 +1,7 @@
 import type { ToolCall } from "../llm.js";
 import { isSuccessfulToolResult } from "../receipt.js";
 import {
-  emailRecoveryFor, emailRecoveryOperation, hasEmailRecovery, recordEmailRecovery,
+  emailRecoveryFor, emailWriteOperationKey, hasEmailRecovery, recordEmailRecovery,
   type EmailRecovery, type EmailRecoveryUpdate,
 } from "../email_recovery.js";
 import {
@@ -183,25 +183,9 @@ export function newTurnContext(input: {
   };
 }
 
+/** Same structural key as email recoveries, dedupe and in-flight joins. */
 function stableKey(name: string, input: unknown): string {
-  const sort = (value: unknown): unknown => {
-    if (Array.isArray(value)) {
-      return value.map(sort);
-    }
-    if (value && typeof value === "object") {
-      return Object.fromEntries(
-        Object.entries(value as Record<string, unknown>)
-          .sort(([left], [right]) => left.localeCompare(right))
-          .map(([key, child]) => [key, sort(child)]),
-      );
-    }
-    return value;
-  };
-  try {
-    return `${name}:${JSON.stringify(sort(input))}`;
-  } catch {
-    return `${name}:?`;
-  }
+  return emailWriteOperationKey(name, input);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -240,9 +224,15 @@ export async function dispatchTool(
   turn: ToolTurn,
   ctx: TurnContext,
 ): Promise<ToolOutcome> {
+  // `fresh` is for the cache only; the tool never sees it. Deny and run share this input.
+  const fresh = isRecord(call.input) && call.input.fresh === true;
+  const input = isRecord(call.input) && "fresh" in call.input ? withoutFresh(call.input) : call.input;
+  const key = stableKey(call.name, input);
   const deny = (content: string, reason: "not_authorized" | "write_unconfirmed"): ToolOutcome => {
-    const recovery = emailRecoveryFor(call.name, call.input, turn, content, new EmailOperationError(content, reason));
-    if (recovery) recordEmailRecovery(ctx.emailTurn, { operation: emailRecoveryOperation(call.name, call.input), recovery });
+    const recovery = emailRecoveryFor(call.name, input, turn, content, new EmailOperationError(content, reason));
+    if (recovery) {
+      recordEmailRecovery(ctx.emailTurn, { operation: key, recovery });
+    }
     return { content, isError: true, emailRecovery: recovery };
   };
   if (ctx.allowed && !ctx.allowed.has(call.name)) {
@@ -270,11 +260,7 @@ export async function dispatchTool(
     return deny("An email write is unconfirmed. Use read-only tools to check what happened.", "write_unconfirmed");
   }
 
-  // `fresh` is for the cache only; the tool never sees it.
-  const fresh = isRecord(call.input) && call.input.fresh === true;
-  const input = isRecord(call.input) && "fresh" in call.input ? withoutFresh(call.input) : call.input;
   const repeatable = ownership.effect === "read";
-  const key = stableKey(call.name, input);
   const failed = ctx.emailFailures.get(key);
   if (failed) return failed;
   // A write is never run twice in a turn. A read is, unless this answer is a
@@ -409,7 +395,8 @@ async function runCall(
   const ok = isSuccessfulToolResult(outcome.content, outcome.isError);
   if (tracksRecovery && !stubbed) {
     const recovery = emailRecoveryFor(call.name, input, turn, outcome.content, observation.failure, outcome.isError);
-    const operation = emailRecoveryOperation(call.name, input, observation.target ?? observation.failure?.evidence);
+    // Same structural key as deny(), dedupe and in-flight joins.
+    const operation = key;
     if (recovery) {
       outcome.emailRecovery = recovery;
       outcome.emailRecoveryUpdate = { operation, recovery };

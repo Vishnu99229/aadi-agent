@@ -898,8 +898,13 @@ async function runAgentLoop(
     }
     if (effect && effect !== "read" && (!receipt.success || extra.recovery)) {
       writeFailed = true;
-      const reason = extra.recovery?.userMessage ?? receipt.content;
-      if (reason?.trim()) turnContext.emailTurn.notices.add(reason);
+      // Email write failures live in recoveries (keyed by execution). Do not also
+      // park them in the unkeyed notices set — that collapses distinct ops and
+      // leaves stale lines after a same-key acknowledge.
+      if (!hasEmailRecovery(receipt.name)) {
+        const reason = extra.recovery?.userMessage ?? receipt.content;
+        if (reason?.trim()) turnContext.emailTurn.notices.add(reason);
+      }
     }
     if (effect && effect !== "read" && receipt.success && !extra.recovery) {
       turnContext.emailTurn.changed.add(receipt.name);

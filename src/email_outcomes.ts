@@ -1,6 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { parseAddressList } from "./address_list.js";
-import type { EmailRecovery, EmailRecoveryUpdate } from "./email_recovery.js";
+import {
+  formatRecoveryNotice, toolFromOperationKey,
+  type EmailRecovery, type EmailRecoveryUpdate,
+} from "./email_recovery.js";
 
 export interface EmailOutcome {
   id: string;
@@ -96,11 +99,25 @@ export function turnMayHaveChanged(journal: EmailTurnOutcomes): boolean {
 
 /** Put recorded outcomes and notices before the reply, leaving its prose intact. */
 export function renderEmailOutcomes(journal: EmailTurnOutcomes, reply: string): string {
-  const lines = new Set([...journal.writes.values()].map(outcome => outcome.line));
-  for (const notice of journal.notices) lines.add(notice);
-  for (const recovery of journal.recoveries.values()) lines.add(recovery.userMessage);
-  if (lines.size === 0) return reply;
-  const report = [...lines].join("\n");
+  const lines: string[] = [];
+  const seenWrites = new Set<string>();
+  for (const outcome of journal.writes.values()) {
+    if (seenWrites.has(outcome.line)) continue;
+    seenWrites.add(outcome.line);
+    lines.push(outcome.line);
+  }
+  const seenNotices = new Set<string>();
+  for (const notice of journal.notices) {
+    if (seenNotices.has(notice)) continue;
+    seenNotices.add(notice);
+    lines.push(notice);
+  }
+  // Each unresolved operation failure is emitted once, even when messages match.
+  for (const [operation, recovery] of journal.recoveries) {
+    lines.push(formatRecoveryNotice(recovery, toolFromOperationKey(operation), operation));
+  }
+  if (lines.length === 0) return reply;
+  const report = lines.join("\n");
   return reply === "" ? report : `${report}\n\n${reply}`;
 }
 

@@ -29,7 +29,7 @@ export interface EmailRecovery {
   userMessage: string;
 }
 
-export type EmailRecoveryUpdate = { operation: string | symbol } & (
+export type EmailRecoveryUpdate = { operation: string } & (
   { recovery: EmailRecovery } | { acknowledged: true }
 );
 
@@ -43,8 +43,40 @@ export function recordEmailRecovery(journal: EmailTurnOutcomes, update: EmailRec
     // A blocked call cannot replace the original uncertainty with a new notice.
     if (!previous?.read_only) journal.recoveries.set(update.operation, update.recovery);
   } else {
+    // Only this exact execution key is cleared — never an unrelated failure.
     journal.recoveries.delete(update.operation);
   }
+}
+
+/**
+ * Structural identity for one email write execution. Matches the dispatcher's
+ * dedupe/inflight key: tool name + canonical tool arguments. Recipient, thread
+ * or failure text alone never form the key — two creates to the same address
+ * with different arguments stay independent, and a success clears a failure
+ * only when the arguments are the same execution.
+ */
+export function emailWriteOperationKey(tool: string, input: unknown): string {
+  const sort = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(sort);
+    if (value && typeof value === "object") {
+      return Object.fromEntries(
+        Object.entries(value as Record<string, unknown>)
+          .sort(([left], [right]) => left.localeCompare(right))
+          .map(([key, child]) => [key, sort(child)]),
+      );
+    }
+    return value;
+  };
+  try {
+    return `${tool}:${JSON.stringify(sort(input))}`;
+  } catch {
+    return `${tool}:?`;
+  }
+}
+
+/** @deprecated Prefer emailWriteOperationKey; kept as the recovery-facing name. */
+export function emailRecoveryOperation(tool: string, input: unknown, _target?: EmailOperationError["evidence"]): string {
+  return emailWriteOperationKey(tool, input);
 }
 
 function textField(input: unknown, key: string): string | undefined {
@@ -57,27 +89,6 @@ function recipientField(input: unknown): string | undefined {
   const to = (input as { to?: unknown } | null)?.to;
   if (!Array.isArray(to)) return textField(input, "to") ?? textField(input, "prospect");
   return to.filter((item): item is string => typeof item === "string").join(", ") || undefined;
-}
-
-function normalizedRecipients(header: string | undefined): string | undefined {
-  return parseAddressList(header ?? "").map(({ email }) => email).sort().join(",") || undefined;
-}
-
-export function emailRecoveryOperation(tool: string, input: unknown, target?: EmailOperationError["evidence"]): string | symbol {
-  const account = textField(input, "account") === "personal" ? "personal" : "work";
-  const identities = [
-    ["draft_id", textField(input, "draft_id")],
-    ["email_id", textField(input, "email_id")],
-    ["thread_id", textField(input, "thread_id")],
-    ["recipient", normalizedRecipients(recipientField(input))],
-    ["draft_id", target?.draftId],
-    ["email_id", target?.messageId],
-    ["thread_id", target?.threadId],
-    ["recipient", normalizedRecipients(target?.recipient)],
-  ];
-  const identity = identities.find(([, value]) => value);
-  // Without an ID or deliverable address we cannot match a later call safely.
-  return identity ? JSON.stringify([tool, account, ...identity]) : Symbol(tool);
 }
 
 function commandRecord(account: GoogleAccountId, turn: ToolTurn) {
@@ -149,11 +160,15 @@ export function emailRecoveryFor(tool: string, input: unknown, turn: ToolTurn, c
     : undefined;
   const choice = evidence?.choiceId ? getCommandChoice(evidence.choiceId) : undefined;
   const status = closed?.status ?? (uncertainty ? "unconfirmed" : undefined) ?? draft?.status ?? boundSchedule?.status ?? seq?.status ?? choice?.status ?? command?.status ?? "no_matching_record";
+  const subject = (textField(input, "subject") ?? draft?.subject)?.replace(/["\\\r\n]/g, " ");
+  const sourceMessageId = evidence?.messageId ?? textField(input, "email_id");
   const state: EmailRecovery["state"] = {
     status, account: closed?.account ?? account,
     ...(draftId ? { draft_id: draftId } : {}),
+    ...(sourceMessageId ? { email_id: sourceMessageId } : {}),
     ...(recipient ? { recipient } : {}),
     ...(threadId ? { thread_id: threadId } : {}),
+    ...(subject ? { subject } : {}),
     ...(sentId ? { sent_message_id: sentId } : {}),
     ...(sentAt ? { sent_at: sentAt, sent_at_ist: emailOutcomeTime(sentAt) ?? null } : {}),
     ...(uncertainty ? { attempted_at: uncertainty.attempted_at } : {}),
@@ -164,7 +179,6 @@ export function emailRecoveryFor(tool: string, input: unknown, turn: ToolTurn, c
     ...(choice ? { choice_id: choice.id, choice_status: choice.status } : {}),
   };
   const addresses = parseAddressList(recipient ?? "").map(item => item.email);
-  const subject = (textField(input, "subject") ?? draft?.subject)?.replace(/["\\\r\n]/g, " ");
   const target = addresses[0] ?? (tool === "start_sequence" ? recipient?.replace(/["\\\r\n]/g, " ").trim() : undefined);
   const location = evidence?.lookup ?? (tool === "start_sequence" || status === "sent" || uncertainty ? "sent" : "anywhere");
   const query = [`in:${location}`,
@@ -181,7 +195,6 @@ export function emailRecoveryFor(tool: string, input: unknown, turn: ToolTurn, c
       : "The historical row has no thread ID. Read the sent message to recover it before drafting a reply.";
     return { reason: "draft_closed", state, next: readSent, read_only: readOnly, terminal: true, userMessage };
   }
-  const sourceMessage = evidence?.messageId ?? textField(input, "email_id");
   let next: NextAction;
   if (readOnly) next = draftId && tool === "update_draft" && !uncertainty ? readDraft : search;
   else if (reason === "approval_required") next = { owner_input: tool === "start_sequence" ? "Wait for Vishnu to tap Start." : "Wait for Vishnu to tap Send or Confirm on the shown card." };
@@ -190,7 +203,7 @@ export function emailRecoveryFor(tool: string, input: unknown, turn: ToolTurn, c
   else if (reason === "card_not_shown" && draftId) next = draft?.telegram_message_id
     ? { tool: "resend_draft_card", arguments: { draft_id: draftId } }
     : readDraft;
-  else if (reason === "provider_read_failed" && (tool === "draft_reply" || tool === "start_sequence") && sourceMessage) next = { tool: "read_email", arguments: { id: sourceMessage, account } };
+  else if (reason === "provider_read_failed" && (tool === "draft_reply" || tool === "start_sequence") && sourceMessageId) next = { tool: "read_email", arguments: { id: sourceMessageId, account } };
   else if ((reason === "provider_read_failed" || reason === "provider_rejected") && draftId && status !== "superseded" && status !== "discarded") next = readDraft;
   else if (reason === "refused" || reason === "excluded" || reason === "already_handled") {
     next = { owner_input: reason === "excluded" ? "A different eligible thread in work Sent mail is required."
@@ -206,4 +219,38 @@ export function emailRecoveryFor(tool: string, input: unknown, turn: ToolTurn, c
 export function emailRecoveryForModel(recovery: EmailRecovery): string {
   const { userMessage: _userMessage, ...modelOnly } = recovery;
   return `\n\nEmail recovery (recorded data and next step): ${JSON.stringify(modelOnly)}`;
+}
+
+function operationFingerprint(operation: string): string {
+  let hash = 0;
+  for (let index = 0; index < operation.length; index += 1) {
+    hash = (hash * 31 + operation.charCodeAt(index)) | 0;
+  }
+  return Math.abs(hash).toString(36);
+}
+
+/** Owner-facing line for one unresolved recovery, with structured identity marks. */
+export function formatRecoveryNotice(
+  recovery: EmailRecovery,
+  tool?: string,
+  operation?: string,
+): string {
+  const marks = [
+    tool ? `tool=${tool}` : "",
+    recovery.state.draft_id != null ? `draft_id=${recovery.state.draft_id}` : "",
+    recovery.state.email_id != null ? `email_id=${recovery.state.email_id}` : "",
+    recovery.state.thread_id != null ? `thread_id=${recovery.state.thread_id}` : "",
+    recovery.state.recipient != null ? `to=${recovery.state.recipient}` : "",
+    recovery.state.subject != null ? `subject=${recovery.state.subject}` : "",
+    recovery.state.sequence_id != null ? `sequence_id=${recovery.state.sequence_id}` : "",
+    recovery.state.schedule_id != null ? `schedule_id=${recovery.state.schedule_id}` : "",
+    operation ? `op=${operationFingerprint(operation)}` : "",
+  ].filter(Boolean);
+  return marks.length > 0 ? `${recovery.userMessage} [${marks.join("; ")}]` : recovery.userMessage;
+}
+
+/** Tool name embedded in an emailWriteOperationKey. */
+export function toolFromOperationKey(operation: string): string | undefined {
+  const split = operation.indexOf(":");
+  return split > 0 ? operation.slice(0, split) : undefined;
 }
