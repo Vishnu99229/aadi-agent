@@ -20,7 +20,7 @@ import {
   type ResolvedAttendee,
 } from "./action_context.js";
 import { rememberContactChoice } from "./contacts.js";
-import { photoOnlyRecipients, photoRecipientForNewEmail } from "./email_references.js";
+import { photoOnlyRecipients, photoRecipientForNewEmail, repliedMessageForTurn } from "./email_references.js";
 import { writeCommandEmail } from "./command_writer.js";
 import { knownRecipients, markRecipientsKnown } from "./known_recipients.js";
 import { cardReason, decideSendAction, recentSendLine, type RecentSend, type SendVerdict } from "./security/send_decision.js";
@@ -40,7 +40,7 @@ import {
   listOpenCommandChoices,
   draftRecipientsShownBefore,
   externalAddresses,
-  recentSendWarningsForMessage,
+  isRecentDeliveryIds,
   recentSendWarningsShownBefore,
   claimCommandSend,
   markCommandSendUnconfirmed,
@@ -50,9 +50,10 @@ import {
   scheduledSendByKey,
   cardRecipientsForMessage,
   type PendingAction,
+  type RecentSendAcknowledgements,
 } from "./db.js";
 import { formatMailbox, formatMailboxList } from "./draft_recipients.js";
-import { recentSendsFor, toAddresses } from "./recent_sends.js";
+import { draftRecentSendWarningKey, recentSendsFor, toAddresses } from "./recent_sends.js";
 import { confirmedContacts, personRefusal, resolvePersonFromFacts } from "./recipient_facts.js";
 import { parseAddressList, type ParsedMailbox } from "./address_list.js";
 import { getSentThreadMetadata, loadFollowupSelfAddresses } from "./mail_helpers.js";
@@ -150,8 +151,9 @@ export interface CommandRequest {
   /** Addresses he confirmed by a tap (an offered address button, or Confirm on a held
    *  schedule), or that were known when he scheduled it. */
   confirmedRecipients?: string[];
-  /** He tapped Confirm on a card that said "You emailed X at T": address to the newest
-   *  send that card named. Later sends to them still wait for him. */
+  /** Deliveries shown on the Confirm card he tapped. */
+  recentSendDeliveryIdsConfirmed?: Record<string, readonly string[]>;
+  /** Legacy timestamps lacked delivery identity and cannot confirm a repeat. */
   recentSendsConfirmed?: Record<string, string>;
   /** Recipients available only from a photo linked to the turn. */
   externalRecipients?: string[];
@@ -453,10 +455,11 @@ async function sendVerdictFor(
 function acknowledgedFor(
   request: CommandRequest,
   confirmation: { chatId: number; messageId: number } | undefined,
-): Map<string, string> {
+): RecentSendAcknowledgements {
   return request.draftId && confirmation
-    ? recentSendWarningsShownBefore(request.draftId, confirmation.messageId)
-    : new Map<string, string>();
+    ? recentSendWarningsShownBefore(draftRecentSendWarningKey(request.account, request.draftId), confirmation.messageId,
+      repliedMessageForTurn(confirmation.chatId, confirmation.messageId))
+    : new Map();
 }
 
 /** Addresses taken from something he pointed at (a photo's text, a quoted message):
@@ -487,9 +490,8 @@ export async function writeAndSend(
     /** decideSendAction's answer for these recipients. Anything but "send" leaves the
      *  written email as a draft with its card. */
     verdict: SendVerdict;
-    /** The recent sends a card warned him about before he confirmed (email to the newest
-     *  send it named). Rechecked right before Gmail, so a send since then holds it. */
-    acknowledged?: ReadonlyMap<string, string>;
+    /** The deliveries shown on his approval card, rechecked right before Gmail. */
+    acknowledged?: RecentSendAcknowledgements;
     /** A scheduled send: a recent send returns result recent_send for the caller to hold
      *  for his Confirm, instead of making a Send card. */
     holdOnRecentSend?: boolean;
@@ -1006,9 +1008,10 @@ export async function scheduledSendVerdict(request: CommandRequest): Promise<Sen
   });
 }
 
-/** What his Confirm on a held schedule's card covered: email to the newest send it named. */
-export function scheduledAcknowledged(request: CommandRequest): Map<string, string> {
-  return new Map(Object.entries(request.recentSendsConfirmed ?? {}));
+/** The exact deliveries confirmed on a held schedule's card. */
+export function scheduledAcknowledged(request: CommandRequest): RecentSendAcknowledgements {
+  return new Map(Object.entries(request.recentSendDeliveryIdsConfirmed ?? {}).flatMap(([email, ids]) =>
+    isRecentDeliveryIds(ids) ? [[email, ids] as const] : []));
 }
 
 async function finishRequest(

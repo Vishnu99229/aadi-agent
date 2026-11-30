@@ -40,7 +40,6 @@ import { allowInboundCommands } from "./security/owner_lock.js";
 import { allowOwnerChatCancelScheduledSend } from "./security/send_approval.js";
 import { recipientFingerprint } from "./security/send_decision.js";
 import { cardRecipientsForMessage, recentSendWarningsForMessage } from "./db.js";
-import { mergeAcknowledged } from "./recent_sends.js";
 import { postConfirmCard, scheduleCardKey, type ConfirmCardSpec } from "./confirm_cards.js";
 import type { ToolTurn } from "./tools/index.js";
 
@@ -481,14 +480,10 @@ export async function handleScheduledSendCallback(ctx: Context): Promise<void> {
       return;
     }
     request.confirmedRecipients = [...new Set([...(request.confirmedRecipients ?? []), ...everyone])];
-    // The card he tapped said "You emailed X at T": that confirms another email to X,
-    // for sends up to T. Anything sent after that card still waits for him.
-    const warned = tapped === undefined ? new Map<string, string>() : recentSendWarningsForMessage(scheduleCardKey(held.id), tapped);
-    if (warned.size > 0) {
-      request.recentSendsConfirmed = Object.fromEntries(
-        mergeAcknowledged(new Map(Object.entries(request.recentSendsConfirmed ?? {})), warned),
-      );
-    }
+    // Use the tapped card's receipt IDs for the addresses it warned about.
+    const warned = tapped === undefined ? [] : [...recentSendWarningsForMessage(scheduleCardKey(held.id), tapped)];
+    request.recentSendDeliveryIdsConfirmed = Object.fromEntries(new Map([...scheduledAcknowledged(request), ...warned]));
+    delete request.recentSendsConfirmed;
     if (!releaseHeldScheduledSend(held.id, JSON.stringify(request), held.request)) {
       await ctx.editMessageText("Not confirmed: it changed while you tapped. Check the newest card.", { reply_markup: undefined }).catch(() => undefined);
       return;

@@ -16,12 +16,16 @@ import {
   rememberTelegramDocumentRef,
   claimCommandSend,
   conversationParticipants,
+  db,
   getClosedEmailContext,
   getCommandSendByKey,
   getPendingAction,
   getScheduledSend,
   linkTelegramMessageParticipants,
   listOpenScheduledSends,
+  recentSendWarningsForMessage,
+  recentSendWarningsShownBefore,
+  recordCardRecentSendWarnings,
   recordCommandSendSent,
   recordConversationParticipants,
   recordExternalAddress,
@@ -30,7 +34,7 @@ import {
   type GoogleAccountId,
 } from "../src/db.ts";
 import { bindPhotoForTurn } from "../src/email_references.ts";
-import { fireScheduledSend } from "../src/scheduled_sends.ts";
+import { fireScheduledSend, handleScheduledSendCallback } from "../src/scheduled_sends.ts";
 import { setDomainLookupForTests } from "../src/email_grounding.ts";
 import { setGoogleAccountForTests, type LoadedGoogleAccount } from "../src/google/auth.ts";
 import { setGmailClientForTests } from "../src/google/mail.ts";
@@ -38,7 +42,7 @@ import { setCompleteForTests, type CompleteParams, type CompleteResult } from ".
 import { JOB, setRoleModel } from "../src/model_settings.ts";
 // A selected-draft edit and a draft rewrite run on the draft-revision job's own model.
 setRoleModel(JOB.draftRevision, "anthropic", "test-model-a", "test");
-import { recentSendsFor, setRecentSendGuardForTests } from "../src/recent_sends.ts";
+import { draftRecentSendWarningKey, recentSendsFor, setRecentSendGuardForTests } from "../src/recent_sends.ts";
 import { noteRepliedPeople, resolvePersonFromFacts } from "../src/recipient_facts.ts";
 import { cardReason, decideSendAction, recentSendLine } from "../src/security/send_decision.ts";
 import { setSequenceTestHooks, startSequenceFromTool } from "../src/sequences.ts";
@@ -250,6 +254,12 @@ function tapCtx(data: string, messageId: number) {
 }
 const sendButton = (card: { buttons: string[] }) => card.buttons.find((data) => data.startsWith("approval:send:"))!;
 
+function recordDeliveryAt(key: string, account: GoogleAccountId, to: string, messageId: string, sentAt: string): void {
+  assert(claimCommandSend({ key, account, threadId: null, to }), "the test delivery has an independent command key");
+  recordCommandSendSent(key, messageId);
+  db.prepare("UPDATE command_sends SET sent_at = ? WHERE idem_key = ?").run(sentAt, key);
+}
+
 // ---- 1. The decision: a recent send to a To recipient is always a card ----
 {
   const sentAt = "2026-11-26T06:34:35.000Z"; // 12:04 IST
@@ -276,8 +286,8 @@ setRecentSendGuardForTests(true);
   const found = recentSendsFor(["ash.direct@guard.example"]);
   assert(found.length === 1 && found[0]!.name === "Ash Direct", "a direct command send is a recent send to its To");
   assert(recentSendsFor(["nobody@guard.example"]).length === 0, "others aren't");
-  assert(recentSendsFor(["ash.direct@guard.example"], new Map([["ash.direct@guard.example", found[0]!.sentAt]])).length === 0, "a card that showed this send acknowledges it");
-  assert(recentSendsFor(["ash.direct@guard.example"], new Map([["ash.direct@guard.example", "2000-01-01T00:00:00.000Z"]])).length === 1, "an older warning doesn't cover a newer send");
+  assert(recentSendsFor(["ash.direct@guard.example"], new Map([["ash.direct@guard.example", found[0]!.deliveryIds]])).length === 0, "a card that showed this delivery acknowledges it");
+  assert(recentSendsFor(["ash.direct@guard.example"], new Map([["ash.direct@guard.example", ["other-delivery"]]])).length === 1, "a different delivery cannot use this acknowledgement");
   assert(recentSendsFor(["ash.direct@guard.example"], new Map(), new Date(Date.now() + 31 * 60_000)).length === 0, "after 30 minutes it no longer counts");
   setRecentSendGuardForTests(false);
   assert(recentSendsFor(["ash.direct@guard.example"]).length === 0, "the in-memory test seam can switch it off");
@@ -366,8 +376,10 @@ setRecentSendGuardForTests(true);
   const held = await scheduledSendVerdict(request);
   assert(held.action === "card" && (held.recentSends?.length ?? 0) === 1, "a scheduled email to someone just emailed is held");
   const latest = recentSendsFor(["mukesh@excellentcyber.in"])[0]!;
-  const confirmed = await scheduledSendVerdict({ ...request, recentSendsConfirmed: { "mukesh@excellentcyber.in": latest.sentAt } });
-  assert(confirmed.action === "send", "his Confirm on the card that named that send lets it go");
+  const legacy = await scheduledSendVerdict({ ...request, recentSendsConfirmed: { [latest.email]: latest.sentAt } });
+  assert(legacy.action === "card", "a saved timestamp without delivery IDs requires a new confirmation");
+  const confirmed = await scheduledSendVerdict({ ...request, recentSendDeliveryIdsConfirmed: { [latest.email]: latest.deliveryIds } });
+  assert(confirmed.action === "send", "his Confirm covers the exact deliveries the card named");
 }
 
 // ---- 6. Bharat, 27 Nov: a reply to the meeting brief, "Send him...", "Yes" ----
@@ -549,7 +561,21 @@ for (const unconfirmed of [false, true]) {
     assert(sendAttempts.length === before + 1, "the worker does not retry the blocked send");
   } else {
     assert(manualResult.startsWith("Sent to") && getScheduledSend(row.id)?.status === "held", "it is held for his Confirm");
-    assert(told.slice(cardsBefore).some((card) => card.text.includes("Send another?")), "on a card that says why");
+    const confirmButton = (card: { buttons: string[] }) => card.buttons.find((data) => data.startsWith(`cmdsend:confirmsched:${row.id}:`));
+    const firstCard = told.slice(cardsBefore).find((card) => confirmButton(card));
+    assert(firstCard?.text.includes("Send another?"), "the Confirm card names the prior send");
+    const sentAt = recentSendsFor([address])[0]!.sentAt;
+    recordDeliveryAt("scheduled-same-time", "work", address, "another-delivery", sentAt);
+    await handleScheduledSendCallback(tapCtx(confirmButton(firstCard)!, firstCard.id).ctx);
+    await fireScheduledSend(row, new Date(row.send_at));
+    assert(getScheduledSend(row.id)?.status === "held" && sendAttempts.length === before + 1,
+      "the old schedule confirmation cannot authorize an additional delivery at the same timestamp");
+    const fresh = told.at(-1)!;
+    assert(fresh.id !== firstCard.id && fresh.text.includes("2 recent emails"), "the replacement schedule card shows both deliveries");
+    await handleScheduledSendCallback(tapCtx(confirmButton(fresh)!, fresh.id).ctx);
+    await fireScheduledSend(row, new Date(row.send_at));
+    assert(getScheduledSend(row.id)?.status === "sent" && sendAttempts.length === before + 2 && messageSends.at(-1)?.account === "personal",
+      "the fresh schedule confirmation authorizes one repeat in the scheduled mailbox");
   }
 }
 
@@ -694,6 +720,70 @@ for (const unconfirmed of [false, true]) {
   clearPendingAction(chat);
   const typedEmail = await sendEmailFromTool({ to: [address], instruction: "say hi" }, ownTurn(chat, `email ${address} saying hi`));
   assert(typedEmail.includes(`New address: ${address}`), `and a typed email to it goes through the card as any new address: ${typedEmail}`);
+}
+
+// ---- A warning survives refreshes as evidence for the exact deliveries shown ----
+{
+  const address = "same-time@known.example";
+  const sentAt = new Date(Date.now() - 5_000).toISOString();
+  const draft = { to: address, cc: "", subject: "Repeat", body: "Hi,\n\nAnother note." };
+  const draftId = "d-same-time";
+  const preview = { ...draft, draftId, googleAccount: "personal" as const, threadId: null };
+  const warningKey = draftRecentSendWarningKey(preview.googleAccount, draftId);
+  personalDrafts.set(draftId, draft);
+  recordDeliveryAt("tied-work", "work", address, "same-provider-id", sentAt);
+  const actionId = await queueDraftApproval(preview);
+  const old = told.at(-1)!;
+  const oldWarning = recentSendWarningsForMessage(warningKey, old.id);
+  assert(oldWarning.get(address)?.length === 1, "the first card records one delivery");
+  recordDeliveryAt("tied-work-alias", "work", address, "same-provider-id", sentAt);
+  assert(recentSendsFor([address], oldWarning).length === 0, "two records of one Gmail delivery count once");
+  recordDeliveryAt("tied-personal", "personal", address, "same-provider-id", sentAt);
+  const [warning] = recentSendsFor([address], oldWarning);
+  assert(warning?.sentAt === sentAt && warning.deliveryIds.length === 2,
+    "equal timestamps and Gmail IDs in different mailboxes are separate deliveries");
+
+  await queueDraftApproval(preview);
+  const refreshed = told.at(-1)!;
+  assert(refreshed.id !== old.id && refreshed.text.includes("2 recent emails"), "changed evidence gets a new card and shows both deliveries");
+  assert(recentSendWarningsForMessage(warningKey, old.id).get(address)?.length === 1,
+    "refreshing the draft does not upgrade the evidence on its older button");
+  assert(recentSendWarningsShownBefore(draftRecentSendWarningKey("work", draftId), messageCounter + 1).size === 0,
+    "a draft in another mailbox cannot inherit the personal draft's warning");
+
+  const before = sendAttempts.length;
+  await handleApprovalCallback(tapCtx(sendButton(old), old.id).ctx, "send", actionId);
+  const reply = await sendPendingDraftByText(ownTurn(config.ownerTelegramId, "send it").confirmation, draftId, {
+    ownTurn: true, replyToMessageId: old.id,
+  });
+  assert(sendAttempts.length === before && !reply.ok && reply.message.includes("Send another?"),
+    "neither a stale tap nor a reply to the old card can authorize the repeat");
+  const fresh = told.at(-1)!;
+  await handleApprovalCallback(tapCtx(sendButton(fresh), fresh.id).ctx, "send", actionId);
+  await handleApprovalCallback(tapCtx(sendButton(fresh), fresh.id).ctx, "send", actionId);
+  assert(sendAttempts.length === before + 1 && sendAttempts.at(-1)?.account === "personal",
+    "a tap on the current warning authorizes exactly one repeat");
+}
+
+// ---- A timestamp-only draft card keeps its recipients and asks for a fresh warning ----
+{
+  const address = "legacy-warning@known.example";
+  const sentAt = new Date(Date.now() - 5_000).toISOString();
+  const draftId = "d-legacy-warning";
+  const draft = { to: address, cc: "", subject: "Legacy warning", body: "Hi,\n\nAnother note." };
+  personalDrafts.set(draftId, draft);
+  const actionId = await queueDraftApproval({ ...draft, draftId, googleAccount: "personal", threadId: null });
+  const old = told.at(-1)!;
+  recordDeliveryAt("legacy-previous", "work", address, "legacy-prior-id", sentAt);
+  recordCardRecentSendWarnings(old.id, draftId, [{ email: address, sentAt }]);
+  const before = sendAttempts.length;
+  await handleApprovalCallback(tapCtx(sendButton(old), old.id).ctx, "send", actionId);
+  const fresh = told.at(-1)!;
+  assert(sendAttempts.length === before && fresh.id !== old.id && fresh.text.includes("Send another?"),
+    "the legacy card refreshes without sending when its timestamp is the only evidence");
+  await handleApprovalCallback(tapCtx(sendButton(fresh), fresh.id).ctx, "send", actionId);
+  assert(sendAttempts.length === before + 1 && getPendingAction(actionId)?.status === "sent",
+    "the same legacy draft can be sent with its fresh approval");
 }
 
 setRecentSendGuardForTests(false);

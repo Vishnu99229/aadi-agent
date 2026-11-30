@@ -24,6 +24,7 @@ import {
   supersedeDraftIfReplaced,
   transitionPendingAction,
   type GoogleAccountId,
+  type RecentSendAcknowledgements,
   type PendingAction,
   type PendingEventInput,
   draftRecipientsShownBefore,
@@ -34,7 +35,7 @@ import {
   recentSendWarningsShownBefore,
   recordImmediateDraftSend,
 } from "./db.js";
-import { recentSendsFor, toAddresses } from "./recent_sends.js";
+import { draftRecentSendWarningKey, recentSendsFor, sameRecentSendWarnings, toAddresses } from "./recent_sends.js";
 import { getGoogleClientFor } from "./google/auth.js";
 import {
   allowCreateEvent,
@@ -256,7 +257,7 @@ function draftCardSpec(
   const bodyChars = Array.from(preview.body).length;
   const long = bodyChars > DRAFT_SUMMARY_CHARS;
   const captionTail = [...extra, `Subject: ${preview.subject}`, "", preview.body];
-  const base = { kind: "draft_send" as const, key: preview.draftId, actionId, sendOnly, showFull: long, to: preview.to, cc, captionTail, recentSends };
+  const base = { kind: "draft_send" as const, key: preview.draftId, account: preview.googleAccount, actionId, sendOnly, showFull: long, to: preview.to, cc, captionTail, recentSends };
   if (long) {
     const count = bodyChars.toLocaleString("en-US");
     return {
@@ -506,14 +507,20 @@ export async function queueDraftApproval(
 
   // Aadi emailed someone on its To within the last 30 minutes: the card says so, and a
   // tap on it confirms another email to them.
+  const recentSends = recentSendsFor(toAddresses(preview.to));
   const spec = draftCardSpec(action.id, {
     ...preview,
     extraLines: [...(preview.extraLines ?? []), ...(notice ? notice.split("\n") : [])],
-  }, sendOnlyActions.has(action.id), recentSendsFor(toAddresses(preview.to)));
+  }, sendOnlyActions.has(action.id), recentSends);
 
-  if (action.telegram_message_id && options.newCard !== true) {
+  // A changed warning needs a new message ID. A tap from the old card must keep
+  // the old evidence even if Telegram is still displaying it after a refresh.
+  const messageId = action.telegram_message_id;
+  if (messageId && options.newCard !== true && sameRecentSendWarnings(
+    recentSends, recentSendWarningsForMessage(draftRecentSendWarningKey(preview.googleAccount, preview.draftId), messageId),
+  )) {
     try {
-      await postConfirmCard(spec, { api: telegram, editMessageId: action.telegram_message_id, onShown: () => shown(action.id) });
+      await postConfirmCard(spec, { api: telegram, editMessageId: messageId, onShown: () => shown(action.id) });
       console.log(`Approval action ${action.id}: preview updated`);
       return action.id;
     } catch (error) {
@@ -737,7 +744,9 @@ function shownOnTappedCard(action: PendingAction, messageId: number | undefined)
 
 /** His own "send it" for a draft he was shown: only addresses its card showed before
  *  his message, or that he's sent to before, go out with no further tap. */
-async function textSendVerdict(action: PendingAction, messageId: number, ownTurn: boolean): Promise<{ verdict: SendVerdict; to: string; liveTo: string }> {
+async function textSendVerdict(
+  action: PendingAction, messageId: number, ownTurn: boolean, acknowledged: RecentSendAcknowledgements,
+): Promise<{ verdict: SendVerdict; to: string; liveTo: string }> {
   const live = action.draft_id ? await readDraftRecipients(action.google_account, action.draft_id) : undefined;
   const recipients = live?.recipients ?? [];
   const verdict = decideSendAction({
@@ -746,11 +755,7 @@ async function textSendVerdict(action: PendingAction, messageId: number, ownTurn
     recipients,
     known: await knownRecipients(recipients),
     confirmed: action.draft_id ? draftRecipientsShownBefore(action.draft_id, messageId) : new Set(),
-    // Only a warning this draft's card showed before his message confirms another email.
-    recentSends: recentSendsFor(
-      toAddresses(live?.to),
-      action.draft_id ? recentSendWarningsShownBefore(action.draft_id, messageId) : new Map(),
-    ),
+    recentSends: recentSendsFor(toAddresses(live?.to), acknowledged),
   });
   return { verdict, to: action.live_to_header ?? action.to_header ?? recipients.join(", "), liveTo: live?.to ?? "" };
 }
@@ -844,9 +849,8 @@ async function performDraftSend(
   approvedTo: string,
   decision: SendVerdict,
   ownerEdit: OwnerToEdit | undefined,
-  /** The recent sends a card already warned him about before he confirmed: email to the
-   *  newest send it named. Anything else sent to them in the window holds this send. */
-  acknowledged: ReadonlyMap<string, string>,
+  /** Any recent delivery missing from the card's recorded warning holds this send. */
+  acknowledged: RecentSendAcknowledgements,
 ): Promise<SendOutcome> {
   const draftId = action.draft_id;
   if (!draftId) {
@@ -1194,8 +1198,8 @@ async function sendDraft(ctx: Context, action: PendingAction): Promise<void> {
   const shown = shownOnTappedCard(action, tappedMessage);
   // The tap confirms another email only to people this very card warned about.
   const tapAcknowledged = action.draft_id && tappedMessage !== undefined
-    ? recentSendWarningsForMessage(action.draft_id, tappedMessage)
-    : new Map<string, string>();
+    ? recentSendWarningsForMessage(draftRecentSendWarningKey(action.google_account, action.draft_id), tappedMessage)
+    : new Map();
   const verdict = decideSendAction({
     intent: "send",
     ownTurn: true,
@@ -1524,9 +1528,13 @@ export async function sendPendingDraftByText(
       actionStatus: action.status,
     });
     const recipient = await fetchDraftRecipientLabel(action);
+    const acknowledged = action.draft_id
+      ? recentSendWarningsShownBefore(draftRecentSendWarningKey(action.google_account, action.draft_id),
+        confirmation.messageId, options.replyToMessageId)
+      : new Map();
     let decision: Awaited<ReturnType<typeof textSendVerdict>>;
     try {
-      decision = await textSendVerdict(action, confirmation.messageId, options.ownTurn === true);
+      decision = await textSendVerdict(action, confirmation.messageId, options.ownTurn === true, acknowledged);
     } catch {
       noteEmailFailure(new EmailOperationError(DRAFT_REREAD_FAILED, "provider_read_failed", {
         draftId: action.draft_id ?? undefined, account: action.google_account,
@@ -1552,9 +1560,6 @@ export async function sendPendingDraftByText(
       noteEmailNotice(message);
       return { ok: false, message };
     }
-    const acknowledged = action.draft_id
-      ? recentSendWarningsShownBefore(action.draft_id, confirmation.messageId)
-      : new Map<string, string>();
     const outcome = await performDraftSend(action, liveTo, verdict, options[OWNER_TO_EDIT], acknowledged);
     if (!outcome.ok && outcome.reason === "recent_send") {
       // Another email went to them while this waited: a fresh card that says so.
