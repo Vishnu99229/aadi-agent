@@ -43,19 +43,20 @@ export function recordEmailRecovery(journal: EmailTurnOutcomes, update: EmailRec
     // A blocked call cannot replace the original uncertainty with a new notice.
     if (!previous?.read_only) journal.recoveries.set(update.operation, update.recovery);
   } else {
-    // Only this exact execution key is cleared — never an unrelated failure.
+    // Only this exact call-id is cleared here. Linked retries are cleared by
+    // clearLinkedRecoverableFailure after a structurally related success.
+    const current = journal.recoveries.get(update.operation);
+    if (current?.read_only) return;
     journal.recoveries.delete(update.operation);
   }
 }
 
 /**
- * Structural identity for one email write execution. Matches the dispatcher's
- * dedupe/inflight key: tool name + canonical tool arguments. Recipient, thread
- * or failure text alone never form the key — two creates to the same address
- * with different arguments stay independent, and a success clears a failure
- * only when the arguments are the same execution.
+ * Argument-dedupe key used by dispatch (inflight / doneCalls / emailFailures).
+ * Not the recovery identity — two calls with the same arguments still get
+ * distinct recovery ids from the tool-call execution id.
  */
-export function emailWriteOperationKey(tool: string, input: unknown): string {
+export function emailWriteDedupeKey(tool: string, input: unknown): string {
   const sort = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(sort);
     if (value && typeof value === "object") {
@@ -74,9 +75,46 @@ export function emailWriteOperationKey(tool: string, input: unknown): string {
   }
 }
 
-/** @deprecated Prefer emailWriteOperationKey; kept as the recovery-facing name. */
+/** @deprecated Alias of emailWriteDedupeKey for older call sites. */
+export function emailWriteOperationKey(tool: string, input: unknown): string {
+  return emailWriteDedupeKey(tool, input);
+}
+
+/** Recovery identity for one dispatch execution: the tool-call id. */
+export function emailRecoveryOperationId(callId: string): string {
+  return callId;
+}
+
+/**
+ * After a successful write, clear the recoverable failure linked to this
+ * argument-dedupe key, if any. Never clears read_only / uncertain recoveries.
+ */
+export function clearLinkedRecoverableFailure(
+  journal: EmailTurnOutcomes,
+  dedupeKey: string,
+): void {
+  const linked = journal.recoveryRetryOf.get(dedupeKey);
+  journal.recoveryRetryOf.delete(dedupeKey);
+  if (!linked) return;
+  const prior = journal.recoveries.get(linked);
+  if (!prior || prior.read_only) return;
+  journal.recoveries.delete(linked);
+}
+
+/** Remember which recoverable failure a later same-args success may clear. */
+export function linkRecoverableFailure(
+  journal: EmailTurnOutcomes,
+  dedupeKey: string,
+  operationId: string,
+  recovery: EmailRecovery,
+): void {
+  if (recovery.read_only) return;
+  journal.recoveryRetryOf.set(dedupeKey, operationId);
+}
+
+/** @deprecated Prefer emailRecoveryOperationId(call.id). */
 export function emailRecoveryOperation(tool: string, input: unknown, _target?: EmailOperationError["evidence"]): string {
-  return emailWriteOperationKey(tool, input);
+  return emailWriteDedupeKey(tool, input);
 }
 
 function textField(input: unknown, key: string): string | undefined {
@@ -125,7 +163,7 @@ export function emailRecoveryFor(tool: string, input: unknown, turn: ToolTurn, c
   const userMessage = failure?.message ?? content;
   // A refused grant must not disclose records for identifiers guessed by a caller.
   if (reason === "not_authorized") return {
-    reason, state: { status: "not_authorized" }, terminal: true, read_only: false,
+    reason, state: { status: "not_authorized", tool }, terminal: true, read_only: false,
     next: { owner_input: "A fresh instruction in Vishnu's own chat is required." }, userMessage,
   };
 
@@ -164,6 +202,7 @@ export function emailRecoveryFor(tool: string, input: unknown, turn: ToolTurn, c
   const sourceMessageId = evidence?.messageId ?? textField(input, "email_id");
   const state: EmailRecovery["state"] = {
     status, account: closed?.account ?? account,
+    tool,
     ...(draftId ? { draft_id: draftId } : {}),
     ...(sourceMessageId ? { email_id: sourceMessageId } : {}),
     ...(recipient ? { recipient } : {}),
@@ -249,7 +288,10 @@ export function formatRecoveryNotice(
   return marks.length > 0 ? `${recovery.userMessage} [${marks.join("; ")}]` : recovery.userMessage;
 }
 
-/** Tool name embedded in an emailWriteOperationKey. */
+/**
+ * Tool name embedded in an argument-dedupe key (`tool:{...}`). Recovery
+ * identities are tool-call ids — prefer recovery.state.tool for those.
+ */
 export function toolFromOperationKey(operation: string): string | undefined {
   const split = operation.indexOf(":");
   return split > 0 ? operation.slice(0, split) : undefined;

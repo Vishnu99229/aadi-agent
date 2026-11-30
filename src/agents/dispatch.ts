@@ -1,7 +1,13 @@
 import type { ToolCall } from "../llm.js";
 import { isSuccessfulToolResult } from "../receipt.js";
 import {
-  emailRecoveryFor, emailWriteOperationKey, hasEmailRecovery, recordEmailRecovery,
+  clearLinkedRecoverableFailure,
+  emailRecoveryFor,
+  emailRecoveryOperationId,
+  emailWriteDedupeKey,
+  hasEmailRecovery,
+  linkRecoverableFailure,
+  recordEmailRecovery,
   type EmailRecovery, type EmailRecoveryUpdate,
 } from "../email_recovery.js";
 import {
@@ -183,9 +189,9 @@ export function newTurnContext(input: {
   };
 }
 
-/** Same structural key as email recoveries, dedupe and in-flight joins. */
+/** Argument-dedupe key for inflight / doneCalls / emailFailures — not recovery id. */
 function stableKey(name: string, input: unknown): string {
-  return emailWriteOperationKey(name, input);
+  return emailWriteDedupeKey(name, input);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -228,10 +234,12 @@ export async function dispatchTool(
   const fresh = isRecord(call.input) && call.input.fresh === true;
   const input = isRecord(call.input) && "fresh" in call.input ? withoutFresh(call.input) : call.input;
   const key = stableKey(call.name, input);
+  const operationId = emailRecoveryOperationId(call.id);
   const deny = (content: string, reason: "not_authorized" | "write_unconfirmed"): ToolOutcome => {
     const recovery = emailRecoveryFor(call.name, input, turn, content, new EmailOperationError(content, reason));
     if (recovery) {
-      recordEmailRecovery(ctx.emailTurn, { operation: key, recovery });
+      recordEmailRecovery(ctx.emailTurn, { operation: operationId, recovery });
+      linkRecoverableFailure(ctx.emailTurn, key, operationId, recovery);
     }
     return { content, isError: true, emailRecovery: recovery };
   };
@@ -395,18 +403,21 @@ async function runCall(
   const ok = isSuccessfulToolResult(outcome.content, outcome.isError);
   if (tracksRecovery && !stubbed) {
     const recovery = emailRecoveryFor(call.name, input, turn, outcome.content, observation.failure, outcome.isError);
-    // Same structural key as deny(), dedupe and in-flight joins.
-    const operation = key;
+    // Recovery identity is the tool-call id; argument dedupe key stays separate.
+    const operation = emailRecoveryOperationId(call.id);
     if (recovery) {
       outcome.emailRecovery = recovery;
       outcome.emailRecoveryUpdate = { operation, recovery };
       recordEmailRecovery(ctx.emailTurn, outcome.emailRecoveryUpdate);
+      linkRecoverableFailure(ctx.emailTurn, key, operation, recovery);
       if (recovery.terminal || observation.writes.length > 0) {
         ctx.emailFailures.set(key, { ...outcome, emailOutcomes: undefined });
       }
     } else if (ok && observation.writes.length > 0) {
       outcome.emailRecoveryUpdate = { operation, acknowledged: true };
       recordEmailRecovery(ctx.emailTurn, outcome.emailRecoveryUpdate);
+      // Same-args success may clear only the linked recoverable failure.
+      clearLinkedRecoverableFailure(ctx.emailTurn, key);
     }
   }
   const ms = Date.now() - startedAt;

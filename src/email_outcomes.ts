@@ -17,6 +17,12 @@ export interface EmailTurnOutcomes {
   notices: Set<string>;
   recoveries: Map<EmailRecoveryUpdate["operation"], EmailRecovery>;
   recoveryUpdates: WeakSet<EmailRecoveryUpdate>;
+  /**
+   * Latest recoverable (non-read_only) failure's call-id for an argument-dedupe
+   * key. A later success with that same dedupe key may clear only this linked
+   * failure — never an uncertain/read_only recovery.
+   */
+  recoveryRetryOf: Map<string, string>;
   uncertain: boolean;
   inFlight: number;
   /** Tools that changed something this turn (any write that went through). */
@@ -40,7 +46,17 @@ export function currentEmailTurn(): EmailTurnOutcomes | undefined {
 }
 
 export function newEmailTurn(): EmailTurnOutcomes {
-  return { startedAt: Date.now(), writes: new Map(), notices: new Set(), recoveries: new Map(), recoveryUpdates: new WeakSet(), uncertain: false, inFlight: 0, changed: new Set() };
+  return {
+    startedAt: Date.now(),
+    writes: new Map(),
+    notices: new Set(),
+    recoveries: new Map(),
+    recoveryUpdates: new WeakSet(),
+    recoveryRetryOf: new Map(),
+    uncertain: false,
+    inFlight: 0,
+    changed: new Set(),
+  };
 }
 
 export function withEmailTurn<T>(journal: EmailTurnOutcomes, work: () => T): T {
@@ -114,7 +130,11 @@ export function renderEmailOutcomes(journal: EmailTurnOutcomes, reply: string): 
   }
   // Each unresolved operation failure is emitted once, even when messages match.
   for (const [operation, recovery] of journal.recoveries) {
-    lines.push(formatRecoveryNotice(recovery, toolFromOperationKey(operation), operation));
+    const tool =
+      typeof recovery.state.tool === "string"
+        ? recovery.state.tool
+        : toolFromOperationKey(operation);
+    lines.push(formatRecoveryNotice(recovery, tool, operation));
   }
   if (lines.length === 0) return reply;
   const report = lines.join("\n");
