@@ -6,8 +6,8 @@ import {
   emailRecoveryOperationId,
   emailWriteDedupeKey,
   hasEmailRecovery,
-  linkRecoverableFailure,
   recordEmailRecovery,
+  retryOfFromInput,
   type EmailRecovery, type EmailRecoveryUpdate,
 } from "../email_recovery.js";
 import {
@@ -198,8 +198,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function withoutFresh(input: Record<string, unknown>): Record<string, unknown> {
-  const { fresh: _fresh, ...rest } = input;
+/** Strip dispatcher-only controls (`fresh`, `retry_of`) before dedupe and the tool. */
+function withoutDispatchControls(input: Record<string, unknown>): Record<string, unknown> {
+  const { fresh: _fresh, retry_of: _retryOf, ...rest } = input;
   return rest;
 }
 
@@ -230,16 +231,18 @@ export async function dispatchTool(
   turn: ToolTurn,
   ctx: TurnContext,
 ): Promise<ToolOutcome> {
-  // `fresh` is for the cache only; the tool never sees it. Deny and run share this input.
+  // `fresh` / `retry_of` are dispatcher-only; the tool never sees them.
   const fresh = isRecord(call.input) && call.input.fresh === true;
-  const input = isRecord(call.input) && "fresh" in call.input ? withoutFresh(call.input) : call.input;
+  const retryOf = retryOfFromInput(call.input);
+  const input = isRecord(call.input) && ("fresh" in call.input || "retry_of" in call.input)
+    ? withoutDispatchControls(call.input)
+    : call.input;
   const key = stableKey(call.name, input);
   const operationId = emailRecoveryOperationId(call.id);
   const deny = (content: string, reason: "not_authorized" | "write_unconfirmed"): ToolOutcome => {
     const recovery = emailRecoveryFor(call.name, input, turn, content, new EmailOperationError(content, reason));
     if (recovery) {
       recordEmailRecovery(ctx.emailTurn, { operation: operationId, recovery });
-      linkRecoverableFailure(ctx.emailTurn, key, operationId, recovery);
     }
     return { content, isError: true, emailRecovery: recovery };
   };
@@ -291,7 +294,7 @@ export async function dispatchTool(
     console.log(`agent dispatch: duplicate joined agent=${ownership.owner} capability=${call.name}`);
     return { ...first, emailOutcomes: undefined };
   }
-  const execution = runCall(call, input, key, repeatable, fresh, ownership, turn, ctx);
+  const execution = runCall(call, input, key, repeatable, fresh, retryOf, ownership, turn, ctx);
   ctx.inflight.set(key, execution);
   try {
     return await execution;
@@ -306,6 +309,7 @@ async function runCall(
   key: string,
   repeatable: boolean,
   fresh: boolean,
+  retryOf: string | undefined,
   ownership: NonNullable<ReturnType<typeof toolOwnership>>,
   turn: ToolTurn,
   ctx: TurnContext,
@@ -409,15 +413,16 @@ async function runCall(
       outcome.emailRecovery = recovery;
       outcome.emailRecoveryUpdate = { operation, recovery };
       recordEmailRecovery(ctx.emailTurn, outcome.emailRecoveryUpdate);
-      linkRecoverableFailure(ctx.emailTurn, key, operation, recovery);
       if (recovery.terminal || observation.writes.length > 0) {
         ctx.emailFailures.set(key, { ...outcome, emailOutcomes: undefined });
       }
     } else if (ok && observation.writes.length > 0) {
       outcome.emailRecoveryUpdate = { operation, acknowledged: true };
       recordEmailRecovery(ctx.emailTurn, outcome.emailRecoveryUpdate);
-      // Same-args success may clear only the linked recoverable failure.
-      clearLinkedRecoverableFailure(ctx.emailTurn, key);
+      // Clear a prior failure only when this call names it via retry_of.
+      if (retryOf) {
+        clearLinkedRecoverableFailure(ctx.emailTurn, retryOf, { tool: call.name });
+      }
     }
   }
   const ms = Date.now() - startedAt;

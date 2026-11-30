@@ -3032,11 +3032,18 @@ await expectCancelled("delete_task", async (row) => {
     return Reflect.apply(getMessage, gmail.users.messages, [input, ...args]);
   }) as typeof getMessage;
   steps = 0;
-  // Same tool arguments share a dedupe key; a later success clears only the linked failure.
+  // A later success clears the earlier failure only when it names that operation via retry_of.
   const replyArgs = { email_id: another.id, account: "work", body: "Thanks for the timeline." };
-  chatScript = () => {
+  chatScript = (params) => {
     if (++steps === 1) return modelReply({ tools: [{ name: "draft_reply", input: replyArgs }] });
-    if (steps === 2) return modelReply({ tools: [{ name: "draft_reply", input: replyArgs }] });
+    if (steps === 2) {
+      const prior = [...params.messages].reverse().find((message) => message.role === "tool");
+      const named = typeof prior?.content === "string"
+        ? prior.content.match(/"operation"\s*:\s*"([^"]+)"/)?.[1]
+        : undefined;
+      assert(typeof named === "string", "the failed reply recovery names its operation for retry_of");
+      return modelReply({ tools: [{ name: "draft_reply", input: { ...replyArgs, retry_of: named } }] });
+    }
     return modelReply({ text: "Alina will send the revised budget on Friday." });
   };
   try {
@@ -3044,7 +3051,7 @@ await expectCancelled("delete_task", async (row) => {
     const lines = retried.split("\n");
     assert(reads === 2 && !lines.some(line => line.includes("I couldn't read the original email. No reply draft was created.")) &&
       lines.filter(line => line === "Reply draft created for Alina <alina@summary.example> on 'Re: Pilot timeline'.").length === 1,
-      `an acknowledged same-key retry clears its earlier read failure and appears once: ${retried}`);
+      `an explicit retry_of clears its earlier read failure and appears once: ${retried}`);
   } finally {
     gmail.users.messages.get = getMessage;
   }
@@ -3235,11 +3242,9 @@ await expectCancelled("delete_task", async (row) => {
       recordEmailRecovery(denyJournal, { operation: uncertainKey!, acknowledged: true });
       assert(denyJournal.recoveries.has(uncertainKey!) && denyJournal.uncertain,
         "acknowledging the uncertain call-id itself still leaves it unresolved");
-      clearLinkedRecoverableFailure(denyJournal, emailWriteDedupeKey("draft_new_email", {
-        to: sameTo, subject: "Blocked sibling", body: second.body,
-      }));
+      clearLinkedRecoverableFailure(denyJournal, uncertainKey!);
       assert(denyJournal.recoveries.has(uncertainKey!) && denyJournal.uncertain,
-        "linked clear never removes an uncertain recovery");
+        "explicit clear never removes an uncertain recovery");
     } finally {
       gmail.users.drafts.create = createDraft;
       closeTurnContext(denyCtx);
@@ -3293,7 +3298,7 @@ await expectCancelled("delete_task", async (row) => {
       }
     }
 
-    // Only a structurally linked same-args retry clears the original recoverable failure.
+    // Only an explicit retry_of clears the original recoverable failure.
     {
       const retryInput = { to: sameTo, subject: "Retry me", body: first.body };
       const retryJournal = newEmailTurn();
@@ -3313,7 +3318,6 @@ await expectCancelled("delete_task", async (row) => {
           return Reflect.apply(createDraft, gmail.users.drafts, args);
         }) as typeof createDraft;
         const failId = `call-retry-fail-${nextTurn()}`;
-        const okId = `call-retry-ok-${nextTurn()}`;
         const failed = await dispatchTool(
           { id: failId, name: "draft_new_email", input: retryInput, execution: "client" },
           { iteration: 1, calledTools: ["draft_new_email"], confirmation: retryConfirmation, userText: "Draft the note again", modelCalled: true },
@@ -3330,20 +3334,117 @@ await expectCancelled("delete_task", async (row) => {
         );
         assert(siblingFail.isError === true && retryJournal.recoveries.has(siblingFailId),
           "an unrelated failure keeps its own recovery");
-        const ok = await dispatchTool(
-          { id: okId, name: "draft_new_email", input: retryInput, execution: "client" },
+        const bareOk = await dispatchTool(
+          { id: `call-retry-bare-${nextTurn()}`, name: "draft_new_email", input: retryInput, execution: "client" },
           { iteration: 1, calledTools: ["draft_new_email"], confirmation: retryConfirmation, userText: "Draft the note again", modelCalled: true },
           retryCtx,
         );
-        assert(ok.isError !== true && !retryJournal.recoveries.has(failId),
-          "the linked same-args success clears only the original failure");
-        assert(retryJournal.recoveries.has(siblingFailId),
-          "an unrelated failure stays after the linked retry");
-        assert(creates === 3, "dispatch still ran each distinct execution");
+        assert(bareOk.isError !== true && retryJournal.recoveries.has(failId) &&
+          retryJournal.recoveries.has(siblingFailId),
+          "same-args success without retry_of leaves every prior failure in place");
+        // First success occupied the dedupe slot; a linked retry needs a fresh context.
       } finally {
         gmail.users.drafts.create = createDraft;
         closeTurnContext(retryCtx);
         revokeGrant(retryGrant.ref);
+      }
+
+      const linkedJournal = newEmailTurn();
+      const linkedConfirmation = { chatId: 98, messageId: 250_000 + nextTurn() };
+      const linkedGrant = issueGrant({
+        source: "owner_chat",
+        confirmation: linkedConfirmation,
+        ownerText: "Retry the failed note",
+      });
+      const linkedCtx = newTurnContext({ title: "explicit retry_of clears one failure", grant: linkedGrant });
+      linkedCtx.emailTurn = linkedJournal;
+      try {
+        let creates = 0;
+        gmail.users.drafts.create = (async (...args: unknown[]) => {
+          creates += 1;
+          if (creates === 1) throw Object.assign(new Error("Gmail rejected the draft"), { code: 403 });
+          return Reflect.apply(createDraft, gmail.users.drafts, args);
+        }) as typeof createDraft;
+        const failId = `call-retry-of-fail-${nextTurn()}`;
+        const siblingFailId = `call-retry-of-sibling-${nextTurn()}`;
+        await dispatchTool(
+          { id: failId, name: "draft_new_email", input: retryInput, execution: "client" },
+          { iteration: 1, calledTools: ["draft_new_email"], confirmation: linkedConfirmation, userText: "Retry the failed note", modelCalled: true },
+          linkedCtx,
+        );
+        gmail.users.drafts.create = (async () => {
+          throw Object.assign(new Error("Gmail rejected the draft"), { code: 403 });
+        }) as typeof createDraft;
+        await dispatchTool(
+          { id: siblingFailId, name: "draft_new_email",
+            input: { to: sameTo, subject: "Unrelated sibling", body: second.body }, execution: "client" },
+          { iteration: 1, calledTools: ["draft_new_email"], confirmation: linkedConfirmation, userText: "Retry the failed note", modelCalled: true },
+          linkedCtx,
+        );
+        gmail.users.drafts.create = (async (...args: unknown[]) =>
+          Reflect.apply(createDraft, gmail.users.drafts, args)) as typeof createDraft;
+        const ok = await dispatchTool(
+          { id: `call-retry-of-ok-${nextTurn()}`, name: "draft_new_email",
+            input: { ...retryInput, retry_of: failId }, execution: "client" },
+          { iteration: 1, calledTools: ["draft_new_email"], confirmation: linkedConfirmation, userText: "Retry the failed note", modelCalled: true },
+          linkedCtx,
+        );
+        assert(ok.isError !== true && !linkedJournal.recoveries.has(failId),
+          "retry_of clears only the named original failure");
+        assert(linkedJournal.recoveries.has(siblingFailId),
+          "an unrelated failure stays after the explicit retry");
+      } finally {
+        gmail.users.drafts.create = createDraft;
+        closeTurnContext(linkedCtx);
+        revokeGrant(linkedGrant.ref);
+      }
+    }
+
+    // Two identical failures plus an independent same-args success: neither failure clears.
+    {
+      const twin = { to: sameTo, subject: "Twin args", body: first.body };
+      const twinJournal = newEmailTurn();
+      const twinConfirmation = { chatId: 99, messageId: 250_000 + nextTurn() };
+      const twinGrant = issueGrant({
+        source: "owner_chat",
+        confirmation: twinConfirmation,
+        ownerText: "Draft the twin notes",
+      });
+      const twinCtx = newTurnContext({ title: "independent success preserves twins", grant: twinGrant });
+      twinCtx.emailTurn = twinJournal;
+      try {
+        let creates = 0;
+        gmail.users.drafts.create = (async (...args: unknown[]) => {
+          creates += 1;
+          if (creates <= 2) throw Object.assign(new Error("Gmail rejected the draft"), { code: 403 });
+          return Reflect.apply(createDraft, gmail.users.drafts, args);
+        }) as typeof createDraft;
+        const firstId = `call-twin-a-${nextTurn()}`;
+        const secondId = `call-twin-b-${nextTurn()}`;
+        const thirdId = `call-twin-ok-${nextTurn()}`;
+        await dispatchTool(
+          { id: firstId, name: "draft_new_email", input: twin, execution: "client" },
+          { iteration: 1, calledTools: ["draft_new_email"], confirmation: twinConfirmation, userText: "Draft the twin notes", modelCalled: true },
+          twinCtx,
+        );
+        await dispatchTool(
+          { id: secondId, name: "draft_new_email", input: twin, execution: "client" },
+          { iteration: 1, calledTools: ["draft_new_email"], confirmation: twinConfirmation, userText: "Draft the twin notes", modelCalled: true },
+          twinCtx,
+        );
+        const ok = await dispatchTool(
+          { id: thirdId, name: "draft_new_email", input: twin, execution: "client" },
+          { iteration: 1, calledTools: ["draft_new_email"], confirmation: twinConfirmation, userText: "Draft the twin notes", modelCalled: true },
+          twinCtx,
+        );
+        assert(ok.isError !== true && twinJournal.recoveries.has(firstId) &&
+          twinJournal.recoveries.has(secondId) && twinJournal.recoveries.size === 2,
+          "an independent same-args success does not clear either earlier identical failure");
+        assert(creates === 3, "each identical-arg execution still ran");
+      } finally {
+        gmail.users.drafts.create = createDraft;
+        closeTurnContext(twinCtx);
+        revokeGrant(twinGrant.ref);
       }
     }
   }

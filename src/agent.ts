@@ -254,7 +254,8 @@ function toolResultForModel(result: AgentToolResult): LlmMessage {
   if (!emailRecovery) return raw;
   return {
     ...raw,
-    content: raw.content.replace(/\bTry again\./gi, "").trim() + emailRecoveryForModel(emailRecovery),
+    content: raw.content.replace(/\bTry again\./gi, "").trim() +
+      emailRecoveryForModel(emailRecovery, raw.toolCallId),
   };
 }
 

@@ -17,12 +17,6 @@ export interface EmailTurnOutcomes {
   notices: Set<string>;
   recoveries: Map<EmailRecoveryUpdate["operation"], EmailRecovery>;
   recoveryUpdates: WeakSet<EmailRecoveryUpdate>;
-  /**
-   * Latest recoverable (non-read_only) failure's call-id for an argument-dedupe
-   * key. A later success with that same dedupe key may clear only this linked
-   * failure — never an uncertain/read_only recovery.
-   */
-  recoveryRetryOf: Map<string, string>;
   uncertain: boolean;
   inFlight: number;
   /** Tools that changed something this turn (any write that went through). */
@@ -52,7 +46,6 @@ export function newEmailTurn(): EmailTurnOutcomes {
     notices: new Set(),
     recoveries: new Map(),
     recoveryUpdates: new WeakSet(),
-    recoveryRetryOf: new Map(),
     uncertain: false,
     inFlight: 0,
     changed: new Set(),

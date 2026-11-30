@@ -43,8 +43,8 @@ export function recordEmailRecovery(journal: EmailTurnOutcomes, update: EmailRec
     // A blocked call cannot replace the original uncertainty with a new notice.
     if (!previous?.read_only) journal.recoveries.set(update.operation, update.recovery);
   } else {
-    // Only this exact call-id is cleared here. Linked retries are cleared by
-    // clearLinkedRecoverableFailure after a structurally related success.
+    // Only this exact call-id is cleared here. A later success clears a prior
+    // failure only via clearLinkedRecoverableFailure(retry_of).
     const current = journal.recoveries.get(update.operation);
     if (current?.read_only) return;
     journal.recoveries.delete(update.operation);
@@ -86,30 +86,26 @@ export function emailRecoveryOperationId(callId: string): string {
 }
 
 /**
- * After a successful write, clear the recoverable failure linked to this
- * argument-dedupe key, if any. Never clears read_only / uncertain recoveries.
+ * Clear one prior recoverable failure when a later call names it explicitly
+ * via `retry_of`. Same arguments alone never imply a retry. Never clears
+ * read_only / uncertain recoveries, and refuses a tool mismatch.
  */
 export function clearLinkedRecoverableFailure(
   journal: EmailTurnOutcomes,
-  dedupeKey: string,
+  operationId: string,
+  options?: { tool?: string },
 ): void {
-  const linked = journal.recoveryRetryOf.get(dedupeKey);
-  journal.recoveryRetryOf.delete(dedupeKey);
-  if (!linked) return;
-  const prior = journal.recoveries.get(linked);
+  const prior = journal.recoveries.get(operationId);
   if (!prior || prior.read_only) return;
-  journal.recoveries.delete(linked);
+  if (options?.tool && prior.state.tool != null && prior.state.tool !== options.tool) return;
+  journal.recoveries.delete(operationId);
 }
 
-/** Remember which recoverable failure a later same-args success may clear. */
-export function linkRecoverableFailure(
-  journal: EmailTurnOutcomes,
-  dedupeKey: string,
-  operationId: string,
-  recovery: EmailRecovery,
-): void {
-  if (recovery.read_only) return;
-  journal.recoveryRetryOf.set(dedupeKey, operationId);
+/** Dispatch-only retry pointer: names the prior recovery operation (call id). */
+export function retryOfFromInput(input: unknown): string | undefined {
+  if (!input || typeof input !== "object") return undefined;
+  const value = (input as Record<string, unknown>).retry_of;
+  return typeof value === "string" ? value.trim() || undefined : undefined;
 }
 
 /** @deprecated Prefer emailRecoveryOperationId(call.id). */
@@ -255,9 +251,12 @@ export function emailRecoveryFor(tool: string, input: unknown, turn: ToolTurn, c
   };
 }
 
-export function emailRecoveryForModel(recovery: EmailRecovery): string {
+export function emailRecoveryForModel(recovery: EmailRecovery, operation?: string): string {
   const { userMessage: _userMessage, ...modelOnly } = recovery;
-  return `\n\nEmail recovery (recorded data and next step): ${JSON.stringify(modelOnly)}`;
+  return `\n\nEmail recovery (recorded data and next step): ${JSON.stringify({
+    ...modelOnly,
+    ...(operation ? { operation } : {}),
+  })}`;
 }
 
 function operationFingerprint(operation: string): string {
