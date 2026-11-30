@@ -1585,9 +1585,6 @@ db.exec(`
     created_at TEXT NOT NULL,
     PRIMARY KEY (message_id, source, source_ref)
   );
-  -- A card that told him "You emailed X at T. Send another?", written only by the card
-  -- builder once Telegram confirmed it. His tap on that card, or his own message after
-  -- it, confirms another email to X for sends up to sent_at.
   -- An address his own turn pointed at in a photo's text or a quoted message: usable as
   -- that email's recipient (always through the new-address card), never as a fact about
   -- who a name means, an invite or an attendee, unless he types it himself.
@@ -1603,11 +1600,17 @@ db.exec(`
     card_key TEXT NOT NULL,
     email TEXT NOT NULL,
     sent_at TEXT NOT NULL,
+    delivery_ids TEXT,
     shown_watermark INTEGER NOT NULL,
     shown_at TEXT NOT NULL,
     PRIMARY KEY (message_id, card_key, email)
   );
 `);
+// Older cards keep their timestamps. Only a card with recorded delivery IDs can
+// acknowledge a send still in the recent window.
+if (!tableHasColumn("card_recent_send_warnings", "delivery_ids")) {
+  db.exec("ALTER TABLE card_recent_send_warnings ADD COLUMN delivery_ids TEXT");
+}
 // Who a direct command send went to, so a second email to them can be checked.
 if (!tableHasColumn("command_sends", "to_header")) {
   db.exec("ALTER TABLE command_sends ADD COLUMN to_header TEXT");
@@ -2533,60 +2536,82 @@ export interface RecentSendRecord {
   name: string;
   /** ISO, UTC. */
   sentAt: string;
+  /** Every distinct recent delivery to this address, including ties at sentAt. */
+  deliveryIds: readonly string[];
+}
+
+export type RecentSendAcknowledgements = ReadonlyMap<string, readonly string[]>;
+
+export function isRecentDeliveryIds(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.length > 0 && value.every((id) => typeof id === "string" && id.length > 0);
+}
+
+function recentDeliveryId(account: unknown, messageId: string | null, recordId: string): string {
+  // One Gmail delivery may appear in a draft, command, and schedule record.
+  if ((account === "work" || account === "personal") && messageId?.trim() && messageId !== "unknown") {
+    return JSON.stringify(["gmail", account, messageId]);
+  }
+  // Older sent rows can lack a provider ID. Their own ledger row still has a unique identity.
+  return recordId;
 }
 
 /**
  * Aadi's own sends since `sinceIso` whose To included one of these addresses: draft
- * cards, direct command sends, scheduled sends and follow-up steps. The newest per
- * address. Records only.
+ * cards, direct command sends, scheduled sends and follow-up steps. Show the newest
+ * time per address and bind its warning to all deliveries present in the window.
  */
 export function recentSendsTo(addresses: readonly string[], sinceIso: string): RecentSendRecord[] {
   const wanted = new Set(addresses.map(normalizedEmail).filter(Boolean));
   if (wanted.size === 0) return [];
-  const newest = new Map<string, RecentSendRecord>();
-  const note = (email: string, name: string, sentAt: string): void => {
+  const newest = new Map<string, { email: string; name: string; sentAt: string; deliveryIds: Set<string> }>();
+  const note = (email: string, name: string, sentAt: string, deliveryId: string): void => {
     const address = normalizedEmail(email);
     if (!wanted.has(address)) return;
     const iso = recordedIso(sentAt);
     const previous = newest.get(address);
-    if (!previous || previous.sentAt < iso) newest.set(address, { email: address, name: name.trim() || previous?.name || "", sentAt: iso });
+    const deliveryIds = previous?.deliveryIds ?? new Set<string>();
+    deliveryIds.add(deliveryId);
+    if (!previous || previous.sentAt < iso) {
+      newest.set(address, { email: address, name: name.trim() || previous?.name || "", sentAt: iso, deliveryIds });
+    }
   };
-  const fromHeader = (header: string | null, sentAt: string): void => {
-    for (const mailbox of parseAddressList(header ?? "")) note(mailbox.email, mailbox.name, sentAt);
+  const fromHeader = (header: string | null, sentAt: string, deliveryId: string): void => {
+    for (const mailbox of parseAddressList(header ?? "")) note(mailbox.email, mailbox.name, sentAt, deliveryId);
   };
   for (const row of db.prepare(
-    `SELECT COALESCE(live_to_header, to_header) AS to_header, sent_at FROM pending_actions
+    `SELECT id, google_account, sent_message_id, COALESCE(live_to_header, to_header) AS to_header, sent_at FROM pending_actions
      WHERE type = 'send_draft' AND status = 'sent' AND sent_at IS NOT NULL AND julianday(sent_at) >= julianday(?)`,
-  ).all(sinceIso) as Array<{ to_header: string | null; sent_at: string }>) {
-    fromHeader(row.to_header, row.sent_at);
+  ).all(sinceIso) as Array<{ id: number; google_account: string; sent_message_id: string | null; to_header: string | null; sent_at: string }>) {
+    fromHeader(row.to_header, row.sent_at, recentDeliveryId(row.google_account, row.sent_message_id, `draft:${row.id}`));
   }
   for (const row of db.prepare(
-    `SELECT to_header, sent_at FROM command_sends
+    `SELECT id, account, sent_message_id, to_header, sent_at FROM command_sends
      WHERE status = 'sent' AND sent_at IS NOT NULL AND to_header IS NOT NULL AND julianday(sent_at) >= julianday(?)`,
-  ).all(sinceIso) as Array<{ to_header: string | null; sent_at: string }>) {
-    fromHeader(row.to_header, row.sent_at);
+  ).all(sinceIso) as Array<{ id: number; account: string; sent_message_id: string | null; to_header: string; sent_at: string }>) {
+    fromHeader(row.to_header, row.sent_at, recentDeliveryId(row.account, row.sent_message_id, `command:${row.id}`));
   }
   for (const row of db.prepare(
-    `SELECT request, sent_at FROM scheduled_sends
+    `SELECT id, request, sent_message_id, sent_at FROM scheduled_sends
      WHERE status = 'sent' AND sent_at IS NOT NULL AND julianday(sent_at) >= julianday(?)`,
-  ).all(sinceIso) as Array<{ request: string; sent_at: string }>) {
+  ).all(sinceIso) as Array<{ id: number; request: string; sent_message_id: string | null; sent_at: string }>) {
     try {
-      const request = JSON.parse(row.request) as { to?: Array<{ mailbox?: { email?: string; name?: string } }> };
+      const request = JSON.parse(row.request) as { account?: string; to?: Array<{ mailbox?: { email?: string; name?: string } }> };
+      const deliveryId = recentDeliveryId(request.account, row.sent_message_id, `schedule:${row.id}`);
       for (const slot of request.to ?? []) {
-        if (slot.mailbox?.email) note(slot.mailbox.email, slot.mailbox.name ?? "", row.sent_at);
+        if (slot.mailbox?.email) note(slot.mailbox.email, slot.mailbox.name ?? "", row.sent_at, deliveryId);
       }
     } catch {
       continue;
     }
   }
   for (const row of db.prepare(
-    `SELECT s.prospect_email AS email, s.prospect_name AS name, st.sent_at AS sent_at
+    `SELECT st.sequence_id, st.step_no, st.sent_message_id, s.prospect_email AS email, s.prospect_name AS name, st.sent_at
      FROM sales_sequence_steps st JOIN sales_sequences s ON s.id = st.sequence_id
      WHERE st.status = 'sent' AND st.sent_at IS NOT NULL AND julianday(st.sent_at) >= julianday(?)`,
-  ).all(sinceIso) as Array<{ email: string; name: string; sent_at: string }>) {
-    note(row.email, row.name, row.sent_at);
+  ).all(sinceIso) as Array<{ sequence_id: number; step_no: number; sent_message_id: string | null; email: string; name: string; sent_at: string }>) {
+    note(row.email, row.name, row.sent_at, recentDeliveryId("work", row.sent_message_id, `sequence:${row.sequence_id}:${row.step_no}`));
   }
-  return [...newest.values()];
+  return [...newest.values()].map((record) => ({ ...record, deliveryIds: [...record.deliveryIds].sort() }));
 }
 
 /** Aadi's newest delivered email whose To included this address, from its own records
@@ -2620,40 +2645,52 @@ export function latestRecordedSendTo(address: string): { sentMessageId: string; 
 export const recordCardRecentSendWarnings = db.transaction((
   messageId: number,
   cardKey: string,
-  warnings: ReadonlyArray<{ email: string; sentAt: string }>,
+  warnings: ReadonlyArray<{ email: string; sentAt: string; deliveryIds?: readonly string[] }>,
 ): void => {
   db.prepare("DELETE FROM card_recent_send_warnings WHERE message_id = ? AND card_key = ?").run(messageId, cardKey);
   const insert = db.prepare(
-    `INSERT OR REPLACE INTO card_recent_send_warnings (message_id, card_key, email, sent_at, shown_watermark, shown_at)
-     VALUES (?, ?, ?, ?, ?, ?)`,
+    `INSERT OR REPLACE INTO card_recent_send_warnings (message_id, card_key, email, sent_at, delivery_ids, shown_watermark, shown_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
   );
   const watermark = latestProcessedMessageId();
   for (const warning of warnings) {
-    insert.run(messageId, cardKey, normalizedEmail(warning.email), recordedIso(warning.sentAt), watermark, new Date().toISOString());
+    insert.run(messageId, cardKey, normalizedEmail(warning.email), recordedIso(warning.sentAt),
+      warning.deliveryIds ? JSON.stringify(warning.deliveryIds) : null, watermark, new Date().toISOString());
   }
 });
 
-function warningMap(rows: Array<{ email: string; sent_at: string }>): Map<string, string> {
-  const map = new Map<string, string>();
+interface RecentSendWarningRow {
+  email: string;
+  delivery_ids: string | null;
+}
+
+function warningMap(rows: RecentSendWarningRow[]): RecentSendAcknowledgements {
+  const map = new Map<string, readonly string[]>();
   for (const row of rows) {
-    const previous = map.get(row.email);
-    if (!previous || previous < row.sent_at) map.set(row.email, row.sent_at);
+    if (!row.delivery_ids) continue;
+    try {
+      const ids: unknown = JSON.parse(row.delivery_ids);
+      if (isRecentDeliveryIds(ids)) map.set(row.email, [...new Set([...(map.get(row.email) ?? []), ...ids])]);
+    } catch {
+      // An unreadable warning cannot acknowledge any send.
+    }
   }
   return map;
 }
 
-/** What this card message warned about: email to the newest send it showed. */
-export function recentSendWarningsForMessage(cardKey: string, messageId: number): Map<string, string> {
+/** The deliveries this specific card warned about. */
+export function recentSendWarningsForMessage(cardKey: string, messageId: number): RecentSendAcknowledgements {
   return warningMap(db.prepare(
-    "SELECT email, sent_at FROM card_recent_send_warnings WHERE card_key = ? AND message_id = ?",
-  ).all(cardKey, messageId) as Array<{ email: string; sent_at: string }>);
+    "SELECT email, delivery_ids FROM card_recent_send_warnings WHERE card_key = ? AND message_id = ?",
+  ).all(cardKey, messageId) as RecentSendWarningRow[]);
 }
 
 /** Warnings this card key showed before his message `messageId`. */
-export function recentSendWarningsShownBefore(cardKey: string, messageId: number): Map<string, string> {
+export function recentSendWarningsShownBefore(cardKey: string, messageId: number, repliedCard?: number): RecentSendAcknowledgements {
   return warningMap(db.prepare(
-    "SELECT email, sent_at FROM card_recent_send_warnings WHERE card_key = ? AND shown_watermark < ?",
-  ).all(cardKey, messageId) as Array<{ email: string; sent_at: string }>);
+    `SELECT email, delivery_ids FROM card_recent_send_warnings
+     WHERE card_key = ? AND shown_watermark < ? AND (? IS NULL OR message_id = ?)`,
+  ).all(cardKey, messageId, repliedCard ?? null, repliedCard ?? null) as RecentSendWarningRow[]);
 }
 
 export function isKnownRecipientCached(email: string): boolean {

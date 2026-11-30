@@ -24,6 +24,7 @@ import {
   supersedeDraftIfReplaced,
   transitionPendingAction,
   type GoogleAccountId,
+  type RecentSendAcknowledgements,
   type PendingAction,
   type PendingEventInput,
   draftRecipientsShownBefore,
@@ -34,7 +35,7 @@ import {
   recentSendWarningsShownBefore,
   recordImmediateDraftSend,
 } from "./db.js";
-import { recentSendsFor, toAddresses } from "./recent_sends.js";
+import { draftRecentSendWarningKey, recentSendsFor, sameRecentSendWarnings, toAddresses } from "./recent_sends.js";
 import { getGoogleClientFor } from "./google/auth.js";
 import {
   allowCreateEvent,
@@ -90,7 +91,7 @@ async function gmailFor(account: GoogleAccountId): Promise<gmail_v1.Gmail> {
 const activeActions = new Set<number>();
 const editingActionByUser = new Map<number, number>();
 const sendOnlyActions = new Set<number>();
-const deliveringTo = new Set<string>();
+const deliveringTo = new Map<string, RecipientDeliveryClaim>();
 const OWNER_TO_EDIT = Symbol("owner To edit");
 
 interface OwnerToEdit {
@@ -98,28 +99,42 @@ interface OwnerToEdit {
   to: string;
 }
 
-/** The bot and scheduled worker share a process. A card and a new command cannot
- * both enter Gmail for the same mailbox and To address while either is in flight. */
-export function claimRecipientDelivery(account: GoogleAccountId, to: string): (() => void) | undefined {
-  const keys = parseAddressList(to).map(({ email }) => `${account}:${email}`);
-  if (keys.some((key) => deliveringTo.has(key))) return undefined;
-  keys.forEach((key) => deliveringTo.add(key));
-  return () => keys.forEach((key) => deliveringTo.delete(key));
+interface RecipientDeliveryClaim {
+  unconfirmed: boolean;
+  release(unconfirmed?: boolean): void;
+}
+
+/** The bot and scheduled worker share this claim on normalized To addresses. */
+function claimRecipientDelivery(recipients: readonly string[]): RecipientDeliveryClaim | undefined {
+  if (recipients.some((email) => deliveringTo.has(email))) return undefined;
+  const claim: RecipientDeliveryClaim = {
+    unconfirmed: false,
+    release(unconfirmed = false) {
+      claim.unconfirmed = unconfirmed;
+      recipients.forEach((email) => deliveringTo.delete(email));
+    },
+  };
+  recipients.forEach((email) => deliveringTo.set(email, claim));
+  return claim;
 }
 
 const DELIVERY_WAIT_MS = 20_000;
 const DELIVERY_POLL_MS = 100;
+export const RECIPIENT_SEND_UNCONFIRMED =
+  "Gmail didn't confirm another send to this recipient. This email wasn't sent. Check Sent mail before trying again.";
 
-/** The claim on these people, once another delivery to them has finished. Whoever goes
- *  second then rechecks the recent-send records while holding it, so two sends that
- *  were decided at once can't both go out. Undefined if the other never finishes. */
+/** Wait for a conflicting delivery across mailboxes. A waiter rechecks recent sends
+ *  under the claim, or stops if a delivery it waited for has an uncertain outcome. */
 export async function awaitRecipientDelivery(
-  account: GoogleAccountId, to: string, waitMs = DELIVERY_WAIT_MS,
-): Promise<(() => void) | undefined> {
+  recipients: readonly string[], waitMs = DELIVERY_WAIT_MS,
+): Promise<RecipientDeliveryClaim | "unconfirmed" | undefined> {
   const started = Date.now();
+  let blockers: RecipientDeliveryClaim[] = [];
   for (;;) {
-    const release = claimRecipientDelivery(account, to);
-    if (release || Date.now() - started >= waitMs) return release;
+    if (blockers.some((claim) => claim.unconfirmed)) return "unconfirmed";
+    const claim = claimRecipientDelivery(recipients);
+    if (claim || Date.now() - started >= waitMs) return claim;
+    blockers = recipients.flatMap((email) => deliveringTo.get(email) ?? []);
     await new Promise((resolve) => setTimeout(resolve, DELIVERY_POLL_MS));
   }
 }
@@ -127,7 +142,7 @@ export async function awaitRecipientDelivery(
 export function draftWriteInProgress(draftId: string, account: GoogleAccountId): boolean {
   const action = latestDraftAction(draftId, account);
   return Boolean(action && (activeActions.has(action.id) ||
-    parseAddressList(action.live_to_header ?? action.to_header ?? "").some(({ email }) => deliveringTo.has(`${account}:${email}`))));
+    toAddresses(action.live_to_header ?? action.to_header).some((email) => deliveringTo.has(email))));
 }
 
 export const DRAFT_REPLACED = "That draft was replaced by a newer one.";
@@ -242,7 +257,7 @@ function draftCardSpec(
   const bodyChars = Array.from(preview.body).length;
   const long = bodyChars > DRAFT_SUMMARY_CHARS;
   const captionTail = [...extra, `Subject: ${preview.subject}`, "", preview.body];
-  const base = { kind: "draft_send" as const, key: preview.draftId, actionId, sendOnly, showFull: long, to: preview.to, cc, captionTail, recentSends };
+  const base = { kind: "draft_send" as const, key: preview.draftId, account: preview.googleAccount, actionId, sendOnly, showFull: long, to: preview.to, cc, captionTail, recentSends };
   if (long) {
     const count = bodyChars.toLocaleString("en-US");
     return {
@@ -492,14 +507,20 @@ export async function queueDraftApproval(
 
   // Aadi emailed someone on its To within the last 30 minutes: the card says so, and a
   // tap on it confirms another email to them.
+  const recentSends = recentSendsFor(toAddresses(preview.to));
   const spec = draftCardSpec(action.id, {
     ...preview,
     extraLines: [...(preview.extraLines ?? []), ...(notice ? notice.split("\n") : [])],
-  }, sendOnlyActions.has(action.id), recentSendsFor(toAddresses(preview.to)));
+  }, sendOnlyActions.has(action.id), recentSends);
 
-  if (action.telegram_message_id && options.newCard !== true) {
+  // A changed warning needs a new message ID. A tap from the old card must keep
+  // the old evidence even if Telegram is still displaying it after a refresh.
+  const messageId = action.telegram_message_id;
+  if (messageId && options.newCard !== true && sameRecentSendWarnings(
+    recentSends, recentSendWarningsForMessage(draftRecentSendWarningKey(preview.googleAccount, preview.draftId), messageId),
+  )) {
     try {
-      await postConfirmCard(spec, { api: telegram, editMessageId: action.telegram_message_id, onShown: () => shown(action.id) });
+      await postConfirmCard(spec, { api: telegram, editMessageId: messageId, onShown: () => shown(action.id) });
       console.log(`Approval action ${action.id}: preview updated`);
       return action.id;
     } catch (error) {
@@ -723,7 +744,9 @@ function shownOnTappedCard(action: PendingAction, messageId: number | undefined)
 
 /** His own "send it" for a draft he was shown: only addresses its card showed before
  *  his message, or that he's sent to before, go out with no further tap. */
-async function textSendVerdict(action: PendingAction, messageId: number, ownTurn: boolean): Promise<{ verdict: SendVerdict; to: string }> {
+async function textSendVerdict(
+  action: PendingAction, messageId: number, ownTurn: boolean, acknowledged: RecentSendAcknowledgements,
+): Promise<{ verdict: SendVerdict; to: string; liveTo: string }> {
   const live = action.draft_id ? await readDraftRecipients(action.google_account, action.draft_id) : undefined;
   const recipients = live?.recipients ?? [];
   const verdict = decideSendAction({
@@ -732,13 +755,9 @@ async function textSendVerdict(action: PendingAction, messageId: number, ownTurn
     recipients,
     known: await knownRecipients(recipients),
     confirmed: action.draft_id ? draftRecipientsShownBefore(action.draft_id, messageId) : new Set(),
-    // Only a warning this draft's card showed before his message confirms another email.
-    recentSends: recentSendsFor(
-      toAddresses(live?.to),
-      action.draft_id ? recentSendWarningsShownBefore(action.draft_id, messageId) : new Map(),
-    ),
+    recentSends: recentSendsFor(toAddresses(live?.to), acknowledged),
   });
-  return { verdict, to: action.live_to_header ?? action.to_header ?? recipients.join(", ") };
+  return { verdict, to: action.live_to_header ?? action.to_header ?? recipients.join(", "), liveTo: live?.to ?? "" };
 }
 
 /** A tap that would send to someone Aadi just emailed: a fresh card that says so, and
@@ -774,7 +793,7 @@ function sendFailureText(reason: Exclude<SendOutcome, { ok: true }>["reason"], d
     return "That email is already being sent. I didn't send it again.";
   }
   if (reason === "unconfirmed") {
-    return "Gmail didn't confirm an earlier send, so I won't try again. Check your Sent mail.";
+    return detail ?? "Gmail didn't confirm an earlier send, so I won't try again. Check your Sent mail.";
   }
   return "Gmail rejected the send. The draft is still pending. Check the draft in Gmail.";
 }
@@ -827,80 +846,80 @@ function draftToMatchesApproval(action: PendingAction, to: string, ownerEdit?: O
 
 async function performDraftSend(
   action: PendingAction,
+  approvedTo: string,
   decision: SendVerdict,
   ownerEdit: OwnerToEdit | undefined,
-  /** The recent sends a card already warned him about before he confirmed: email to the
-   *  newest send it named. Anything else sent to them in the window holds this send. */
-  acknowledged: ReadonlyMap<string, string>,
+  /** Any recent delivery missing from the card's recorded warning holds this send. */
+  acknowledged: RecentSendAcknowledgements,
 ): Promise<SendOutcome> {
   const draftId = action.draft_id;
   if (!draftId) {
     return { ok: false, reason: "send_failed" };
   }
-  // The decision must cover exactly who the draft goes to now.
-  let recipients: string[];
-  let to: string;
-  let subject: string;
-  try {
-    ({ to, subject, recipients } = await readDraftRecipients(action.google_account, draftId));
-    assertSendDecision(decision, recipients);
-  } catch {
-    console.log(`Approval action ${action.id}: send refused reason=not_decided`);
-    return { ok: false, reason: "not_decided" };
-  }
-  // A card made from a send command passes the same content gate as a direct send, on
-  // the draft as Gmail has it now (he may have edited it there). An attachment it
-  // mentions is fine only if the file is really attached. Plain draft cards are not
-  // gated: these checks would refuse drafts that send fine today.
-  if (action.command_key) {
-    let current: Awaited<ReturnType<typeof readDraftForGate>>;
-    try {
-      current = await readDraftForGate(action.google_account, draftId);
-    } catch {
-      console.log(`Approval action ${action.id}: send refused, draft unreadable for the gate`);
-      return { ok: false, reason: "reread_failed" };
-    }
-    const gate = evaluateCommandSendGate({
-      // The tap is his approval; the on/off switch is for sends with no tap.
-      enabled: true,
-      to: current.to,
-      cc: current.cc,
-      bcc: current.bcc,
-      resolved: new Set(recipients),
-      subject: current.subject,
-      body: current.body,
-      threadId: action.thread_id,
-      inReplyTo: current.inReplyTo,
-      hasAttachment: current.hasAttachment,
-    });
-    if (!gate.ok) {
-      console.log(`Approval action ${action.id}: send refused by the content gate reason=${gate.reason}`);
-      return { ok: false, reason: "gate_refused", detail: gate.reason };
-    }
-    to = current.to;
-    subject = current.subject;
-  }
-  const gmail = await gmailFor(action.google_account);
-  const replaced = supersedeDraftIfReplaced(action, to);
-  const current = getPendingAction(action.id);
-  if (current?.status === "superseded") {
-    return { ok: false, reason: "superseded", detail: await showReplacedDrafts(replaced) };
-  }
-  if (current?.status !== "pending") return { ok: false, reason: "not_decided" };
-  if (!draftToMatchesApproval(current, to, ownerEdit)) return { ok: false, reason: "to_changed" };
-  const release = await awaitRecipientDelivery(action.google_account, to);
-  if (!release) return { ok: false, reason: "in_progress" };
-  // Holding the claim, right before Gmail: anyone on To emailed since the decision, or in
-  // the window without a card that warned him first, holds this send for a new card.
-  const repeats = recentSendsFor(toAddresses(to), acknowledged);
-  if (repeats.length > 0) {
-    release();
-    console.log(`Approval action ${action.id}: send held at delivery, recipient emailed recently`);
-    return { ok: false, reason: "recent_send", recentSends: repeats };
-  }
+  const toRecipients = toAddresses(approvedTo);
+  const deliveryClaim = await awaitRecipientDelivery(toRecipients);
+  if (deliveryClaim === "unconfirmed") return { ok: false, reason: "unconfirmed", detail: RECIPIENT_SEND_UNCONFIRMED };
+  if (!deliveryClaim) return { ok: false, reason: "in_progress" };
   let sentMessageId: string | undefined;
   let replacedOnSend: PendingAction[];
+  let unconfirmed = false;
   try {
+    // Re-read after acquiring the claim so a draft changed during the wait
+    // still needs the right approval and recipient lock.
+    let recipients: string[];
+    let to: string;
+    let subject: string;
+    try {
+      ({ to, subject, recipients } = await readDraftRecipients(action.google_account, draftId));
+      assertSendDecision(decision, recipients);
+    } catch {
+      console.log(`Approval action ${action.id}: send refused reason=not_decided`);
+      return { ok: false, reason: "not_decided" };
+    }
+    // Command drafts also pass the content gate on the live draft.
+    if (action.command_key) {
+      let current: Awaited<ReturnType<typeof readDraftForGate>>;
+      try {
+        current = await readDraftForGate(action.google_account, draftId);
+      } catch {
+        console.log(`Approval action ${action.id}: send refused, draft unreadable for the gate`);
+        return { ok: false, reason: "reread_failed" };
+      }
+      const gate = evaluateCommandSendGate({
+        // The tap is his approval. The on/off switch is for sends with no tap.
+        enabled: true,
+        to: current.to,
+        cc: current.cc,
+        bcc: current.bcc,
+        resolved: new Set(recipients),
+        subject: current.subject,
+        body: current.body,
+        threadId: action.thread_id,
+        inReplyTo: current.inReplyTo,
+        hasAttachment: current.hasAttachment,
+      });
+      if (!gate.ok) {
+        console.log(`Approval action ${action.id}: send refused by the content gate reason=${gate.reason}`);
+        return { ok: false, reason: "gate_refused", detail: gate.reason };
+      }
+      to = current.to;
+      subject = current.subject;
+    }
+    const gmail = await gmailFor(action.google_account);
+    const replaced = supersedeDraftIfReplaced(action, to);
+    const current = getPendingAction(action.id);
+    if (current?.status === "superseded") {
+      return { ok: false, reason: "superseded", detail: await showReplacedDrafts(replaced) };
+    }
+    if (current?.status !== "pending") return { ok: false, reason: "not_decided" };
+    if (recipientKey(to) !== recipientKey(approvedTo) || !draftToMatchesApproval(current, to, ownerEdit)) {
+      return { ok: false, reason: "to_changed" };
+    }
+    const repeats = recentSendsFor(toRecipients, acknowledged);
+    if (repeats.length > 0) {
+      console.log(`Approval action ${action.id}: send held at delivery, recipient emailed recently`);
+      return { ok: false, reason: "recent_send", recentSends: repeats };
+    }
     const claim = claimDraftDelivery(draftId, action.google_account, new Date().toISOString());
     if (claim.state === "superseded") return { ok: false, reason: "superseded" };
     if (claim.state === "already_sent" || claim.state === "unconfirmed" || claim.state === "in_progress") {
@@ -908,17 +927,22 @@ async function performDraftSend(
       console.log(`Approval action ${action.id}: send blocked reason=${claim.state}`);
       return { ok: false, reason: claim.state };
     }
+    unconfirmed = true;
     const delivery = await deliverGmailDraft(gmail, { account: action.google_account, draftId, recipient: to, decision, recipients });
-    if ("reason" in delivery) return { ok: false, reason: delivery.reason };
+    if ("reason" in delivery) {
+      unconfirmed = delivery.reason === "unconfirmed";
+      return { ok: false, reason: delivery.reason };
+    }
     sentMessageId = delivery.id;
     replacedOnSend = settleDraftDelivery({
       account: action.google_account, to, actionId: action.id, sentMessageId, sentThreadId: delivery.threadId,
       commandKey: action.command_key, schedule: claim.state === "claimed" ? claim : undefined,
     });
+    unconfirmed = false;
     recordEmailOutcome(`send:${action.google_account}:${sentMessageId}`, sentOutcomeLine(to, getPendingAction(action.id)?.sent_at, subject || action.subject));
     markRecipientsKnown(recipients);
   } finally {
-    release();
+    deliveryClaim.release(unconfirmed);
   }
   if (sentMessageId && afterDraftSend) {
     try {
@@ -966,8 +990,8 @@ export async function sendCreatedDraftNow(params: {
   userText?: string;
 }): Promise<
   | { ok: true; replacementNotice: string }
-  | { ok: false; reason: "not_approved" | "send_failed" | "unconfirmed" }
-  | { ok: false; reason: "card"; message: string }
+  | { ok: false; reason: "not_approved" | "send_failed" }
+  | { ok: false; reason: "card" | "unconfirmed"; message: string }
 > {
   // While send_email is on it is the only no-tap path, so its recipient check can't
   // be bypassed. The draft tools fall through to their Send card.
@@ -988,41 +1012,52 @@ export async function sendCreatedDraftNow(params: {
   } catch {
     return { ok: false, reason: "send_failed" };
   }
+  const toRecipients = toAddresses(to);
   const verdict = decideSendAction({
     intent: "send",
     ownTurn: params.ownTurn === true,
     recipients,
     known: await knownRecipients(recipients),
     // Someone on To was emailed in the last 30 minutes: their card asks first.
-    recentSends: recentSendsFor(toAddresses(to)),
+    recentSends: recentSendsFor(toRecipients),
   });
   if (verdict.action !== "send") {
     return { ok: false, reason: "card", message: cardReason(verdict, recipients.join(", ")) };
   }
-  try {
-    assertSendDecision(verdict, recipients);
-  } catch {
-    return { ok: false, reason: "send_failed" };
-  }
   const gmail = await gmailFor(params.googleAccount);
-  const release = await awaitRecipientDelivery(params.googleAccount, to);
-  if (!release) return { ok: false, reason: "send_failed" };
-  // Holding the claim: someone on To emailed since the decision gets the card instead.
-  const repeats = recentSendsFor(toAddresses(to));
-  if (repeats.length > 0) {
-    release();
-    return { ok: false, reason: "card", message: cardReason({ action: "card", newAddresses: [], notOwnTurn: false, recentSends: repeats }, to) };
-  }
+  const deliveryClaim = await awaitRecipientDelivery(toRecipients);
+  if (deliveryClaim === "unconfirmed") return { ok: false, reason: "unconfirmed", message: RECIPIENT_SEND_UNCONFIRMED };
+  if (!deliveryClaim) return { ok: false, reason: "send_failed" };
   let sentMessageId: string | undefined;
   let replaced: PendingAction[];
+  let unconfirmed = false;
+  const unconfirmedMessage = "Gmail didn't confirm the send. Check Sent mail before any further action.";
   try {
+    try {
+      const latest = await readDraftRecipients(params.googleAccount, params.draftId);
+      assertSendDecision(verdict, latest.recipients);
+      if (recipientKey(latest.to) !== recipientKey(to)) return { ok: false, reason: "send_failed" };
+      ({ to, subject, recipients } = latest);
+    } catch {
+      return { ok: false, reason: "send_failed" };
+    }
+    const repeats = recentSendsFor(toRecipients);
+    if (repeats.length > 0) {
+      return { ok: false, reason: "card", message: cardReason({ action: "card", newAddresses: [], notOwnTurn: false, recentSends: repeats }, to) };
+    }
     const claim = claimDraftDelivery(params.draftId, params.googleAccount, new Date().toISOString());
     if (claim.state === "already_sent" || claim.state === "in_progress" || claim.state === "unconfirmed" || claim.state === "superseded") {
       console.log(`Draft ${params.draftId}: immediate send blocked reason=${claim.state}`);
-      return { ok: false, reason: claim.state === "unconfirmed" || claim.state === "in_progress" ? "unconfirmed" : "send_failed" };
+      return claim.state === "unconfirmed" || claim.state === "in_progress"
+        ? { ok: false, reason: "unconfirmed", message: unconfirmedMessage }
+        : { ok: false, reason: "send_failed" };
     }
+    unconfirmed = true;
     const delivery = await deliverGmailDraft(gmail, { account: params.googleAccount, draftId: params.draftId, recipient: to, decision: verdict, recipients });
-    if ("reason" in delivery) return { ok: false, reason: delivery.reason };
+    if ("reason" in delivery) {
+      unconfirmed = delivery.reason === "unconfirmed";
+      return unconfirmed ? { ok: false, reason: "unconfirmed", message: unconfirmedMessage } : { ok: false, reason: "send_failed" };
+    }
     sentMessageId = delivery.id;
     const deliveredAt = new Date().toISOString();
     // No card means no pending_actions row: record the delivery where the recent-send
@@ -1035,10 +1070,11 @@ export async function sendCreatedDraftNow(params: {
       account: params.googleAccount, to, draftId: params.draftId, sentMessageId, sentThreadId: delivery.threadId,
       schedule: claim.state === "claimed" ? claim : undefined,
     });
+    unconfirmed = false;
     recordEmailOutcome(`send:${params.googleAccount}:${sentMessageId}`, sentOutcomeLine(to, deliveredAt, subject));
     markRecipientsKnown(recipients);
   } finally {
-    release();
+    deliveryClaim.release(unconfirmed);
   }
   if (sentMessageId && afterDraftSend) {
     try {
@@ -1162,8 +1198,8 @@ async function sendDraft(ctx: Context, action: PendingAction): Promise<void> {
   const shown = shownOnTappedCard(action, tappedMessage);
   // The tap confirms another email only to people this very card warned about.
   const tapAcknowledged = action.draft_id && tappedMessage !== undefined
-    ? recentSendWarningsForMessage(action.draft_id, tappedMessage)
-    : new Map<string, string>();
+    ? recentSendWarningsForMessage(draftRecentSendWarningKey(action.google_account, action.draft_id), tappedMessage)
+    : new Map();
   const verdict = decideSendAction({
     intent: "send",
     ownTurn: true,
@@ -1190,7 +1226,7 @@ async function sendDraft(ctx: Context, action: PendingAction): Promise<void> {
     });
     return;
   }
-  const outcome = await performDraftSend(action, verdict, undefined, tapAcknowledged);
+  const outcome = await performDraftSend(action, liveTo, verdict, undefined, tapAcknowledged);
   if (!outcome.ok && outcome.reason === "recent_send") {
     // Another email went to them while this tap waited: a fresh card that says so.
     await answerRecentSend(ctx, action, shown, outcome.recentSends ?? []);
@@ -1319,8 +1355,8 @@ export async function editAndSendPendingDraft(
     const to = value(updated, "To");
     const cc = value(updated, "Cc");
     const previousTo = value(headers, "To");
-    const release = claimRecipientDelivery(action.google_account, `${previousTo}, ${to}`);
-    if (!release) return { ok: false, failure: "uncertain", message: "That draft's recipient already has an email going out." };
+    const deliveryClaim = claimRecipientDelivery(toAddresses(`${previousTo}, ${to}`));
+    if (!deliveryClaim) return { ok: false, failure: "uncertain", message: "That draft's recipient already has an email going out." };
     try {
       const fresh = getPendingAction(action.id);
       if (fresh?.status !== "pending") return { ok: false, message: fresh?.status === "superseded" ? DRAFT_REPLACED
@@ -1347,7 +1383,7 @@ export async function editAndSendPendingDraft(
         if (edit.field === "to") ownerToEdit = { actionId: action.id, to };
       }
     } finally {
-      release();
+      deliveryClaim.release();
     }
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
@@ -1492,16 +1528,20 @@ export async function sendPendingDraftByText(
       actionStatus: action.status,
     });
     const recipient = await fetchDraftRecipientLabel(action);
+    const acknowledged = action.draft_id
+      ? recentSendWarningsShownBefore(draftRecentSendWarningKey(action.google_account, action.draft_id),
+        confirmation.messageId, options.replyToMessageId)
+      : new Map();
     let decision: Awaited<ReturnType<typeof textSendVerdict>>;
     try {
-      decision = await textSendVerdict(action, confirmation.messageId, options.ownTurn === true);
+      decision = await textSendVerdict(action, confirmation.messageId, options.ownTurn === true, acknowledged);
     } catch {
       noteEmailFailure(new EmailOperationError(DRAFT_REREAD_FAILED, "provider_read_failed", {
         draftId: action.draft_id ?? undefined, account: action.google_account,
       }));
       return { ok: false, failure: "miss", message: DRAFT_REREAD_FAILED };
     }
-    const { verdict, to } = decision;
+    const { verdict, to, liveTo } = decision;
     if (verdict.action !== "send") {
       const repeat = verdict.action === "card" && (verdict.recentSends?.length ?? 0) > 0;
       console.log(`Approval action ${action.id}: card, not sent (${repeat ? "recent send" : verdict.action === "card" && verdict.newAddresses.length > 0 ? "new address" : "not own turn"})`);
@@ -1520,10 +1560,7 @@ export async function sendPendingDraftByText(
       noteEmailNotice(message);
       return { ok: false, message };
     }
-    const acknowledged = action.draft_id
-      ? recentSendWarningsShownBefore(action.draft_id, confirmation.messageId)
-      : new Map<string, string>();
-    const outcome = await performDraftSend(action, verdict, options[OWNER_TO_EDIT], acknowledged);
+    const outcome = await performDraftSend(action, liveTo, verdict, options[OWNER_TO_EDIT], acknowledged);
     if (!outcome.ok && outcome.reason === "recent_send") {
       // Another email went to them while this waited: a fresh card that says so.
       const confirmed = action.draft_id ? draftRecipientsShownBefore(action.draft_id, confirmation.messageId) : undefined;

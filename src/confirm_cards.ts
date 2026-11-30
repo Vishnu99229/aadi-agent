@@ -1,12 +1,15 @@
 import { InlineKeyboard, type Api } from "grammy";
 import { randomUUID } from "node:crypto";
 import { config } from "./config.js";
-import { recordCardRecentSendWarnings, recordCardRecipients } from "./db.js";
+import { recordCardRecentSendWarnings, recordCardRecipients, type GoogleAccountId, type RecentSendRecord } from "./db.js";
 import { formatMailbox } from "./draft_recipients.js";
 import { parseAddressList, type ParsedMailbox } from "./mail_helpers.js";
 import { recentSendLine, recipientFingerprint, type RecentSend } from "./security/send_decision.js";
 import { CARD_CAPTION_CHARS, holdForVoiceNote } from "./voice_cards.js";
 import { emailCardAcknowledgement, emailProviderWrite, outcomeRecipient } from "./email_outcomes.js";
+import { draftRecentSendWarningKey } from "./recent_sends.js";
+
+type RecentSendWarning = RecentSend & Partial<Pick<RecentSendRecord, "deliveryIds">>;
 
 /**
  * The one way to post a Telegram card whose button can confirm who an email goes to: a
@@ -20,6 +23,7 @@ export type ConfirmCardSpec =
       kind: "draft_send";
       /** The Gmail draft: its posted cards are recorded under it. */
       key: string;
+      account?: GoogleAccountId;
       actionId: number;
       sendOnly: boolean;
       showFull: boolean;
@@ -35,9 +39,9 @@ export type ConfirmCardSpec =
       captionTail: readonly string[];
       /** Aadi emailed someone on its To within the last 30 minutes: the card says so,
        *  and once posted it records that he was shown it. */
-      recentSends?: readonly RecentSend[];
+      recentSends?: readonly RecentSendWarning[];
     }
-  | { kind: "schedule_confirm"; scheduleId: number; to: string; cc: string; headline: string; recentSends?: readonly RecentSend[] }
+  | { kind: "schedule_confirm"; scheduleId: number; to: string; cc: string; headline: string; recentSends?: readonly RecentSendWarning[] }
   | { kind: "address_choice"; choiceId: number; options: readonly ParsedMailbox[]; headline: string }
   | { kind: "schedule_pick"; scheduleId: number; slotIndex: number; options: readonly ParsedMailbox[]; headline: string };
 
@@ -50,7 +54,7 @@ export interface RenderedConfirmCard {
   /** What the posted message's recipients are recorded under. */
   key: string;
   /** The recent sends the card's text names, recorded for the posted message. */
-  recentSends: readonly RecentSend[];
+  recentSends: readonly RecentSendWarning[];
 }
 
 /** The callback a draft card's Send button carries (also what a text "send it" checks). */
@@ -134,12 +138,18 @@ function recipientLines(to: string, cc: string, ccWhenEmpty: "none" | "omit"): s
   return [`To: ${to}`, ...(cc ? [`Cc: ${cc}`] : ccWhenEmpty === "none" ? ["Cc: none"] : [])];
 }
 
+function repeatWarning(sends: readonly RecentSendWarning[]): string {
+  const counts = sends.flatMap(({ email, name, deliveryIds }) =>
+    deliveryIds && deliveryIds.length > 1 ? [`${name.trim() || email}: ${deliveryIds.length} recent emails`] : []);
+  return [recentSendLine(sends), ...counts].join("\n");
+}
+
 export function renderConfirmCard(spec: ConfirmCardSpec): RenderedConfirmCard {
   switch (spec.kind) {
     case "draft_send": {
       const cc = spec.cc.trim();
       const recentSends = spec.recentSends ?? [];
-      const warning = recentSends.length > 0 ? [recentSendLine(recentSends), ""] : [];
+      const warning = recentSends.length > 0 ? [repeatWarning(recentSends), ""] : [];
       return {
         text: `${[...warning, ...spec.head, ...recipientLines(spec.to, cc, spec.ccWhenEmpty)].join("\n")}\n${spec.tail}`,
         caption: captionOf(warning.slice(0, 1), [`Draft to ${spec.to}`, ...(cc ? [`Cc: ${cc}`] : [])], spec.captionTail),
@@ -154,7 +164,7 @@ export function renderConfirmCard(spec: ConfirmCardSpec): RenderedConfirmCard {
       const confirms = unique([...emails(spec.to), ...emails(cc)]);
       const people = recipientLines(spec.to, cc, "omit");
       const recentSends = spec.recentSends ?? [];
-      const lead = recentSends.length > 0 ? [recentSendLine(recentSends), spec.headline] : [spec.headline];
+      const lead = recentSends.length > 0 ? [repeatWarning(recentSends), spec.headline] : [spec.headline];
       return {
         text: [...lead, ...people].join("\n"),
         caption: captionOf(lead, people, []),
@@ -206,7 +216,10 @@ export async function postConfirmCard(
     if (!options.repeated) acknowledged(messageId);
     recordCardRecipients(messageId, card.key, card.confirms.join(","));
     // What this message now says about recent sends, and nothing it said before.
-    recordCardRecentSendWarnings(messageId, card.key, card.recentSends);
+    const warningKey = spec.kind === "draft_send"
+      ? spec.account && draftRecentSendWarningKey(spec.account, spec.key)
+      : card.key;
+    if (warningKey) recordCardRecentSendWarnings(messageId, warningKey, card.recentSends);
     options.onShown?.(messageId);
   };
   if (options.editMessageId !== undefined) {
@@ -222,7 +235,8 @@ export async function postConfirmCard(
     shown(messageId);
     return messageId;
   }
-  if (holdForVoiceNote({ text: card.text, caption: card.caption, keyboard: card.keyboard, onPosted: shown, emailCard: evidence })) {
+  const warningWouldBeCut = card.recentSends.length > 0 && !card.caption.startsWith(repeatWarning(card.recentSends));
+  if (holdForVoiceNote({ text: card.text, caption: card.caption, keyboard: card.keyboard, onPosted: shown, emailCard: evidence, wholeText: warningWouldBeCut })) {
     return undefined;
   }
   const message = await emailProviderWrite(

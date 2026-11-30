@@ -20,7 +20,7 @@ import {
   type ResolvedAttendee,
 } from "./action_context.js";
 import { rememberContactChoice } from "./contacts.js";
-import { photoOnlyRecipients, photoRecipientForNewEmail } from "./email_references.js";
+import { photoOnlyRecipients, photoRecipientForNewEmail, repliedMessageForTurn } from "./email_references.js";
 import { writeCommandEmail } from "./command_writer.js";
 import { knownRecipients, markRecipientsKnown } from "./known_recipients.js";
 import { cardReason, decideSendAction, recentSendLine, type RecentSend, type SendVerdict } from "./security/send_decision.js";
@@ -40,7 +40,7 @@ import {
   listOpenCommandChoices,
   draftRecipientsShownBefore,
   externalAddresses,
-  recentSendWarningsForMessage,
+  isRecentDeliveryIds,
   recentSendWarningsShownBefore,
   claimCommandSend,
   markCommandSendUnconfirmed,
@@ -50,9 +50,10 @@ import {
   scheduledSendByKey,
   cardRecipientsForMessage,
   type PendingAction,
+  type RecentSendAcknowledgements,
 } from "./db.js";
 import { formatMailbox, formatMailboxList } from "./draft_recipients.js";
-import { recentSendsFor } from "./recent_sends.js";
+import { draftRecentSendWarningKey, recentSendsFor, toAddresses } from "./recent_sends.js";
 import { confirmedContacts, personRefusal, resolvePersonFromFacts } from "./recipient_facts.js";
 import { parseAddressList, type ParsedMailbox } from "./address_list.js";
 import { getSentThreadMetadata, loadFollowupSelfAddresses } from "./mail_helpers.js";
@@ -83,7 +84,7 @@ import { installCaptionEditFallback, installOutgoingTextGuard } from "./telegram
 import { assertTestSeam } from "./test_seam.js";
 import {
   awaitRecipientDelivery, DRAFT_REPLACED, DRAFT_REREAD_FAILED,
-  queueDraftApproval, repostPendingCard, showReplacedDrafts,
+  queueDraftApproval, RECIPIENT_SEND_UNCONFIRMED, repostPendingCard, showReplacedDrafts,
 } from "./approvals.js";
 import { holdForVoiceNote } from "./voice_cards.js";
 import { sameConversation } from "./subject_logic.js";
@@ -103,7 +104,7 @@ export interface Outcome {
   hint?: string;
   /** He has already seen this in Telegram. */
   shown?: boolean;
-  result?: "sent" | "not_sent" | "unknown" | "write_failed" | "cancelled" | "recent_send";
+  result?: "sent" | "not_sent" | "unknown" | "write_failed" | "cancelled" | "recent_send" | "recipient_unconfirmed";
   messageId?: string;
   /** For recent_send: who was emailed in the window, from records, when it was held. */
   recentSends?: RecentSend[];
@@ -150,8 +151,9 @@ export interface CommandRequest {
   /** Addresses he confirmed by a tap (an offered address button, or Confirm on a held
    *  schedule), or that were known when he scheduled it. */
   confirmedRecipients?: string[];
-  /** He tapped Confirm on a card that said "You emailed X at T": address to the newest
-   *  send that card named. Later sends to them still wait for him. */
+  /** Deliveries shown on the Confirm card he tapped. */
+  recentSendDeliveryIdsConfirmed?: Record<string, readonly string[]>;
+  /** Legacy timestamps lacked delivery identity and cannot confirm a repeat. */
   recentSendsConfirmed?: Record<string, string>;
   /** Recipients available only from a photo linked to the turn. */
   externalRecipients?: string[];
@@ -453,10 +455,11 @@ async function sendVerdictFor(
 function acknowledgedFor(
   request: CommandRequest,
   confirmation: { chatId: number; messageId: number } | undefined,
-): Map<string, string> {
+): RecentSendAcknowledgements {
   return request.draftId && confirmation
-    ? recentSendWarningsShownBefore(request.draftId, confirmation.messageId)
-    : new Map<string, string>();
+    ? recentSendWarningsShownBefore(draftRecentSendWarningKey(request.account, request.draftId), confirmation.messageId,
+      repliedMessageForTurn(confirmation.chatId, confirmation.messageId))
+    : new Map();
 }
 
 /** Addresses taken from something he pointed at (a photo's text, a quoted message):
@@ -487,9 +490,8 @@ export async function writeAndSend(
     /** decideSendAction's answer for these recipients. Anything but "send" leaves the
      *  written email as a draft with its card. */
     verdict: SendVerdict;
-    /** The recent sends a card warned him about before he confirmed (email to the newest
-     *  send it named). Rechecked right before Gmail, so a send since then holds it. */
-    acknowledged?: ReadonlyMap<string, string>;
+    /** The deliveries shown on his approval card, rechecked right before Gmail. */
+    acknowledged?: RecentSendAcknowledgements;
     /** A scheduled send: a recent send returns result recent_send for the caller to hold
      *  for his Confirm, instead of making a Send card. */
     holdOnRecentSend?: boolean;
@@ -611,44 +613,45 @@ export async function writeAndSend(
   // Narrowed above; a closure below would lose the narrowing of options.verdict.
   const decision = options.verdict;
   const signatureHtml = await signatureHtmlFor(account);
-  const release = await awaitRecipientDelivery(account.id, toHeader);
-  if (!release) {
+  const toRecipients = toAddresses(toHeader);
+  const deliveryClaim = await awaitRecipientDelivery(toRecipients);
+  if (deliveryClaim === "unconfirmed") {
+    noteEmailFailure(new EmailOperationError(RECIPIENT_SEND_UNCONFIRMED, "write_unconfirmed", { recipient: toHeader, lookup: "sent" }));
+    return { text: RECIPIENT_SEND_UNCONFIRMED, result: "recipient_unconfirmed", recoverable: true };
+  }
+  if (!deliveryClaim) {
     if (getCommandSendByKey(key)) return gateRefusal("already_handled");
     return { text: "Not sent: another email to that recipient is already going out.", result: "cancelled", recoverable: true };
   }
-  // Holding the claim, right before Gmail. This same command already went (a second call
-  // that waited for the first): nothing more. Anyone on To emailed since the decision, or
-  // in the window without a card that warned him first: a card, never a second send.
-  if (getCommandSendByKey(key)) {
-    release();
-    return gateRefusal("already_handled");
-  }
-  const repeats = recentSendsFor(to.map((item) => item.email.toLowerCase()), options.acknowledged ?? new Map());
-  if (repeats.length > 0) {
-    release();
-    console.log(`Command send: held at delivery, recipient emailed recently key=${key.slice(0, 8)}`);
-    if (options.holdOnRecentSend) {
-      return { text: `Not sent: ${recentSendLine(repeats)}`, result: "recent_send", recentSends: repeats };
-    }
-    return showSendCard({
-      key,
-      request,
-      account,
-      confirmation,
-      verdict: { action: "card", newAddresses: [], notOwnTurn: false, recentSends: repeats },
-      toHeader,
-      ccHeader,
-      subject,
-      body: written.body,
-      reply: !newConversation && thread ? { threadId: request.threadId!, inReplyTo: thread.inReplyTo, references: thread.references } : undefined,
-    });
-  }
   let messageId: string;
   let replacedDrafts: PendingAction[];
+  let unconfirmed = false;
   try {
+    // Another mailbox could have delivered while this command waited.
+    if (getCommandSendByKey(key)) return gateRefusal("already_handled");
+    const repeats = recentSendsFor(toRecipients, options.acknowledged);
+    if (repeats.length > 0) {
+      console.log(`Command send: held at delivery, recipient emailed recently key=${key.slice(0, 8)}`);
+      if (options.holdOnRecentSend) {
+        return { text: `Not sent: ${recentSendLine(repeats)}`, result: "recent_send", recentSends: repeats };
+      }
+      return showSendCard({
+        key,
+        request,
+        account,
+        confirmation,
+        verdict: { action: "card", newAddresses: [], notOwnTurn: false, recentSends: repeats },
+        toHeader,
+        ccHeader,
+        subject,
+        body: written.body,
+        reply: !newConversation && thread ? { threadId: request.threadId!, inReplyTo: thread.inReplyTo, references: thread.references } : undefined,
+      });
+    }
     if (options.beforeSend && !options.beforeSend()) {
       return { text: "Not sent: it was cancelled.", result: "cancelled" };
     }
+    unconfirmed = true;
     ({ messageId, replacedDrafts } = await trackEmailProviderWrite(() => sendCommandEmail({
       decision,
       key,
@@ -665,11 +668,14 @@ export async function writeAndSend(
       references: newConversation ? "" : thread?.references ?? "",
       sourceDraftId: request.draftId,
     })));
+    unconfirmed = false;
   } catch (error) {
     if (error instanceof CommandSendRefusedError) {
+      unconfirmed = false;
       return gateRefusal(error.reason);
     }
     if (error instanceof CommandSendRejectedError) {
+      unconfirmed = false;
       noteEmailFailure(new EmailOperationError("Gmail refused the send. Check the thread or recipient before issuing a new command.", "provider_rejected",
         { account: account.id, recipient: toHeader, threadId: request.threadId ?? undefined }));
       return {
@@ -687,6 +693,7 @@ export async function writeAndSend(
       };
     }
     if (error instanceof SendNotApprovedError) {
+      unconfirmed = false;
       return {
         text: "Not sent: that didn't come from your own message, so nothing went out.",
         result: "not_sent",
@@ -694,7 +701,7 @@ export async function writeAndSend(
     }
     throw error;
   } finally {
-    release();
+    deliveryClaim.release(unconfirmed);
   }
 
   recordEmailOutcome(`send:${account.id}:${messageId}`, sentOutcomeLine(toHeader, new Date().toISOString(), subject));
@@ -1001,9 +1008,10 @@ export async function scheduledSendVerdict(request: CommandRequest): Promise<Sen
   });
 }
 
-/** What his Confirm on a held schedule's card covered: email to the newest send it named. */
-export function scheduledAcknowledged(request: CommandRequest): Map<string, string> {
-  return new Map(Object.entries(request.recentSendsConfirmed ?? {}));
+/** The exact deliveries confirmed on a held schedule's card. */
+export function scheduledAcknowledged(request: CommandRequest): RecentSendAcknowledgements {
+  return new Map(Object.entries(request.recentSendDeliveryIdsConfirmed ?? {}).flatMap(([email, ids]) =>
+    isRecentDeliveryIds(ids) ? [[email, ids] as const] : []));
 }
 
 async function finishRequest(

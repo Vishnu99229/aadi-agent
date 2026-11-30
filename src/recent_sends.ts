@@ -1,6 +1,6 @@
 import { parseAddressList } from "./address_list.js";
-import { recentSendsTo } from "./db.js";
-import { RECENT_SEND_WINDOW_MS, type RecentSend } from "./security/send_decision.js";
+import { recentSendsTo, type GoogleAccountId, type RecentSendAcknowledgements, type RecentSendRecord } from "./db.js";
+import { RECENT_SEND_WINDOW_MS } from "./security/send_decision.js";
 import { assertTestSeam } from "./test_seam.js";
 
 let guardInTests = false;
@@ -21,32 +21,32 @@ export function toAddresses(header: string | null | undefined): string[] {
   return [...new Set(parseAddressList(header ?? "").map((mailbox) => mailbox.email.toLowerCase()))];
 }
 
+/** A Gmail draft ID is only unique within its mailbox. */
+export function draftRecentSendWarningKey(account: GoogleAccountId, draftId: string): string {
+  return JSON.stringify(["draft", account, draftId]);
+}
+
 /**
- * Aadi's sends to these To addresses in the last 30 minutes, from records, less any a
- * card he acted on already showed him: `acknowledged` maps an address to the newest
- * send that card warned about. A send after that warning still counts.
+ * Show a warning if any recent delivery was missing from the approval he acted on.
+ * The warning records the full current set so a fresh approval can cover it.
  */
 export function recentSendsFor(
   to: readonly string[],
-  acknowledged: ReadonlyMap<string, string> = new Map(),
+  acknowledged: RecentSendAcknowledgements = new Map(),
   now = new Date(),
-): RecentSend[] {
+): RecentSendRecord[] {
   if (!guardOn()) return [];
   const since = new Date(now.getTime() - RECENT_SEND_WINDOW_MS).toISOString();
   return recentSendsTo(to, since).filter((send) => {
     const shown = acknowledged.get(send.email);
-    return !shown || shown < send.sentAt;
+    return !shown || send.deliveryIds.some((id) => !shown.includes(id));
   });
 }
 
-/** Several acknowledgement maps as one: the newest warning per address wins. */
-export function mergeAcknowledged(...maps: ReadonlyArray<ReadonlyMap<string, string> | undefined>): Map<string, string> {
-  const merged = new Map<string, string>();
-  for (const map of maps) {
-    for (const [email, sentAt] of map ?? []) {
-      const previous = merged.get(email);
-      if (!previous || previous < sentAt) merged.set(email, sentAt);
-    }
-  }
-  return merged;
+/** Only edit a card in place if its Send button keeps the same warning evidence. */
+export function sameRecentSendWarnings(warnings: readonly RecentSendRecord[], shown: RecentSendAcknowledgements): boolean {
+  return warnings.length === shown.size && warnings.every((warning) => {
+    const ids = shown.get(warning.email);
+    return ids !== undefined && ids.length === warning.deliveryIds.length && warning.deliveryIds.every((id) => ids.includes(id));
+  });
 }

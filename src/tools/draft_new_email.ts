@@ -149,7 +149,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
       return [`Sent to ${toHeader}.`, sent.replacementNotice].filter(Boolean).join("\n");
     }
     if (sent.reason === "unconfirmed") {
-      return noteEmailFailure(new EmailOperationError("Gmail didn't confirm the send. Check Sent mail before any further action.", "write_unconfirmed", { draftId, account: account.id, recipient: toHeader }));
+      return noteEmailFailure(new EmailOperationError(sent.message, "write_unconfirmed", { draftId, account: account.id, recipient: toHeader }));
     }
   }
 
