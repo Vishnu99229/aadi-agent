@@ -3428,6 +3428,78 @@ await expectCancelled("delete_task", async (row) => {
       }
     }
 
+    // Subjects with quotes/backslashes keep raw identity so retry_of still matches.
+    {
+      const specialSubject = 'Quote "and" \\backslash\nline';
+      const specialInput = { to: sameTo, subject: specialSubject, body: first.body };
+      const specialJournal = newEmailTurn();
+      const specialConfirmation = { chatId: 102, messageId: 250_000 + nextTurn() };
+      const specialGrant = issueGrant({
+        source: "owner_chat",
+        confirmation: specialConfirmation,
+        ownerText: "Draft the special-subject note",
+      });
+      const specialCtx = newTurnContext({ title: "special subject retry identity", grant: specialGrant });
+      specialCtx.emailTurn = specialJournal;
+      try {
+        gmail.users.drafts.create = (async () => {
+          throw Object.assign(new Error("Gmail rejected the draft"), { code: 403 });
+        }) as typeof createDraft;
+        const failed = await dispatchTool(
+          { id: "call-0", name: "draft_new_email", input: specialInput, execution: "client" },
+          { iteration: 1, calledTools: ["draft_new_email"], confirmation: specialConfirmation,
+            userText: "Draft the special-subject note", modelCalled: true },
+          specialCtx,
+        );
+        const failId = failed.executionId!;
+        assert(failed.emailRecovery?.state.subject === specialSubject,
+          "recovery state keeps the original subject for identity");
+        assert(specialJournal.executions.get(failId)?.subject === specialSubject,
+          "execution record keeps the original subject");
+        assert(resolveRetryOf(specialJournal, failId, {
+          tool: "draft_new_email", recipient: sameTo, subject: specialSubject,
+        }) === failId, "retry_of resolves when the raw subject matches");
+        assert(resolveRetryOf(specialJournal, failId, {
+          tool: "draft_new_email", recipient: sameTo,
+          subject: 'Quote  and   backslash line',
+        }) === undefined, "a presentation-sanitized subject is not treated as the same identity");
+        assert(resolveRetryOf(specialJournal, failId, {
+          tool: "draft_new_email", recipient: sameTo,
+          subject: 'Quote "and" \\backslash\nother',
+        }) === undefined, "a genuinely different special subject cannot clear the failure");
+
+        gmail.users.drafts.create = (async (...args: unknown[]) =>
+          Reflect.apply(createDraft, gmail.users.drafts, args)) as typeof createDraft;
+        const wrongSubjectOk = await dispatchTool(
+          { id: "call-0", name: "draft_new_email",
+            input: { to: sameTo, subject: 'Quote "and" \\backslash\nother', body: first.body, retry_of: failId },
+            execution: "client" },
+          { iteration: 1, calledTools: ["draft_new_email"], confirmation: specialConfirmation,
+            userText: "Draft the special-subject note", modelCalled: true },
+          specialCtx,
+        );
+        assert(wrongSubjectOk.isError !== true && specialJournal.recoveries.has(failId),
+          "a different subject with retry_of leaves the original failure");
+
+        const ok = await dispatchTool(
+          { id: "call-0", name: "draft_new_email",
+            input: { ...specialInput, retry_of: failId }, execution: "client" },
+          { iteration: 1, calledTools: ["draft_new_email"], confirmation: specialConfirmation,
+            userText: "Draft the special-subject note", modelCalled: true },
+          specialCtx,
+        );
+        assert(ok.isError !== true && !specialJournal.recoveries.has(failId),
+          "identical special-character subject with retry_of clears the failure");
+        const rendered = renderEmailOutcomes(specialJournal, "");
+        assert(!rendered.includes(rejectMsg) || !rendered.includes("No draft was created"),
+          `cleared special-subject failure stays gone: ${rendered}`);
+      } finally {
+        gmail.users.drafts.create = createDraft;
+        closeTurnContext(specialCtx);
+        revokeGrant(specialGrant.ref);
+      }
+    }
+
     // Two identical failures plus an independent same-args success: neither failure clears.
     {
       const twin = { to: sameTo, subject: "Twin args", body: first.body };

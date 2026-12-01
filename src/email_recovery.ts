@@ -216,6 +216,11 @@ function recipientField(input: unknown): string | undefined {
   return to.filter((item): item is string => typeof item === "string").join(", ") || undefined;
 }
 
+/** Quotes/newlines are stripped only for Gmail search queries and owner-facing marks. */
+function sanitizeForSearchOrPresentation(value: string): string {
+  return value.replace(/["\\\r\n]/g, " ");
+}
+
 function commandRecord(account: GoogleAccountId, turn: ToolTurn) {
   if (!turn.confirmation) return undefined;
   const { chatId, messageId } = turn.confirmation;
@@ -285,7 +290,8 @@ export function emailRecoveryFor(tool: string, input: unknown, turn: ToolTurn, c
     : undefined;
   const choice = evidence?.choiceId ? getCommandChoice(evidence.choiceId) : undefined;
   const status = closed?.status ?? (uncertainty ? "unconfirmed" : undefined) ?? draft?.status ?? boundSchedule?.status ?? seq?.status ?? choice?.status ?? command?.status ?? "no_matching_record";
-  const subject = (textField(input, "subject") ?? draft?.subject)?.replace(/["\\\r\n]/g, " ");
+  // Keep the original subject for retry identity; sanitize only for search/presentation.
+  const subject = textField(input, "subject") ?? draft?.subject ?? undefined;
   const sourceMessageId = evidence?.messageId ?? textField(input, "email_id");
   const state: EmailRecovery["state"] = {
     status, account: closed?.account ?? account,
@@ -305,11 +311,14 @@ export function emailRecoveryFor(tool: string, input: unknown, turn: ToolTurn, c
     ...(choice ? { choice_id: choice.id, choice_status: choice.status } : {}),
   };
   const addresses = parseAddressList(recipient ?? "").map(item => item.email);
-  const target = addresses[0] ?? (tool === "start_sequence" ? recipient?.replace(/["\\\r\n]/g, " ").trim() : undefined);
+  const searchSubject = subject ? sanitizeForSearchOrPresentation(subject) : undefined;
+  const target = addresses[0] ?? (tool === "start_sequence" && recipient
+    ? sanitizeForSearchOrPresentation(recipient).trim() || undefined
+    : undefined);
   const location = evidence?.lookup ?? (tool === "start_sequence" || status === "sent" || uncertainty ? "sent" : "anywhere");
   const query = [`in:${location}`,
     target ? `to:"${target}"` : "",
-    subject ? `subject:"${subject}"` : "", "newer_than:30d"].filter(Boolean).join(" ");
+    searchSubject ? `subject:"${searchSubject}"` : "", "newer_than:30d"].filter(Boolean).join(" ");
   const search: ReadAction = { tool: "search_emails", arguments: { query, account: closed?.account ?? account } };
   const readDraft: ReadAction = { tool: "read_draft", arguments: draftId ? { draft_id: draftId } : {} };
   const readSent: ReadAction = sentId
@@ -370,15 +379,17 @@ export function formatRecoveryNotice(
   tool?: string,
   operation?: string,
 ): string {
+  const mark = (value: string | number | null | undefined): string =>
+    value == null ? "" : sanitizeForSearchOrPresentation(String(value));
   const marks = [
     tool ? `tool=${tool}` : "",
-    recovery.state.draft_id != null ? `draft_id=${recovery.state.draft_id}` : "",
-    recovery.state.email_id != null ? `email_id=${recovery.state.email_id}` : "",
-    recovery.state.thread_id != null ? `thread_id=${recovery.state.thread_id}` : "",
-    recovery.state.recipient != null ? `to=${recovery.state.recipient}` : "",
-    recovery.state.subject != null ? `subject=${recovery.state.subject}` : "",
-    recovery.state.sequence_id != null ? `sequence_id=${recovery.state.sequence_id}` : "",
-    recovery.state.schedule_id != null ? `schedule_id=${recovery.state.schedule_id}` : "",
+    recovery.state.draft_id != null ? `draft_id=${mark(recovery.state.draft_id)}` : "",
+    recovery.state.email_id != null ? `email_id=${mark(recovery.state.email_id)}` : "",
+    recovery.state.thread_id != null ? `thread_id=${mark(recovery.state.thread_id)}` : "",
+    recovery.state.recipient != null ? `to=${mark(recovery.state.recipient)}` : "",
+    recovery.state.subject != null ? `subject=${mark(recovery.state.subject)}` : "",
+    recovery.state.sequence_id != null ? `sequence_id=${mark(recovery.state.sequence_id)}` : "",
+    recovery.state.schedule_id != null ? `schedule_id=${mark(recovery.state.schedule_id)}` : "",
     operation ? `op=${operationFingerprint(operation)}` : "",
   ].filter(Boolean);
   return marks.length > 0 ? `${recovery.userMessage} [${marks.join("; ")}]` : recovery.userMessage;
