@@ -92,6 +92,7 @@ function clearLogs(): void {
   const sent = await sendCreatedDraftNow({
     draftId: "draft-direct",
     googleAccount: "work",
+    target: { tool: "draft_new_email" },
     confirmation: { chatId: 1, messageId: nextMessageId() },
     ownTurn: true,
     userText: "send priya@acme.com an email about the demo",
@@ -110,6 +111,7 @@ function clearLogs(): void {
   const blocked = await sendCreatedDraftNow({
     draftId: "draft-blocked",
     googleAccount: "work",
+    target: { tool: "draft_new_email" },
     confirmation: undefined,
     ownTurn: true,
     userText: "send priya@acme.com an email about the demo",
