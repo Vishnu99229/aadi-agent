@@ -573,7 +573,10 @@ const say = (text: string, now = NOW) =>
     `only the job's own model was tried (${modelsUsed.join(", ")})`,
   );
   failPrimary = false;
+  // Wipes every role, including jobs .env never seeds. Restore what later drafts need.
   resetAgentModelSettings();
+  setAgentModelSetting("email", { primary: "anthropic:test-model-b", fallbacks: ["anthropic:test-model-a"] });
+  setRoleModel(JOB.draftRevision, "anthropic", "test-model-b", "test");
 }
 
 {
