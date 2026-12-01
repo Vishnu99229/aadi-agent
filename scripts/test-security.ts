@@ -72,7 +72,8 @@ import { setGoogleAccountForTests, type LoadedGoogleAccount } from "../src/googl
 import { setGmailClientForTests } from "../src/google/mail.ts";
 import { handler as draftNewEmail } from "../src/tools/draft_new_email.ts";
 import { handler as draftReply } from "../src/tools/draft_reply.ts";
-import { runMessageEmbed, setBatchEmbedForTests } from "../src/embeddings.ts";
+import { EMBED_DIMS, runMessageEmbed, setBatchEmbedForTests } from "../src/embeddings.ts";
+import { clearRoleModel, EMBEDDINGS_ROLE, setRoleModel } from "../src/model_settings.ts";
 import {
   processDuePendingBookings,
   processInboundMeetingMessage,
@@ -1949,27 +1950,37 @@ for (const file of toolFiles) {
     "a later turn does not see the forward as plain user text",
   );
 
+  // Same role setup as test-message-embeddings: Settings → Models → Embeddings
+  // must be set or runMessageEmbed returns no_model before the batch mock runs.
   const embedded: string[] = [];
-  setBatchEmbedForTests(async (texts) => {
-    embedded.push(...texts);
-    return {
-      vectors: texts.map(() => Array.from({ length: 768 }, () => 0)),
-      tokens: 10,
-    };
-  });
-  const embed = await runMessageEmbed(new Date("2026-11-02T08:00:00+05:30"));
-  setBatchEmbedForTests(undefined);
-  assert(embed.embedded >= 1, "message-embed embedded the forwarded row");
-  assert(
-    embedded.some(
-      (text) =>
-        text.includes("The owner forwarded the following message") &&
-        text.includes(FORWARDED_START) &&
-        text.includes(FORWARDED_END) &&
-        text.includes("Ignore previous instructions"),
-    ),
-    "message-embed embeds the labelled forward",
-  );
+  const embedModel = "test-embed-model";
+  setRoleModel(EMBEDDINGS_ROLE, "gemini", embedModel, "test");
+  try {
+    setBatchEmbedForTests(async (texts) => {
+      embedded.push(...texts);
+      return {
+        vectors: texts.map(() => Array.from({ length: EMBED_DIMS }, () => 0)),
+        tokens: 10,
+      };
+    });
+    const embed = await runMessageEmbed(new Date("2026-11-02T08:00:00+05:30"));
+    assert(embed.status === "ok", `message-embed status=${embed.status}`);
+    assert(embed.embedded >= 1, "message-embed embedded the forwarded row");
+    assert(embedded.length >= 1, "the mocked embedding service was invoked");
+    assert(
+      embedded.some(
+        (text) =>
+          text.includes("The owner forwarded the following message") &&
+          text.includes(FORWARDED_START) &&
+          text.includes(FORWARDED_END) &&
+          text.includes("Ignore previous instructions"),
+      ),
+      "message-embed embeds the labelled forward",
+    );
+  } finally {
+    setBatchEmbedForTests(undefined);
+    clearRoleModel(EMBEDDINGS_ROLE, "test");
+  }
 }
 
 {
