@@ -17,16 +17,29 @@ export interface EmailOutcome {
  */
 export interface EmailExecutionTarget {
   tool: string;
-  /** Effective mailbox after the same default resolution the tools use. */
+  /** Original selectors, including names that the tool could not resolve. */
+  requestedTo?: string[];
+  requestedCc?: string[];
+  resolved?: Omit<EmailExecutionFacts, "to" | "cc" | "bcc"> & {
+    to: string[];
+    cc: string[];
+    bcc?: string[];
+  };
+}
+
+/** Taken from the write tool after its normal recipient and mailbox resolution. */
+export interface EmailExecutionFacts {
   account: "work" | "personal";
-  /** Normalized To emails (roles preserved; sorted for stable compare). */
-  to: string[];
-  /** Normalized Cc emails (roles preserved; sorted for stable compare). */
-  cc: string[];
+  /** Live address headers or addresses already resolved by the handler. */
+  to: string | readonly string[];
+  cc: string | readonly string[];
+  bcc?: string;
   draft_id?: string;
   email_id?: string;
   thread_id?: string;
   subject?: string;
+  intent?: string;
+  send_at?: string;
 }
 
 /** @deprecated Alias of EmailExecutionTarget. */
@@ -52,7 +65,7 @@ export interface EmailToolObservation {
   writes: EmailOutcome[];
   failure?: EmailOperationError;
   recoveryTool?: string;
-  target?: EmailOperationError["evidence"];
+  target?: EmailExecutionFacts;
 }
 
 const turns = new AsyncLocalStorage<EmailTurnOutcomes>();
@@ -106,7 +119,7 @@ export function noteEmailNotice(message: string): void {
   if (message.trim()) currentEmailTurn()?.notices.add(message);
 }
 
-export function noteEmailTarget(tool: string, target: EmailOperationError["evidence"]): void {
+export function noteEmailTarget(tool: string, target: EmailExecutionFacts): void {
   const observation = operations.getStore();
   if (observation?.recoveryTool === tool) observation.target = target;
 }

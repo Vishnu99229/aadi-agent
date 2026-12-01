@@ -17,7 +17,7 @@ import { parseAddressList } from "../mail_helpers.js";
 import { isSelfEmail } from "../mom_logic.js";
 import { photoOnlyRecipients } from "../email_references.js";
 import { groundGreeting, recipientGrounding } from "../email_grounding.js";
-import { emailProviderRead, EmailOperationError, noteEmailFailure } from "../email_outcomes.js";
+import { emailProviderRead, EmailOperationError, noteEmailFailure, noteEmailTarget } from "../email_outcomes.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -183,6 +183,11 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   const body = ground ? groundGreeting(values.body, ground.allowedName, ground.line) : values.body;
 
   const subject = replySubject(header(headers, "Subject"));
+  const sendImmediately = values.send_immediately === true;
+  noteEmailTarget("draft_reply", {
+    account: account.id, to, cc, email_id: emailId, thread_id: threadId, subject,
+    intent: sendImmediately ? "send" : "draft",
+  });
   const signatureHtml = await emailProviderRead(() => signatureHtmlFor(account),
     "I couldn't read the mailbox signature. No reply draft was created.", { account: account.id, messageId: emailId, threadId, recipient: to });
   const { draftId } = await createThreadReplyDraft({
@@ -198,8 +203,6 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   });
 
   let cardNote = "";
-  const sendImmediately =
-    values.send_immediately === true;
   if (sendImmediately) {
     const sent = await sendCreatedDraftNow({
       draftId,

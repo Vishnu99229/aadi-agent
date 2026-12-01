@@ -419,6 +419,8 @@ async function runCall(
   if (observation.writes.length) outcome.emailOutcomes = observation.writes;
   const ok = isSuccessfulToolResult(outcome.content, outcome.isError);
   if (tracksRecovery && !stubbed && operationId) {
+    const target = executionTargetFromInput(call.name, input, observation.target);
+    rememberEmailExecution(ctx.emailTurn, operationId, target);
     const recovery = emailRecoveryFor(call.name, input, turn, outcome.content, observation.failure, outcome.isError);
     // Recovery identity is the allocated execution id; argument dedupe stays separate.
     outcome.executionId = operationId;
@@ -434,7 +436,7 @@ async function runCall(
       recordEmailRecovery(ctx.emailTurn, outcome.emailRecoveryUpdate);
       // Clear a prior failure only when retry_of names a validated prior execution.
       if (retryOf) {
-        clearLinkedRecoverableFailure(ctx.emailTurn, retryOf, { tool: call.name, input });
+        clearLinkedRecoverableFailure(ctx.emailTurn, retryOf, target);
       }
     }
   }

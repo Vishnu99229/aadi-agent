@@ -3,14 +3,11 @@ import {
   latestDraftAction, pendingActionForCommandKey, recordedClosedEmail,
   unconfirmedDraftDelivery, type GoogleAccountId,
 } from "./db.js";
-import { decodedAccounts } from "./accounts.js";
 import { parseAddressList } from "./address_list.js";
-import { formatMailboxList, splitDraftRecipients } from "./draft_recipients.js";
 import { repliedDraftForTurn } from "./email_references.js";
-import { isSelfEmail } from "./mom_logic.js";
 import {
   emailOutcomeTime, EmailOperationError,
-  type EmailExecutionTarget, type EmailFailureReason, type EmailTurnOutcomes,
+  type EmailExecutionFacts, type EmailExecutionTarget, type EmailFailureReason, type EmailTurnOutcomes,
 } from "./email_outcomes.js";
 import type { ToolTurn } from "./tools/index.js";
 
@@ -102,106 +99,43 @@ export function emailRecoveryOperationId(callId: string): string {
   return callId;
 }
 
-function sortedEmails(header: string): string[] {
-  return parseAddressList(header)
-    .map((item) => item.email)
-    .filter(Boolean)
-    .sort();
+function normalizedRecipients(recipients: string | readonly string[]): string[] | undefined {
+  const addresses = typeof recipients === "string"
+    ? parseAddressList(recipients).map(({ email }) => email)
+    : recipients.map(email => email.trim().toLowerCase());
+  // A present header with no parseable addresses is different from a known empty header.
+  if ((typeof recipients === "string" && recipients.trim() && addresses.length === 0) ||
+      addresses.some(email => !email.includes("@"))) return undefined;
+  return [...new Set(addresses)].sort();
 }
 
-function dropSelfHeader(header: string): string {
-  return formatMailboxList(parseAddressList(header).filter((item) => !isSelfEmail(item.email)));
+function requestedRecipients(value: unknown): string[] | undefined {
+  if (typeof value === "string") return [value];
+  if (Array.isArray(value)) return value.filter((item): item is string => typeof item === "string");
+  return undefined;
 }
 
-function stringList(value: unknown): string[] {
-  if (value === undefined || value === null) return [];
-  if (typeof value === "string") return value.trim() ? [value.trim()] : [];
-  if (Array.isArray(value)) {
-    return value
-      .filter((item): item is string => typeof item === "string")
-      .map((item) => item.trim())
-      .filter(Boolean);
-  }
-  return [];
-}
-
-/** Effective mailbox: same default the write tools use (personal only when explicit). */
-export function resolveExecutionAccount(input: unknown): "work" | "personal" {
-  return textField(input, "account") === "personal" ? "personal" : "work";
-}
-
-/**
- * Build the structured execution target for an email write from tool input,
- * applying the same To/Cc and account resolution the handlers use. Identity
- * only — not provider evidence and not presentation text.
- */
-export function executionTargetFromInput(tool: string, input: unknown): EmailExecutionTarget {
-  const account = resolveExecutionAccount(input);
-  const draftId = textField(input, "draft_id");
-  const emailId = textField(input, "email_id");
-  const threadId = textField(input, "thread_id");
-  const subject = textField(input, "subject");
-  const { to, cc } = normalizeExecutionRecipients(tool, input, subject);
-  return {
-    tool,
-    account,
-    to,
-    cc,
-    ...(draftId ? { draft_id: draftId } : {}),
-    ...(emailId ? { email_id: emailId } : {}),
-    ...(threadId ? { thread_id: threadId } : {}),
-    ...(subject ? { subject } : {}),
-  };
-}
-
-function normalizeExecutionRecipients(
+/** Keep the request for unresolved targets; only the handler's facts can prove a match. */
+export function executionTargetFromInput(
   tool: string,
   input: unknown,
-  subject: string | undefined,
-): { to: string[]; cc: string[] } {
-  if (tool === "start_sequence") {
-    const prospect = textField(input, "prospect");
-    const emails = prospect ? sortedEmails(prospect) : [];
-    if (emails.length > 0) return { to: emails, cc: [] };
-    return { to: prospect ? [prospect.trim().toLowerCase()] : [], cc: [] };
+  facts?: EmailExecutionFacts,
+): EmailExecutionTarget {
+  const args = input as { to?: unknown; cc?: unknown; prospect?: unknown } | undefined;
+  const target: EmailExecutionTarget = {
+    tool,
+    requestedTo: requestedRecipients(tool === "start_sequence" ? args?.prospect : args?.to),
+    requestedCc: requestedRecipients(args?.cc),
+  };
+  if (!facts) return target;
+  const { to, cc, bcc, ...identity } = facts;
+  const resolvedTo = normalizedRecipients(to);
+  const resolvedCc = normalizedRecipients(cc);
+  const resolvedBcc = bcc === undefined ? undefined : normalizedRecipients(bcc);
+  if (resolvedTo && resolvedCc && (bcc === undefined || resolvedBcc)) {
+    target.resolved = { ...identity, to: resolvedTo, cc: resolvedCc, bcc: resolvedBcc };
   }
-
-  if (tool === "send_email") {
-    const toRaw = stringList((input as { to?: unknown } | null)?.to).join(", ");
-    const ccRaw = stringList((input as { cc?: unknown } | null)?.cc).join(", ");
-    return { to: sortedEmails(dropSelfHeader(toRaw)), cc: sortedEmails(dropSelfHeader(ccRaw)) };
-  }
-
-  if (tool === "draft_new_email") {
-    const selectedTo = textField(input, "to") ?? "";
-    let toHeader = dropSelfHeader(selectedTo);
-    let ccHeader = "";
-    const ccValue = (input as { cc?: unknown } | null)?.cc;
-    const photo = textField(input, "photo_address");
-    if (ccValue !== undefined) {
-      ccHeader = dropSelfHeader(stringList(ccValue).join(", "));
-    } else if (!photo) {
-      const split = splitDraftRecipients(
-        parseAddressList(toHeader),
-        `${subject ?? ""}\n${textField(input, "body") ?? ""}`,
-        decodedAccounts(),
-      );
-      toHeader = formatMailboxList(split.to);
-      ccHeader = formatMailboxList(split.cc);
-    }
-    return { to: sortedEmails(toHeader), cc: sortedEmails(ccHeader) };
-  }
-
-  if (tool === "draft_reply" || tool === "update_draft") {
-    const toValue = (input as { to?: unknown } | null)?.to;
-    const ccValue = (input as { cc?: unknown } | null)?.cc;
-    const toHeader = toValue !== undefined ? dropSelfHeader(stringList(toValue).join(", ")) : "";
-    const ccHeader = ccValue !== undefined ? dropSelfHeader(stringList(ccValue).join(", ")) : "";
-    return { to: sortedEmails(toHeader), cc: sortedEmails(ccHeader) };
-  }
-
-  // confirm_send_pending_draft: recipients come from the draft, not tool args.
-  return { to: [], cc: [] };
+  return target;
 }
 
 export function rememberEmailExecution(
@@ -212,38 +146,48 @@ export function rememberEmailExecution(
   journal.executions.set(operationId, record);
 }
 
-/** Provider ids and other required identity strings: both absent, or exact match. */
-function exactIdentityField(
-  left: string | undefined,
-  right: string | undefined,
-): boolean {
-  if (left === undefined && right === undefined) return true;
-  if (left === undefined || right === undefined) return false;
-  return left === right;
-}
-
 function sameEmailList(left: string[], right: string[]): boolean {
-  if (left.length !== right.length) return false;
-  return left.every((email, index) => email === right[index]);
+  return left.length === right.length && left.every((email, index) => email === right[index]);
 }
 
-/**
- * Compare two structured execution targets. Never mixes presentation or
- * provider-evidence fields. Unreliable/missing identity → not equal.
- */
-export function executionTargetsEqual(
-  left: EmailExecutionTarget,
-  right: EmailExecutionTarget,
-): boolean {
-  if (left.tool !== right.tool) return false;
-  if (left.account !== right.account) return false;
-  if (!exactIdentityField(left.draft_id, right.draft_id)) return false;
-  if (!exactIdentityField(left.email_id, right.email_id)) return false;
-  if (!exactIdentityField(left.thread_id, right.thread_id)) return false;
-  if (!exactIdentityField(left.subject, right.subject)) return false;
-  if (!sameEmailList(left.to, right.to)) return false;
-  if (!sameEmailList(left.cc, right.cc)) return false;
-  return true;
+type ResolvedTarget = NonNullable<EmailExecutionTarget["resolved"]>;
+
+function hasRequiredIdentity(tool: string, target: EmailExecutionTarget["resolved"]): target is ResolvedTarget {
+  if (!target?.account || !target.to?.length || !target.cc) return false;
+  switch (tool) {
+    case "send_email":
+      return target.intent === "send" || (target.intent === "schedule" && Boolean(target.send_at));
+    case "draft_new_email":
+      return Boolean(target.subject && target.intent);
+    case "draft_reply":
+      return Boolean(target.email_id && target.thread_id && target.subject && target.intent);
+    case "update_draft":
+    case "confirm_send_pending_draft":
+      return Boolean(target.draft_id && target.thread_id && target.bcc && target.subject !== undefined);
+    case "start_sequence":
+      return Boolean(target.email_id && target.thread_id && target.intent);
+    default:
+      return false;
+  }
+}
+
+/** Compare execution facts only after both tools have established their targets. */
+export function executionTargetsEqual(left: EmailExecutionTarget, right: EmailExecutionTarget): boolean {
+  const a = left.resolved;
+  const b = right.resolved;
+  if (left.tool !== right.tool || !hasRequiredIdentity(left.tool, a) || !hasRequiredIdentity(right.tool, b)) {
+    return false;
+  }
+  return a.account === b.account &&
+    a.draft_id === b.draft_id &&
+    a.email_id === b.email_id &&
+    a.thread_id === b.thread_id &&
+    a.subject === b.subject &&
+    a.intent === b.intent &&
+    a.send_at === b.send_at &&
+    sameEmailList(a.to, b.to) &&
+    sameEmailList(a.cc, b.cc) &&
+    sameEmailList(a.bcc ?? [], b.bcc ?? []);
 }
 
 /**
@@ -271,10 +215,8 @@ export function resolveRetryOf(
 export function clearLinkedRecoverableFailure(
   journal: EmailTurnOutcomes,
   operationId: string,
-  options?: { tool?: string; input?: unknown },
+  current: EmailExecutionTarget,
 ): void {
-  if (!options?.tool) return;
-  const current = executionTargetFromInput(options.tool, options.input);
   const resolved = resolveRetryOf(journal, operationId, current);
   if (!resolved) return;
   journal.recoveries.delete(resolved);
@@ -446,7 +388,7 @@ export function emailRecoveryForModel(recovery: EmailRecovery, operation?: strin
     ...(operation ? { operation } : {}),
   };
   const retryHint = operation && !recovery.read_only
-    ? ` To clear this failure after a successful retry of the same tool and target, pass retry_of=${JSON.stringify(operation)} on that tool call.`
+    ? ` To link a retry of the same tool and target, pass retry_of=${JSON.stringify(operation)}. A verified write clears this failure only if both attempts resolve to the same target.`
     : recovery.read_only
       ? " This outcome is unconfirmed; use read-only tools to reconcile it. retry_of cannot clear it."
       : "";

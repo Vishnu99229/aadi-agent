@@ -30,7 +30,7 @@ import { sameConversation } from "../subject_logic.js";
 import { parseAddressList } from "../address_list.js";
 import { photoOnlyRecipients } from "../email_references.js";
 import {
-  emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure, noteEmailNotice,
+  emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget,
   oneLine, outcomeRecipient, recordEmailOutcome,
 } from "../email_outcomes.js";
 
@@ -188,6 +188,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     values.cc === undefined
       ? header(headers, "Cc")
       : dropSelf(toAddressList(values.cc).join(", "));
+  const bcc = header(headers, "Bcc");
 
   // A reply whose subject he changes can't stay in its thread: Gmail keeps a reply there
   // only while the subject matches. It becomes a new conversation, with no thread id and
@@ -198,6 +199,11 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     typeof values.subject === "string" &&
     values.subject.trim() !== "" &&
     !sameConversation(subject, header(headers, "Subject"));
+  noteEmailTarget("update_draft", {
+    account: account.id, draft_id: draftId, thread_id: threadId, to, cc, bcc,
+    subject: typeof values.subject === "string" && values.subject.trim() ? values.subject.trim() : subject,
+    intent: leavesThread ? "new_thread" : "same_thread",
+  });
 
   // Keep the signature only on drafts Aadi signed; scheduling drafts stay
   // plain text.
@@ -205,7 +211,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     [
       ["To", to],
       ["Cc", cc],
-      ["Bcc", header(headers, "Bcc")],
+      ["Bcc", bcc],
       ["Subject", subject],
       ["In-Reply-To", leavesThread ? "" : header(headers, "In-Reply-To")],
       ["References", leavesThread ? "" : header(headers, "References")],

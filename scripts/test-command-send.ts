@@ -2930,6 +2930,119 @@ await expectCancelled("delete_task", async (row) => {
     sendFails = undefined;
   }
 
+  {
+    // Resolve both Alice and Bob through the same recipient facts used in chat.
+    const firstAlice = { name: "Alice Identity", email: "alice-one@identity.example" };
+    const otherAlice = { name: firstAlice.name, email: "alice-two@identity.example" };
+    const bob = { name: "Bob Identity", email: "bob@identity.example" };
+    const sourceRef = "retry-identity-test";
+    const clearPeople = () => db.prepare("DELETE FROM conversation_participants WHERE chat_id = ? AND source_ref = ?")
+      .run(91, sourceRef);
+    recordConversationParticipants(91, [firstAlice, bob], "email", sourceRef);
+    for (const person of [firstAlice, otherAlice, bob]) recordKnownRecipient(person.email, "test");
+    const args = { to: [firstAlice.name], instruction: "Send the note." };
+    sendFails = 403;
+    const call = dispatch("send_email", args, "Send the note to Alice Identity and another to Bob Identity");
+    try {
+      const failure = await call.result;
+      const retryOf = failure.executionId!;
+      const originalTarget = call.journal.executions.get(retryOf);
+      assert(failure.emailRecovery?.reason === "provider_rejected" &&
+        originalTarget?.requestedTo?.[0] === firstAlice.name && originalTarget.resolved?.to[0] === firstAlice.email,
+        "a named send records the failed attempt's resolved address");
+
+      sendFails = undefined;
+      const bobResult = await call.send("send_email", { ...args, to: [bob.name], retry_of: retryOf });
+      assert(Boolean(bobResult.emailOutcomes?.length) && call.journal.recoveries.has(retryOf) &&
+        call.journal.executions.get(bobResult.executionId!)?.resolved?.to[0] === bob.email,
+        "Bob's verified send cannot clear Alice's failed send");
+
+      clearPeople();
+      recordConversationParticipants(91, [otherAlice], "email", sourceRef);
+      const sameName = await call.send("send_email", { ...args, retry_of: retryOf });
+      assert(Boolean(sameName.emailOutcomes?.length) && call.journal.recoveries.has(retryOf) &&
+        call.journal.executions.get(sameName.executionId!)?.resolved?.to[0] === otherAlice.email,
+        "a successful retry resolving the same name to a different address preserves the original failure");
+    } finally {
+      call.close();
+      sendFails = undefined;
+      clearPeople();
+    }
+  }
+
+  {
+    const draftId = "identity-personal-edit";
+    const initialTo = "edit-original@identity.example";
+    const revisedTo = "edit-revised@identity.example";
+    const cc = "edit-copy@identity.example";
+    const setHeaders = (address: string) => draftHeaders.set(draftId, [
+      { name: "To", value: address }, { name: "Cc", value: cc }, { name: "Subject", value: subject },
+    ]);
+    setHeaders(initialTo);
+    await queueDraftApproval({ draftId, to: initialTo, cc, subject, body, googleAccount: "personal", threadId: null });
+    const edit = users.drafts.update;
+    users.drafts.update = (async () => {
+      throw Object.assign(new Error("Gmail rejected the draft edit"), { code: 403 });
+    }) as typeof edit;
+    const args = { draft_id: draftId, body: "Please see the new wording." };
+    const call = dispatch("update_draft", args, "Update the personal draft");
+    try {
+      const failure = await call.result;
+      const retryOf = failure.executionId!;
+      const failedTarget = call.journal.executions.get(retryOf)?.resolved;
+      assert(failure.emailRecovery?.reason === "provider_rejected" && failedTarget?.account === "personal" &&
+        failedTarget.to[0] === initialTo && failedTarget.cc[0] === cc,
+        "a draft edit inherits the current recipients from the draft's actual mailbox");
+
+      setHeaders(revisedTo);
+      users.drafts.update = edit;
+      const revised = await call.send("update_draft", { ...args, retry_of: retryOf });
+      assert(Boolean(revised.emailOutcomes?.length) && call.journal.recoveries.has(retryOf) &&
+        call.journal.executions.get(revised.executionId!)?.resolved?.to[0] === revisedTo,
+        "a body-only edit cannot clear a prior failure after Gmail's implicit To changes");
+    } finally {
+      call.close();
+      users.drafts.update = edit;
+    }
+  }
+
+  {
+    const draftId = "identity-personal-confirm";
+    const to = "confirm-to@identity.example";
+    const firstCc = "confirm-first-copy@identity.example";
+    const otherCc = "confirm-other-copy@identity.example";
+    const setHeaders = (cc: string) => draftHeaders.set(draftId, [
+      { name: "To", value: to }, { name: "Cc", value: cc }, { name: "Subject", value: subject },
+    ]);
+    setHeaders(firstCc);
+    recordKnownRecipient(otherCc, "test");
+    await queueDraftApproval({ draftId, to, cc: firstCc, subject, body, googleAccount: "personal", threadId: null });
+    const send = users.drafts.send;
+    users.drafts.send = (async () => {
+      throw Object.assign(new Error("Gmail rejected the draft send"), { code: 403 });
+    }) as typeof send;
+    const args = { draft_id: draftId };
+    const call = dispatch("confirm_send_pending_draft", args, "Send the personal draft now");
+    try {
+      const failure = await call.result;
+      const retryOf = failure.executionId!;
+      const failedTarget = call.journal.executions.get(retryOf)?.resolved;
+      assert(failure.emailRecovery?.reason === "provider_rejected" && failedTarget?.account === "personal" &&
+        failedTarget.to[0] === to && failedTarget.cc[0] === firstCc,
+        "confirmation uses the selected card's actual mailbox and Gmail draft recipients");
+
+      users.drafts.send = send;
+      setHeaders(otherCc);
+      const delivered = await call.send("confirm_send_pending_draft", { ...args, retry_of: retryOf });
+      assert(Boolean(delivered.emailOutcomes?.length) && call.journal.recoveries.has(retryOf) &&
+        call.journal.executions.get(delivered.executionId!)?.resolved?.cc[0] === otherCc,
+        "sending the same draft with changed Cc keeps the original failure");
+    } finally {
+      call.close();
+      users.drafts.send = send;
+    }
+  }
+
   const prospect = "outcome-prospect@reliable.example";
   const outreach = mail({
     threadId: "outcome-sequence-thread", from: ME, to: prospect, subject: "A partnership discussion",
@@ -3031,14 +3144,14 @@ await expectCancelled("delete_task", async (row) => {
   assert(draftsCreated.length === before + 2 && reply.split("\n").filter(line => line === one).length === 1 &&
     reply.split("\n").filter(line => line === two).length === 1, `two distinct writes and no replayed outcome: ${reply}`);
 
-  const getMessage = gmail.users.messages.get;
-  let reads = 0;
-  gmail.users.messages.get = (async (input: { id: string }, ...args: unknown[]) => {
-    if (input.id === another.id && ++reads === 1) throw new Error("The first Gmail read failed");
-    return Reflect.apply(getMessage, gmail.users.messages, [input, ...args]);
-  }) as typeof getMessage;
+  const createReplyDraft = gmail.users.drafts.create;
+  let replyCreateAttempts = 0;
+  gmail.users.drafts.create = (async (...args: unknown[]) => {
+    if (++replyCreateAttempts === 1) throw Object.assign(new Error("Gmail rejected the reply draft"), { code: 403 });
+    return Reflect.apply(createReplyDraft, gmail.users.drafts, args);
+  }) as typeof createReplyDraft;
   steps = 0;
-  // A later success clears the earlier failure only when it names that operation via retry_of.
+  // The provider rejects the first write after Gmail has supplied the implicit To and mailbox.
   const replyArgs = { email_id: another.id, account: "work", body: "Thanks for the timeline." };
   chatScript = (params) => {
     if (++steps === 1) return modelReply({ tools: [{ name: "draft_reply", input: replyArgs }] });
@@ -3055,9 +3168,26 @@ await expectCancelled("delete_task", async (row) => {
   try {
     const retried = await runAgent("Draft a reply to Alina", { skipHistory: true, toolNames: ["draft_reply"] });
     const lines = retried.split("\n");
-    assert(reads === 2 && !lines.some(line => line.includes("I couldn't read the original email. No reply draft was created.")) &&
+    assert(replyCreateAttempts === 2 && !lines.some(line => line.includes("Gmail rejected the reply draft.")) &&
       lines.filter(line => line === "Reply draft created for Alina <alina@summary.example> on 'Re: Pilot timeline'.").length === 1,
-      `an explicit retry_of clears its earlier read failure and appears once: ${retried}`);
+      `an explicit retry_of clears the failed write with the same implicit recipient: ${retried}`);
+  } finally {
+    gmail.users.drafts.create = createReplyDraft;
+  }
+
+  const getMessage = gmail.users.messages.get;
+  let replyReads = 0;
+  gmail.users.messages.get = (async (input: { id: string }, ...args: unknown[]) => {
+    if (input.id === another.id && ++replyReads === 1) throw new Error("The first Gmail read failed");
+    return Reflect.apply(getMessage, gmail.users.messages, [input, ...args]);
+  }) as typeof getMessage;
+  steps = 0;
+  try {
+    const retried = await runAgent("Draft a reply to Alina", { skipHistory: true, toolNames: ["draft_reply"] });
+    assert(replyReads === 2 &&
+      retried.includes("I couldn't read the original email. No reply draft was created.") &&
+      retried.includes("Reply draft created for Alina <alina@summary.example>"),
+      `the retry writes a draft but preserves the failure whose recipient could not be read: ${retried}`);
   } finally {
     gmail.users.messages.get = getMessage;
   }
@@ -3112,6 +3242,12 @@ await expectCancelled("delete_task", async (row) => {
   // Cleanup PR 3: distinct email write failures stay independent.
   {
     const sameTo = "same-recipient@reliable.example";
+
+    function draftTarget(input: { to: string; subject: string }) {
+      return executionTargetFromInput("draft_new_email", input, {
+        to: input.to, cc: "", account: "work", subject: input.subject, intent: "draft",
+      });
+    }
     const rejectMsg = "Gmail rejected the new draft. No draft was created.";
     const createDraft = gmail.users.drafts.create;
     gmail.users.drafts.create = (async () => {
@@ -3248,10 +3384,8 @@ await expectCancelled("delete_task", async (row) => {
       recordEmailRecovery(denyJournal, { operation: uncertainKey!, acknowledged: true });
       assert(denyJournal.recoveries.has(uncertainKey!) && denyJournal.uncertain,
         "acknowledging the uncertain execution id itself still leaves it unresolved");
-      clearLinkedRecoverableFailure(denyJournal, uncertainKey!, {
-        tool: "draft_new_email",
-        input: { to: sameTo, subject: "Blocked sibling", body: second.body },
-      });
+      clearLinkedRecoverableFailure(denyJournal, uncertainKey!,
+        draftTarget({ to: sameTo, subject: "Blocked sibling" }));
       assert(denyJournal.recoveries.has(uncertainKey!) && denyJournal.uncertain,
         "retry_of never clears an uncertain recovery");
     } finally {
@@ -3384,22 +3518,20 @@ await expectCancelled("delete_task", async (row) => {
           "both failures are recorded under allocated execution ids");
 
         assert(resolveRetryOf(linkedJournal, "exec:missing",
-          executionTargetFromInput("draft_new_email", retryInput)) === undefined,
+          draftTarget(retryInput)) === undefined,
           "unknown retry_of is rejected");
         assert(resolveRetryOf(linkedJournal, failId,
           executionTargetFromInput("draft_reply", { email_id: "other", body: "x" })) === undefined,
           "retry_of for a different tool is rejected");
         assert(resolveRetryOf(linkedJournal, failId,
-          executionTargetFromInput("draft_new_email", {
-            to: sameTo, subject: "Different subject", body: second.body,
-          })) === undefined, "retry_of with an unrelated subject target is rejected");
+          draftTarget({ to: sameTo, subject: "Different subject" })) === undefined, "retry_of with an unrelated subject target is rejected");
         linkedJournal.uncertain = true;
         assert(resolveRetryOf(linkedJournal, failId,
-          executionTargetFromInput("draft_new_email", retryInput)) === undefined,
+          draftTarget(retryInput)) === undefined,
           "retry_of is rejected while the turn is uncertain");
         linkedJournal.uncertain = false;
         assert(resolveRetryOf(linkedJournal, failId,
-          executionTargetFromInput("draft_new_email", retryInput)) === failId,
+          draftTarget(retryInput)) === failId,
           "valid retry_of resolves against the current execution context");
 
         gmail.users.drafts.create = (async (...args: unknown[]) =>
@@ -3457,20 +3589,16 @@ await expectCancelled("delete_task", async (row) => {
         const failId = failed.executionId!;
         assert(failed.emailRecovery?.state.subject === specialSubject,
           "recovery state keeps the original subject for identity");
-        assert(specialJournal.executions.get(failId)?.subject === specialSubject,
+        assert(specialJournal.executions.get(failId)?.resolved?.subject === specialSubject,
           "execution record keeps the original subject");
         assert(resolveRetryOf(specialJournal, failId,
-          executionTargetFromInput("draft_new_email", specialInput)) === failId,
+          draftTarget(specialInput)) === failId,
           "retry_of resolves when the raw subject matches");
         assert(resolveRetryOf(specialJournal, failId,
-          executionTargetFromInput("draft_new_email", {
-            to: sameTo, subject: 'Quote  and   backslash line', body: first.body,
-          })) === undefined,
+          draftTarget({ to: sameTo, subject: 'Quote  and   backslash line' })) === undefined,
           "a presentation-sanitized subject is not treated as the same identity");
         assert(resolveRetryOf(specialJournal, failId,
-          executionTargetFromInput("draft_new_email", {
-            to: sameTo, subject: 'Quote "and" \\backslash\nother', body: first.body,
-          })) === undefined,
+          draftTarget({ to: sameTo, subject: 'Quote "and" \\backslash\nother' })) === undefined,
           "a genuinely different special subject cannot clear the failure");
 
         gmail.users.drafts.create = (async (...args: unknown[]) =>
@@ -3517,14 +3645,6 @@ await expectCancelled("delete_task", async (row) => {
         subject: mixedSubject,
         body: mixedBody,
       };
-      const mixedTarget = executionTargetFromInput("draft_new_email", mixedInput);
-      const splitTarget = executionTargetFromInput("draft_new_email", explicitSplit);
-      assert(executionTargetsEqual(mixedTarget, splitTarget),
-        "mixed To and explicit To/Cc normalize to the same execution target");
-      assert(mixedTarget.to.join(",") === "prospect@external.example" &&
-        mixedTarget.cc.join(",") === "colleague@epicode.in",
-        `Epicode colleague moves to Cc in identity: ${JSON.stringify(mixedTarget)}`);
-
       const mixJournal = newEmailTurn();
       const mixConfirmation = { chatId: 103, messageId: 250_000 + nextTurn() };
       const mixGrant = issueGrant({
@@ -3554,6 +3674,13 @@ await expectCancelled("delete_task", async (row) => {
             userText: "Draft the mixed note", modelCalled: true },
           mixCtx,
         );
+        const mixedTarget = mixJournal.executions.get(failId)!;
+        const splitTarget = mixJournal.executions.get(ok.executionId!)!;
+        assert(executionTargetsEqual(mixedTarget, splitTarget),
+          "mixed To and explicit To/Cc normalize to the same execution target");
+        assert(mixedTarget.resolved?.to.join(",") === "prospect@external.example" &&
+          mixedTarget.resolved.cc.join(",") === "colleague@epicode.in",
+          `Epicode colleague moves to Cc in identity: ${JSON.stringify(mixedTarget)}`);
         assert(ok.isError !== true && !mixJournal.recoveries.has(failId),
           "retry with equivalent To/Cc split clears the mixed-To failure");
       } finally {
@@ -3566,16 +3693,6 @@ await expectCancelled("delete_task", async (row) => {
     // Work and personal mailboxes never clear each other's failures.
     {
       const boxInput = { to: sameTo, subject: "Mailbox fence", body: first.body };
-      const workTarget = executionTargetFromInput("draft_new_email", boxInput);
-      const personalTarget = executionTargetFromInput("draft_new_email", { ...boxInput, account: "personal" });
-      const defaultWork = executionTargetFromInput("draft_new_email", { ...boxInput, account: "work" });
-      assert(workTarget.account === "work" && personalTarget.account === "personal",
-        "effective mailbox is recorded on the execution target");
-      assert(executionTargetsEqual(workTarget, defaultWork),
-        "omitted account and explicit work share one identity");
-      assert(!executionTargetsEqual(workTarget, personalTarget),
-        "work and personal are distinct execution identities");
-
       const boxJournal = newEmailTurn();
       const boxConfirmation = { chatId: 104, messageId: 250_000 + nextTurn() };
       const boxGrant = issueGrant({
@@ -3605,11 +3722,23 @@ await expectCancelled("delete_task", async (row) => {
             userText: "Draft across mailboxes", modelCalled: true },
           boxCtx,
         );
+        const workTarget = boxJournal.executions.get(workFailId)!;
+        const personalTarget = boxJournal.executions.get(personalOk.executionId!)!;
+        assert(workTarget.resolved?.account === "work" && personalTarget.resolved?.account === "personal",
+          "effective mailbox is recorded on the execution target");
+        assert(!executionTargetsEqual(workTarget, personalTarget),
+          "work and personal are distinct execution identities");
         assert(personalOk.isError !== true && boxJournal.recoveries.has(workFailId),
           "a personal-mailbox success does not clear a work-mailbox failure");
-        assert(resolveRetryOf(boxJournal, workFailId,
-          executionTargetFromInput("draft_new_email", { ...boxInput, account: "work" })) === workFailId,
-          "explicit work still resolves the default-work failure");
+        const workOk = await dispatchTool(
+          { id: "call-0", name: "draft_new_email",
+            input: { ...boxInput, account: "work", retry_of: workFailId }, execution: "client" },
+          { iteration: 1, calledTools: ["draft_new_email"], confirmation: boxConfirmation,
+            userText: "Draft across mailboxes", modelCalled: true },
+          boxCtx,
+        );
+        assert(executionTargetsEqual(workTarget, boxJournal.executions.get(workOk.executionId!)!) &&
+          !boxJournal.recoveries.has(workFailId), "explicit work clears the matching default-work failure");
       } finally {
         gmail.users.drafts.create = createDraft;
         closeTurnContext(boxCtx);
@@ -3617,19 +3746,33 @@ await expectCancelled("delete_task", async (row) => {
       }
     }
 
-    // Missing or mismatched identity fields preserve the original failure.
+    // An unresolved name is retained as requested, and even two identical incomplete targets cannot match.
     {
-      const base = executionTargetFromInput("draft_reply", {
-        email_id: "msg-exact", account: "work", body: "Thanks.",
-      });
-      const missingId = { ...base, email_id: undefined };
-      const otherId = { ...base, email_id: "msg-other" };
-      assert(!executionTargetsEqual(base, missingId),
-        "missing provider id is not a wildcard match");
-      assert(!executionTargetsEqual(base, otherId),
-        "mismatched provider ids do not match");
-      assert(executionTargetsEqual(base, { ...base }),
-        "identical structured targets match exactly");
+      const named = executionTargetFromInput("send_email", { to: ["Alice"], cc: ["People Team"] });
+      assert(named.requestedTo?.[0] === "Alice" && named.requestedCc?.[0] === "People Team" &&
+        named.resolved === undefined, "an unresolved recipient remains a name, with no claimed address");
+      assert(!executionTargetsEqual(named, named), "two unresolved executions cannot match");
+
+      const facts = {
+        email_id: "msg-exact", thread_id: "thread-exact", account: "personal" as const,
+        to: "alice@identity.example", cc: "", subject: "Re: Project", intent: "draft",
+      };
+      const base = executionTargetFromInput("draft_reply", { email_id: facts.email_id }, facts);
+      for (const incomplete of [
+        { ...facts, email_id: undefined },
+        { ...facts, thread_id: undefined },
+        { ...facts, to: "" },
+        { ...facts, cc: "Unresolved copy recipient" },
+      ]) {
+        const target = executionTargetFromInput("draft_reply", {}, incomplete);
+        assert(!executionTargetsEqual(base, target) && !executionTargetsEqual(target, target),
+          "missing recipient or provider identity cannot match, even on both sides");
+      }
+      const otherId = executionTargetFromInput("draft_reply", {}, { ...facts, email_id: "msg-other" });
+      assert(!executionTargetsEqual(base, otherId), "mismatched provider ids do not match");
+      assert(executionTargetsEqual(base, { ...base }), "identical complete structured targets match");
+      assert(executionTargetsEqual(base, executionTargetFromInput("draft_reply", { to: facts.to }, facts)),
+        "an inherited recipient and an explicitly selected address match when Gmail resolves the same target");
     }
 
     // Two identical failures plus an independent same-args success: neither failure clears.

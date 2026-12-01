@@ -114,10 +114,14 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   }
 
   const mailbox = values.account === "personal" ? "personal" : "work";
-  noteEmailTarget("draft_new_email", { recipient: toHeader });
+  const sendImmediately = values.send_immediately === true && !photo.recipient;
   const { account, signatureHtml } = await emailProviderRead(
     async () => {
       const account = await getGoogleAccount(mailbox);
+      noteEmailTarget("draft_new_email", {
+        account: account.id, to: toHeader, cc: ccHeader, subject,
+        intent: sendImmediately ? "send" : "draft",
+      });
       return { account, signatureHtml: await signatureHtmlFor(account) };
     }, "I couldn't read the mailbox settings. No draft write was attempted.", { account: mailbox, recipient: toHeader },
   );
@@ -131,8 +135,6 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   });
 
   let cardNote = "";
-  const sendImmediately =
-    values.send_immediately === true && !photo.recipient;
   const signature = signaturePlainText(signatureHtml);
   if (sendImmediately) {
     const sent = await sendCreatedDraftNow({

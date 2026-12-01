@@ -537,6 +537,13 @@ export async function writeAndSend(
     }
   }
 
+  const toHeader = formatMailboxList(to);
+  const ccHeader = formatMailboxList(cc);
+  noteEmailTarget("send_email", {
+    account: account.id, to: to.map(({ email }) => email), cc: cc.map(({ email }) => email),
+    thread_id: request.threadId ?? undefined,
+    subject: options.explicitSubject ?? request.subject ?? thread?.subject, intent: "send",
+  });
   let written: { subject: string; body: string };
   if (options.prepared?.body.trim()) {
     written = { subject: options.prepared.subject, body: options.prepared.body };
@@ -568,8 +575,6 @@ export async function writeAndSend(
     : thread
       ? replySubject(thread.subject)
       : explicit || options.prepared?.subject.trim() || request.subject?.trim() || written.subject;
-  const toHeader = formatMailboxList(to);
-  const ccHeader = formatMailboxList(cc);
   const selfAddresses = await loadFollowupSelfAddresses();
   const named = new Set([...to, ...cc].map((item) => item.email));
   const leftOff = (newConversation ? [] : thread?.mailboxes ?? []).filter(
@@ -871,6 +876,16 @@ async function scheduleRequest(
     }
     request = { ...request, threadSubject: thread.subject };
   }
+  noteEmailTarget("send_email", {
+    account: request.account,
+    to: to.map(({ email }) => email),
+    cc: request.cc.map(slot => slot.mailbox!.email),
+    draft_id: request.draftId,
+    thread_id: request.threadId ?? undefined,
+    subject: subject || undefined,
+    intent: "schedule",
+    send_at: request.sendAt,
+  });
   const shownSubject = subject || request.instruction.split(/\s+/).slice(0, 8).join(" ");
   const names = request.to.map((slot) => slot.mailbox!.name || slot.query).join(", ");
   const itemText = `Send email to ${names} — ${shownSubject} — ${scheduledWhen(request.sendAt!)}`;
@@ -1123,10 +1138,6 @@ async function resolveAndContinue(
       hint: "Ask Vishnu for the address.",
     };
   }
-  noteEmailTarget("send_email", {
-    draftId: request.draftId, threadId: request.threadId ?? undefined,
-    recipient: request.to.map(slot => slot.mailbox?.email).join(", "),
-  });
   return finishRequest(request, base, confirmation, now);
 }
 

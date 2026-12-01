@@ -731,8 +731,8 @@ export async function requestSequenceCard(
   if (!target) {
     return "Who should the sequence be for? Give me a name, company or email.";
   }
-  const assessedThreads = await emailProviderRead(async () => {
-    const { gmail } = await workGmail();
+  const { account, assessedThreads } = await emailProviderRead(async () => {
+    const { account, gmail } = await workGmail();
     const ownAddress = await ownAddressOf(gmail);
     const selfAddresses = await loadFollowupSelfAddresses();
     const listed = await gmail.users.messages.list({
@@ -757,7 +757,7 @@ export async function requestSequenceCard(
         assessedThreads.push(assessed);
       }
     }
-    return assessedThreads;
+    return { account, assessedThreads };
   }, "I couldn't read work Sent mail. No sequence was enrolled.", { account: "work", recipient: target });
   assessedThreads.sort((left, right) => right.sentAt.getTime() - left.sentAt.getTime());
   if (assessedThreads.length === 0) {
@@ -787,7 +787,10 @@ export async function requestSequenceCard(
 
   const chosen = eligible[0]!;
   const prospect = chosen.prospect!;
-  noteEmailTarget("start_sequence", { recipient: prospect.email });
+  noteEmailTarget("start_sequence", {
+    account: account.id, to: [prospect.email], cc: [], thread_id: chosen.threadId,
+    email_id: chosen.latestSentId, intent: "standard_card",
+  });
   requireWritableEmailTurn();
   const domain = domainOf(prospect.email);
   const existing = getSalesSequenceByThread(chosen.threadId);
@@ -1126,8 +1129,11 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
     return "Not started: follow-ups only run from your work mailbox.";
   }
   let chosen: ThreadAssessment | undefined;
+  let account: LoadedGoogleAccount;
   try {
-    const { gmail } = await workGmail();
+    const work = await workGmail();
+    account = work.account;
+    const { gmail } = work;
     const ownAddress = await ownAddressOf(gmail);
     const selfAddresses = await loadFollowupSelfAddresses();
     if (decision.via === "prospect") {
@@ -1166,7 +1172,6 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
       { account: "work", messageId: carry.email?.sentMessageId ?? undefined, recipient: decision.person ?? undefined },
     ));
   }
-  noteEmailTarget("start_sequence", { recipient: chosen.prospect?.email, threadId: chosen.prospect ? undefined : chosen.threadId });
   // The same message already enrolled this thread: report it, enrol nothing more.
   const already = getSalesSequenceByThread(chosen.threadId);
   if (commandKey && already?.status === "active" && already.command_key === commandKey) {
@@ -1189,6 +1194,10 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
     : "";
   if (threadLimit) noteEmailNotice(threadLimit);
   const prospect = chosen.prospect;
+  noteEmailTarget("start_sequence", {
+    account: account.id, to: [prospect.email], cc: [], thread_id: chosen.threadId,
+    email_id: chosen.latestSentId, intent: decision.action,
+  });
   requireWritableEmailTurn();
   const domain = domainOf(prospect.email);
   const existing = getSalesSequenceByThread(chosen.threadId);
