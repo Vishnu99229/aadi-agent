@@ -245,6 +245,7 @@ interface ToolScope {
 
 type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   emailRecovery?: EmailRecovery;
+  delegatedRuns?: readonly WorkflowToolRun[];
   /** Turn-wide execution identity for recoveries (not the provider tool-call id). */
   executionId?: string;
   /** Ids of the outcomes the tool's write recorded (deliveries, cards). */
@@ -252,13 +253,14 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
 };
 
 function toolResultForModel(result: AgentToolResult): LlmMessage {
-  const { emailRecovery, recordIds: _recordIds, executionId, ...raw } = result;
-  if (!emailRecovery) return raw;
-  return {
-    ...raw,
-    content: raw.content.replace(/\bTry again\./gi, "").trim() +
-      emailRecoveryForModel(emailRecovery, executionId),
-  };
+  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, ...raw } = result;
+  const content = emailRecovery
+    ? raw.content.replace(/\bTry again\./gi, "").trim() + emailRecoveryForModel(emailRecovery, executionId)
+    : raw.content;
+  const delegatedRecoveries = delegatedRuns?.flatMap(run =>
+    run.emailRecovery ? [emailRecoveryForModel(run.emailRecovery, run.executionId)] : [],
+  ).join("") ?? "";
+  return { ...raw, content: content + delegatedRecoveries };
 }
 
 /** Every tool call goes to the agent that owns the tool, through the dispatcher. */
@@ -289,7 +291,8 @@ async function runTool(
       return {
         role: "tool",
         toolCallId: call.id,
-        content: result.content + (result.toolsRun ?? []).flatMap(run => run.emailRecovery ? [emailRecoveryForModel(run.emailRecovery)] : []).join(""),
+        content: result.content,
+        delegatedRuns: result.toolsRun,
         ...(result.isError ? { isError: true } : {}),
       };
     } catch (error) {

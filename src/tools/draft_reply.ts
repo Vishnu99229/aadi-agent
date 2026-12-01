@@ -186,7 +186,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   const sendImmediately = values.send_immediately === true;
   noteEmailTarget("draft_reply", {
     account: account.id, to, cc, email_id: emailId, thread_id: threadId, subject,
-    intent: sendImmediately ? "send" : "draft",
+    intent: "draft",
   });
   const signatureHtml = await emailProviderRead(() => signatureHtmlFor(account),
     "I couldn't read the mailbox signature. No reply draft was created.", { account: account.id, messageId: emailId, threadId, recipient: to });
@@ -207,6 +207,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     const sent = await sendCreatedDraftNow({
       draftId,
       googleAccount: account.id,
+      target: { tool: "draft_reply", emailId },
       confirmation: turn.confirmation,
       ownTurn: turn.ownTurn === true,
       userText: turn.userText,

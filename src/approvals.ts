@@ -912,9 +912,6 @@ async function performDraftSend(
       live = current;
     }
     const { to, cc, bcc, subject, threadId } = live;
-    noteEmailTarget("confirm_send_pending_draft", {
-      account: action.google_account, draft_id: draftId, thread_id: threadId, to, cc, bcc, subject,
-    });
     const gmail = await gmailFor(action.google_account);
     const replaced = supersedeDraftIfReplaced(action, to);
     const current = getPendingAction(action.id);
@@ -937,6 +934,9 @@ async function performDraftSend(
       console.log(`Approval action ${action.id}: send blocked reason=${claim.state}`);
       return { ok: false, reason: claim.state };
     }
+    noteEmailTarget("confirm_send_pending_draft", {
+      account: action.google_account, draft_id: draftId, thread_id: threadId, to, cc, bcc, subject,
+    });
     unconfirmed = true;
     const delivery = await deliverGmailDraft(gmail, { account: action.google_account, draftId, recipient: to, decision, recipients });
     if ("reason" in delivery) {
@@ -994,6 +994,7 @@ export async function repostPendingCard(
 export async function sendCreatedDraftNow(params: {
   draftId: string;
   googleAccount: GoogleAccountId;
+  target: { tool: "draft_new_email" } | { tool: "draft_reply"; emailId: string };
   confirmation: SendConfirmation | undefined;
   /** Straight from his own chat turn (dispatch's mark). */
   ownTurn?: boolean;
@@ -1043,11 +1044,12 @@ export async function sendCreatedDraftNow(params: {
   let unconfirmed = false;
   const unconfirmedMessage = "Gmail didn't confirm the send. Check Sent mail before any further action.";
   try {
+    let live: Awaited<ReturnType<typeof readDraftRecipients>>;
     try {
-      const latest = await readDraftRecipients(params.googleAccount, params.draftId);
-      assertSendDecision(verdict, latest.recipients);
-      if (recipientKey(latest.to) !== recipientKey(to)) return { ok: false, reason: "send_failed" };
-      ({ to, subject, recipients } = latest);
+      live = await readDraftRecipients(params.googleAccount, params.draftId);
+      assertSendDecision(verdict, live.recipients);
+      if (recipientKey(live.to) !== recipientKey(to)) return { ok: false, reason: "send_failed" };
+      ({ to, subject, recipients } = live);
     } catch {
       return { ok: false, reason: "send_failed" };
     }
@@ -1062,6 +1064,13 @@ export async function sendCreatedDraftNow(params: {
         ? { ok: false, reason: "unconfirmed", message: unconfirmedMessage }
         : { ok: false, reason: "send_failed" };
     }
+    const target = params.target;
+    noteEmailTarget(target.tool, {
+      account: params.googleAccount, to, cc: live.cc, bcc: live.bcc, subject,
+      thread_id: target.tool === "draft_reply" ? live.threadId : null,
+      email_id: target.tool === "draft_reply" ? target.emailId : undefined,
+      intent: "send",
+    });
     unconfirmed = true;
     const delivery = await deliverGmailDraft(gmail, { account: params.googleAccount, draftId: params.draftId, recipient: to, decision: verdict, recipients });
     if ("reason" in delivery) {

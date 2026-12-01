@@ -65,20 +65,19 @@ export function setToolInterceptorForTests(interceptor: ToolInterceptor | undefi
 }
 
 /** A tool call made inside a delegated task. */
-export interface WorkflowToolRun {
+export interface WorkflowToolRun extends ToolOutcome {
+  taskId?: string;
   tool: string;
   ok: boolean;
-  content: string;
-  emailOutcomes?: readonly EmailOutcome[];
-  emailRecovery?: EmailRecovery;
-  emailRecoveryUpdate?: EmailRecoveryUpdate;
 }
 
 const MAX_TRACKED_WORKFLOWS = 50;
 const MAX_RUNS_PER_WORKFLOW = 60;
 const workflowToolRuns = new Map<string, WorkflowToolRun[]>();
 
-function noteWorkflowToolRun(workflowId: string, run: WorkflowToolRun): void {
+function noteWorkflowToolRun(ctx: TurnContext, run: WorkflowToolRun): void {
+  const { workflowId, parentTaskId } = ctx;
+  if (!workflowId || !parentTaskId) return;
   let runs = workflowToolRuns.get(workflowId);
   if (!runs) {
     if (workflowToolRuns.size >= MAX_TRACKED_WORKFLOWS) {
@@ -88,7 +87,7 @@ function noteWorkflowToolRun(workflowId: string, run: WorkflowToolRun): void {
     workflowToolRuns.set(workflowId, runs);
   }
   if (runs.length < MAX_RUNS_PER_WORKFLOW) {
-    runs.push(run);
+    runs.push({ ...run, taskId: parentTaskId });
   }
 }
 
@@ -245,17 +244,20 @@ export async function dispatchTool(
   const beginExecution = (): string | undefined => {
     if (!hasEmailRecovery(call.name)) return undefined;
     // Provider ids (e.g. Gemini call-0) are not recovery keys; allocate turn-wide.
-    const operationId = allocateEmailExecutionId(ctx.emailTurn);
+    const operationId = allocateEmailExecutionId();
     rememberEmailExecution(ctx.emailTurn, operationId, executionTargetFromInput(call.name, input));
     return operationId;
   };
   const deny = (content: string, reason: "not_authorized" | "write_unconfirmed"): ToolOutcome => {
     const operationId = beginExecution();
     const recovery = emailRecoveryFor(call.name, input, turn, content, new EmailOperationError(content, reason));
-    if (recovery && operationId) {
-      recordEmailRecovery(ctx.emailTurn, { operation: operationId, recovery });
+    const emailRecoveryUpdate = recovery && operationId ? { operation: operationId, recovery } : undefined;
+    if (emailRecoveryUpdate) {
+      recordEmailRecovery(ctx.emailTurn, emailRecoveryUpdate);
     }
-    return { content, isError: true, emailRecovery: recovery, executionId: operationId };
+    const outcome = { content, isError: true, emailRecovery: recovery, executionId: operationId, emailRecoveryUpdate };
+    noteWorkflowToolRun(ctx, { tool: call.name, ok: false, ...outcome });
+    return outcome;
   };
   if (ctx.allowed && !ctx.allowed.has(call.name)) {
     return deny(ctx.notAllowedMessage ?? "Tool is not available for a forwarded message.", "not_authorized");
@@ -342,9 +344,7 @@ async function runCall(
       ctx.doneCalls.set(key, hit.result);
       ctx.cacheHits += 1;
       ctx.trace.push({ tool: call.name, owner: ownership.owner, ok: true, cached: true, ms: 0 });
-      if (ctx.parentTaskId && ctx.workflowId) {
-        noteWorkflowToolRun(ctx.workflowId, { tool: call.name, ok: true, content: hit.result });
-      }
+      noteWorkflowToolRun(ctx, { tool: call.name, ok: true, content: hit.result });
       console.log(`agent dispatch: cache hit actor=${ctx.actor} capability=${call.name} key=${hit.cacheKey}`);
       return { content: hit.result };
     }
@@ -421,7 +421,7 @@ async function runCall(
   if (tracksRecovery && !stubbed && operationId) {
     const target = executionTargetFromInput(call.name, input, observation.target);
     rememberEmailExecution(ctx.emailTurn, operationId, target);
-    const recovery = emailRecoveryFor(call.name, input, turn, outcome.content, observation.failure, outcome.isError);
+    const recovery = emailRecoveryFor(call.name, input, turn, outcome.content, observation.failure, outcome.isError, target.resolved);
     // Recovery identity is the allocated execution id; argument dedupe stays separate.
     outcome.executionId = operationId;
     if (recovery) {
@@ -459,9 +459,7 @@ async function runCall(
     }
   }
   ctx.trace.push({ tool: call.name, owner: ownership.owner, ok, ms });
-  if (ctx.parentTaskId && ctx.workflowId) {
-    noteWorkflowToolRun(ctx.workflowId, { tool: call.name, ok, ...outcome });
-  }
+  noteWorkflowToolRun(ctx, { tool: call.name, ok, ...outcome });
   if (taskId) {
     try {
       endInlineTask(taskId, {

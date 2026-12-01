@@ -1,6 +1,6 @@
 import { db } from "../db.js";
 import { resolveGrant, type AuthGrant } from "./auth.js";
-import { WORKER_ID } from "./dispatch.js";
+import { WORKER_ID, takeWorkflowToolRuns, type WorkflowToolRun } from "./dispatch.js";
 import type { AgentHandle, DependencyResult, ExecutionEnv } from "./handle.js";
 import { findCapability, getAgent } from "./registry.js";
 import {
@@ -113,6 +113,8 @@ export interface WorkflowSummary {
   title: string;
   state: TaskState;
   tasks: TaskSummary[];
+  /** Live tool receipts from this run of the workflow. */
+  toolsRun?: readonly WorkflowToolRun[];
 }
 
 function summarizeTask(task: TaskRecord, reused = false): TaskSummary {
@@ -551,7 +553,7 @@ async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
     directHandoffs: records.filter((task) => taskDependencies(task.task_id).length > 0).length,
     completed: summary.tasks.every((task) => task.state === "completed"),
   });
-  return summary;
+  return { ...summary, toolsRun: takeWorkflowToolRuns(workflowId) };
 }
 
 /**
@@ -621,7 +623,7 @@ export interface DelegateInput {
   depth?: number;
 }
 
-function toResult(task: TaskSummary): AgentTaskResult {
+function toResult(task: TaskSummary, toolsRun: WorkflowSummary["toolsRun"]): AgentTaskResult {
   return {
     taskId: task.taskId,
     contextId: task.contextId,
@@ -631,6 +633,7 @@ function toResult(task: TaskSummary): AgentTaskResult {
     nextAction: task.nextAction,
     inputRequired: task.inputRequired,
     error: task.error,
+    toolsRun,
   };
 }
 
@@ -657,7 +660,7 @@ export async function delegate(input: DelegateInput): Promise<AgentTaskResult> {
       },
     ],
   });
-  return toResult(summary.tasks[0]!);
+  return toResult(summary.tasks[0]!, summary.toolsRun);
 }
 
 /**
@@ -684,7 +687,7 @@ export async function continueTask(
   }
   const summary = await runWorkflow(task.workflow_id);
   const settled = summary.tasks.find((item) => item.taskId === taskId);
-  return settled ? toResult(settled) : undefined;
+  return settled ? toResult(settled, summary.toolsRun) : undefined;
 }
 
 

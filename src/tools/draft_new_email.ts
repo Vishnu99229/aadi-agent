@@ -120,7 +120,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
       const account = await getGoogleAccount(mailbox);
       noteEmailTarget("draft_new_email", {
         account: account.id, to: toHeader, cc: ccHeader, subject,
-        intent: sendImmediately ? "send" : "draft",
+        thread_id: null, intent: "draft",
       });
       return { account, signatureHtml: await signatureHtmlFor(account) };
     }, "I couldn't read the mailbox settings. No draft write was attempted.", { account: mailbox, recipient: toHeader },
@@ -140,6 +140,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     const sent = await sendCreatedDraftNow({
       draftId,
       googleAccount: account.id,
+      target: { tool: "draft_new_email" },
       confirmation: turn.confirmation,
       ownTurn: turn.ownTurn === true,
       userText: turn.userText,

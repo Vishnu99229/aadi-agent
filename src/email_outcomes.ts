@@ -36,7 +36,8 @@ export interface EmailExecutionFacts {
   bcc?: string;
   draft_id?: string;
   email_id?: string;
-  thread_id?: string;
+  /** Null means the write explicitly starts a new conversation. */
+  thread_id?: string | null;
   subject?: string;
   intent?: string;
   send_at?: string;
@@ -52,7 +53,6 @@ export interface EmailTurnOutcomes {
   recoveries: Map<EmailRecoveryUpdate["operation"], EmailRecovery>;
   recoveryUpdates: WeakSet<EmailRecoveryUpdate>;
   /** Turn-wide execution identities allocated by dispatch (not provider call ids). */
-  executionSeq: number;
   executions: Map<string, EmailExecutionTarget>;
   uncertain: boolean;
   inFlight: number;
@@ -83,7 +83,6 @@ export function newEmailTurn(): EmailTurnOutcomes {
     notices: new Set(),
     recoveries: new Map(),
     recoveryUpdates: new WeakSet(),
-    executionSeq: 0,
     executions: new Map(),
     uncertain: false,
     inFlight: 0,

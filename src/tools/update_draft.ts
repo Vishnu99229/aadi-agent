@@ -199,11 +199,6 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     typeof values.subject === "string" &&
     values.subject.trim() !== "" &&
     !sameConversation(subject, header(headers, "Subject"));
-  noteEmailTarget("update_draft", {
-    account: account.id, draft_id: draftId, thread_id: threadId, to, cc, bcc,
-    subject: typeof values.subject === "string" && values.subject.trim() ? values.subject.trim() : subject,
-    intent: leavesThread ? "new_thread" : "same_thread",
-  });
 
   // Keep the signature only on drafts Aadi signed; scheduling drafts stay
   // plain text.
@@ -222,13 +217,17 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   );
   const beforeWrite = unavailableDraft(draftId, account.id);
   if (beforeWrite) return beforeWrite;
+  const writeThreadId = leavesThread ? null : threadId;
+  noteEmailTarget("update_draft", {
+    account: account.id, draft_id: draftId, thread_id: writeThreadId, to, cc, bcc, subject,
+  });
   const result = await emailProviderWrite(() => gmail.users.drafts.update({
     userId: "me",
     id: draftId,
     requestBody: {
       id: draftId,
       message: {
-        ...(leavesThread ? {} : { threadId: threadId ?? undefined }),
+        ...(writeThreadId ? { threadId: writeThreadId } : {}),
         raw: Buffer.from(raw, "utf8").toString("base64url"),
       },
     },

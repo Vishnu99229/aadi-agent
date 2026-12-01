@@ -644,15 +644,15 @@ async function enrolProposed(id: number, settings: EnrolSettings = {}): Promise<
     return { ok: false, reason: "not_proposed" };
   }
   let assessed: ThreadAssessment | undefined;
+  let account: LoadedGoogleAccount;
   let liveGmail: gmail_v1.Gmail;
   let ownAddress: string;
   let selfAddresses: Set<string>;
   try {
-    const { gmail } = await workGmail();
-    liveGmail = gmail;
-    ownAddress = await ownAddressOf(gmail);
+    ({ account, gmail: liveGmail } = await workGmail());
+    ownAddress = await ownAddressOf(liveGmail);
     selfAddresses = await loadFollowupSelfAddresses();
-    assessed = await assessLive(gmail, row.thread_id, selfAddresses, ownAddress, {
+    assessed = await assessLive(liveGmail, row.thread_id, selfAddresses, ownAddress, {
       ignoreSequence: (other) => other.id === id,
     });
   } catch (error) {
@@ -669,14 +669,19 @@ async function enrolProposed(id: number, settings: EnrolSettings = {}): Promise<
   // Never before the email it follows, so his own email never reads as a later send.
   const enrolledAt = new Date(Math.max(now.getTime(), assessed.sentAt.getTime() + 1000));
   const firstAt = firstStepAt(assessed.sentAt, settings.stepDays ?? config.sequenceStepDays, now);
+  const stepOneCc = ownTeamCc(assessed.facts.cc, selfAddresses, ownAddress);
   requireWritableEmailTurn();
+  noteEmailTarget("start_sequence", {
+    account: account.id, to: [row.prospect_email], cc: stepOneCc, thread_id: row.thread_id,
+    email_id: row.original_message_id, subject: row.subject, intent: "enroll",
+  });
   let activated: boolean;
   try {
     activated = activateSalesSequence(id, {
       nextStepAt: firstAt.toISOString(),
       enrolledAt: enrolledAt.toISOString(),
       manualFollowups: assessed.facts.manualFollowups,
-      stepOneCc: ownTeamCc(assessed.facts.cc, selfAddresses, ownAddress),
+      stepOneCc,
       ccFirstOnly: settings.ccFirstOnly,
       followups: settings.followups,
       stepDays: settings.stepDays ?? null,
@@ -787,10 +792,6 @@ export async function requestSequenceCard(
 
   const chosen = eligible[0]!;
   const prospect = chosen.prospect!;
-  noteEmailTarget("start_sequence", {
-    account: account.id, to: [prospect.email], cc: [], thread_id: chosen.threadId,
-    email_id: chosen.latestSentId, intent: "standard_card",
-  });
   requireWritableEmailTurn();
   const domain = domainOf(prospect.email);
   const existing = getSalesSequenceByThread(chosen.threadId);
@@ -820,7 +821,12 @@ export async function requestSequenceCard(
   if (row.command_key) {
     setProposedSalesSequenceSettings(row.id, { totalSteps: SALES_SEQUENCE_STEP_COUNT, stepDays: null, cta: null, commandKey: null });
   }
-  const posted = await sendPitchCard(api, getSalesSequence(row.id) ?? row);
+  const carded = getSalesSequence(row.id) ?? row;
+  noteEmailTarget("start_sequence", {
+    account: account.id, to: [carded.prospect_email], cc: [], thread_id: carded.thread_id,
+    email_id: carded.original_message_id, subject: carded.subject, intent: "standard_card",
+  });
+  const posted = await sendPitchCard(api, carded);
   if (posted === "unconfirmed") return "Telegram didn't confirm the Start card. Check Telegram before requesting another card.";
   if (posted === "refused") {
     if (!existing) {
@@ -1194,10 +1200,6 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
     : "";
   if (threadLimit) noteEmailNotice(threadLimit);
   const prospect = chosen.prospect;
-  noteEmailTarget("start_sequence", {
-    account: account.id, to: [prospect.email], cc: [], thread_id: chosen.threadId,
-    email_id: chosen.latestSentId, intent: decision.action,
-  });
   requireWritableEmailTurn();
   const domain = domainOf(prospect.email);
   const existing = getSalesSequenceByThread(chosen.threadId);
@@ -1263,6 +1265,10 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
     manualFollowups: chosen.facts.manualFollowups,
   });
   const carded = getSalesSequence(row.id)!;
+  noteEmailTarget("start_sequence", {
+    account: account.id, to: [carded.prospect_email], cc: [], thread_id: carded.thread_id,
+    email_id: carded.original_message_id, subject: carded.subject, intent: decision.action,
+  });
   const posted = await sendCommandCard(carry.api, carded, settings);
   if (posted === "unconfirmed") return "Telegram didn't confirm the Start card. Check Telegram before requesting another card.";
   if (posted === "refused") {

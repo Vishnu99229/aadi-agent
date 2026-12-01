@@ -5,6 +5,8 @@
  * AgentTaskResult.
  */
 
+import type { WorkflowToolRun } from "./dispatch.js";
+
 export const LOCAL_AGENT_IDS = [
   "email",
   "calendar",
@@ -195,6 +197,8 @@ export interface AgentTaskResult {
   inputRequired?: InputRequest;
   error?: TaskError;
   usage?: TaskUsage;
+  /** Local tool receipts from the live workflow, scoped to the current turn. */
+  toolsRun?: readonly WorkflowToolRun[];
 }
 
 export interface AgentTaskStatus {
