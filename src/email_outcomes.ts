@@ -11,16 +11,26 @@ export interface EmailOutcome {
   recordedAt: number;
 }
 
-export interface EmailExecutionRecord {
+/**
+ * Structured execution identity for email writes. Shared by dispatch recording
+ * and retry_of validation. Not presentation text and not provider evidence.
+ */
+export interface EmailExecutionTarget {
   tool: string;
+  /** Effective mailbox after the same default resolution the tools use. */
+  account: "work" | "personal";
+  /** Normalized To emails (roles preserved; sorted for stable compare). */
+  to: string[];
+  /** Normalized Cc emails (roles preserved; sorted for stable compare). */
+  cc: string[];
   draft_id?: string;
   email_id?: string;
-  recipient?: string;
-  subject?: string;
   thread_id?: string;
-  sequence_id?: string;
-  schedule_id?: string;
+  subject?: string;
 }
+
+/** @deprecated Alias of EmailExecutionTarget. */
+export type EmailExecutionRecord = EmailExecutionTarget;
 
 export interface EmailTurnOutcomes {
   startedAt: number;
@@ -30,7 +40,7 @@ export interface EmailTurnOutcomes {
   recoveryUpdates: WeakSet<EmailRecoveryUpdate>;
   /** Turn-wide execution identities allocated by dispatch (not provider call ids). */
   executionSeq: number;
-  executions: Map<string, EmailExecutionRecord>;
+  executions: Map<string, EmailExecutionTarget>;
   uncertain: boolean;
   inFlight: number;
   /** Tools that changed something this turn (any write that went through). */
