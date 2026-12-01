@@ -1772,12 +1772,22 @@ for (const file of toolFiles) {
     botSrc.indexOf('bot.on("message:photo"'),
     botSrc.indexOf('bot.on("message:text"'),
   );
-  const textGate = textHandler.indexOf("allowInboundCommands(ctx.message)");
+  // The forward early-return is the negated allowInboundCommands block that
+  // hands text to handleForwardedContent — not the earlier positive check used
+  // for Settings → Models typed input.
+  const textForwardGate = textHandler.indexOf("if (!allowInboundCommands(ctx.message))");
+  const textForwardHandle = textHandler.indexOf(
+    "handleForwardedContent(ctx, text)",
+    textForwardGate,
+  );
   assert(
-    textHandler.indexOf("tryGratitudeReaction") < textGate &&
-      textGate < textHandler.indexOf("QUICK_ACTIONS") &&
-      textGate < textHandler.indexOf("isWrapUpText") &&
-      textGate < textHandler.indexOf("handleUserText"),
+    textForwardGate >= 0 &&
+      textForwardHandle > textForwardGate &&
+      textForwardGate < textHandler.indexOf("QUICK_ACTIONS") &&
+      textForwardGate < textHandler.indexOf("deliverPendingMeetingWrapUp") &&
+      textForwardGate < textHandler.indexOf("isWrapUpText") &&
+      textForwardGate < textHandler.indexOf("handleUserText") &&
+      textHandler.slice(textForwardGate, textHandler.indexOf("QUICK_ACTIONS")).includes("return;"),
     "forwarded text returns before quick actions, wrap-up, and the agent",
   );
   const voiceGate = voiceHandler.indexOf("allowInboundCommands(ctx.message)");
