@@ -56,7 +56,7 @@ import { evaluateCommandSendGate } from "./security/command_send.js";
 import { assertTestSeam } from "./test_seam.js";
 import {
   definitelyRejectedWrite, emailOutcomeTime, emailProviderWrite, EmailOperationError,
-  currentEmailTurn, noteEmailFailure, noteEmailNotice, oneLine, outcomeRecipient, recordEmailOutcome,
+  currentEmailTurn, noteEmailFailure, noteEmailNotice, noteEmailTarget, oneLine, outcomeRecipient, recordEmailOutcome,
   sentOutcomeLine, trackEmailProviderWrite,
 } from "./email_outcomes.js";
 
@@ -673,7 +673,7 @@ type SendOutcome =
 async function readDraftForGate(
   account: GoogleAccountId,
   draftId: string,
-): Promise<{ to: string; cc: string; bcc: string; subject: string; body: string; inReplyTo: string; hasAttachment: boolean }> {
+): Promise<{ to: string; cc: string; bcc: string; subject: string; threadId: string | undefined; body: string; inReplyTo: string; hasAttachment: boolean }> {
   const gmail = await gmailFor(account);
   const draft = await gmail.users.drafts.get({ userId: "me", id: draftId, format: "full" });
   const payload = draft.data.message?.payload;
@@ -685,6 +685,7 @@ async function readDraftForGate(
     cc: header("Cc"),
     bcc: header("Bcc"),
     subject: header("Subject"),
+    threadId: draft.data.message?.threadId ?? undefined,
     inReplyTo: header("In-Reply-To"),
     body: payload ? stripSignature(plainTextBody(payload).trim()).body.trim() : "",
     hasAttachment: collectAttachmentParts(payload).length > 0,
@@ -714,14 +715,19 @@ function deliveryGateText(reason: string): string {
 }
 
 /** The people a draft goes to right now, from Gmail itself: what drafts.send would use. */
-async function readDraftRecipients(account: GoogleAccountId, draftId: string): Promise<{ to: string; subject: string; recipients: string[] }> {
+async function readDraftRecipients(account: GoogleAccountId, draftId: string) {
   const gmail = await gmailFor(account);
   const draft = await gmail.users.drafts.get({ userId: "me", id: draftId, format: "metadata" });
   const headers = draft.data.message?.payload?.headers ?? [];
   const value = (name: string) =>
     headers.find((item: { name?: string | null; value?: string | null }) => (item.name ?? "").toLowerCase() === name)?.value ?? "";
   const to = value("to");
-  return { to, subject: value("subject"), recipients: [...new Set([...parseAddressList(to), ...parseAddressList(value("cc"))].map((item) => item.email))] };
+  const cc = value("cc");
+  return {
+    to, cc, bcc: value("bcc"), subject: value("subject"),
+    threadId: draft.data.message?.threadId ?? undefined,
+    recipients: [...new Set([...parseAddressList(to), ...parseAddressList(cc)].map((item) => item.email))],
+  };
 }
 
 async function draftRecipients(account: GoogleAccountId, draftId: string): Promise<string[]> {
@@ -866,11 +872,12 @@ async function performDraftSend(
   try {
     // Re-read after acquiring the claim so a draft changed during the wait
     // still needs the right approval and recipient lock.
+    let live: Pick<Awaited<ReturnType<typeof readDraftRecipients>>, "to" | "cc" | "bcc" | "subject" | "threadId">;
     let recipients: string[];
-    let to: string;
-    let subject: string;
     try {
-      ({ to, subject, recipients } = await readDraftRecipients(action.google_account, draftId));
+      const draft = await readDraftRecipients(action.google_account, draftId);
+      live = draft;
+      recipients = draft.recipients;
       assertSendDecision(decision, recipients);
     } catch {
       console.log(`Approval action ${action.id}: send refused reason=not_decided`);
@@ -902,9 +909,9 @@ async function performDraftSend(
         console.log(`Approval action ${action.id}: send refused by the content gate reason=${gate.reason}`);
         return { ok: false, reason: "gate_refused", detail: gate.reason };
       }
-      to = current.to;
-      subject = current.subject;
+      live = current;
     }
+    const { to, cc, bcc, subject, threadId } = live;
     const gmail = await gmailFor(action.google_account);
     const replaced = supersedeDraftIfReplaced(action, to);
     const current = getPendingAction(action.id);
@@ -927,6 +934,9 @@ async function performDraftSend(
       console.log(`Approval action ${action.id}: send blocked reason=${claim.state}`);
       return { ok: false, reason: claim.state };
     }
+    noteEmailTarget("confirm_send_pending_draft", {
+      account: action.google_account, draft_id: draftId, thread_id: threadId, to, cc, bcc, subject,
+    });
     unconfirmed = true;
     const delivery = await deliverGmailDraft(gmail, { account: action.google_account, draftId, recipient: to, decision, recipients });
     if ("reason" in delivery) {
@@ -984,6 +994,7 @@ export async function repostPendingCard(
 export async function sendCreatedDraftNow(params: {
   draftId: string;
   googleAccount: GoogleAccountId;
+  target: { tool: "draft_new_email" } | { tool: "draft_reply"; emailId: string };
   confirmation: SendConfirmation | undefined;
   /** Straight from his own chat turn (dispatch's mark). */
   ownTurn?: boolean;
@@ -1033,11 +1044,12 @@ export async function sendCreatedDraftNow(params: {
   let unconfirmed = false;
   const unconfirmedMessage = "Gmail didn't confirm the send. Check Sent mail before any further action.";
   try {
+    let live: Awaited<ReturnType<typeof readDraftRecipients>>;
     try {
-      const latest = await readDraftRecipients(params.googleAccount, params.draftId);
-      assertSendDecision(verdict, latest.recipients);
-      if (recipientKey(latest.to) !== recipientKey(to)) return { ok: false, reason: "send_failed" };
-      ({ to, subject, recipients } = latest);
+      live = await readDraftRecipients(params.googleAccount, params.draftId);
+      assertSendDecision(verdict, live.recipients);
+      if (recipientKey(live.to) !== recipientKey(to)) return { ok: false, reason: "send_failed" };
+      ({ to, subject, recipients } = live);
     } catch {
       return { ok: false, reason: "send_failed" };
     }
@@ -1052,6 +1064,13 @@ export async function sendCreatedDraftNow(params: {
         ? { ok: false, reason: "unconfirmed", message: unconfirmedMessage }
         : { ok: false, reason: "send_failed" };
     }
+    const target = params.target;
+    noteEmailTarget(target.tool, {
+      account: params.googleAccount, to, cc: live.cc, bcc: live.bcc, subject,
+      thread_id: target.tool === "draft_reply" ? live.threadId : null,
+      email_id: target.tool === "draft_reply" ? target.emailId : undefined,
+      intent: "send",
+    });
     unconfirmed = true;
     const delivery = await deliverGmailDraft(gmail, { account: params.googleAccount, draftId: params.draftId, recipient: to, decision: verdict, recipients });
     if ("reason" in delivery) {

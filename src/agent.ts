@@ -245,17 +245,22 @@ interface ToolScope {
 
 type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   emailRecovery?: EmailRecovery;
+  delegatedRuns?: readonly WorkflowToolRun[];
+  /** Turn-wide execution identity for recoveries (not the provider tool-call id). */
+  executionId?: string;
   /** Ids of the outcomes the tool's write recorded (deliveries, cards). */
   recordIds?: string[];
 };
 
 function toolResultForModel(result: AgentToolResult): LlmMessage {
-  const { emailRecovery, recordIds: _recordIds, ...raw } = result;
-  if (!emailRecovery) return raw;
-  return {
-    ...raw,
-    content: raw.content.replace(/\bTry again\./gi, "").trim() + emailRecoveryForModel(emailRecovery),
-  };
+  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, ...raw } = result;
+  const content = emailRecovery
+    ? raw.content.replace(/\bTry again\./gi, "").trim() + emailRecoveryForModel(emailRecovery, executionId)
+    : raw.content;
+  const delegatedRecoveries = delegatedRuns?.flatMap(run =>
+    run.emailRecovery ? [emailRecoveryForModel(run.emailRecovery, run.executionId)] : [],
+  ).join("") ?? "";
+  return { ...raw, content: content + delegatedRecoveries };
 }
 
 /** Every tool call goes to the agent that owns the tool, through the dispatcher. */
@@ -286,7 +291,8 @@ async function runTool(
       return {
         role: "tool",
         toolCallId: call.id,
-        content: result.content + (result.toolsRun ?? []).flatMap(run => run.emailRecovery ? [emailRecoveryForModel(run.emailRecovery)] : []).join(""),
+        content: result.content,
+        delegatedRuns: result.toolsRun,
         ...(result.isError ? { isError: true } : {}),
       };
     } catch (error) {
@@ -299,6 +305,7 @@ async function runTool(
     role: "tool",
     toolCallId: call.id,
     content: outcome.content,
+    ...(outcome.executionId ? { executionId: outcome.executionId } : {}),
     ...(outcome.emailRecovery ? { emailRecovery: outcome.emailRecovery } : {}),
     ...(outcome.emailOutcomes?.length ? { recordIds: outcome.emailOutcomes.map((item) => item.id) } : {}),
     ...(outcome.isError ? { isError: true } : {}),
@@ -898,8 +905,13 @@ async function runAgentLoop(
     }
     if (effect && effect !== "read" && (!receipt.success || extra.recovery)) {
       writeFailed = true;
-      const reason = extra.recovery?.userMessage ?? receipt.content;
-      if (reason?.trim()) turnContext.emailTurn.notices.add(reason);
+      // Email write failures live in recoveries (keyed by execution). Do not also
+      // park them in the unkeyed notices set — that collapses distinct ops and
+      // leaves stale lines after a same-key acknowledge.
+      if (!hasEmailRecovery(receipt.name)) {
+        const reason = extra.recovery?.userMessage ?? receipt.content;
+        if (reason?.trim()) turnContext.emailTurn.notices.add(reason);
+      }
     }
     if (effect && effect !== "read" && receipt.success && !extra.recovery) {
       turnContext.emailTurn.changed.add(receipt.name);

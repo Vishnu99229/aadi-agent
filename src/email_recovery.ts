@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   db, getClosedEmailContext, getCommandChoice, getSalesSequence, getSalesSequenceByThread, getScheduledSend,
   latestDraftAction, pendingActionForCommandKey, recordedClosedEmail,
@@ -5,8 +6,14 @@ import {
 } from "./db.js";
 import { parseAddressList } from "./address_list.js";
 import { repliedDraftForTurn } from "./email_references.js";
-import { emailOutcomeTime, EmailOperationError, type EmailFailureReason, type EmailTurnOutcomes } from "./email_outcomes.js";
+import {
+  emailOutcomeTime, EmailOperationError,
+  type EmailExecutionFacts, type EmailExecutionTarget, type EmailFailureReason, type EmailTurnOutcomes,
+} from "./email_outcomes.js";
 import type { ToolTurn } from "./tools/index.js";
+
+/** @deprecated Prefer EmailExecutionTarget. */
+export type EmailExecutionRecord = EmailExecutionTarget;
 
 const EMAIL_WRITE_TOOLS = new Set([
   "send_email", "draft_new_email", "draft_reply", "update_draft",
@@ -29,7 +36,7 @@ export interface EmailRecovery {
   userMessage: string;
 }
 
-export type EmailRecoveryUpdate = { operation: string | symbol } & (
+export type EmailRecoveryUpdate = { operation: string } & (
   { recovery: EmailRecovery } | { acknowledged: true }
 );
 
@@ -43,8 +50,192 @@ export function recordEmailRecovery(journal: EmailTurnOutcomes, update: EmailRec
     // A blocked call cannot replace the original uncertainty with a new notice.
     if (!previous?.read_only) journal.recoveries.set(update.operation, update.recovery);
   } else {
+    // Only this exact execution id is cleared here. A later success clears a
+    // prior failure only via clearLinkedRecoverableFailure(retry_of).
+    const current = journal.recoveries.get(update.operation);
+    if (current?.read_only) return;
     journal.recoveries.delete(update.operation);
   }
+}
+
+/**
+ * Argument-dedupe key used by dispatch (inflight / doneCalls / emailFailures).
+ * Not the recovery identity — each dispatch allocates a turn-wide execution id.
+ */
+export function emailWriteDedupeKey(tool: string, input: unknown): string {
+  const sort = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(sort);
+    if (value && typeof value === "object") {
+      return Object.fromEntries(
+        Object.entries(value as Record<string, unknown>)
+          .sort(([left], [right]) => left.localeCompare(right))
+          .map(([key, child]) => [key, sort(child)]),
+      );
+    }
+    return value;
+  };
+  try {
+    return `${tool}:${JSON.stringify(sort(input))}`;
+  } catch {
+    return `${tool}:?`;
+  }
+}
+
+/** @deprecated Alias of emailWriteDedupeKey for older call sites. */
+export function emailWriteOperationKey(tool: string, input: unknown): string {
+  return emailWriteDedupeKey(tool, input);
+}
+
+/**
+ * Allocate a turn-wide execution identity. Provider tool-call ids such as
+ * Gemini's `call-0` are never used as recovery keys.
+ */
+export function allocateEmailExecutionId(): string {
+  return `exec:${randomUUID()}`;
+}
+
+/** @deprecated Prefer allocateEmailExecutionId. */
+export function emailRecoveryOperationId(callId: string): string {
+  return callId;
+}
+
+function normalizedRecipients(recipients: string | readonly string[]): string[] | undefined {
+  const addresses = typeof recipients === "string"
+    ? parseAddressList(recipients).map(({ email }) => email)
+    : recipients.map(email => email.trim().toLowerCase());
+  // A present header with no parseable addresses is different from a known empty header.
+  if ((typeof recipients === "string" && recipients.trim() && addresses.length === 0) ||
+      addresses.some(email => !email.includes("@"))) return undefined;
+  return [...new Set(addresses)].sort();
+}
+
+function requestedRecipients(value: unknown): string[] | undefined {
+  if (typeof value === "string") return [value];
+  if (Array.isArray(value)) return value.filter((item): item is string => typeof item === "string");
+  return undefined;
+}
+
+/** Keep the request for unresolved targets; only the handler's facts can prove a match. */
+export function executionTargetFromInput(
+  tool: string,
+  input: unknown,
+  facts?: EmailExecutionFacts,
+): EmailExecutionTarget {
+  const args = input as { to?: unknown; cc?: unknown; prospect?: unknown } | undefined;
+  const target: EmailExecutionTarget = {
+    tool,
+    requestedTo: requestedRecipients(tool === "start_sequence" ? args?.prospect : args?.to),
+    requestedCc: requestedRecipients(args?.cc),
+  };
+  if (!facts) return target;
+  const { to, cc, bcc, ...identity } = facts;
+  const resolvedTo = normalizedRecipients(to);
+  const resolvedCc = normalizedRecipients(cc);
+  const resolvedBcc = bcc === undefined ? undefined : normalizedRecipients(bcc);
+  if (resolvedTo && resolvedCc && (bcc === undefined || resolvedBcc)) {
+    target.resolved = { ...identity, to: resolvedTo, cc: resolvedCc, bcc: resolvedBcc };
+  }
+  return target;
+}
+
+export function rememberEmailExecution(
+  journal: EmailTurnOutcomes,
+  operationId: string,
+  record: EmailExecutionTarget,
+): void {
+  journal.executions.set(operationId, record);
+}
+
+function sameEmailList(left: string[], right: string[]): boolean {
+  return left.length === right.length && left.every((email, index) => email === right[index]);
+}
+
+type ResolvedTarget = NonNullable<EmailExecutionTarget["resolved"]>;
+
+function hasRequiredIdentity(tool: string, target: EmailExecutionTarget["resolved"]): target is ResolvedTarget {
+  if (!target?.account || !target.to?.length || !target.cc) return false;
+  switch (tool) {
+    case "send_email":
+      if (target.thread_id === undefined) return false;
+      return target.intent === "schedule"
+        ? Boolean(target.send_at && target.subject !== undefined)
+        : Boolean(target.subject && (target.intent === "send" || target.intent === "draft"));
+    case "draft_new_email":
+      return target.thread_id === null && Boolean(target.subject && target.intent);
+    case "draft_reply":
+      return Boolean(target.email_id && target.thread_id && target.subject && target.intent);
+    case "update_draft":
+      return Boolean(target.draft_id && target.thread_id !== undefined && target.bcc && target.subject !== undefined);
+    case "confirm_send_pending_draft":
+      return Boolean(target.draft_id && target.thread_id && target.bcc && target.subject !== undefined);
+    case "start_sequence":
+      return Boolean(target.email_id && target.thread_id && target.intent);
+    default:
+      return false;
+  }
+}
+
+/** Compare execution facts only after both tools have established their targets. */
+export function executionTargetsEqual(left: EmailExecutionTarget, right: EmailExecutionTarget): boolean {
+  const a = left.resolved;
+  const b = right.resolved;
+  if (left.tool !== right.tool || !hasRequiredIdentity(left.tool, a) || !hasRequiredIdentity(right.tool, b)) {
+    return false;
+  }
+  return a.account === b.account &&
+    a.draft_id === b.draft_id &&
+    a.email_id === b.email_id &&
+    a.thread_id === b.thread_id &&
+    a.subject === b.subject &&
+    a.intent === b.intent &&
+    a.send_at === b.send_at &&
+    sameEmailList(a.to, b.to) &&
+    sameEmailList(a.cc, b.cc) &&
+    sameEmailList(a.bcc ?? [], b.bcc ?? []);
+}
+
+/**
+ * Validate retry_of against the current turn's recorded execution target only.
+ * Never grants authorization or bypasses dedupe — callers still run those checks.
+ */
+export function resolveRetryOf(
+  journal: EmailTurnOutcomes,
+  retryOf: string,
+  current: EmailExecutionTarget,
+): string | undefined {
+  if (journal.uncertain) return undefined;
+  const recorded = journal.executions.get(retryOf);
+  if (!recorded) return undefined;
+  if (!executionTargetsEqual(recorded, current)) return undefined;
+  const prior = journal.recoveries.get(retryOf);
+  if (!prior || prior.read_only) return undefined;
+  return retryOf;
+}
+
+/**
+ * Clear one prior recoverable failure when resolveRetryOf accepted it.
+ * Never clears read_only / uncertain recoveries.
+ */
+export function clearLinkedRecoverableFailure(
+  journal: EmailTurnOutcomes,
+  operationId: string,
+  current: EmailExecutionTarget,
+): void {
+  const resolved = resolveRetryOf(journal, operationId, current);
+  if (!resolved) return;
+  journal.recoveries.delete(resolved);
+}
+
+/** Dispatch-only retry pointer: names the prior recovery operation (execution id). */
+export function retryOfFromInput(input: unknown): string | undefined {
+  if (!input || typeof input !== "object") return undefined;
+  const value = (input as Record<string, unknown>).retry_of;
+  return typeof value === "string" ? value.trim() || undefined : undefined;
+}
+
+/** @deprecated Prefer allocateEmailExecutionId. */
+export function emailRecoveryOperation(tool: string, input: unknown, _target?: EmailOperationError["evidence"]): string {
+  return emailWriteDedupeKey(tool, input);
 }
 
 function textField(input: unknown, key: string): string | undefined {
@@ -59,25 +250,9 @@ function recipientField(input: unknown): string | undefined {
   return to.filter((item): item is string => typeof item === "string").join(", ") || undefined;
 }
 
-function normalizedRecipients(header: string | undefined): string | undefined {
-  return parseAddressList(header ?? "").map(({ email }) => email).sort().join(",") || undefined;
-}
-
-export function emailRecoveryOperation(tool: string, input: unknown, target?: EmailOperationError["evidence"]): string | symbol {
-  const account = textField(input, "account") === "personal" ? "personal" : "work";
-  const identities = [
-    ["draft_id", textField(input, "draft_id")],
-    ["email_id", textField(input, "email_id")],
-    ["thread_id", textField(input, "thread_id")],
-    ["recipient", normalizedRecipients(recipientField(input))],
-    ["draft_id", target?.draftId],
-    ["email_id", target?.messageId],
-    ["thread_id", target?.threadId],
-    ["recipient", normalizedRecipients(target?.recipient)],
-  ];
-  const identity = identities.find(([, value]) => value);
-  // Without an ID or deliverable address we cannot match a later call safely.
-  return identity ? JSON.stringify([tool, account, ...identity]) : Symbol(tool);
+/** Quotes/newlines are stripped only for Gmail search queries and owner-facing marks. */
+function sanitizeForSearchOrPresentation(value: string): string {
+  return value.replace(/["\\\r\n]/g, " ");
 }
 
 function commandRecord(account: GoogleAccountId, turn: ToolTurn) {
@@ -107,19 +282,27 @@ function legacyFailure(message: string): EmailFailureReason | undefined {
   return "refused";
 }
 
-export function emailRecoveryFor(tool: string, input: unknown, turn: ToolTurn, content: string, failure?: EmailOperationError, isError?: boolean): EmailRecovery | undefined {
+export function emailRecoveryFor(
+  tool: string,
+  input: unknown,
+  turn: ToolTurn,
+  content: string,
+  failure?: EmailOperationError,
+  isError?: boolean,
+  resolved?: EmailExecutionTarget["resolved"],
+): EmailRecovery | undefined {
   if (!hasEmailRecovery(tool)) return undefined;
   const reason = failure?.reason ?? (isError && !content.trim() ? "input_needed" : legacyFailure(content));
   if (!reason) return undefined;
   const userMessage = failure?.message ?? content;
   // A refused grant must not disclose records for identifiers guessed by a caller.
   if (reason === "not_authorized") return {
-    reason, state: { status: "not_authorized" }, terminal: true, read_only: false,
+    reason, state: { status: "not_authorized", tool }, terminal: true, read_only: false,
     next: { owner_input: "A fresh instruction in Vishnu's own chat is required." }, userMessage,
   };
 
   const evidence = failure?.evidence;
-  const accountArg = evidence?.account ?? textField(input, "account");
+  const accountArg = evidence?.account ?? resolved?.account ?? textField(input, "account");
   const mailbox = accountArg === "personal" ? "personal" : "work";
   const command = tool === "send_email" ? commandRecord(mailbox, turn) : undefined;
   const commandDraft = command ? pendingActionForCommandKey(command.idem_key) : undefined;
@@ -141,7 +324,9 @@ export function emailRecoveryFor(tool: string, input: unknown, turn: ToolTurn, c
       : undefined;
   const uncertainty = draftId ? unconfirmedDraftDelivery(draftId, account) : undefined;
   const recipient = closed?.to ?? draft?.live_to_header ?? draft?.to_header ?? evidence?.recipient ?? recipientField(input);
-  const threadId = closed?.threadId ?? draft?.thread_id ?? command?.thread_id ?? evidence?.threadId ?? textField(input, "thread_id");
+  const threadId = closed?.threadId ?? draft?.thread_id ?? (resolved?.thread_id !== undefined
+    ? resolved.thread_id
+    : command?.thread_id ?? evidence?.threadId ?? textField(input, "thread_id"));
   const sentId = closed?.sentMessageId ?? draft?.sent_message_id ?? command?.sent_message_id;
   const sentAt = closed?.sentAt ?? draft?.sent_at ?? command?.sent_at;
   const seq = tool === "start_sequence"
@@ -149,11 +334,16 @@ export function emailRecoveryFor(tool: string, input: unknown, turn: ToolTurn, c
     : undefined;
   const choice = evidence?.choiceId ? getCommandChoice(evidence.choiceId) : undefined;
   const status = closed?.status ?? (uncertainty ? "unconfirmed" : undefined) ?? draft?.status ?? boundSchedule?.status ?? seq?.status ?? choice?.status ?? command?.status ?? "no_matching_record";
+  const subject = resolved?.subject ?? textField(input, "subject") ?? draft?.subject ?? undefined;
+  const sourceMessageId = evidence?.messageId ?? textField(input, "email_id");
   const state: EmailRecovery["state"] = {
     status, account: closed?.account ?? account,
+    tool,
     ...(draftId ? { draft_id: draftId } : {}),
+    ...(sourceMessageId ? { email_id: sourceMessageId } : {}),
     ...(recipient ? { recipient } : {}),
     ...(threadId ? { thread_id: threadId } : {}),
+    ...(subject ? { subject } : {}),
     ...(sentId ? { sent_message_id: sentId } : {}),
     ...(sentAt ? { sent_at: sentAt, sent_at_ist: emailOutcomeTime(sentAt) ?? null } : {}),
     ...(uncertainty ? { attempted_at: uncertainty.attempted_at } : {}),
@@ -164,12 +354,14 @@ export function emailRecoveryFor(tool: string, input: unknown, turn: ToolTurn, c
     ...(choice ? { choice_id: choice.id, choice_status: choice.status } : {}),
   };
   const addresses = parseAddressList(recipient ?? "").map(item => item.email);
-  const subject = (textField(input, "subject") ?? draft?.subject)?.replace(/["\\\r\n]/g, " ");
-  const target = addresses[0] ?? (tool === "start_sequence" ? recipient?.replace(/["\\\r\n]/g, " ").trim() : undefined);
+  const searchSubject = subject ? sanitizeForSearchOrPresentation(subject) : undefined;
+  const target = addresses[0] ?? (tool === "start_sequence" && recipient
+    ? sanitizeForSearchOrPresentation(recipient).trim() || undefined
+    : undefined);
   const location = evidence?.lookup ?? (tool === "start_sequence" || status === "sent" || uncertainty ? "sent" : "anywhere");
   const query = [`in:${location}`,
     target ? `to:"${target}"` : "",
-    subject ? `subject:"${subject}"` : "", "newer_than:30d"].filter(Boolean).join(" ");
+    searchSubject ? `subject:"${searchSubject}"` : "", "newer_than:30d"].filter(Boolean).join(" ");
   const search: ReadAction = { tool: "search_emails", arguments: { query, account: closed?.account ?? account } };
   const readDraft: ReadAction = { tool: "read_draft", arguments: draftId ? { draft_id: draftId } : {} };
   const readSent: ReadAction = sentId
@@ -181,7 +373,6 @@ export function emailRecoveryFor(tool: string, input: unknown, turn: ToolTurn, c
       : "The historical row has no thread ID. Read the sent message to recover it before drafting a reply.";
     return { reason: "draft_closed", state, next: readSent, read_only: readOnly, terminal: true, userMessage };
   }
-  const sourceMessage = evidence?.messageId ?? textField(input, "email_id");
   let next: NextAction;
   if (readOnly) next = draftId && tool === "update_draft" && !uncertainty ? readDraft : search;
   else if (reason === "approval_required") next = { owner_input: tool === "start_sequence" ? "Wait for Vishnu to tap Start." : "Wait for Vishnu to tap Send or Confirm on the shown card." };
@@ -190,7 +381,7 @@ export function emailRecoveryFor(tool: string, input: unknown, turn: ToolTurn, c
   else if (reason === "card_not_shown" && draftId) next = draft?.telegram_message_id
     ? { tool: "resend_draft_card", arguments: { draft_id: draftId } }
     : readDraft;
-  else if (reason === "provider_read_failed" && (tool === "draft_reply" || tool === "start_sequence") && sourceMessage) next = { tool: "read_email", arguments: { id: sourceMessage, account } };
+  else if (reason === "provider_read_failed" && (tool === "draft_reply" || tool === "start_sequence") && sourceMessageId) next = { tool: "read_email", arguments: { id: sourceMessageId, account } };
   else if ((reason === "provider_read_failed" || reason === "provider_rejected") && draftId && status !== "superseded" && status !== "discarded") next = readDraft;
   else if (reason === "refused" || reason === "excluded" || reason === "already_handled") {
     next = { owner_input: reason === "excluded" ? "A different eligible thread in work Sent mail is required."
@@ -203,7 +394,55 @@ export function emailRecoveryFor(tool: string, input: unknown, turn: ToolTurn, c
   };
 }
 
-export function emailRecoveryForModel(recovery: EmailRecovery): string {
+export function emailRecoveryForModel(recovery: EmailRecovery, operation: string | undefined): string {
   const { userMessage: _userMessage, ...modelOnly } = recovery;
-  return `\n\nEmail recovery (recorded data and next step): ${JSON.stringify(modelOnly)}`;
+  const payload = {
+    ...modelOnly,
+    ...(operation ? { operation } : {}),
+  };
+  const retryHint = operation && !recovery.read_only
+    ? ` To link a retry of the same tool and target, pass retry_of=${JSON.stringify(operation)}. A verified write clears this failure only if both attempts resolve to the same target.`
+    : recovery.read_only
+      ? " This outcome is unconfirmed; use read-only tools to reconcile it. retry_of cannot clear it."
+      : "";
+  return `\n\nEmail recovery (recorded data and next step): ${JSON.stringify(payload)}.${retryHint}`;
+}
+
+function operationFingerprint(operation: string): string {
+  let hash = 0;
+  for (let index = 0; index < operation.length; index += 1) {
+    hash = (hash * 31 + operation.charCodeAt(index)) | 0;
+  }
+  return Math.abs(hash).toString(36);
+}
+
+/** Owner-facing line for one unresolved recovery, with structured identity marks. */
+export function formatRecoveryNotice(
+  recovery: EmailRecovery,
+  tool?: string,
+  operation?: string,
+): string {
+  const mark = (value: string | number | null | undefined): string =>
+    value == null ? "" : sanitizeForSearchOrPresentation(String(value));
+  const marks = [
+    tool ? `tool=${tool}` : "",
+    recovery.state.draft_id != null ? `draft_id=${mark(recovery.state.draft_id)}` : "",
+    recovery.state.email_id != null ? `email_id=${mark(recovery.state.email_id)}` : "",
+    recovery.state.thread_id != null ? `thread_id=${mark(recovery.state.thread_id)}` : "",
+    recovery.state.recipient != null ? `to=${mark(recovery.state.recipient)}` : "",
+    recovery.state.subject != null ? `subject=${mark(recovery.state.subject)}` : "",
+    recovery.state.sequence_id != null ? `sequence_id=${mark(recovery.state.sequence_id)}` : "",
+    recovery.state.schedule_id != null ? `schedule_id=${mark(recovery.state.schedule_id)}` : "",
+    operation ? `op=${operationFingerprint(operation)}` : "",
+  ].filter(Boolean);
+  return marks.length > 0 ? `${recovery.userMessage} [${marks.join("; ")}]` : recovery.userMessage;
+}
+
+/**
+ * Tool name embedded in an argument-dedupe key (`tool:{...}`). Recovery
+ * identities are tool-call ids — prefer recovery.state.tool for those.
+ */
+export function toolFromOperationKey(operation: string): string | undefined {
+  const split = operation.indexOf(":");
+  return split > 0 ? operation.slice(0, split) : undefined;
 }

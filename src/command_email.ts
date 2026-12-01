@@ -336,6 +336,10 @@ async function showSendCard(input: {
   try {
     signatureHtml = await emailProviderRead(() => signatureHtmlFor(input.account),
       "I couldn't read the mailbox signature. No draft write was attempted.", { account: input.account.id, recipient: input.toHeader });
+    noteEmailTarget("send_email", {
+      account: input.account.id, to: input.toHeader, cc: input.ccHeader,
+      thread_id: input.reply?.threadId ?? null, subject: input.subject, intent: "draft",
+    });
     draftId = input.reply
       ? (
           await createThreadReplyDraft({
@@ -415,7 +419,7 @@ async function showSendCard(input: {
   }
   console.log(`Command send: card instead of a send new=${input.verdict.action === "card" ? input.verdict.newAddresses.length : 0}`);
   const approval = cardReason(input.verdict, input.toHeader);
-  noteEmailNotice(approval);
+  // Structured recovery reports this outcome; do not also park it in notices.
   noteEmailFailure(new EmailOperationError(approval, "approval_required",
     { draftId, account: input.account.id, recipient: input.toHeader }));
   return {
@@ -537,6 +541,8 @@ export async function writeAndSend(
     }
   }
 
+  const toHeader = formatMailboxList(to);
+  const ccHeader = formatMailboxList(cc);
   let written: { subject: string; body: string };
   if (options.prepared?.body.trim()) {
     written = { subject: options.prepared.subject, body: options.prepared.body };
@@ -568,8 +574,10 @@ export async function writeAndSend(
     : thread
       ? replySubject(thread.subject)
       : explicit || options.prepared?.subject.trim() || request.subject?.trim() || written.subject;
-  const toHeader = formatMailboxList(to);
-  const ccHeader = formatMailboxList(cc);
+  const reply = !newConversation && thread && request.threadId
+    ? { threadId: request.threadId, inReplyTo: thread.inReplyTo, references: thread.references }
+    : undefined;
+  const threadId = reply?.threadId ?? null;
   const selfAddresses = await loadFollowupSelfAddresses();
   const named = new Set([...to, ...cc].map((item) => item.email));
   const leftOff = (newConversation ? [] : thread?.mailboxes ?? []).filter(
@@ -588,8 +596,8 @@ export async function writeAndSend(
     resolved: named,
     subject,
     body: written.body,
-    threadId: newConversation ? null : request.threadId,
-    inReplyTo: newConversation ? "" : thread?.inReplyTo ?? "",
+    threadId,
+    inReplyTo: reply?.inReplyTo ?? "",
   });
   if (!gate.ok) {
     console.log(`Command send: content gate refused reason=${gate.reason}`);
@@ -607,7 +615,7 @@ export async function writeAndSend(
       ccHeader,
       subject,
       body: written.body,
-      reply: !newConversation && thread ? { threadId: request.threadId!, inReplyTo: thread.inReplyTo, references: thread.references } : undefined,
+      reply,
     });
   }
   // Narrowed above; a closure below would lose the narrowing of options.verdict.
@@ -645,12 +653,16 @@ export async function writeAndSend(
         ccHeader,
         subject,
         body: written.body,
-        reply: !newConversation && thread ? { threadId: request.threadId!, inReplyTo: thread.inReplyTo, references: thread.references } : undefined,
+        reply,
       });
     }
     if (options.beforeSend && !options.beforeSend()) {
       return { text: "Not sent: it was cancelled.", result: "cancelled" };
     }
+    noteEmailTarget("send_email", {
+      account: account.id, to: to.map(({ email }) => email), cc: cc.map(({ email }) => email),
+      thread_id: threadId, subject, intent: "send", draft_id: request.draftId,
+    });
     unconfirmed = true;
     ({ messageId, replacedDrafts } = await trackEmailProviderWrite(() => sendCommandEmail({
       decision,
@@ -663,9 +675,9 @@ export async function writeAndSend(
       subject,
       body: written.body,
       signatureHtml,
-      threadId: newConversation ? null : request.threadId,
-      inReplyTo: newConversation ? "" : thread?.inReplyTo ?? "",
-      references: newConversation ? "" : thread?.references ?? "",
+      threadId,
+      inReplyTo: reply?.inReplyTo ?? "",
+      references: reply?.references ?? "",
       sourceDraftId: request.draftId,
     })));
     unconfirmed = false;
@@ -677,7 +689,7 @@ export async function writeAndSend(
     if (error instanceof CommandSendRejectedError) {
       unconfirmed = false;
       noteEmailFailure(new EmailOperationError("Gmail refused the send. Check the thread or recipient before issuing a new command.", "provider_rejected",
-        { account: account.id, recipient: toHeader, threadId: request.threadId ?? undefined }));
+        { account: account.id, recipient: toHeader, threadId: threadId ?? undefined }));
       return {
         text: `Not sent: Gmail refused the email (${error.status}), so nothing went out.`,
         result: "not_sent",
@@ -686,7 +698,7 @@ export async function writeAndSend(
     }
     if (error instanceof CommandSendUnconfirmedError) {
       const text = "Not confirmed: Gmail didn't answer, so the email may or may not have gone out. I won't resend it. Check your Sent mail.";
-      noteEmailFailure(new EmailOperationError(text, "write_unconfirmed", { account: account.id, recipient: toHeader, threadId: request.threadId ?? undefined, lookup: "sent" }));
+      noteEmailFailure(new EmailOperationError(text, "write_unconfirmed", { account: account.id, recipient: toHeader, threadId: threadId ?? undefined, lookup: "sent" }));
       return {
         text,
         result: "unknown",
@@ -886,6 +898,16 @@ async function scheduleRequest(
   }
   const scheduleKey = `${sendKey(base, to)}:${request.sendAt}`;
   requireWritableEmailTurn();
+  noteEmailTarget("send_email", {
+    account: request.account,
+    to: to.map(({ email }) => email),
+    cc: request.cc.map(slot => slot.mailbox!.email),
+    draft_id: request.draftId,
+    thread_id: request.threadId,
+    subject,
+    intent: "schedule",
+    send_at: request.sendAt,
+  });
   const row = createScheduledSend({
     held,
     key: scheduleKey,
@@ -958,9 +980,9 @@ async function scheduleRequest(
       },
       { api: api() },
     );
+    // Structured recovery reports this outcome; do not also park it in notices.
     noteEmailFailure(new EmailOperationError(heldText, "approval_required",
       { account: request.account, scheduleId: row.id, recipient: formatMailboxList(to) }));
-    noteEmailNotice(heldText);
     return {
       text: heldText,
       hint: "Nothing is scheduled until he taps Confirm. Answer in one short line.",
@@ -1123,10 +1145,6 @@ async function resolveAndContinue(
       hint: "Ask Vishnu for the address.",
     };
   }
-  noteEmailTarget("send_email", {
-    draftId: request.draftId, threadId: request.threadId ?? undefined,
-    recipient: request.to.map(slot => slot.mailbox?.email).join(", "),
-  });
   return finishRequest(request, base, confirmation, now);
 }
 

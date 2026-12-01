@@ -13,7 +13,7 @@ import {
   type TaskSummary,
   type WorkflowSummary,
 } from "./engine.js";
-import { takeWorkflowToolRuns, type WorkflowToolRun } from "./dispatch.js";
+import type { WorkflowToolRun } from "./dispatch.js";
 import { addEmailOutcomes, currentEmailTurn, newEmailTurn, renderEmailOutcomes, withEmailTurn } from "../email_outcomes.js";
 import type { CardButton } from "./helpers.js";
 import { localSpecialists } from "./index.js";
@@ -544,7 +544,7 @@ function delegateTool(
         }
         void running
           .then(async (late) => {
-            const runs = takeWorkflowToolRuns(late.workflowId);
+            const runs = late.toolsRun ?? [];
             rememberOwnerWords(late, grant);
             logGoalTotals(late);
             recordLateWorkflow(turnRef?.id, workflowMeasure(late, workflowStartedAt, true));
@@ -591,11 +591,11 @@ function delegateTool(
  * these as its own, so a job handed to the agents isn't reported as not done.
  */
 function toolsRunIn(summary: WorkflowSummary): WorkflowToolRun[] {
-  const inner = takeWorkflowToolRuns(summary.workflowId);
+  const inner = summary.toolsRun ?? [];
   const direct = summary.tasks
     .filter((task) => getAgent(task.agentId)?.getCapabilities().find((item) => item.name === task.capability)?.kind === "tool")
-    .filter((task) => !inner.some((run) => run.tool === task.capability))
-    .map((task) => ({ tool: task.capability, ok: task.state === "completed", content: task.text ?? "" }));
+    .filter((task) => !inner.some((run) => run.taskId === task.taskId && run.tool === task.capability))
+    .map((task) => ({ taskId: task.taskId, tool: task.capability, ok: task.state === "completed", content: task.text ?? "" }));
   return [...inner, ...direct];
 }
 
@@ -651,7 +651,7 @@ function continueTool(chatId: number | undefined, postCard: CardPoster | undefin
         await postCard(result.text ?? "", buttons);
       }
       return {
-        toolsRun: takeWorkflowToolRuns(task.workflow_id),
+        toolsRun: result.toolsRun,
         deferred: result.state === "input-required" || result.state === "auth-required",
         content: JSON.stringify({
           task_id: result.taskId,

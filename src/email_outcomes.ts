@@ -1,6 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { parseAddressList } from "./address_list.js";
-import type { EmailRecovery, EmailRecoveryUpdate } from "./email_recovery.js";
+import {
+  formatRecoveryNotice, toolFromOperationKey,
+  type EmailRecovery, type EmailRecoveryUpdate,
+} from "./email_recovery.js";
 
 export interface EmailOutcome {
   id: string;
@@ -8,12 +11,49 @@ export interface EmailOutcome {
   recordedAt: number;
 }
 
+/**
+ * Structured execution identity for email writes. Shared by dispatch recording
+ * and retry_of validation. Not presentation text and not provider evidence.
+ */
+export interface EmailExecutionTarget {
+  tool: string;
+  /** Original selectors, including names that the tool could not resolve. */
+  requestedTo?: string[];
+  requestedCc?: string[];
+  resolved?: Omit<EmailExecutionFacts, "to" | "cc" | "bcc"> & {
+    to: string[];
+    cc: string[];
+    bcc?: string[];
+  };
+}
+
+/** Taken from the write tool after its normal recipient and mailbox resolution. */
+export interface EmailExecutionFacts {
+  account: "work" | "personal";
+  /** Live address headers or addresses already resolved by the handler. */
+  to: string | readonly string[];
+  cc: string | readonly string[];
+  bcc?: string;
+  draft_id?: string;
+  email_id?: string;
+  /** Null means the write explicitly starts a new conversation. */
+  thread_id?: string | null;
+  subject?: string;
+  intent?: string;
+  send_at?: string;
+}
+
+/** @deprecated Alias of EmailExecutionTarget. */
+export type EmailExecutionRecord = EmailExecutionTarget;
+
 export interface EmailTurnOutcomes {
   startedAt: number;
   writes: Map<string, EmailOutcome>;
   notices: Set<string>;
   recoveries: Map<EmailRecoveryUpdate["operation"], EmailRecovery>;
   recoveryUpdates: WeakSet<EmailRecoveryUpdate>;
+  /** Turn-wide execution identities allocated by dispatch (not provider call ids). */
+  executions: Map<string, EmailExecutionTarget>;
   uncertain: boolean;
   inFlight: number;
   /** Tools that changed something this turn (any write that went through). */
@@ -25,7 +65,7 @@ export interface EmailToolObservation {
   writes: EmailOutcome[];
   failure?: EmailOperationError;
   recoveryTool?: string;
-  target?: EmailOperationError["evidence"];
+  target?: EmailExecutionFacts;
 }
 
 const turns = new AsyncLocalStorage<EmailTurnOutcomes>();
@@ -37,7 +77,17 @@ export function currentEmailTurn(): EmailTurnOutcomes | undefined {
 }
 
 export function newEmailTurn(): EmailTurnOutcomes {
-  return { startedAt: Date.now(), writes: new Map(), notices: new Set(), recoveries: new Map(), recoveryUpdates: new WeakSet(), uncertain: false, inFlight: 0, changed: new Set() };
+  return {
+    startedAt: Date.now(),
+    writes: new Map(),
+    notices: new Set(),
+    recoveries: new Map(),
+    recoveryUpdates: new WeakSet(),
+    executions: new Map(),
+    uncertain: false,
+    inFlight: 0,
+    changed: new Set(),
+  };
 }
 
 export function withEmailTurn<T>(journal: EmailTurnOutcomes, work: () => T): T {
@@ -68,7 +118,7 @@ export function noteEmailNotice(message: string): void {
   if (message.trim()) currentEmailTurn()?.notices.add(message);
 }
 
-export function noteEmailTarget(tool: string, target: EmailOperationError["evidence"]): void {
+export function noteEmailTarget(tool: string, target: EmailExecutionFacts): void {
   const observation = operations.getStore();
   if (observation?.recoveryTool === tool) observation.target = target;
 }
@@ -96,11 +146,29 @@ export function turnMayHaveChanged(journal: EmailTurnOutcomes): boolean {
 
 /** Put recorded outcomes and notices before the reply, leaving its prose intact. */
 export function renderEmailOutcomes(journal: EmailTurnOutcomes, reply: string): string {
-  const lines = new Set([...journal.writes.values()].map(outcome => outcome.line));
-  for (const notice of journal.notices) lines.add(notice);
-  for (const recovery of journal.recoveries.values()) lines.add(recovery.userMessage);
-  if (lines.size === 0) return reply;
-  const report = [...lines].join("\n");
+  const lines: string[] = [];
+  const seenWrites = new Set<string>();
+  for (const outcome of journal.writes.values()) {
+    if (seenWrites.has(outcome.line)) continue;
+    seenWrites.add(outcome.line);
+    lines.push(outcome.line);
+  }
+  const seenNotices = new Set<string>();
+  for (const notice of journal.notices) {
+    if (seenNotices.has(notice)) continue;
+    seenNotices.add(notice);
+    lines.push(notice);
+  }
+  // Each unresolved operation failure is emitted once, even when messages match.
+  for (const [operation, recovery] of journal.recoveries) {
+    const tool =
+      typeof recovery.state.tool === "string"
+        ? recovery.state.tool
+        : toolFromOperationKey(operation);
+    lines.push(formatRecoveryNotice(recovery, tool, operation));
+  }
+  if (lines.length === 0) return reply;
+  const report = lines.join("\n");
   return reply === "" ? report : `${report}\n\n${reply}`;
 }
 

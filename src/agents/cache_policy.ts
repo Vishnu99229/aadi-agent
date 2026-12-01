@@ -70,6 +70,13 @@ export const FRESH_PROPERTY = {
   description: "Set true only when the latest data matters (something just changed, or Vishnu asked for fresh results). Skips Aadi's shared cache.",
 } as const;
 
+/** Email write tools take this to clear one prior recovery after a genuine retry. */
+export const RETRY_OF_PROPERTY = {
+  type: "string",
+  description:
+    "When retrying one specific failed email write from this turn, pass that failure's operation id from the Email recovery block. After this call succeeds on the same tool and target, only that failure notice is cleared. Does not grant send authority, bypass deduplication, or retry an unconfirmed write.",
+} as const;
+
 export function ttlSeconds(tool: string): number {
   const policy = CACHE_POLICIES[tool];
   if (!policy) {

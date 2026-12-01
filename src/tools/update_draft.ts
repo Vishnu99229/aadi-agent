@@ -30,7 +30,7 @@ import { sameConversation } from "../subject_logic.js";
 import { parseAddressList } from "../address_list.js";
 import { photoOnlyRecipients } from "../email_references.js";
 import {
-  emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure, noteEmailNotice,
+  emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget,
   oneLine, outcomeRecipient, recordEmailOutcome,
 } from "../email_outcomes.js";
 
@@ -188,6 +188,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     values.cc === undefined
       ? header(headers, "Cc")
       : dropSelf(toAddressList(values.cc).join(", "));
+  const bcc = header(headers, "Bcc");
 
   // A reply whose subject he changes can't stay in its thread: Gmail keeps a reply there
   // only while the subject matches. It becomes a new conversation, with no thread id and
@@ -205,7 +206,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     [
       ["To", to],
       ["Cc", cc],
-      ["Bcc", header(headers, "Bcc")],
+      ["Bcc", bcc],
       ["Subject", subject],
       ["In-Reply-To", leavesThread ? "" : header(headers, "In-Reply-To")],
       ["References", leavesThread ? "" : header(headers, "References")],
@@ -216,13 +217,17 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   );
   const beforeWrite = unavailableDraft(draftId, account.id);
   if (beforeWrite) return beforeWrite;
+  const writeThreadId = leavesThread ? null : threadId;
+  noteEmailTarget("update_draft", {
+    account: account.id, draft_id: draftId, thread_id: writeThreadId, to, cc, bcc, subject,
+  });
   const result = await emailProviderWrite(() => gmail.users.drafts.update({
     userId: "me",
     id: draftId,
     requestBody: {
       id: draftId,
       message: {
-        ...(leavesThread ? {} : { threadId: threadId ?? undefined }),
+        ...(writeThreadId ? { threadId: writeThreadId } : {}),
         raw: Buffer.from(raw, "utf8").toString("base64url"),
       },
     },

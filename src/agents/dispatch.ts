@@ -1,7 +1,15 @@
 import type { ToolCall } from "../llm.js";
 import { isSuccessfulToolResult } from "../receipt.js";
 import {
-  emailRecoveryFor, emailRecoveryOperation, hasEmailRecovery, recordEmailRecovery,
+  allocateEmailExecutionId,
+  clearLinkedRecoverableFailure,
+  emailRecoveryFor,
+  emailWriteDedupeKey,
+  executionTargetFromInput,
+  hasEmailRecovery,
+  recordEmailRecovery,
+  rememberEmailExecution,
+  retryOfFromInput,
   type EmailRecovery, type EmailRecoveryUpdate,
 } from "../email_recovery.js";
 import {
@@ -39,6 +47,8 @@ const PREVIEW_CHARS = 200;
 export interface ToolOutcome {
   content: string;
   isError?: boolean;
+  /** Turn-wide execution identity for recoveries (not the provider tool-call id). */
+  executionId?: string;
   emailRecovery?: EmailRecovery;
   emailRecoveryUpdate?: EmailRecoveryUpdate;
   emailOutcomes?: readonly EmailOutcome[];
@@ -55,20 +65,19 @@ export function setToolInterceptorForTests(interceptor: ToolInterceptor | undefi
 }
 
 /** A tool call made inside a delegated task. */
-export interface WorkflowToolRun {
+export interface WorkflowToolRun extends ToolOutcome {
+  taskId?: string;
   tool: string;
   ok: boolean;
-  content: string;
-  emailOutcomes?: readonly EmailOutcome[];
-  emailRecovery?: EmailRecovery;
-  emailRecoveryUpdate?: EmailRecoveryUpdate;
 }
 
 const MAX_TRACKED_WORKFLOWS = 50;
 const MAX_RUNS_PER_WORKFLOW = 60;
 const workflowToolRuns = new Map<string, WorkflowToolRun[]>();
 
-function noteWorkflowToolRun(workflowId: string, run: WorkflowToolRun): void {
+function noteWorkflowToolRun(ctx: TurnContext, run: WorkflowToolRun): void {
+  const { workflowId, parentTaskId } = ctx;
+  if (!workflowId || !parentTaskId) return;
   let runs = workflowToolRuns.get(workflowId);
   if (!runs) {
     if (workflowToolRuns.size >= MAX_TRACKED_WORKFLOWS) {
@@ -78,7 +87,7 @@ function noteWorkflowToolRun(workflowId: string, run: WorkflowToolRun): void {
     workflowToolRuns.set(workflowId, runs);
   }
   if (runs.length < MAX_RUNS_PER_WORKFLOW) {
-    runs.push(run);
+    runs.push({ ...run, taskId: parentTaskId });
   }
 }
 
@@ -183,33 +192,18 @@ export function newTurnContext(input: {
   };
 }
 
+/** Argument-dedupe key for inflight / doneCalls / emailFailures — not recovery id. */
 function stableKey(name: string, input: unknown): string {
-  const sort = (value: unknown): unknown => {
-    if (Array.isArray(value)) {
-      return value.map(sort);
-    }
-    if (value && typeof value === "object") {
-      return Object.fromEntries(
-        Object.entries(value as Record<string, unknown>)
-          .sort(([left], [right]) => left.localeCompare(right))
-          .map(([key, child]) => [key, sort(child)]),
-      );
-    }
-    return value;
-  };
-  try {
-    return `${name}:${JSON.stringify(sort(input))}`;
-  } catch {
-    return `${name}:?`;
-  }
+  return emailWriteDedupeKey(name, input);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function withoutFresh(input: Record<string, unknown>): Record<string, unknown> {
-  const { fresh: _fresh, ...rest } = input;
+/** Strip dispatcher-only controls (`fresh`, `retry_of`) before dedupe and the tool. */
+function withoutDispatchControls(input: Record<string, unknown>): Record<string, unknown> {
+  const { fresh: _fresh, retry_of: _retryOf, ...rest } = input;
   return rest;
 }
 
@@ -240,10 +234,30 @@ export async function dispatchTool(
   turn: ToolTurn,
   ctx: TurnContext,
 ): Promise<ToolOutcome> {
+  // `fresh` / `retry_of` are dispatcher-only; the tool never sees them.
+  const fresh = isRecord(call.input) && call.input.fresh === true;
+  const retryOf = retryOfFromInput(call.input);
+  const input = isRecord(call.input) && ("fresh" in call.input || "retry_of" in call.input)
+    ? withoutDispatchControls(call.input)
+    : call.input;
+  const key = stableKey(call.name, input);
+  const beginExecution = (): string | undefined => {
+    if (!hasEmailRecovery(call.name)) return undefined;
+    // Provider ids (e.g. Gemini call-0) are not recovery keys; allocate turn-wide.
+    const operationId = allocateEmailExecutionId();
+    rememberEmailExecution(ctx.emailTurn, operationId, executionTargetFromInput(call.name, input));
+    return operationId;
+  };
   const deny = (content: string, reason: "not_authorized" | "write_unconfirmed"): ToolOutcome => {
-    const recovery = emailRecoveryFor(call.name, call.input, turn, content, new EmailOperationError(content, reason));
-    if (recovery) recordEmailRecovery(ctx.emailTurn, { operation: emailRecoveryOperation(call.name, call.input), recovery });
-    return { content, isError: true, emailRecovery: recovery };
+    const operationId = beginExecution();
+    const recovery = emailRecoveryFor(call.name, input, turn, content, new EmailOperationError(content, reason));
+    const emailRecoveryUpdate = recovery && operationId ? { operation: operationId, recovery } : undefined;
+    if (emailRecoveryUpdate) {
+      recordEmailRecovery(ctx.emailTurn, emailRecoveryUpdate);
+    }
+    const outcome = { content, isError: true, emailRecovery: recovery, executionId: operationId, emailRecoveryUpdate };
+    noteWorkflowToolRun(ctx, { tool: call.name, ok: false, ...outcome });
+    return outcome;
   };
   if (ctx.allowed && !ctx.allowed.has(call.name)) {
     return deny(ctx.notAllowedMessage ?? "Tool is not available for a forwarded message.", "not_authorized");
@@ -270,11 +284,7 @@ export async function dispatchTool(
     return deny("An email write is unconfirmed. Use read-only tools to check what happened.", "write_unconfirmed");
   }
 
-  // `fresh` is for the cache only; the tool never sees it.
-  const fresh = isRecord(call.input) && call.input.fresh === true;
-  const input = isRecord(call.input) && "fresh" in call.input ? withoutFresh(call.input) : call.input;
   const repeatable = ownership.effect === "read";
-  const key = stableKey(call.name, input);
   const failed = ctx.emailFailures.get(key);
   if (failed) return failed;
   // A write is never run twice in a turn. A read is, unless this answer is a
@@ -297,7 +307,8 @@ export async function dispatchTool(
     console.log(`agent dispatch: duplicate joined agent=${ownership.owner} capability=${call.name}`);
     return { ...first, emailOutcomes: undefined };
   }
-  const execution = runCall(call, input, key, repeatable, fresh, ownership, turn, ctx);
+  const operationId = beginExecution();
+  const execution = runCall(call, input, key, repeatable, fresh, retryOf, operationId, ownership, turn, ctx);
   ctx.inflight.set(key, execution);
   try {
     return await execution;
@@ -312,6 +323,8 @@ async function runCall(
   key: string,
   repeatable: boolean,
   fresh: boolean,
+  retryOf: string | undefined,
+  operationId: string | undefined,
   ownership: NonNullable<ReturnType<typeof toolOwnership>>,
   turn: ToolTurn,
   ctx: TurnContext,
@@ -331,9 +344,7 @@ async function runCall(
       ctx.doneCalls.set(key, hit.result);
       ctx.cacheHits += 1;
       ctx.trace.push({ tool: call.name, owner: ownership.owner, ok: true, cached: true, ms: 0 });
-      if (ctx.parentTaskId && ctx.workflowId) {
-        noteWorkflowToolRun(ctx.workflowId, { tool: call.name, ok: true, content: hit.result });
-      }
+      noteWorkflowToolRun(ctx, { tool: call.name, ok: true, content: hit.result });
       console.log(`agent dispatch: cache hit actor=${ctx.actor} capability=${call.name} key=${hit.cacheKey}`);
       return { content: hit.result };
     }
@@ -407,19 +418,26 @@ async function runCall(
   }
   if (observation.writes.length) outcome.emailOutcomes = observation.writes;
   const ok = isSuccessfulToolResult(outcome.content, outcome.isError);
-  if (tracksRecovery && !stubbed) {
-    const recovery = emailRecoveryFor(call.name, input, turn, outcome.content, observation.failure, outcome.isError);
-    const operation = emailRecoveryOperation(call.name, input, observation.target ?? observation.failure?.evidence);
+  if (tracksRecovery && !stubbed && operationId) {
+    const target = executionTargetFromInput(call.name, input, observation.target);
+    rememberEmailExecution(ctx.emailTurn, operationId, target);
+    const recovery = emailRecoveryFor(call.name, input, turn, outcome.content, observation.failure, outcome.isError, target.resolved);
+    // Recovery identity is the allocated execution id; argument dedupe stays separate.
+    outcome.executionId = operationId;
     if (recovery) {
       outcome.emailRecovery = recovery;
-      outcome.emailRecoveryUpdate = { operation, recovery };
+      outcome.emailRecoveryUpdate = { operation: operationId, recovery };
       recordEmailRecovery(ctx.emailTurn, outcome.emailRecoveryUpdate);
       if (recovery.terminal || observation.writes.length > 0) {
         ctx.emailFailures.set(key, { ...outcome, emailOutcomes: undefined });
       }
     } else if (ok && observation.writes.length > 0) {
-      outcome.emailRecoveryUpdate = { operation, acknowledged: true };
+      outcome.emailRecoveryUpdate = { operation: operationId, acknowledged: true };
       recordEmailRecovery(ctx.emailTurn, outcome.emailRecoveryUpdate);
+      // Clear a prior failure only when retry_of names a validated prior execution.
+      if (retryOf) {
+        clearLinkedRecoverableFailure(ctx.emailTurn, retryOf, target);
+      }
     }
   }
   const ms = Date.now() - startedAt;
@@ -441,9 +459,7 @@ async function runCall(
     }
   }
   ctx.trace.push({ tool: call.name, owner: ownership.owner, ok, ms });
-  if (ctx.parentTaskId && ctx.workflowId) {
-    noteWorkflowToolRun(ctx.workflowId, { tool: call.name, ok, ...outcome });
-  }
+  noteWorkflowToolRun(ctx, { tool: call.name, ok, ...outcome });
   if (taskId) {
     try {
       endInlineTask(taskId, {
