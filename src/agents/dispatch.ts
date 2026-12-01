@@ -1,12 +1,14 @@
 import type { ToolCall } from "../llm.js";
 import { isSuccessfulToolResult } from "../receipt.js";
 import {
+  allocateEmailExecutionId,
   clearLinkedRecoverableFailure,
   emailRecoveryFor,
-  emailRecoveryOperationId,
   emailWriteDedupeKey,
+  executionTargetFromInput,
   hasEmailRecovery,
   recordEmailRecovery,
+  rememberEmailExecution,
   retryOfFromInput,
   type EmailRecovery, type EmailRecoveryUpdate,
 } from "../email_recovery.js";
@@ -45,6 +47,8 @@ const PREVIEW_CHARS = 200;
 export interface ToolOutcome {
   content: string;
   isError?: boolean;
+  /** Turn-wide execution identity for recoveries (not the provider tool-call id). */
+  executionId?: string;
   emailRecovery?: EmailRecovery;
   emailRecoveryUpdate?: EmailRecoveryUpdate;
   emailOutcomes?: readonly EmailOutcome[];
@@ -238,13 +242,20 @@ export async function dispatchTool(
     ? withoutDispatchControls(call.input)
     : call.input;
   const key = stableKey(call.name, input);
-  const operationId = emailRecoveryOperationId(call.id);
+  const beginExecution = (): string | undefined => {
+    if (!hasEmailRecovery(call.name)) return undefined;
+    // Provider ids (e.g. Gemini call-0) are not recovery keys; allocate turn-wide.
+    const operationId = allocateEmailExecutionId(ctx.emailTurn);
+    rememberEmailExecution(ctx.emailTurn, operationId, executionTargetFromInput(call.name, input));
+    return operationId;
+  };
   const deny = (content: string, reason: "not_authorized" | "write_unconfirmed"): ToolOutcome => {
+    const operationId = beginExecution();
     const recovery = emailRecoveryFor(call.name, input, turn, content, new EmailOperationError(content, reason));
-    if (recovery) {
+    if (recovery && operationId) {
       recordEmailRecovery(ctx.emailTurn, { operation: operationId, recovery });
     }
-    return { content, isError: true, emailRecovery: recovery };
+    return { content, isError: true, emailRecovery: recovery, executionId: operationId };
   };
   if (ctx.allowed && !ctx.allowed.has(call.name)) {
     return deny(ctx.notAllowedMessage ?? "Tool is not available for a forwarded message.", "not_authorized");
@@ -294,7 +305,8 @@ export async function dispatchTool(
     console.log(`agent dispatch: duplicate joined agent=${ownership.owner} capability=${call.name}`);
     return { ...first, emailOutcomes: undefined };
   }
-  const execution = runCall(call, input, key, repeatable, fresh, retryOf, ownership, turn, ctx);
+  const operationId = beginExecution();
+  const execution = runCall(call, input, key, repeatable, fresh, retryOf, operationId, ownership, turn, ctx);
   ctx.inflight.set(key, execution);
   try {
     return await execution;
@@ -310,6 +322,7 @@ async function runCall(
   repeatable: boolean,
   fresh: boolean,
   retryOf: string | undefined,
+  operationId: string | undefined,
   ownership: NonNullable<ReturnType<typeof toolOwnership>>,
   turn: ToolTurn,
   ctx: TurnContext,
@@ -405,23 +418,23 @@ async function runCall(
   }
   if (observation.writes.length) outcome.emailOutcomes = observation.writes;
   const ok = isSuccessfulToolResult(outcome.content, outcome.isError);
-  if (tracksRecovery && !stubbed) {
+  if (tracksRecovery && !stubbed && operationId) {
     const recovery = emailRecoveryFor(call.name, input, turn, outcome.content, observation.failure, outcome.isError);
-    // Recovery identity is the tool-call id; argument dedupe key stays separate.
-    const operation = emailRecoveryOperationId(call.id);
+    // Recovery identity is the allocated execution id; argument dedupe stays separate.
+    outcome.executionId = operationId;
     if (recovery) {
       outcome.emailRecovery = recovery;
-      outcome.emailRecoveryUpdate = { operation, recovery };
+      outcome.emailRecoveryUpdate = { operation: operationId, recovery };
       recordEmailRecovery(ctx.emailTurn, outcome.emailRecoveryUpdate);
       if (recovery.terminal || observation.writes.length > 0) {
         ctx.emailFailures.set(key, { ...outcome, emailOutcomes: undefined });
       }
     } else if (ok && observation.writes.length > 0) {
-      outcome.emailRecoveryUpdate = { operation, acknowledged: true };
+      outcome.emailRecoveryUpdate = { operation: operationId, acknowledged: true };
       recordEmailRecovery(ctx.emailTurn, outcome.emailRecoveryUpdate);
-      // Clear a prior failure only when this call names it via retry_of.
+      // Clear a prior failure only when retry_of names a validated prior execution.
       if (retryOf) {
-        clearLinkedRecoverableFailure(ctx.emailTurn, retryOf, { tool: call.name });
+        clearLinkedRecoverableFailure(ctx.emailTurn, retryOf, { tool: call.name, input });
       }
     }
   }

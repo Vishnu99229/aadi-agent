@@ -11,12 +11,26 @@ export interface EmailOutcome {
   recordedAt: number;
 }
 
+export interface EmailExecutionRecord {
+  tool: string;
+  draft_id?: string;
+  email_id?: string;
+  recipient?: string;
+  subject?: string;
+  thread_id?: string;
+  sequence_id?: string;
+  schedule_id?: string;
+}
+
 export interface EmailTurnOutcomes {
   startedAt: number;
   writes: Map<string, EmailOutcome>;
   notices: Set<string>;
   recoveries: Map<EmailRecoveryUpdate["operation"], EmailRecovery>;
   recoveryUpdates: WeakSet<EmailRecoveryUpdate>;
+  /** Turn-wide execution identities allocated by dispatch (not provider call ids). */
+  executionSeq: number;
+  executions: Map<string, EmailExecutionRecord>;
   uncertain: boolean;
   inFlight: number;
   /** Tools that changed something this turn (any write that went through). */
@@ -46,6 +60,8 @@ export function newEmailTurn(): EmailTurnOutcomes {
     notices: new Set(),
     recoveries: new Map(),
     recoveryUpdates: new WeakSet(),
+    executionSeq: 0,
+    executions: new Map(),
     uncertain: false,
     inFlight: 0,
     changed: new Set(),

@@ -415,7 +415,7 @@ async function showSendCard(input: {
   }
   console.log(`Command send: card instead of a send new=${input.verdict.action === "card" ? input.verdict.newAddresses.length : 0}`);
   const approval = cardReason(input.verdict, input.toHeader);
-  noteEmailNotice(approval);
+  // Structured recovery reports this outcome; do not also park it in notices.
   noteEmailFailure(new EmailOperationError(approval, "approval_required",
     { draftId, account: input.account.id, recipient: input.toHeader }));
   return {
@@ -958,9 +958,9 @@ async function scheduleRequest(
       },
       { api: api() },
     );
+    // Structured recovery reports this outcome; do not also park it in notices.
     noteEmailFailure(new EmailOperationError(heldText, "approval_required",
       { account: request.account, scheduleId: row.id, recipient: formatMailboxList(to) }));
-    noteEmailNotice(heldText);
     return {
       text: heldText,
       hint: "Nothing is scheduled until he taps Confirm. Answer in one short line.",

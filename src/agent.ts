@@ -245,17 +245,19 @@ interface ToolScope {
 
 type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   emailRecovery?: EmailRecovery;
+  /** Turn-wide execution identity for recoveries (not the provider tool-call id). */
+  executionId?: string;
   /** Ids of the outcomes the tool's write recorded (deliveries, cards). */
   recordIds?: string[];
 };
 
 function toolResultForModel(result: AgentToolResult): LlmMessage {
-  const { emailRecovery, recordIds: _recordIds, ...raw } = result;
+  const { emailRecovery, recordIds: _recordIds, executionId, ...raw } = result;
   if (!emailRecovery) return raw;
   return {
     ...raw,
     content: raw.content.replace(/\bTry again\./gi, "").trim() +
-      emailRecoveryForModel(emailRecovery, raw.toolCallId),
+      emailRecoveryForModel(emailRecovery, executionId),
   };
 }
 
@@ -300,6 +302,7 @@ async function runTool(
     role: "tool",
     toolCallId: call.id,
     content: outcome.content,
+    ...(outcome.executionId ? { executionId: outcome.executionId } : {}),
     ...(outcome.emailRecovery ? { emailRecovery: outcome.emailRecovery } : {}),
     ...(outcome.emailOutcomes?.length ? { recordIds: outcome.emailOutcomes.map((item) => item.id) } : {}),
     ...(outcome.isError ? { isError: true } : {}),

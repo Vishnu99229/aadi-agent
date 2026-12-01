@@ -5,7 +5,10 @@ import {
 } from "./db.js";
 import { parseAddressList } from "./address_list.js";
 import { repliedDraftForTurn } from "./email_references.js";
-import { emailOutcomeTime, EmailOperationError, type EmailFailureReason, type EmailTurnOutcomes } from "./email_outcomes.js";
+import {
+  emailOutcomeTime, EmailOperationError,
+  type EmailExecutionRecord, type EmailFailureReason, type EmailTurnOutcomes,
+} from "./email_outcomes.js";
 import type { ToolTurn } from "./tools/index.js";
 
 const EMAIL_WRITE_TOOLS = new Set([
@@ -43,8 +46,8 @@ export function recordEmailRecovery(journal: EmailTurnOutcomes, update: EmailRec
     // A blocked call cannot replace the original uncertainty with a new notice.
     if (!previous?.read_only) journal.recoveries.set(update.operation, update.recovery);
   } else {
-    // Only this exact call-id is cleared here. A later success clears a prior
-    // failure only via clearLinkedRecoverableFailure(retry_of).
+    // Only this exact execution id is cleared here. A later success clears a
+    // prior failure only via clearLinkedRecoverableFailure(retry_of).
     const current = journal.recoveries.get(update.operation);
     if (current?.read_only) return;
     journal.recoveries.delete(update.operation);
@@ -53,8 +56,7 @@ export function recordEmailRecovery(journal: EmailTurnOutcomes, update: EmailRec
 
 /**
  * Argument-dedupe key used by dispatch (inflight / doneCalls / emailFailures).
- * Not the recovery identity — two calls with the same arguments still get
- * distinct recovery ids from the tool-call execution id.
+ * Not the recovery identity — each dispatch allocates a turn-wide execution id.
  */
 export function emailWriteDedupeKey(tool: string, input: unknown): string {
   const sort = (value: unknown): unknown => {
@@ -80,35 +82,124 @@ export function emailWriteOperationKey(tool: string, input: unknown): string {
   return emailWriteDedupeKey(tool, input);
 }
 
-/** Recovery identity for one dispatch execution: the tool-call id. */
+/**
+ * Allocate a turn-wide execution identity. Provider tool-call ids such as
+ * Gemini's `call-0` are never used as recovery keys.
+ */
+export function allocateEmailExecutionId(journal: EmailTurnOutcomes): string {
+  journal.executionSeq += 1;
+  return `exec:${journal.startedAt.toString(36)}:${journal.executionSeq}`;
+}
+
+/** @deprecated Prefer allocateEmailExecutionId. */
 export function emailRecoveryOperationId(callId: string): string {
   return callId;
 }
 
+export function executionTargetFromInput(tool: string, input: unknown): EmailExecutionRecord {
+  const draftId = textField(input, "draft_id");
+  const emailId = textField(input, "email_id");
+  const subject = textField(input, "subject");
+  const recipient = recipientField(input);
+  const threadId = textField(input, "thread_id");
+  return {
+    tool,
+    ...(draftId ? { draft_id: draftId } : {}),
+    ...(emailId ? { email_id: emailId } : {}),
+    ...(recipient ? { recipient } : {}),
+    ...(subject ? { subject } : {}),
+    ...(threadId ? { thread_id: threadId } : {}),
+  };
+}
+
+export function rememberEmailExecution(
+  journal: EmailTurnOutcomes,
+  operationId: string,
+  record: EmailExecutionRecord,
+): void {
+  journal.executions.set(operationId, record);
+}
+
+function fieldMatches(
+  prior: string | number | null | undefined,
+  current: string | undefined,
+): boolean {
+  if (prior == null || current == undefined) return true;
+  return String(prior).trim().toLowerCase() === current.trim().toLowerCase();
+}
+
+function targetsCompatible(
+  prior: EmailRecovery["state"] | EmailExecutionRecord,
+  current: EmailExecutionRecord,
+): boolean {
+  if ("tool" in prior && prior.tool != null && prior.tool !== current.tool) return false;
+  if (!fieldMatches(prior.draft_id, current.draft_id)) return false;
+  if (!fieldMatches(prior.email_id, current.email_id)) return false;
+  if (!fieldMatches(prior.subject, current.subject)) return false;
+  if (!fieldMatches(prior.thread_id, current.thread_id)) return false;
+  if (!fieldMatches(prior.recipient, current.recipient)) return false;
+  if (prior.email_id != null && current.tool === "draft_reply" && !current.email_id) return false;
+  if (prior.draft_id != null &&
+    (current.tool === "update_draft" || current.tool === "confirm_send_pending_draft") &&
+    !current.draft_id) {
+    return false;
+  }
+  return true;
+}
+
 /**
- * Clear one prior recoverable failure when a later call names it explicitly
- * via `retry_of`. Same arguments alone never imply a retry. Never clears
- * read_only / uncertain recoveries, and refuses a tool mismatch.
+ * Validate retry_of against the current turn: known execution, same tool,
+ * compatible target, and not an uncertain/read_only recovery. Returns the
+ * operation to clear, or undefined when the reference is not a genuine retry.
+ * Never grants authorization or bypasses dedupe — callers still run those checks.
+ */
+export function resolveRetryOf(
+  journal: EmailTurnOutcomes,
+  retryOf: string,
+  current: EmailExecutionRecord,
+): string | undefined {
+  if (journal.uncertain) return undefined;
+  const recorded = journal.executions.get(retryOf);
+  if (!recorded || recorded.tool !== current.tool) return undefined;
+  if (!targetsCompatible(recorded, current)) return undefined;
+  const prior = journal.recoveries.get(retryOf);
+  if (!prior || prior.read_only) return undefined;
+  if (!targetsCompatible(prior.state, current)) return undefined;
+  return retryOf;
+}
+
+/**
+ * Clear one prior recoverable failure when resolveRetryOf accepted it.
+ * Never clears read_only / uncertain recoveries.
  */
 export function clearLinkedRecoverableFailure(
   journal: EmailTurnOutcomes,
   operationId: string,
-  options?: { tool?: string },
+  options?: { tool?: string; input?: unknown },
 ): void {
-  const prior = journal.recoveries.get(operationId);
-  if (!prior || prior.read_only) return;
-  if (options?.tool && prior.state.tool != null && prior.state.tool !== options.tool) return;
-  journal.recoveries.delete(operationId);
+  const current = options?.tool
+    ? executionTargetFromInput(options.tool, options.input)
+    : undefined;
+  const resolved = current
+    ? resolveRetryOf(journal, operationId, current)
+    : (() => {
+        const prior = journal.recoveries.get(operationId);
+        if (!prior || prior.read_only) return undefined;
+        if (options?.tool && prior.state.tool != null && prior.state.tool !== options.tool) return undefined;
+        return operationId;
+      })();
+  if (!resolved) return;
+  journal.recoveries.delete(resolved);
 }
 
-/** Dispatch-only retry pointer: names the prior recovery operation (call id). */
+/** Dispatch-only retry pointer: names the prior recovery operation (execution id). */
 export function retryOfFromInput(input: unknown): string | undefined {
   if (!input || typeof input !== "object") return undefined;
   const value = (input as Record<string, unknown>).retry_of;
   return typeof value === "string" ? value.trim() || undefined : undefined;
 }
 
-/** @deprecated Prefer emailRecoveryOperationId(call.id). */
+/** @deprecated Prefer allocateEmailExecutionId. */
 export function emailRecoveryOperation(tool: string, input: unknown, _target?: EmailOperationError["evidence"]): string {
   return emailWriteDedupeKey(tool, input);
 }
@@ -253,10 +344,16 @@ export function emailRecoveryFor(tool: string, input: unknown, turn: ToolTurn, c
 
 export function emailRecoveryForModel(recovery: EmailRecovery, operation?: string): string {
   const { userMessage: _userMessage, ...modelOnly } = recovery;
-  return `\n\nEmail recovery (recorded data and next step): ${JSON.stringify({
+  const payload = {
     ...modelOnly,
     ...(operation ? { operation } : {}),
-  })}`;
+  };
+  const retryHint = operation && !recovery.read_only
+    ? ` To clear this failure after a successful retry of the same tool and target, pass retry_of=${JSON.stringify(operation)} on that tool call.`
+    : recovery.read_only
+      ? " This outcome is unconfirmed; use read-only tools to reconcile it. retry_of cannot clear it."
+      : "";
+  return `\n\nEmail recovery (recorded data and next step): ${JSON.stringify(payload)}.${retryHint}`;
 }
 
 function operationFingerprint(operation: string): string {

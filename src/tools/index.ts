@@ -1,6 +1,7 @@
 import type { LlmTool } from "../llm.js";
 import type { SendConfirmation } from "../approvals.js";
-import { CACHEABLE_TOOLS, FRESH_PROPERTY } from "../agents/cache_policy.js";
+import { CACHEABLE_TOOLS, FRESH_PROPERTY, RETRY_OF_PROPERTY } from "../agents/cache_policy.js";
+import { hasEmailRecovery } from "../email_recovery.js";
 import * as accountStatus from "./account_status.js";
 import * as bookMeeting from "./book_meeting.js";
 import * as confirmSendPendingDraft from "./confirm_send_pending_draft.js";
@@ -285,8 +286,29 @@ function withFreshOption(name: string, tool: RegisteredTool): RegisteredTool {
   };
 }
 
+/** Email write tools advertise retry_of so a model can clear one prior failure. */
+function withRetryOfOption(name: string, tool: RegisteredTool): RegisteredTool {
+  if (!hasEmailRecovery(name)) {
+    return tool;
+  }
+  const schema = tool.definition.inputSchema;
+  return {
+    ...tool,
+    definition: {
+      ...tool.definition,
+      inputSchema: {
+        ...schema,
+        properties: { ...(schema.properties ?? {}), retry_of: RETRY_OF_PROPERTY },
+      },
+    },
+  };
+}
+
 export const tools: Record<string, RegisteredTool> = Object.fromEntries(
-  [...TOOL_ORDER, ...SPECIALIST_ONLY_TOOLS].map((name) => [name, withFreshOption(name, modules[name])]),
+  [...TOOL_ORDER, ...SPECIALIST_ONLY_TOOLS].map((name) => [
+    name,
+    withRetryOfOption(name, withFreshOption(name, modules[name])),
+  ]),
 );
 
 /** Read and draft tools a forwarded message may use. Nothing here sends, books, or writes. */
