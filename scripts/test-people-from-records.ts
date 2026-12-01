@@ -589,6 +589,7 @@ for (const unconfirmed of [false, true]) {
   const before = sendAttempts.length;
   const sendDraftNow = (account: GoogleAccountId) => sendCreatedDraftNow({
     draftId: "d-now", googleAccount: account,
+    target: { tool: "draft_new_email" },
     ...ownTurn(23, `send ${address} the note now`),
   });
   settings.sendOnCommandEnabled = false;

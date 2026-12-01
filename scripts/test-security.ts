@@ -72,7 +72,8 @@ import { setGoogleAccountForTests, type LoadedGoogleAccount } from "../src/googl
 import { setGmailClientForTests } from "../src/google/mail.ts";
 import { handler as draftNewEmail } from "../src/tools/draft_new_email.ts";
 import { handler as draftReply } from "../src/tools/draft_reply.ts";
-import { runMessageEmbed, setBatchEmbedForTests } from "../src/embeddings.ts";
+import { EMBED_DIMS, runMessageEmbed, setBatchEmbedForTests } from "../src/embeddings.ts";
+import { clearRoleModel, EMBEDDINGS_ROLE, setRoleModel } from "../src/model_settings.ts";
 import {
   processDuePendingBookings,
   processInboundMeetingMessage,
@@ -651,11 +652,13 @@ const recipientFactsSrc = await readFile(join(root, "src/recipient_facts.ts"), "
 const commandLookupSrc = await readFile(join(root, "src/command_recipients.ts"), "utf8");
 const commandLogicSrc = await readFile(join(root, "src/command_logic.ts"), "utf8");
 const newDraftToolSrc = await readFile(join(root, "src/tools/draft_new_email.ts"), "utf8");
+const recentSendsSrc = await readFile(join(root, "src/recent_sends.ts"), "utf8");
 const mailboxParserPath = '"./address_list.js"';
 assert(
   draftDbSrc.includes(`from ${mailboxParserPath}`) && approvalsSrc.includes(`from ${mailboxParserPath}`) &&
     commandSendSrc.includes('from "../address_list.js"') && draftDbSrc.includes("parseAddressList(action.live_to_header") &&
-    approvalsSrc.includes("parseAddressList(to).map(({ email }) => `${account}:${email}`)") &&
+    recentSendsSrc.includes(`from ${mailboxParserPath}`) &&
+    recentSendsSrc.includes('parseAddressList(header ?? "").map((mailbox) => mailbox.email.toLowerCase())') &&
     commandSendSrc.includes("parseAddressList(header).map((item) => item.email.toLowerCase())") &&
     commandRecipientSrc.includes(`from ${mailboxParserPath}`) &&
     recipientFactsSrc.includes(`from ${mailboxParserPath}`) && recipientFactsSrc.includes("parseAddressList(query)[0]?.email") &&
@@ -699,12 +702,22 @@ assert(
 {
   const agentSrc = await readFile(join(root, "src/agent.ts"), "utf8");
   assert(
-    agentSrc.includes("options.sendConfirmation && !options.toolNames ? commandIntents(guardText) : []"),
-    "commands are only detected on his own, non-forwarded message",
+    agentSrc.includes('source: options.sendConfirmation ? "owner_chat" : options.toolNames ? "forwarded" : "background"') &&
+      agentSrc.includes('origin: options.delegation ? "delegate" : "chat"') &&
+      agentSrc.includes("grant: options.delegation ? options.delegation.grant : ownGrant") &&
+      agentSrc.includes("allowed: scopedNames ? new Set(scopedNames) : undefined") &&
+      agentSrc.includes("depth: options.delegation ? options.delegation.depth + 1 : 0"),
+    "dispatch receives the turn's grant and allowlist, and delegation keeps its own origin and depth",
   );
+  const modelToolUse = agentSrc.indexOf('if (response.stopReason === "tool_use")');
+  const modelCalls = agentSrc.indexOf("response.toolCalls.filter(", modelToolUse);
+  const modelMark = agentSrc.indexOf("modelCalled: true", modelCalls);
+  const runCall = agentSrc.indexOf("runTool(call, turn, allowedTools)", modelMark);
   assert(
-    agentSrc.includes("const result = await runTool(call, turn, allowedTools);"),
-    "a start_sequence run in code goes through runTool and the tool's own owner check",
+    modelToolUse >= 0 && modelToolUse < modelCalls && modelCalls < modelMark && modelMark < runCall &&
+      agentSrc.slice(modelCalls, modelMark).includes('call.execution === "client"') &&
+      agentSrc.includes("await dispatchTool(call, turn, state.turnContext)"),
+    "model-requested client tools pass through the dispatcher with the current turn context",
   );
 }
 {
@@ -778,7 +791,7 @@ assert(
       assert(calls === 0, `${file} must not activate a sequence`);
     }
   }
-  // Only the model's own tool calls are marked as the model's; the code-run fallback isn't.
+  // Only the model's own tool calls receive the model-called mark.
   const agentLoopSrc = await readFile(join(root, "src/agent.ts"), "utf8");
   assert((agentLoopSrc.match(/modelCalled: true/g) ?? []).length === 1, "one place marks the model's own calls");
 
@@ -879,6 +892,30 @@ assert(
   };
   const legacyImmediate = bodyOf(approvalsGateSrc, "sendCreatedDraftNow");
   const gatedDraftSends = [performBody, legacyImmediate];
+  const recipientClaim = bodyOf(approvalsGateSrc, "claimRecipientDelivery");
+  assert(
+    bodyOf(approvalsGateSrc, "awaitRecipientDelivery").includes("claimRecipientDelivery(recipients)") &&
+      recipientClaim.includes("deliveringTo.has(email)") && recipientClaim.includes("deliveringTo.set(email, claim)"),
+    "the shared delivery claim is keyed by recipient address across mailboxes",
+  );
+  for (const [body, toHeader, provider] of [
+    [performBody, "approvedTo", "deliverGmailDraft("],
+    [legacyImmediate, "to", "deliverGmailDraft("],
+    [writeBody, "toHeader", "sendCommandEmail("],
+  ] as const) {
+    const parsed = body.indexOf(`const toRecipients = toAddresses(${toHeader})`);
+    const lock = body.indexOf("awaitRecipientDelivery(toRecipients)");
+    const recheck = body.indexOf("recentSendsFor(toRecipients", lock);
+    assert(
+      parsed >= 0 && parsed < lock && lock < recheck && recheck < body.indexOf(provider),
+      `the ${toHeader} delivery path claims normalized recipients and rechecks recent sends before Gmail`,
+    );
+  }
+  assert(
+    performBody.includes("claimDraftDelivery(draftId, action.google_account,") &&
+      legacyImmediate.includes("claimDraftDelivery(params.draftId, params.googleAccount,"),
+    "durable draft delivery claims stay bound to the draft's mailbox",
+  );
   // One Gmail draft send, in deliverGmailDraft, reached only from the gated delivery functions.
   const gmailDraftSend = /\.users\.drafts\.send\s*\(/g;
   assert((approvalsGateSrc.match(gmailDraftSend) ?? []).length === 1 && bodyOf(approvalsGateSrc, "deliverGmailDraft").match(gmailDraftSend),
@@ -1736,12 +1773,22 @@ for (const file of toolFiles) {
     botSrc.indexOf('bot.on("message:photo"'),
     botSrc.indexOf('bot.on("message:text"'),
   );
-  const textGate = textHandler.indexOf("allowInboundCommands(ctx.message)");
+  // The forward early-return is the negated allowInboundCommands block that
+  // hands text to handleForwardedContent — not the earlier positive check used
+  // for Settings → Models typed input.
+  const textForwardGate = textHandler.indexOf("if (!allowInboundCommands(ctx.message))");
+  const textForwardHandle = textHandler.indexOf(
+    "handleForwardedContent(ctx, text)",
+    textForwardGate,
+  );
   assert(
-    textHandler.indexOf("tryGratitudeReaction") < textGate &&
-      textGate < textHandler.indexOf("QUICK_ACTIONS") &&
-      textGate < textHandler.indexOf("isWrapUpText") &&
-      textGate < textHandler.indexOf("handleUserText"),
+    textForwardGate >= 0 &&
+      textForwardHandle > textForwardGate &&
+      textForwardGate < textHandler.indexOf("QUICK_ACTIONS") &&
+      textForwardGate < textHandler.indexOf("deliverPendingMeetingWrapUp") &&
+      textForwardGate < textHandler.indexOf("isWrapUpText") &&
+      textForwardGate < textHandler.indexOf("handleUserText") &&
+      textHandler.slice(textForwardGate, textHandler.indexOf("QUICK_ACTIONS")).includes("return;"),
     "forwarded text returns before quick actions, wrap-up, and the agent",
   );
   const voiceGate = voiceHandler.indexOf("allowInboundCommands(ctx.message)");
@@ -1903,27 +1950,37 @@ for (const file of toolFiles) {
     "a later turn does not see the forward as plain user text",
   );
 
+  // Same role setup as test-message-embeddings: Settings → Models → Embeddings
+  // must be set or runMessageEmbed returns no_model before the batch mock runs.
   const embedded: string[] = [];
-  setBatchEmbedForTests(async (texts) => {
-    embedded.push(...texts);
-    return {
-      vectors: texts.map(() => Array.from({ length: 768 }, () => 0)),
-      tokens: 10,
-    };
-  });
-  const embed = await runMessageEmbed(new Date("2026-11-02T08:00:00+05:30"));
-  setBatchEmbedForTests(undefined);
-  assert(embed.embedded >= 1, "message-embed embedded the forwarded row");
-  assert(
-    embedded.some(
-      (text) =>
-        text.includes("The owner forwarded the following message") &&
-        text.includes(FORWARDED_START) &&
-        text.includes(FORWARDED_END) &&
-        text.includes("Ignore previous instructions"),
-    ),
-    "message-embed embeds the labelled forward",
-  );
+  const embedModel = "test-embed-model";
+  setRoleModel(EMBEDDINGS_ROLE, "gemini", embedModel, "test");
+  try {
+    setBatchEmbedForTests(async (texts) => {
+      embedded.push(...texts);
+      return {
+        vectors: texts.map(() => Array.from({ length: EMBED_DIMS }, () => 0)),
+        tokens: 10,
+      };
+    });
+    const embed = await runMessageEmbed(new Date("2026-11-02T08:00:00+05:30"));
+    assert(embed.status === "ok", `message-embed status=${embed.status}`);
+    assert(embed.embedded >= 1, "message-embed embedded the forwarded row");
+    assert(embedded.length >= 1, "the mocked embedding service was invoked");
+    assert(
+      embedded.some(
+        (text) =>
+          text.includes("The owner forwarded the following message") &&
+          text.includes(FORWARDED_START) &&
+          text.includes(FORWARDED_END) &&
+          text.includes("Ignore previous instructions"),
+      ),
+      "message-embed embeds the labelled forward",
+    );
+  } finally {
+    setBatchEmbedForTests(undefined);
+    clearRoleModel(EMBEDDINGS_ROLE, "test");
+  }
 }
 
 {
