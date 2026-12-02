@@ -871,6 +871,8 @@ async function runAgentLoop(
           recovery: run.emailRecovery,
           isError: !run.ok,
           recordIds: run.emailOutcomes?.map((item) => item.id),
+          // Recorded into this journal just above, under the run's execution id.
+          recoveryRecorded: run.emailRecoveryUpdate !== undefined && "recovery" in run.emailRecoveryUpdate,
         });
       }
     },
@@ -916,12 +918,29 @@ async function runAgentLoop(
   const checkedTools: CheckedTool[] = [];
   const receiptReads: ReturnType<typeof deliveryReadsFromTool> = [];
   let writeFailed = false;
+  /**
+   * Tools this turn that did not finish as asked (failed, refused or uncertain) and whose
+   * outcome no code-written line shows Vishnu: a failed read, a refusal that exists only in
+   * the tool's own result, a write without a recorded recovery. Counted from the dispatch
+   * records, never from any reply's words. While one remains, the reply has to come from
+   * the model and go through the reply check.
+   */
+  let unreportedFailures = 0;
   function noteToolReceipt(
     receipt: ToolReceipt,
-    extra: { recovery?: EmailRecovery; isError?: boolean; recordIds?: readonly string[] } = {},
+    extra: {
+      recovery?: EmailRecovery;
+      isError?: boolean;
+      recordIds?: readonly string[];
+      /** The dispatcher put this call's recovery in the turn's email journal under its
+       *  execution id, so renderEmailOutcomes shows it (or a linked retry resolved it). */
+      recoveryRecorded?: boolean;
+    } = {},
   ): void {
     receipts.push(receipt);
     const effect = toolOwnership(receipt.name)?.effect;
+    const status = toolStatus(receipt.success, extra.recovery, extra.isError);
+    let shownByCode = Boolean(extra.recovery && extra.recoveryRecorded);
     if (effect === "read" && receipt.success && receipt.content !== undefined) {
       receiptReads.push(...deliveryReadsFromTool(receipt.name, receipt.content));
     }
@@ -932,8 +951,14 @@ async function runAgentLoop(
       // leaves stale lines after a same-key acknowledge.
       if (!hasEmailRecovery(receipt.name)) {
         const reason = extra.recovery?.userMessage ?? receipt.content;
-        if (reason?.trim()) turnContext.emailTurn.notices.add(reason);
+        if (reason?.trim()) {
+          turnContext.emailTurn.notices.add(reason);
+          shownByCode = true;
+        }
       }
+    }
+    if (status !== "ok" && !shownByCode) {
+      unreportedFailures += 1;
     }
     if (effect && effect !== "read" && receipt.success && !extra.recovery) {
       turnContext.emailTurn.changed.add(receipt.name);
@@ -942,7 +967,7 @@ async function runAgentLoop(
     checkedTools.push({
       name: receipt.name,
       effect: effect ?? (metaTools.has(receipt.name) ? "task" : "unknown"),
-      status: toolStatus(receipt.success, extra.recovery, extra.isError),
+      status,
       records: [...(extra.recordIds ?? [])],
       ...(writes && receipt.content ? { note: statusLine(receipt.content) } : {}),
     });
@@ -1182,6 +1207,9 @@ async function runAgentLoop(
           recovery: result.emailRecovery,
           isError: result.isError,
           recordIds: result.recordIds,
+          // dispatchTool records a recovery in the journal exactly when it allocates an
+          // execution id for it (recordEmailRecovery with { operation, recovery }).
+          recoveryRecorded: result.emailRecovery !== undefined && result.executionId !== undefined,
         });
         const draftBody = draftBodyFromCall(call.name, call.input, success);
         if (draftBody) {
@@ -1240,7 +1268,16 @@ async function runAgentLoop(
 
     // Code already showed this turn's recorded outcomes (a card, a delivery line). A model
     // with nothing to add says nothing: the outcomes are the reply, not an empty turn.
-    if (!responseText && collectedText.length === 0 && !options.delegation && journal.writes.size > 0) {
+    // Only when they are the whole story: every tool finished, or its failure has a
+    // code-written line; nothing is unconfirmed or still running. Otherwise the empty
+    // reply goes on to the reply check below, whose hides_failure verdict makes the
+    // model say what did not happen.
+    const outcomesAreComplete =
+      unreportedFailures === 0 && !journal.uncertain && journal.inFlight === 0;
+    if (
+      !responseText && collectedText.length === 0 && !options.delegation && journal.writes.size > 0 &&
+      checkRetry === "none" && outcomesAreComplete
+    ) {
       succeeded = !toolFailed;
       return saveReply(DRAFT_CARD_ONLY, saveAssistantMessage);
     }

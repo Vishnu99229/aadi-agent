@@ -1,4 +1,4 @@
-// Regression checks for the four live-Telegram draft defects (T01–T24):
+// Regression checks for the four live-Telegram draft defects (T01–T27):
 //   P1.1 an open draft is the turn's referent, ahead of keyword-matched history;
 //   P1.2 a revision keeps every field and fact it was not asked to change;
 //   P2.1 owner-facing failures carry no internal identity marks;
@@ -46,6 +46,7 @@ import {
 import { setGoogleAccountForTests, type LoadedGoogleAccount } from "../src/google/auth.ts";
 import { setGmailClientForTests } from "../src/google/mail.ts";
 import { setCompleteForTests, type CompleteParams, type CompleteResult } from "../src/llm.ts";
+import { setReplyCheckerForTests, type CheckInput } from "../src/reply_checker.ts";
 import { JOB } from "../src/model_settings.ts";
 import { handler as draftNewEmail } from "../src/tools/draft_new_email.ts";
 import { changedFields, definition as updateDraftDefinition, handler as updateDraft } from "../src/tools/update_draft.ts";
@@ -642,7 +643,105 @@ const outcome = (id: string, line: string, draft?: DraftOutcomeRef): EmailOutcom
   assert(renderEmailOutcomes(journal, "") === "Sent to ok@kappa.example on 'Works'.", "T24 one delivery acknowledgement");
 }
 
+// ---- Card-only replies never hide a failure (Codex P2 on #53) ----
+// The card-only shortcut skips the reply check, so it is allowed only when the dispatch
+// records show nothing left unreported. The checker is replaced here to see whether it ran.
+const checks: CheckInput[] = [];
+let verdicts: Array<"ok" | "hides_failure"> = [];
+setReplyCheckerForTests((input) => {
+  checks.push(input);
+  const verdict = verdicts.shift() ?? "ok";
+  return { status: "checked", verdict, issues: verdict === "ok" ? [] : ["read_email failed and the reply leaves it out."], model: "test", ms: 0 };
+});
+const statusOf = (input: CheckInput | undefined, name: string) => input?.tools.find((tool) => tool.name === name)?.status;
+
+// T25: a draft posts its card but a read in the same turn fails, and the model says
+// nothing. The failed read has no code-written line, so the turn goes through the reply
+// check; hides_failure sends the model back, and its sentence about the failure is what
+// Vishnu reads beside the card. No "Draft created" line comes back.
+{
+  checks.length = 0;
+  verdicts = ["hides_failure", "ok"];
+  let step = 0;
+  chat = () => {
+    step += 1;
+    if (step === 1) {
+      return modelReply({ tools: [
+        { name: "draft_new_email", input: { to: "pia@lambda.example", subject: "Read failed", body: "Short note." } },
+        { name: "read_email", input: { id: "missing-message", account: "work" } },
+      ] });
+    }
+    return step === 2
+      ? modelReply({})
+      : modelReply({ text: "The note is on its card. I couldn't read the email you asked me to summarize." });
+  };
+  const before = cards.length;
+  let reply = "";
+  try {
+    reply = await runAgent("Draft a note to pia@lambda.example and summarize the latest email", {
+      skipHistory: true, saveUserMessage: false, saveAssistantMessage: false, toolNames: ["draft_new_email", "read_email"],
+    });
+  } finally {
+    chat = undefined;
+  }
+  assert(cards.slice(before).filter((card) => card.text.includes("Subject: Read failed")).length === 1, "T25 the draft's card posted");
+  assert(checks.length === 2 && statusOf(checks[0], "read_email") === "failed" && statusOf(checks[0], "draft_new_email") === "ok",
+    `T25 the empty reply reached the reply check with the failed read on record: ${checks.map((check) => check.tools.map((tool) => `${tool.name}:${tool.status}`).join(",")).join(" | ")}`);
+  assert(reply !== DRAFT_CARD_ONLY && reply.endsWith("I couldn't read the email you asked me to summarize.") &&
+    !reply.includes("Draft created for") && !reply.includes("Approval card posted"),
+    `T25 the failure is said, and the draft is still announced only by its card: ${JSON.stringify(reply)}`);
+}
+
+// T26: partial success whose failure code already shows. The rejected draft has a
+// recorded recovery, so its line is the report; the successful draft is on its card. No
+// check is needed for an empty model reply, and nothing is said twice.
+{
+  checks.length = 0;
+  verdicts = [];
+  rejectCreateTo = "fail@mu.example";
+  let step = 0;
+  chat = () => ++step === 1
+    ? modelReply({ tools: [
+      { name: "draft_new_email", input: { to: "ok@mu.example", subject: "Partial works", body: "First note." } },
+      { name: "draft_new_email", input: { to: "fail@mu.example", subject: "Partial fails", body: "Second note." } },
+    ] })
+    : modelReply({});
+  const before = cards.length;
+  let reply = "";
+  try {
+    reply = await runAgent("Draft both notes", { skipHistory: true, saveUserMessage: false, saveAssistantMessage: false, toolNames: ["draft_new_email"] });
+  } finally {
+    rejectCreateTo = undefined;
+    chat = undefined;
+  }
+  assert(cards.slice(before).some((card) => card.text.includes("Subject: Partial works")), "T26 the successful draft is on its card");
+  assert(reply === "Gmail rejected the new draft. No draft was created." && checks.length === 0,
+    `T26 the code-shown failure is the whole report, once: ${JSON.stringify(reply)} (checks: ${checks.length})`);
+}
+
+// T27: a clean card-only turn: every tool finished, the card is the presentation, no
+// check runs and nothing more is sent.
+{
+  checks.length = 0;
+  verdicts = [];
+  let step = 0;
+  chat = () => ++step === 1
+    ? modelReply({ tools: [{ name: "draft_new_email", input: { to: "nia@nu.example", subject: "Clean card", body: "Short note." } }] })
+    : modelReply({});
+  const before = cards.length;
+  let reply = "";
+  try {
+    reply = await runAgent("Draft a note to nia@nu.example", { skipHistory: true, saveUserMessage: false, saveAssistantMessage: false, toolNames: ["draft_new_email"] });
+  } finally {
+    chat = undefined;
+  }
+  assert(reply === DRAFT_CARD_ONLY && checks.length === 0 &&
+    cards.slice(before).filter((card) => card.text.includes("Subject: Clean card")).length === 1,
+    `T27 a clean card-only turn: ${JSON.stringify(reply)} (checks: ${checks.length})`);
+}
+setReplyCheckerForTests(undefined);
+
 setCompleteForTests(undefined);
 console.log = log;
-console.log("draft fidelity checks passed (T01–T24).");
+console.log("draft fidelity checks passed (T01–T27).");
 process.exit(0);
