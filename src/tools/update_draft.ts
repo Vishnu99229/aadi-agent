@@ -38,7 +38,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "update_draft",
   description:
-    "Update an existing Gmail draft in place without sending it: replace its subject, To list, Cc list, plain-text body, or any combination. Refreshes the existing approval card and keeps the same draft id. If the draft belongs to a scheduled email, that email gets the same change; the result's scheduled_email field says what happened and must be passed on to Vishnu. Sending requires separate Telegram approval and is not available to this tool.",
+    "Revise an existing Gmail draft in place without sending it: replace its subject, To list, Cc list, plain-text body, or any combination. Pass only the fields his request changes; every field you omit stays exactly as it is in Gmail. A revision is not a new email: keep its purpose and every fact in it (people, prices, quantities, dates, deadlines, product names, commitments, and whether something is confirmed or only proposed) unless he asked to change that. Refreshes the existing approval card and keeps the same draft id; the result's changed field lists what actually changed. If the draft belongs to a scheduled email, that email gets the same change; the result's scheduled_email field says what happened and must be passed on to Vishnu. Sending requires separate Telegram approval and is not available to this tool.",
   inputSchema: {
     type: "object",
     properties: {
@@ -48,7 +48,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       },
       subject: {
         type: "string",
-        description: "Replacement subject. Omit to keep the current subject.",
+        description: "Replacement subject. Omit to keep the current subject. A new subject does not change the body: omit body unless he also asked to change it.",
       },
       to: {
         description:
@@ -61,7 +61,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       body: {
         type: "string",
         description:
-          "The complete replacement plain-text body, written as Vishnu. Do not add a sign-off or name; Gmail appends the signature. Omit to keep the current body unchanged (for example when only changing recipients).",
+          "The complete replacement plain-text body, written as Vishnu, revised from the draft's current body (read_draft, or the active draft in context). Omit it to keep the current body exactly, for example when only the subject, To or Cc change. When he asks for a shorter or differently worded body, cut or reword the current one: keep its purpose and every fact, and add no meeting, request, claim or commitment he did not ask for. Do not add a sign-off or name; Gmail appends the signature.",
       },
       cc: {
         description:
@@ -97,6 +97,25 @@ function unavailableDraft(draftId: string, account: GoogleAccountId): string | u
     new EmailOperationError("Delivery for this draft is unconfirmed. Check Sent mail before changing it.", "write_unconfirmed", linked),
   );
   return undefined;
+}
+
+type DraftField = "To" | "Cc" | "subject" | "body";
+
+function addressSet(header: string): string {
+  return [...new Set(parseAddressList(header).map(({ email }) => email))].sort().join(",");
+}
+
+/** Which fields a write actually changed, compared field by field with what Gmail held. */
+export function changedFields(
+  before: { to: string; cc: string; subject: string; body: string },
+  after: { to: string; cc: string; subject: string; body: string },
+): DraftField[] {
+  const changed: DraftField[] = [];
+  if (addressSet(before.to) !== addressSet(after.to)) changed.push("To");
+  if (addressSet(before.cc) !== addressSet(after.cc)) changed.push("Cc");
+  if (safeHeader(before.subject) !== safeHeader(after.subject)) changed.push("subject");
+  if (before.body.trim() !== after.body.trim()) changed.push("body");
+  return changed;
 }
 
 /** What Vishnu must hear about a scheduled email after an update_draft call: a refusal,
@@ -238,8 +257,13 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   });
 
   const savedDraftId = result.data.id ?? draftId;
+  const changed = changedFields(
+    { to: header(headers, "To"), cc: header(headers, "Cc"), subject: header(headers, "Subject"), body: current.body },
+    { to, cc, subject, body },
+  );
   recordEmailOutcome(`draft:update:${account.id}:${savedDraftId}:${randomUUID()}`,
-    `Updated the draft to ${outcomeRecipient(to)} on '${oneLine(subject)}'.`);
+    `Updated the draft to ${outcomeRecipient(to)} on '${oneLine(subject)}'${changed.length > 0 ? ` (${changed.join(", ")} changed)` : " (nothing in it changed)"}.`,
+    { draftId: savedDraftId, account: account.id, event: "updated" });
   const draftThread = leavesThread ? result.data.message?.threadId ?? threadId : threadId;
   if (leavesThread) {
     // Gmail now has it as a new conversation (no thread, no reply headers): from this
@@ -299,6 +323,8 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     tag: account.tag,
     to: safeHeader(to),
     cc: cc ? safeHeader(cc) : null,
+    subject: safeHeader(subject),
+    changed,
     ...(leavesThread ? { new_conversation: conversationNote } : {}),
     ...(sync.kind === "none" ? {} : { schedule: sync.kind, scheduled_email: scheduleNote }),
     ...(replacementNotice ? { replacement_notice: replacementNotice } : {}),

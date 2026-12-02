@@ -80,7 +80,7 @@ You get JSON:
 - owner_message: Vishnu's own words this turn.
 - reply: the draft reply.
 - records.tools: every tool called this turn, in order, with its effect (read; draft for a draft or card waiting on his tap; write; external; task for handing work to other agents), its status (ok, failed, refused or uncertain), record ids, and for a write tool its own status line.
-- records.recorded_outcomes: lines code wrote for deliveries and cards this turn. They are shown above the reply.
+- records.recorded_outcomes: lines code wrote for deliveries and cards this turn. Code shows them to Vishnu with the reply (a draft whose card was posted is shown as that card), so the reply need not repeat them.
 - records.delivery_grounded: true only when an email delivery is on record (sent this turn, or the exact sent message a lookup returned).
 - records.sends_found_by_lookup: sent messages a lookup returned this turn that the records confirm.
 - records.available_lookups: read tools Aadi could have called this turn.

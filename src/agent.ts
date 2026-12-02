@@ -7,7 +7,7 @@ import { historyForSpecialist, type ContextMeasure } from "./agents/context.js";
 import { readFile } from "node:fs/promises";
 import { JOB, noModelMessage } from "./model_settings.js";
 import { contactQuestionAsked, contactQuestionMark } from "./contact_questions.js";
-import { draftBodyFromCall, shortenDraftReply } from "./draft_confirm.js";
+import { draftBodyFromCall, DRAFT_CARD_ONLY, shortenDraftReply } from "./draft_confirm.js";
 import {
   CONVERSATION_SUMMARY_KEY,
   CONVERSATION_SUMMARY_UNTIL_KEY,
@@ -31,6 +31,7 @@ import {
   formatPendingDraftContext,
   type SendConfirmation,
 } from "./approvals.js";
+import { activeEditableEmail, getPendingAction as getChatPendingAction } from "./action_context.js";
 import { issueGrant, revokeGrant, type AuthGrant } from "./agents/auth.js";
 import {
   closeTurnContext,
@@ -45,7 +46,10 @@ import type { ReactionSession } from "./contextual_react.js";
 import { isSuccessfulToolResult, isDeliveryTool, type ToolReceipt } from "./receipt.js";
 import { confirmedSentReads, deliveryReadsFromTool, recordedReceipt } from "./receipt_records.js";
 import { emailRecoveryForModel, hasEmailRecovery, recordEmailRecovery, type EmailRecovery } from "./email_recovery.js";
-import { addEmailOutcomes, currentEmailTurn, hasEmailOutcomeLines, newEmailTurn, renderEmailOutcomes, withEmailTurn } from "./email_outcomes.js";
+import {
+  addEmailOutcomes, currentEmailTurn, hasEmailOutcomeLines, newEmailTurn, ownerVisibleOutcomes, renderEmailOutcomes,
+  withEmailTurn,
+} from "./email_outcomes.js";
 import {
   changeLines,
   checkReply,
@@ -228,7 +232,9 @@ function sendIntentContext(confirmation: SendConfirmation | undefined): string {
   if (!confirmation) {
     return "";
   }
-  return formatPendingDraftContext(confirmation);
+  // The chat's open draft is marked in the list, so both views name the same draft.
+  const active = activeEditableEmail(getChatPendingAction(confirmation.chatId));
+  return formatPendingDraftContext(confirmation, active?.draftId ? { draftId: active.draftId, account: active.account } : undefined);
 }
 
 /** What this loop may call and how each call is carried out. */
@@ -250,17 +256,27 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   executionId?: string;
   /** Ids of the outcomes the tool's write recorded (deliveries, cards). */
   recordIds?: string[];
+  /** What code already showed Vishnu for this call's writes (its card, its outcome line). */
+  shownToOwner?: string[];
 };
 
+/**
+ * The presentation contract for the model: code owns the announcement of every recorded
+ * outcome (the approval card, the delivery line), so the model's reply adds only what
+ * they leave out. Built from the outcome records, never from the reply's words.
+ */
 function toolResultForModel(result: AgentToolResult): LlmMessage {
-  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, ...raw } = result;
+  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, shownToOwner, ...raw } = result;
   const content = emailRecovery
     ? raw.content.replace(/\bTry again\./gi, "").trim() + emailRecoveryForModel(emailRecovery, executionId)
     : raw.content;
   const delegatedRecoveries = delegatedRuns?.flatMap(run =>
     run.emailRecovery ? [emailRecoveryForModel(run.emailRecovery, run.executionId)] : [],
   ).join("") ?? "";
-  return { ...raw, content: content + delegatedRecoveries };
+  const shown = shownToOwner && shownToOwner.length > 0
+    ? `\n\nAlready shown to Vishnu on Telegram by code: ${JSON.stringify(shownToOwner)}. Do not repeat or describe these in your reply; say only what they leave out (an answer, a question, a caveat), or nothing.`
+    : "";
+  return { ...raw, content: content + delegatedRecoveries + shown };
 }
 
 /** Every tool call goes to the agent that owns the tool, through the dispatcher. */
@@ -288,11 +304,13 @@ async function runTool(
       if (result.toolsRun && result.toolsRun.length > 0) {
         state.credit(result.toolsRun);
       }
+      const delegatedShown = ownerVisibleOutcomes((result.toolsRun ?? []).flatMap((run) => run.emailOutcomes ?? []));
       return {
         role: "tool",
         toolCallId: call.id,
         content: result.content,
         delegatedRuns: result.toolsRun,
+        ...(delegatedShown.length > 0 ? { shownToOwner: delegatedShown } : {}),
         ...(result.isError ? { isError: true } : {}),
       };
     } catch (error) {
@@ -301,6 +319,7 @@ async function runTool(
     }
   }
   const outcome = await dispatchTool(call, turn, state.turnContext);
+  const shown = ownerVisibleOutcomes(outcome.emailOutcomes ?? []);
   return {
     role: "tool",
     toolCallId: call.id,
@@ -308,6 +327,7 @@ async function runTool(
     ...(outcome.executionId ? { executionId: outcome.executionId } : {}),
     ...(outcome.emailRecovery ? { emailRecovery: outcome.emailRecovery } : {}),
     ...(outcome.emailOutcomes?.length ? { recordIds: outcome.emailOutcomes.map((item) => item.id) } : {}),
+    ...(shown.length > 0 ? { shownToOwner: shown } : {}),
     ...(outcome.isError ? { isError: true } : {}),
   };
 }
@@ -601,6 +621,8 @@ export async function runAgent(
       } catch (error) {
         if (options.delegation || (journal.writes.size === 0 && journal.notices.size === 0 && journal.recoveries.size === 0)) throw error;
         const reply = renderEmailOutcomes(journal, "");
+        // Every outcome is already on its card: the failure is still reported as a failure.
+        if (!reply) throw error;
         return saveAssistantReply(reply, options.saveAssistantMessage ?? true);
       }
     });
@@ -1216,6 +1238,12 @@ async function runAgentLoop(
       );
     }
 
+    // Code already showed this turn's recorded outcomes (a card, a delivery line). A model
+    // with nothing to add says nothing: the outcomes are the reply, not an empty turn.
+    if (!responseText && collectedText.length === 0 && !options.delegation && journal.writes.size > 0) {
+      succeeded = !toolFailed;
+      return saveReply(DRAFT_CARD_ONLY, saveAssistantMessage);
+    }
     const reacted = toolsUsed.has("react_to_message");
     const finalReply =
       responseText ||

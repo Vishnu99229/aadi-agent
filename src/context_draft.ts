@@ -90,6 +90,18 @@ Do not add a sign-off. Match the situation: follow-up, proposal, or a first note
 No filler such as "I hope this email finds you well" or "just following up" when the facts already say what to ask.
 If RECIPIENT NAME says none, the first line must be the NEUTRAL GREETING. Never invent the recipient's name.`;
 
+/**
+ * A revision changes an email Vishnu already has; it is not a new composition. Used when
+ * the facts carry the current draft, so the writer starts from it and keeps its meaning.
+ */
+const REVISER_SYSTEM = `You revise an email Vishnu already wrote. Return only JSON with "subject" and "body".
+This is a revision, not a new email: start from the current body and change only what his instruction asks.
+Keep the email's purpose and every fact in it: people, prices, quantities, dates, deadlines, product names, commitments, and whether something is confirmed or only proposed.
+Never add a meeting, request, claim or commitment that is not in the current body or his instruction. A new subject line is not a reason to change what the body says.
+Shorter means fewer words for the same message. If the current body is already as short as it can be, keep its wording.
+Return the current subject unless his instruction gives a new one. Do not add a sign-off, and do not add a greeting the current body does not have.
+If the body has a greeting and RECIPIENT NAME says none, that greeting must be the NEUTRAL GREETING. Never invent the recipient's name.`;
+
 /** Keep the start of the facts and the latest instruction. Room for a whole ordinary email,
  *  so a revision sees all of it; only a very long one is clipped in the middle. */
 function boundedFacts(facts: string): string {
@@ -113,16 +125,18 @@ function withCurrentDraft(notes: readonly string[], body: string): string[] {
   return [...notes.filter((note) => !note.startsWith("Current draft:")), `Current draft:\n${body}`];
 }
 
-/** One email-agent call. Exported so tests can see which model was asked. */
+/** One email-agent call. Exported so tests can see which model was asked. A revision uses
+ *  the reviser's rules on the same model role; it is still one call. */
 export async function composeWithEmailAgent(
   facts: string,
   grounding?: { ownWords: string; toEmail: string; knownName?: string },
+  mode: "compose" | "revise" = "compose",
 ): Promise<{ subject: string; body: string; modelKey?: string }> {
   const ground = grounding?.toEmail.includes("@")
     ? recipientGrounding(grounding.ownWords, grounding.toEmail, grounding.knownName)
     : undefined;
   const result: CompleteResult = await complete({
-    system: { cacheable: WRITER_SYSTEM },
+    system: { cacheable: mode === "revise" ? REVISER_SYSTEM : WRITER_SYSTEM },
     messages: [{
       role: "user",
       content: ground
@@ -254,17 +268,20 @@ export async function tryReviseLinkedDraft(
   try {
     written = await composeWithEmailAgent(
       [
-        `Current subject: ${newSubject || currentSubject || "(none)"}`,
+        `Current subject: ${currentSubject || "(none)"}`,
+        // The new subject is settled already; it is not what the email is about now.
+        newSubject ? `New subject (already set, not a reason to change the body): ${newSubject}` : "",
         `Current body:\n${current || "(empty)"}`,
         `Vishnu's correction:\n${instruction}`,
         rule,
         "Keep the same recipient. Do not add a sign-off.",
-      ].join("\n\n"),
+      ].filter(Boolean).join("\n\n"),
       {
         ownWords: instruction,
         toEmail: live?.to.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i)?.[0] ?? email.to[0]?.email ?? "",
         knownName: live?.to.split("<")[0]?.replace(/"/g, "").trim() || email.to[0]?.name,
       },
+      "revise",
     );
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
@@ -376,6 +393,7 @@ export async function publishReadyDraft(
     const written = await composeWithEmailAgent(
       email.draftId ? `${facts}\n\nRevise the email. Keep the same intent.` : facts,
       { ownWords: pending.ownerWords, toEmail: email.to[0]?.email ?? "" },
+      email.draftId ? "revise" : "compose",
     );
     const body = written.body;
     if (email.draftId) {

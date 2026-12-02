@@ -332,7 +332,8 @@ export async function createNewEmailDraft(params: {
     throw error;
   }
   recordEmailOutcome(`draft:create:${params.account.id}:${result.data.id}`,
-    `Draft created for ${outcomeRecipient(toHeader)} on '${oneLine(params.subject)}'.`);
+    `Draft created for ${outcomeRecipient(toHeader)} on '${oneLine(params.subject)}'.`,
+    { draftId: result.data.id, account: params.account.id, event: "created" });
   const threadId = result.data.message?.threadId || result.data.id;
   return { draftId: result.data.id, threadId };
 }
@@ -418,6 +419,7 @@ export async function createThreadReplyDraft(params: {
     throw error;
   }
   recordEmailOutcome(`draft:create:${params.account.id}:${result.data.id}`,
-    `Reply draft created for ${outcomeRecipient(params.to)} on '${oneLine(params.subject)}'.`);
+    `Reply draft created for ${outcomeRecipient(params.to)} on '${oneLine(params.subject)}'.`,
+    { draftId: result.data.id, account: params.account.id, event: "created" });
   return { draftId: result.data.id };
 }

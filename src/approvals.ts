@@ -1394,7 +1394,8 @@ export async function editAndSendPendingDraft(
           evidence: { draftId, account: action.google_account, recipient: to },
         });
         recordEmailOutcome(`draft:update:${action.google_account}:${draftId}:${randomUUID()}`,
-          `Updated the draft to ${outcomeRecipient(to)}${action.subject ? ` on '${oneLine(action.subject)}'` : ""}.`);
+          `Updated the draft to ${outcomeRecipient(to)}${action.subject ? ` on '${oneLine(action.subject)}'` : ""}.`,
+          { draftId, account: action.google_account, event: "updated" });
         const registered = registerPendingDraft({ draftId, threadId: action.thread_id, account: action.google_account, to });
         replacementNotice = await showReplacedDrafts(registered.replaced);
         if (!registered.action) return { ok: false, message: [DRAFT_REPLACED, replacementNotice].filter(Boolean).join("\n") };
@@ -1448,6 +1449,8 @@ function sqliteUtc(value: string): string {
 
 export function formatPendingDraftContext(
   confirmation: SendConfirmation,
+  /** The chat's open draft (its ACTIVE EMAIL), marked so both views name the same draft. */
+  active?: { draftId: string; account: GoogleAccountId },
 ): string {
   const shown = eligibleDrafts(confirmation);
   if (shown.length === 0) {
@@ -1463,10 +1466,13 @@ export function formatPendingDraftContext(
     shown.filter((action) => touchedAtMs(action) === touchedAtMs(latest!))
       .length === 1;
   const lines = shown.map((action, index) => {
-    const mark =
-      uniqueLatest && action.draft_id === latestId
-        ? "  [most recently created or edited]"
-        : "";
+    const marks = [
+      uniqueLatest && action.draft_id === latestId ? "most recently created or edited" : "",
+      active && action.draft_id === active.draftId && action.google_account === active.account
+        ? "the ACTIVE EMAIL in this conversation"
+        : "",
+    ].filter(Boolean);
+    const mark = marks.length > 0 ? `  [${marks.join("; ")}]` : "";
     return `${index + 1}. draft_id=${action.draft_id ?? "unknown"}  To: ${action.to_header?.trim() || "(unknown)"}  Cc: ${action.cc_header?.trim() || "(none)"}  Subject: ${action.subject?.trim() || "(none)"}  updated: ${sqliteUtc(action.updated_at || action.created_at)}${mark}`;
   });
   const count = shown.length === 1 ? "1 email draft is" : `${shown.length} email drafts are`;

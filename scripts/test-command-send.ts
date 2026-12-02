@@ -3216,16 +3216,22 @@ await expectCancelled("delete_task", async (row) => {
     return modelReply({ text: prose });
   };
   const before = draftsCreated.length;
+  const cardsBefore = told.length;
   // Chat delivery owns this journal. The agent must leave rendering to its caller.
   const journal = newEmailTurn();
   const summary = await withEmailTurn(journal, () => runAgent("Draft the two notes and summarize Alina's email", {
     skipHistory: true, toolNames: ["draft_new_email", "read_email"],
   }));
   const reply = renderEmailOutcomes(journal, summary);
-  assert(summary === prose && reply.startsWith(`${one}\n`) && reply.endsWith(`\n\n${prose}`),
-    `outcomes precede the full summary: ${reply}`);
-  assert(draftsCreated.length === before + 2 && reply.split("\n").filter(line => line === one).length === 1 &&
-    reply.split("\n").filter(line => line === two).length === 1, `two distinct writes and no replayed outcome: ${reply}`);
+  const recorded = [...journal.writes.values()].map(outcome => outcome.line);
+  // Each draft's posted card is its announcement: no "created" or "card posted" line repeats it.
+  assert(summary === prose && reply.endsWith(prose) && !reply.includes("Draft created for") &&
+    !reply.includes("Approval card posted"), `posted cards announce both drafts; the full summary follows: ${reply}`);
+  const newCards = told.slice(cardsBefore).filter(card => card.text.includes("Draft waiting for approval"));
+  assert(newCards.length === 2 && newCards.some(card => card.text.includes(first.to)) &&
+    newCards.some(card => card.text.includes(second.to)), `one card per draft: ${newCards.length}`);
+  assert(draftsCreated.length === before + 2 && recorded.filter(line => line === one).length === 1 &&
+    recorded.filter(line => line === two).length === 1, `two distinct writes recorded, no replayed outcome: ${recorded.join(" | ")}`);
 
   const createReplyDraft = gmail.users.drafts.create;
   let replyCreateAttempts = 0;
@@ -3249,11 +3255,13 @@ await expectCancelled("delete_task", async (row) => {
     return modelReply({ text: "Alina will send the revised budget on Friday." });
   };
   try {
+    const cardsBeforeRetry = told.length;
     const retried = await runAgent("Draft a reply to Alina", { skipHistory: true, toolNames: ["draft_reply"] });
     const lines = retried.split("\n");
     assert(replyCreateAttempts === 2 && !lines.some(line => line.includes("Gmail rejected the reply draft.")) &&
-      lines.filter(line => line === "Reply draft created for Alina <alina@summary.example> on 'Re: Pilot timeline'.").length === 1,
-      `an explicit retry_of clears the failed write with the same implicit recipient: ${retried}`);
+      told.slice(cardsBeforeRetry).some(card => card.text.includes("alina@summary.example")) &&
+      !lines.some(line => line.startsWith("Reply draft created for")),
+      `an explicit retry_of clears the failed write with the same implicit recipient; its card announces it: ${retried}`);
   } finally {
     gmail.users.drafts.create = createReplyDraft;
   }
@@ -3266,11 +3274,12 @@ await expectCancelled("delete_task", async (row) => {
   }) as typeof getMessage;
   steps = 0;
   try {
+    const cardsBeforeRead = told.length;
     const retried = await runAgent("Draft a reply to Alina", { skipHistory: true, toolNames: ["draft_reply"] });
     assert(replyReads === 2 &&
       retried.includes("I couldn't read the original email. No reply draft was created.") &&
-      retried.includes("Reply draft created for Alina <alina@summary.example>"),
-      `the retry writes a draft but preserves the failure whose recipient could not be read: ${retried}`);
+      told.slice(cardsBeforeRead).some(card => card.text.includes("alina@summary.example")),
+      `the retry writes a draft (shown on its card) but preserves the failure whose recipient could not be read: ${retried}`);
   } finally {
     gmail.users.messages.get = getMessage;
   }
@@ -3311,12 +3320,13 @@ await expectCancelled("delete_task", async (row) => {
         if (++attempts === failedAttempt) throw Object.assign(new Error("Gmail rejected one draft"), { code: 403 });
         return Reflect.apply(create, gmail.users.drafts, args);
       }) as typeof create;
+      const cardsBeforePartial = told.length;
       const partial = await runAgent("Draft both notes", { skipHistory: true, toolNames: ["draft_new_email"] });
       const lines = partial.split("\n");
-      const [created, rejected] = failedAttempt === 1 ? [two, one] : [one, two];
-      assert(lines.filter(line => line === created).length === 1 && !lines.includes(rejected) &&
+      const [createdTo, rejected] = failedAttempt === 1 ? [second.to, one] : [first.to, two];
+      assert(told.slice(cardsBeforePartial).some(card => card.text.includes(`To: ${createdTo}`)) && !lines.includes(rejected) &&
         lines.filter(line => line.includes("Gmail rejected the new draft. No draft was created.")).length === 1,
-        `a rejection stays visible regardless of which draft succeeded: ${partial}`);
+        `a rejection stays visible regardless of which draft succeeded (its card shows the other): ${partial}`);
     }
   } finally {
     gmail.users.drafts.create = create;
@@ -3350,10 +3360,12 @@ await expectCancelled("delete_task", async (row) => {
       const bothFailed = await runAgent("Draft two notes to the same person", { skipHistory: true, toolNames: ["draft_new_email"] });
       const failureLines = bothFailed.split("\n").filter(line => line.includes(rejectMsg));
       assert(failureLines.length === 2 &&
-        failureLines.some(line => line.includes("subject=First attempt")) &&
-        failureLines.some(line => line.includes("subject=Second attempt")),
+        failureLines.some(line => line.includes("on 'First attempt'")) &&
+        failureLines.some(line => line.includes("on 'Second attempt'")),
         `two failed creates to the same recipient stay distinct: ${bothFailed}`);
       assert(failureLines[0] !== failureLines[1], "identical canned text still renders as two distinguishable lines");
+      assert(failureLines.every(line => !/\b(?:tool|op|draft_id|email_id)=/.test(line)),
+        `owner-facing failures carry no internal marks: ${failureLines.join(" | ")}`);
     } finally {
       gmail.users.drafts.create = createDraft;
     }
@@ -3377,14 +3389,15 @@ await expectCancelled("delete_task", async (row) => {
       return modelReply({ text: "One draft is ready." });
     };
     try {
+      const cardsBeforeMixed = told.length;
       const mixed = await runAgent("Draft two notes", { skipHistory: true, toolNames: ["draft_new_email"] });
       const mixedLines = mixed.split("\n");
-      assert(mixedLines.includes("Draft created for same-recipient@reliable.example on 'Sibling succeeded'."),
-        `successful sibling create is acknowledged: ${mixed}`);
+      assert(told.slice(cardsBeforeMixed).some(card => card.text.includes("Subject: Sibling succeeded")),
+        `successful sibling create is shown on its own card: ${mixed}`);
       assert(mixedLines.filter(line => line.includes(rejectMsg)).length === 1,
         `only the failed create keeps a recovery notice: ${mixed}`);
-      assert(mixedLines.some(line => line.includes(rejectMsg) && line.includes("subject=Failed then sibling")),
-        `the remaining failure names its own create: ${mixed}`);
+      assert(mixedLines.includes(rejectMsg),
+        `the one remaining failure is its own plain message, with no internal marks: ${mixed}`);
     } finally {
       gmail.users.drafts.create = createDraft;
     }
@@ -3413,8 +3426,8 @@ await expectCancelled("delete_task", async (row) => {
       const threadFails = sameThread.split("\n").filter(line =>
         line.includes("I couldn't read the original email. No reply draft was created."));
       assert(threadFails.length === 2 && new Set(threadFails).size === 2 &&
-        threadFails.every(line => line.includes(`email_id=${threadMail.id}`) && line.includes("op=")),
-        `separate reply ops on the same thread keep two distinguishable failures: ${sameThread}`);
+        threadFails.every(line => !line.split(/[^\w-]+/).includes(threadMail.id) && !line.includes("op=")),
+        `separate reply ops on the same thread keep two distinguishable failures without internal ids: ${sameThread}`);
     } finally {
       gmail.users.messages.get = getMsg;
     }
@@ -3556,8 +3569,9 @@ await expectCancelled("delete_task", async (row) => {
           "identical arguments still produce two recovery identities");
         const rendered = renderEmailOutcomes(idJournal, "").split("\n").filter(line => line.includes(rejectMsg));
         assert(rendered.length === 2 && rendered[0] !== rendered[1] &&
-          rendered.every(line => line.includes("tool=draft_new_email") && line.includes("op=")),
-          `identical-arg failures stay distinguishable: ${rendered.join(" | ")}`);
+          rendered.every(line => !line.includes("tool=") && !line.includes("op=")) &&
+          rendered.some(line => line.endsWith("1 of 2)")) && rendered.some(line => line.endsWith("2 of 2)")),
+          `identical-arg failures stay distinguishable by order, without internal marks: ${rendered.join(" | ")}`);
         assert(emailWriteDedupeKey("draft_new_email", identical) ===
           emailWriteDedupeKey("draft_new_email", { ...identical }),
           "argument dedupe key is unchanged for the same inputs");
@@ -3988,14 +4002,30 @@ await expectCancelled("delete_task", async (row) => {
     if (++steps === 1) return modelReply({ tools: [{ name: "draft_new_email", input: { ...first, subject: "Before model failure" } }] });
     throw new Error("model failed after Gmail and Telegram acknowledged their writes");
   };
-  const failed = await runAgent("Draft a note", { skipHistory: true, toolNames: ["draft_new_email"] });
-  assert(failed.includes("Draft created for outcome-one@reliable.example on 'Before model failure'."), "the outcome survives the model failure");
+  const cardsBeforeFailure = told.length;
+  let modelFailure: unknown;
+  try {
+    await runAgent("Draft a note", { skipHistory: true, toolNames: ["draft_new_email"] });
+  } catch (error) {
+    modelFailure = error;
+  }
+  // The draft's card is its announcement; with nothing else to show, the model failure
+  // still reaches the turn as a failure rather than an empty success.
+  assert(modelFailure instanceof Error &&
+    told.slice(cardsBeforeFailure).some(card => card.text.includes("Subject: Before model failure")),
+    "the outcome survives the model failure on its card, and the failure is still reported");
 
   const confirmation = { chatId: 94, messageId: 250_000 + nextTurn() };
   const grant = issueGrant({ source: "owner_chat", confirmation, ownerText: "Draft the delegated note" });
   steps = 0;
-  chatScript = () => ++steps === 1 ? modelReply({ tools: [{ name: "test_delegate", input: {} }] })
-    : modelReply({ text: "The draft is ready for review." });
+  let delegatedShown = false;
+  chatScript = (params) => {
+    if (++steps === 1) return modelReply({ tools: [{ name: "test_delegate", input: {} }] });
+    const result = params.messages.at(-1);
+    delegatedShown ||= result?.role === "tool" && String(result.content).includes("Already shown to Vishnu");
+    return modelReply({ text: "The draft is ready for review." });
+  };
+  const cardsBeforeDelegated = told.length;
   try {
     const delegated = await runAgent("Draft the delegated note", {
       toolNames: ["draft_new_email"], skipHistory: true, sendConfirmation: confirmation,
@@ -4008,8 +4038,10 @@ await expectCancelled("delete_task", async (row) => {
         },
       }],
     });
-    assert(delegated.split("\n").filter(line => line === "Draft created for outcome-one@reliable.example on 'Delegated receipt'.").length === 1 &&
-      delegated.endsWith("The draft is ready for review."), `delegated acknowledgment arrives exactly once: ${delegated}`);
+    assert(!delegated.includes("Draft created for") &&
+      told.slice(cardsBeforeDelegated).filter(card => card.text.includes("Subject: Delegated receipt")).length === 1 &&
+      delegated.endsWith("The draft is ready for review."), `delegated draft is announced once, by its card: ${delegated}`);
+    assert(delegatedShown, "Aadi's model is told the delegated draft's card is already shown");
   } finally {
     revokeGrant(grant.ref);
     chatScript = undefined;
