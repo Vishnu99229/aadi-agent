@@ -12,13 +12,14 @@ import {
   stripSignature,
 } from "../google/mail.js";
 
-const BODY_LIMIT = 8000;
+/** The longest body read_draft returns whole. A longer one comes back cut and marked [truncated]. */
+export const DRAFT_READ_LIMIT = 8000;
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "read_draft",
   description:
-    "Read a Gmail draft's exact plain-text body plus its To, Cc and Subject so you can show it to Vishnu in chat. Omit draft_id to read the latest draft waiting for his approval. Read-only; never sends.",
+    "Read a Gmail draft's exact plain-text body plus its To, Cc and Subject, to show it to Vishnu in chat or to revise its body with update_draft (call it with the draft_id first whenever you have seen only part of the body). Omit draft_id to read the latest draft waiting for his approval. Read-only; never sends.",
   inputSchema: {
     type: "object",
     properties: {
@@ -56,8 +57,8 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   );
   const characters = Array.from(text);
   const body =
-    characters.length > BODY_LIMIT
-      ? `${characters.slice(0, BODY_LIMIT).join("")}\n[truncated]`
+    characters.length > DRAFT_READ_LIMIT
+      ? `${characters.slice(0, DRAFT_READ_LIMIT).join("")}\n[truncated]`
       : characters.join("");
 
   noteShownPeople(turn, headerPeople(messageHeader(headers, "To"), messageHeader(headers, "Cc")), "draft", draftId);

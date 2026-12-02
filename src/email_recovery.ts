@@ -385,7 +385,7 @@ export function emailRecoveryFor(
     ? { tool: "resend_draft_card", arguments: { draft_id: draftId } }
     : readDraft;
   else if (reason === "provider_read_failed" && (tool === "draft_reply" || tool === "start_sequence") && sourceMessageId) next = { tool: "read_email", arguments: { id: sourceMessageId, account } };
-  else if ((reason === "provider_read_failed" || reason === "provider_rejected") && draftId && status !== "superseded" && status !== "discarded") next = readDraft;
+  else if ((reason === "provider_read_failed" || reason === "provider_rejected" || reason === "body_not_read") && draftId && status !== "superseded" && status !== "discarded") next = readDraft;
   else if (reason === "refused" || reason === "excluded" || reason === "already_handled") {
     next = { owner_input: reason === "excluded" ? "A different eligible thread in work Sent mail is required."
       : reason === "already_handled" ? "No further confirmation is needed for this command." : userMessage };

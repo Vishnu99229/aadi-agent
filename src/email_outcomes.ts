@@ -262,7 +262,9 @@ export function sentOutcomeLine(to: string, sentAt?: string | null, subject?: st
 export type EmailFailureReason =
   | "input_needed" | "choice_required" | "not_authorized" | "refused" | "excluded"
   | "approval_required" | "already_handled" | "provider_read_failed" | "provider_rejected"
-  | "write_unconfirmed" | "draft_closed" | "draft_missing" | "message_missing" | "card_not_shown";
+  | "write_unconfirmed" | "draft_closed" | "draft_missing" | "message_missing" | "card_not_shown"
+  /** A draft body was to be replaced before its whole current body had been read. Nothing was written. */
+  | "body_not_read";
 
 export class EmailOperationError extends Error {
   constructor(

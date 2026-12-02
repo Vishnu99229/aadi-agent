@@ -1,4 +1,4 @@
-// Regression checks for the four live-Telegram draft defects (T01–T27):
+// Regression checks for the four live-Telegram draft defects (T01–T32):
 //   P1.1 an open draft is the turn's referent, ahead of keyword-matched history;
 //   P1.2 a revision keeps every field and fact it was not asked to change;
 //   P2.1 owner-facing failures carry no internal identity marks;
@@ -7,8 +7,10 @@
 import type { Api } from "grammy";
 import type { gmail_v1 } from "googleapis";
 import {
+  ACTIVE_BODY_LIMIT,
   activeEditableEmail,
   applyOwnerContextTurn,
+  draftBodyPreview,
   focusSelectedDraft,
   formatPendingAction,
   getPendingAction as getChatAction,
@@ -46,9 +48,10 @@ import {
 import { setGoogleAccountForTests, type LoadedGoogleAccount } from "../src/google/auth.ts";
 import { setGmailClientForTests } from "../src/google/mail.ts";
 import { setCompleteForTests, type CompleteParams, type CompleteResult } from "../src/llm.ts";
-import { setReplyCheckerForTests, type CheckInput } from "../src/reply_checker.ts";
+import { NOT_CHECKED_LABEL, setReplyCheckerForTests, type CheckInput } from "../src/reply_checker.ts";
 import { JOB } from "../src/model_settings.ts";
 import { handler as draftNewEmail } from "../src/tools/draft_new_email.ts";
+import { DRAFT_READ_LIMIT } from "../src/tools/read_draft.ts";
 import { changedFields, definition as updateDraftDefinition, handler as updateDraft } from "../src/tools/update_draft.ts";
 import { modelReply, nextMessageId } from "./fakes.ts";
 
@@ -78,6 +81,8 @@ const sends: string[] = [];
 let counter = 0;
 /** Gmail refuses to create a draft to this address. */
 let rejectCreateTo: string | undefined;
+/** The next this many draft reads fail at Gmail (a server error, not a missing draft). */
+let failDraftGets = 0;
 const headerOf = (raw: string, name: string) =>
   new RegExp(`^${name}: (.*)$`, "im").exec(raw.split(/\r?\n\r?\n/)[0] ?? "")?.[1]?.trim() ?? "";
 function bodyOf(raw: string): string {
@@ -107,6 +112,10 @@ const gmail = {
         return { data: { id, message: { id, threadId: `thread-${id}` } } };
       },
       get: async ({ id }: { id: string }) => {
+        if (failDraftGets > 0) {
+          failDraftGets -= 1;
+          throw Object.assign(new Error("Gmail backend error"), { code: 500 });
+        }
         const draft = drafts.get(id);
         if (!draft) {
           throw Object.assign(new Error("missing"), { code: 404 });
@@ -739,9 +748,181 @@ const statusOf = (input: CheckInput | undefined, name: string) => input?.tools.f
     cards.slice(before).filter((card) => card.text.includes("Subject: Clean card")).length === 1,
     `T27 a clean card-only turn: ${JSON.stringify(reply)} (checks: ${checks.length})`);
 }
+// ---- Long drafts: a partial preview is never the body (Codex P2 on #53, action_context) ----
+// The chat context carries at most ACTIVE_BODY_LIMIT characters of a body. A longer draft
+// is a marked partial preview, and update_draft replaces its body only after read_draft
+// returned the whole of it in an earlier step.
+const LONG_TAIL = "Last point: the 30 June renewal and the INR 2,40,000 retainer stay exactly as agreed.";
+const longPoints = (count: number) => Array.from({ length: count }, (_, index) =>
+  `Point ${index + 1}: site ${index + 1} keeps its own owner, its budget line and its review date in the plan.`);
+const longBody = ["Hi Rhea,", ...longPoints(60), LONG_TAIL].join("\n\n");
+assert(longBody.length > ACTIVE_BODY_LIMIT && longBody.length <= DRAFT_READ_LIMIT, `the long body sits between the two limits: ${longBody.length}`);
+const ownerTurn = (text: string, toolNames: string[]) => runOwnerTurn(text, {
+  ownerText: text, guardText: text, chatId: OWNER, sendConfirmation: confirmation(),
+  toolNames, skipHistory: true, saveUserMessage: false, saveAssistantMessage: false,
+});
+const toolContents = (params: CompleteParams) =>
+  params.messages.filter((message) => message.role === "tool").map((message) => String(message.content));
+
+// T28: the context says which it is. A short body is complete; a long one is a partial
+// preview under its own tag, without its ending, with its true length and the read it needs.
+const rhea = await draft("rhea@xi.example", "Rollout plan", longBody);
+{
+  assert(draftBodyPreview("x".repeat(ACTIVE_BODY_LIMIT)).complete && !draftBodyPreview("x".repeat(ACTIVE_BODY_LIMIT + 1)).complete &&
+    draftBodyPreview("\u{1F600}".repeat(ACTIVE_BODY_LIMIT)).complete, "T28 the preview limit counts characters");
+  assert(leeContext.includes(`"body":"complete, below"`) && leeContext.includes("Its complete body"), `T28 a short body is marked complete: ${leeContext}`);
+  assert(getChatAction(OWNER)?.email?.draftId === rhea.id, "T28 the long draft is the open email");
+  const context = formatPendingAction(getChatAction(OWNER)!);
+  assert(context.includes(`"body":"partial preview only: the first ${ACTIVE_BODY_LIMIT} of ${longBody.length} characters"`) &&
+    context.includes("A PARTIAL PREVIEW of its body") && context.includes("<active_draft_preview>\nHi Rhea,") &&
+    !context.includes("<active_draft_body>") && !context.includes(LONG_TAIL) && context.includes("call read_draft with this draft_id"),
+    `T28 a long body is a marked partial preview: ${context.slice(0, 700)}`);
+}
+
+// T29: a body change on the long draft. A body written in the same step as its read is
+// refused and writes nothing; once the read is in front of the model it revises from the
+// whole body, links the retry, and the draft keeps everything past the preview. The
+// resolved refusal is not shown to Vishnu.
+{
+  const revised = longBody.replace("Hi Rhea,", "Hello Rhea, here is the updated rollout plan.");
+  const fromPreview = Array.from(revised).slice(0, ACTIVE_BODY_LIMIT).join("");
+  const seen: string[] = [];
+  let afterRefusal = "";
+  let step = 0;
+  chat = (params) => {
+    step += 1;
+    if (step === 1) {
+      return modelReply({ tools: [
+        { name: "read_draft", input: { draft_id: rhea.id } },
+        { name: "update_draft", input: { draft_id: rhea.id, body: fromPreview } },
+      ] });
+    }
+    if (step === 2) {
+      seen.push(...toolContents(params));
+      afterRefusal = stored(rhea.id).body;
+      const operation = /"operation":"([^"]+)"/.exec(seen.join("\n"))?.[1];
+      return modelReply({ tools: [{ name: "update_draft", input: { draft_id: rhea.id, body: revised, ...(operation ? { retry_of: operation } : {}) } }] });
+    }
+    return modelReply({ text: "I changed the opening line." });
+  };
+  let reply = "";
+  try {
+    reply = await ownerTurn("Change the opening line of the draft to: Hello Rhea, here is the updated rollout plan.", ["update_draft", "read_draft"]);
+  } finally {
+    chat = undefined;
+  }
+  assert(normal(afterRefusal) === normal(longBody), "T29 the body written beside its read was refused and wrote nothing");
+  assert(seen.some((content) => content.includes(`Draft ID: ${rhea.id}`) && content.includes(LONG_TAIL) && !content.includes("[truncated]")),
+    "T29 read_draft returned the whole body");
+  assert(seen.some((content) => content.includes("hadn't read this whole draft") && content.includes(`"tool":"read_draft"`)),
+    `T29 the refusal points the model to read_draft: ${seen.join(" | ").slice(0, 600)}`);
+  const saved = stored(rhea.id);
+  assert(normal(saved.body) === normal(revised) && saved.body.includes(LONG_TAIL) && saved.subject === "Rollout plan" &&
+    saved.to.includes("rhea@xi.example"), `T29 the revision kept everything past the preview, the subject and the recipient: ${saved.body.slice(-200)}`);
+  assert(!reply.includes("hadn't read") && !INTERNAL_MARKS.test(reply), `T29 the resolved refusal is not shown: ${reply}`);
+}
+
+// T30: a subject-only change on the long draft needs no read. The body Gmail holds is kept
+// exactly, and the result says only the subject changed.
+{
+  const before = stored(rhea.id).body;
+  let step = 0;
+  chat = () => ++step === 1
+    ? modelReply({ tools: [{ name: "update_draft", input: { draft_id: rhea.id, subject: "Rollout plan v2" } }] })
+    : modelReply({});
+  let reply = "";
+  try {
+    reply = await ownerTurn("Change the subject to Rollout plan v2", ["update_draft", "read_draft"]);
+  } finally {
+    chat = undefined;
+  }
+  assert(stored(rhea.id).subject === "Rollout plan v2" && normal(stored(rhea.id).body) === normal(before),
+    `T30 subject changed, the long body kept exactly: ${stored(rhea.id).subject}`);
+  assert(reply.includes("(subject changed)") && !reply.includes("hadn't read") && !INTERNAL_MARKS.test(reply), `T30 one plain line: ${reply}`);
+}
+
+// T31: the full body could not be retrieved. (a) read_draft fails at Gmail: a body change
+// is refused, nothing is written, and Vishnu is told plainly. (b) A draft longer than
+// read_draft returns whole keeps its body even after a read.
+{
+  const before = stored(rhea.id).body;
+  let step = 0;
+  chat = () => {
+    step += 1;
+    if (step === 1) {
+      failDraftGets = 1;
+      return modelReply({ tools: [{ name: "read_draft", input: { draft_id: rhea.id } }] });
+    }
+    return step === 2
+      ? modelReply({ tools: [{ name: "update_draft", input: { draft_id: rhea.id, body: `Hi Rhea,\n\nShorter plan.` } }] })
+      : modelReply({ text: "I couldn't read the whole draft, so I left it as it is." });
+  };
+  let reply = "";
+  try {
+    reply = await ownerTurn("Make the draft shorter", ["update_draft", "read_draft"]);
+  } finally {
+    failDraftGets = 0;
+    chat = undefined;
+  }
+  assert(normal(stored(rhea.id).body) === normal(before), "T31a a failed read leaves the body untouched");
+  assert(reply.split("\n").filter((line) => line === "I hadn't read this whole draft yet, so its body was not changed.").length === 1 &&
+    !INTERNAL_MARKS.test(reply), `T31a the refusal is shown once, plainly: ${reply}`);
+
+  const hugeBody = ["Hi Sam,", ...longPoints(100), LONG_TAIL].join("\n\n");
+  assert(hugeBody.length > DRAFT_READ_LIMIT, `the huge body is past the read limit: ${hugeBody.length}`);
+  const sam = await draft("sam@rho.example", "Full plan", hugeBody);
+  const seen: string[] = [];
+  step = 0;
+  chat = (params) => {
+    step += 1;
+    if (step === 1) return modelReply({ tools: [{ name: "read_draft", input: { draft_id: sam.id } }] });
+    if (step === 2) {
+      seen.push(...toolContents(params));
+      return modelReply({ tools: [{ name: "update_draft", input: { draft_id: sam.id, body: hugeBody.replace("Hi Sam,", "Hello Sam,") } }] });
+    }
+    return modelReply({ text: "Its greeting is unchanged." });
+  };
+  try {
+    reply = await ownerTurn("Change the greeting to Hello Sam", ["update_draft", "read_draft"]);
+  } finally {
+    chat = undefined;
+  }
+  assert(seen.some((content) => content.includes("[truncated]")), "T31b read_draft could not return the whole body");
+  assert(normal(stored(sam.id).body) === normal(hugeBody), "T31b the body was not replaced");
+  assert(reply.includes("This draft is too long for me to rewrite in chat without losing part of it") && !INTERNAL_MARKS.test(reply),
+    `T31b Vishnu is told why: ${reply}`);
+}
+
+// T32: the card-only fix with the checker unavailable. A turn whose read failed is not
+// reduced to its card: the empty reply goes out under the not-checked label, as before #53.
+{
+  checks.length = 0;
+  setReplyCheckerForTests((input) => {
+    checks.push(input);
+    return { status: "unavailable", reason: "error", ms: 0 };
+  });
+  let step = 0;
+  chat = () => ++step === 1
+    ? modelReply({ tools: [
+      { name: "draft_new_email", input: { to: "omi@pi.example", subject: "Checker down", body: "Short note." } },
+      { name: "read_email", input: { id: "missing-message", account: "work" } },
+    ] })
+    : modelReply({});
+  let reply = "";
+  try {
+    reply = await runAgent("Draft a note to omi@pi.example and summarize the latest email", {
+      skipHistory: true, saveUserMessage: false, saveAssistantMessage: false, toolNames: ["draft_new_email", "read_email"],
+    });
+  } finally {
+    chat = undefined;
+  }
+  assert(checks.length === 1 && statusOf(checks[0], "read_email") === "failed", "T32 the reply went to the (unavailable) check with the failed read on record");
+  assert(reply !== DRAFT_CARD_ONLY && reply.includes(NOT_CHECKED_LABEL) && reply.includes("I couldn't produce a text response.") &&
+    !reply.includes("Draft created for"), `T32 not reduced to the card when the checker is down: ${JSON.stringify(reply)}`);
+}
 setReplyCheckerForTests(undefined);
 
 setCompleteForTests(undefined);
 console.log = log;
-console.log("draft fidelity checks passed (T01–T27).");
+console.log("draft fidelity checks passed (T01–T32).");
 process.exit(0);

@@ -1,6 +1,7 @@
 import type { LlmTool } from "../llm.js";
 import { randomUUID } from "node:crypto";
 import {
+  draftBodyPreview,
   draftChange,
   lockedScheduleForDraft,
   scheduleSyncNotice,
@@ -25,6 +26,7 @@ import {
   stripSignature,
 } from "../google/mail.js";
 import { dropSelf, toAddressList } from "./draft_reply.js";
+import { DRAFT_READ_LIMIT } from "./read_draft.js";
 import type { ToolTurn } from "./index.js";
 import { sameConversation } from "../subject_logic.js";
 import { parseAddressList } from "../address_list.js";
@@ -61,7 +63,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       body: {
         type: "string",
         description:
-          "The complete replacement plain-text body, written as Vishnu, revised from the draft's current body (read_draft, or the active draft in context). Omit it to keep the current body exactly, for example when only the subject, To or Cc change. When he asks for a shorter or differently worded body, cut or reword the current one: keep its purpose and every fact, and add no meeting, request, claim or commitment he did not ask for. Do not add a sign-off or name; Gmail appends the signature.",
+          "The complete replacement plain-text body, written as Vishnu, revised from the draft's whole current body: what read_draft returned, or the active draft's body in context when it is marked complete. A partial preview is never the body: call read_draft first (a draft longer than the preview is refused a body until read_draft has returned it in an earlier step). Omit it to keep the current body exactly, for example when only the subject, To or Cc change. When he asks for a shorter or differently worded body, cut or reword the current one: keep its purpose and every fact, and add no meeting, request, claim or commitment he did not ask for. Do not add a sign-off or name; Gmail appends the signature.",
       },
       cc: {
         description:
@@ -240,6 +242,26 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   noteEmailTarget("update_draft", {
     account: account.id, draft_id: draftId, thread_id: writeThreadId, to, cc, bcc, subject,
   });
+  // A replacement body the model wrote is only as whole as the body it saw. Chat context
+  // shows a long draft only in part, so its body is replaced only after a full read_draft
+  // in an earlier step; a draft too long for read_draft to return whole keeps its body.
+  // Measured on the body Gmail holds now, before anything is written.
+  if (typeof values.body === "string" && turn?.modelCalled) {
+    const evidence = { draftId, account: account.id, recipient: to };
+    const held = draftBodyPreview(current.body);
+    if (held.characters > DRAFT_READ_LIMIT) {
+      throw new EmailOperationError(
+        "This draft is too long for me to rewrite in chat without losing part of it, so its body was not changed. I can still change its subject or recipients; edit the body in Gmail.",
+        "refused", evidence,
+      );
+    }
+    if (!held.complete && !turn.readEarlier?.("read_draft", { draft_id: draftId })) {
+      throw new EmailOperationError(
+        "I hadn't read this whole draft yet, so its body was not changed.",
+        "body_not_read", evidence,
+      );
+    }
+  }
   const result = await emailProviderWrite(() => gmail.users.drafts.update({
     userId: "me",
     id: draftId,
