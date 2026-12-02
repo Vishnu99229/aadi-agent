@@ -281,6 +281,25 @@ export function checkRetryPrompt(result: Extract<CheckResult, { status: "checked
   ].join("\n");
 }
 
+/**
+ * A line for each tool this turn that did not finish as asked and that no code-written line
+ * shows, from its record (name and status). Used when no checked model reply can say it.
+ */
+export function failureLines(tools: readonly CheckedTool[]): string[] {
+  const lines: string[] = [];
+  for (const tool of tools) {
+    if (tool.status === "ok") {
+      continue;
+    }
+    const what = tool.name.split("_").join(" ");
+    const line = tool.status === "uncertain" ? `Not confirmed: ${what}.` : `Not done: ${what}.`;
+    if (!lines.includes(line)) {
+      lines.push(line);
+    }
+  }
+  return lines;
+}
+
 /** A line for each write that went through and has no code-written outcome line of its own. */
 export function changeLines(tools: readonly CheckedTool[], hasOwnLine: (tool: CheckedTool) => boolean): string[] {
   const lines: string[] = [];

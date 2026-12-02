@@ -94,11 +94,6 @@ export interface ToolTurn {
   /** Set only by the agent loop on the model's own tool calls. The command-guarantee
    *  fallback, workflows and other code paths never set it. */
   modelCalled?: boolean;
-  /** Set only by dispatch, from this turn's own record of successful calls: whether this
-   *  exact read returned in an earlier step than this call's, so the model had its result
-   *  in front of it when it wrote this call. A read in the same step does not count. Never
-   *  trust a value a caller passes in. */
-  readEarlier?: (tool: string, input: Record<string, unknown>) => boolean;
   /** Telegram context for the current user message (react only). */
   ctx?: { react: (emoji: string) => Promise<unknown> };
 }

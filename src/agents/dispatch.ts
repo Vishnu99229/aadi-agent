@@ -389,16 +389,7 @@ async function runCall(
     // The test seam stands in for the handler only: every check above still ran.
     let intercepted: string | undefined;
     // Whatever the caller said, the own-turn mark comes from the turn context.
-    const handlerTurn: ToolTurn = {
-      ...turn,
-      ownTurn: isOwnChatTurn(ctx, turn.confirmation),
-      // So is what this turn already read. doneCalls holds every call that succeeded this
-      // turn; a read called in this same step ran beside this call, unseen by the model.
-      readEarlier: (name, args) =>
-        toolOwnership(name)?.effect === "read" &&
-        !turn.calledTools.includes(name) &&
-        ctx.doneCalls.has(stableKey(name, args)),
-    };
+    const handlerTurn: ToolTurn = { ...turn, ownTurn: isOwnChatTurn(ctx, turn.confirmation) };
     try {
       intercepted = toolInterceptor?.(call, handlerTurn);
       stubbed = intercepted !== undefined;

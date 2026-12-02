@@ -53,6 +53,7 @@ import {
 import {
   changeLines,
   checkReply,
+  failureLines,
   checkRetryPrompt,
   NOT_CHECKED_LABEL,
   NOTHING_CHANGED_TEXT,
@@ -923,9 +924,9 @@ async function runAgentLoop(
    * outcome no code-written line shows Vishnu: a failed read, a refusal that exists only in
    * the tool's own result, a write without a recorded recovery. Counted from the dispatch
    * records, never from any reply's words. While one remains, the reply has to come from
-   * the model and go through the reply check.
+   * the model and go through the reply check, and a reply no check could confirm names them.
    */
-  let unreportedFailures = 0;
+  const unreportedFailures: CheckedTool[] = [];
   function noteToolReceipt(
     receipt: ToolReceipt,
     extra: {
@@ -957,20 +958,21 @@ async function runAgentLoop(
         }
       }
     }
-    if (status !== "ok" && !shownByCode) {
-      unreportedFailures += 1;
-    }
     if (effect && effect !== "read" && receipt.success && !extra.recovery) {
       turnContext.emailTurn.changed.add(receipt.name);
     }
     const writes = effect === "draft" || effect === "write" || effect === "external";
-    checkedTools.push({
+    const checked: CheckedTool = {
       name: receipt.name,
       effect: effect ?? (metaTools.has(receipt.name) ? "task" : "unknown"),
       status,
       records: [...(extra.recordIds ?? [])],
       ...(writes && receipt.content ? { note: statusLine(receipt.content) } : {}),
-    });
+    };
+    checkedTools.push(checked);
+    if (status !== "ok" && !shownByCode) {
+      unreportedFailures.push(checked);
+    }
   }
   const draftBodies: string[] = [];
   let searchSources: SearchHit[] = [];
@@ -982,10 +984,13 @@ async function runAgentLoop(
   // back to Aadi's own loop (whose reply is checked), and the morning brief is a
   // scheduled report started by code or /brief, not a reply.
   const checksReplies = !options.delegation && options.task !== "brief";
-  /** Code-written lines for writes the email journal has no line for. */
+  /** Code-written lines for writes the email journal has no line for, then one for each
+   *  tool that did not finish and that no code-written line shows: from the records, for a
+   *  reply no check could confirm. */
   const fallbackLead = (nothingLine: boolean): string[] => {
     const lines = changeLines(checkedTools, (tool) => tool.records.length > 0 || hasEmailRecovery(tool.name));
-    return lines.length > 0 || hasEmailOutcomeLines(journal) || !nothingLine ? lines : [NOTHING_CHANGED_TEXT];
+    const lead = lines.length > 0 || hasEmailOutcomeLines(journal) || !nothingLine ? lines : [NOTHING_CHANGED_TEXT];
+    return [...lead, ...failureLines(unreportedFailures)];
   };
   /** The reply as the checker sees it: his words, the draft, and this turn's records. */
   const checkInputFor = (reply: string): CheckInput => ({
@@ -1020,8 +1025,10 @@ async function runAgentLoop(
       `reply check: verdict=${entry.verdict} action=${action}${entry.model ? ` model=${entry.model}` : ""}${entry.reason ? ` reason=${entry.reason}` : ""} ms=${entry.ms}`,
     );
   };
-  /** Outcome lines first, then the reply under a label: never blocked silently. */
-  const unchecked = (reply: string): string => [...fallbackLead(true), `${NOT_CHECKED_LABEL}\n${reply}`].join("\n\n");
+  /** Outcome lines first, then the reply under a label: never blocked silently. With no
+   *  reply of the model's own, the records' lines stand alone, not a stock sentence. */
+  const unchecked = (reply: string | undefined): string =>
+    [...fallbackLead(true), ...(reply ? [`${NOT_CHECKED_LABEL}\n${reply}`] : [])].join("\n\n");
   const withheld = (): string => [...fallbackLead(true), UNCONFIRMED_TEXT].join("\n\n");
   const formatProblem = (): string => [...fallbackLead(false), FORMAT_PROBLEM_TEXT].join("\n\n");
   /** A model-written reply the loop can't retry any more: one check, then send, label or withhold. */
@@ -1273,7 +1280,7 @@ async function runAgentLoop(
     // reply goes on to the reply check below, whose hides_failure verdict makes the
     // model say what did not happen.
     const outcomesAreComplete =
-      unreportedFailures === 0 && !journal.uncertain && journal.inFlight === 0;
+      unreportedFailures.length === 0 && !journal.uncertain && journal.inFlight === 0;
     if (
       !responseText && collectedText.length === 0 && !options.delegation && journal.writes.size > 0 &&
       checkRetry === "none" && outcomesAreComplete
@@ -1312,7 +1319,12 @@ async function runAgentLoop(
       if (result.status === "unavailable") {
         recordCheck(result, "sent_unchecked");
         succeeded = !toolFailed;
-        return saveReply(unchecked(finalReply), saveAssistantMessage);
+        // The model wrote nothing and something did not finish: say what, from the records.
+        const modelWroteNothing = !responseText && collectedText.length === 0;
+        return saveReply(
+          unchecked(modelWroteNothing && unreportedFailures.length > 0 ? undefined : finalReply),
+          saveAssistantMessage,
+        );
       }
       if (result.verdict !== "ok") {
         if (checkRetry === "none") {

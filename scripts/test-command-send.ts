@@ -2870,10 +2870,16 @@ await expectCancelled("delete_task", async (row) => {
   await expectRecovery("update_draft", { draft_id: draftId, body }, "Change the draft", "provider_read_failed", false);
   await expectRecovery("confirm_send_pending_draft", { draft_id: draftId }, "Send it now", "provider_read_failed", false);
   unreadableDrafts.delete(draftId);
+  // A model-written body names the version of the body it was revised from; read_draft gives it.
+  const read = dispatch("read_draft", { draft_id: draftId }, "Read the draft");
+  const readOutput = await read.result;
+  read.close();
+  const baseVersion = /Body version: (\S+)/.exec(readOutput.content)?.[1];
+  assert(baseVersion?.startsWith("bv-"), `read_draft gives the body version: ${readOutput.content}`);
   const update = users.drafts.update;
   try {
     users.drafts.update = fail as typeof update;
-    await expectRecovery("update_draft", { draft_id: draftId, body }, "Change the draft", "write_unconfirmed", true);
+    await expectRecovery("update_draft", { draft_id: draftId, body, base_version: baseVersion }, "Change the draft", "write_unconfirmed", true);
   } finally {
     users.drafts.update = update;
   }

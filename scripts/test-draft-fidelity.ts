@@ -1,4 +1,4 @@
-// Regression checks for the four live-Telegram draft defects (T01–T32):
+// Regression checks for the four live-Telegram draft defects (T01–T36):
 //   P1.1 an open draft is the turn's referent, ahead of keyword-matched history;
 //   P1.2 a revision keeps every field and fact it was not asked to change;
 //   P2.1 owner-facing failures carry no internal identity marks;
@@ -7,10 +7,8 @@
 import type { Api } from "grammy";
 import type { gmail_v1 } from "googleapis";
 import {
-  ACTIVE_BODY_LIMIT,
   activeEditableEmail,
   applyOwnerContextTurn,
-  draftBodyPreview,
   focusSelectedDraft,
   formatPendingAction,
   getPendingAction as getChatAction,
@@ -28,6 +26,7 @@ import {
 import { composeWithEmailAgent, tryReviseLinkedDraft } from "../src/context_draft.ts";
 import { setContextEvidenceForTests } from "../src/context_lookup.ts";
 import { DRAFT_CARD_ONLY } from "../src/draft_confirm.ts";
+import { ACTIVE_BODY_LIMIT, draftBodyPreview, draftBodyVersion } from "../src/draft_body.ts";
 import {
   newEmailTurn,
   outcomeShownByCard,
@@ -187,13 +186,16 @@ let writer: (facts: string) => { subject: string; body: string } = (facts) => ({
   body: /Current body:\n([\s\S]*?)\n\nVishnu's correction/.exec(facts)?.[1]?.trim() ?? "Hi,",
 });
 let chat: ((params: CompleteParams) => CompleteResult) | undefined;
+/** The writer runs out of room: the provider reports max_tokens. */
+let writerCut = false;
 function contentOf(params: CompleteParams): string {
   return params.messages.map((message) => (typeof message.content === "string" ? message.content : "")).join("\n");
 }
 setCompleteForTests(async (params: CompleteParams): Promise<CompleteResult> => {
   if (params.role === JOB.draftRevision && params.jsonSchema) {
     writerCalls.push(params);
-    return modelReply({ text: JSON.stringify(writer(contentOf(params))) });
+    const reply = modelReply({ text: JSON.stringify(writer(contentOf(params))) });
+    return writerCut ? { ...reply, stopReason: "max_tokens" } : reply;
   }
   if (chat && params.tools.length > 0) {
     return chat(params);
@@ -777,12 +779,13 @@ const rhea = await draft("rhea@xi.example", "Rollout plan", longBody);
     context.includes("A PARTIAL PREVIEW of its body") && context.includes("<active_draft_preview>\nHi Rhea,") &&
     !context.includes("<active_draft_body>") && !context.includes(LONG_TAIL) && context.includes("call read_draft with this draft_id"),
     `T28 a long body is a marked partial preview: ${context.slice(0, 700)}`);
+  assert(!context.includes("body_version"), "T28 a partial preview carries no body version");
 }
 
-// T29: a body change on the long draft. A body written in the same step as its read is
-// refused and writes nothing; once the read is in front of the model it revises from the
-// whole body, links the retry, and the draft keeps everything past the preview. The
-// resolved refusal is not shown to Vishnu.
+// T29: a body change on the long draft. A body written beside its read, with no body version,
+// is refused and writes nothing; once the read is in front of the model it revises from the
+// whole body, passes the read's body version, links the retry, and the draft keeps
+// everything past the preview. The resolved refusal is not shown to Vishnu.
 {
   const revised = longBody.replace("Hi Rhea,", "Hello Rhea, here is the updated rollout plan.");
   const fromPreview = Array.from(revised).slice(0, ACTIVE_BODY_LIMIT).join("");
@@ -801,7 +804,10 @@ const rhea = await draft("rhea@xi.example", "Rollout plan", longBody);
       seen.push(...toolContents(params));
       afterRefusal = stored(rhea.id).body;
       const operation = /"operation":"([^"]+)"/.exec(seen.join("\n"))?.[1];
-      return modelReply({ tools: [{ name: "update_draft", input: { draft_id: rhea.id, body: revised, ...(operation ? { retry_of: operation } : {}) } }] });
+      const version = /Body version: (\S+)/.exec(seen.join("\n"))?.[1];
+      return modelReply({ tools: [{ name: "update_draft", input: {
+        draft_id: rhea.id, body: revised, ...(version ? { base_version: version } : {}), ...(operation ? { retry_of: operation } : {}),
+      } }] });
     }
     return modelReply({ text: "I changed the opening line." });
   };
@@ -812,8 +818,8 @@ const rhea = await draft("rhea@xi.example", "Rollout plan", longBody);
     chat = undefined;
   }
   assert(normal(afterRefusal) === normal(longBody), "T29 the body written beside its read was refused and wrote nothing");
-  assert(seen.some((content) => content.includes(`Draft ID: ${rhea.id}`) && content.includes(LONG_TAIL) && !content.includes("[truncated]")),
-    "T29 read_draft returned the whole body");
+  assert(seen.some((content) => content.includes(`Draft ID: ${rhea.id}`) && content.includes(LONG_TAIL) && !content.includes("[truncated]") &&
+    content.includes(`Body version: ${draftBodyVersion("work", rhea.id, longBody)}`)), "T29 read_draft returned the whole body and its version");
   assert(seen.some((content) => content.includes("hadn't read this whole draft") && content.includes(`"tool":"read_draft"`)),
     `T29 the refusal points the model to read_draft: ${seen.join(" | ").slice(0, 600)}`);
   const saved = stored(rhea.id);
@@ -887,14 +893,16 @@ const rhea = await draft("rhea@xi.example", "Rollout plan", longBody);
   } finally {
     chat = undefined;
   }
-  assert(seen.some((content) => content.includes("[truncated]")), "T31b read_draft could not return the whole body");
+  assert(seen.some((content) => content.includes("[truncated]") && content.includes("Body version: none")),
+    "T31b read_draft could not return the whole body, so it gave no body version");
   assert(normal(stored(sam.id).body) === normal(hugeBody), "T31b the body was not replaced");
   assert(reply.includes("This draft is too long for me to rewrite in chat without losing part of it") && !INTERNAL_MARKS.test(reply),
     `T31b Vishnu is told why: ${reply}`);
 }
 
 // T32: the card-only fix with the checker unavailable. A turn whose read failed is not
-// reduced to its card: the empty reply goes out under the not-checked label, as before #53.
+// reduced to its card, and with no model sentence to send, the failure is said from its
+// record instead of a stock "I couldn't produce a text response".
 {
   checks.length = 0;
   setReplyCheckerForTests((input) => {
@@ -917,12 +925,135 @@ const rhea = await draft("rhea@xi.example", "Rollout plan", longBody);
     chat = undefined;
   }
   assert(checks.length === 1 && statusOf(checks[0], "read_email") === "failed", "T32 the reply went to the (unavailable) check with the failed read on record");
-  assert(reply !== DRAFT_CARD_ONLY && reply.includes(NOT_CHECKED_LABEL) && reply.includes("I couldn't produce a text response.") &&
-    !reply.includes("Draft created for"), `T32 not reduced to the card when the checker is down: ${JSON.stringify(reply)}`);
+  assert(reply === "Not done: read email." && !reply.includes(NOT_CHECKED_LABEL) && !reply.includes("I couldn't produce a text response.") &&
+    !reply.includes("Draft created for") && !INTERNAL_MARKS.test(reply), `T32 the failure is said from its record when the checker is down: ${JSON.stringify(reply)}`);
 }
 setReplyCheckerForTests(undefined);
 
+// ---- Body versions: a body is replaced only from the body Gmail holds now (#53 follow-up) ----
+
+// T33: a body version names the mailbox, the draft and the exact body; line endings and
+// outer whitespace do not change it. The active record of a short draft carries it.
+{
+  const base = draftBodyVersion("work", "d-1", "Hi,\n\nBody.");
+  assert(base.startsWith("bv-") && base === draftBodyVersion("work", "d-1", "Hi,\r\n\r\nBody.\n") &&
+    base !== draftBodyVersion("personal", "d-1", "Hi,\n\nBody.") && base !== draftBodyVersion("work", "d-2", "Hi,\n\nBody.") &&
+    base !== draftBodyVersion("work", "d-1", "Hi,\n\nBody!"), "T33 a version names the mailbox, the draft and the exact body");
+  assert(leeContext.includes(`"body_version":"${draftBodyVersion("work", lee.id, "This is a test email.")}"`),
+    `T33 the active record carries the version of the body it shows: ${leeContext}`);
+}
+
+// T34: he edits the draft in Gmail after Aadi showed it. The version in the chat's record is
+// now old: a body written from that copy is refused and his Gmail edit stays. After a read,
+// the model revises from what Gmail holds, and the linked retry goes through.
+const tessBody = "Hi Tess,\n\nAgenda: budget and hiring.";
+const tess = await draft("tess@sigma.example", "Agenda", tessBody);
+{
+  const context = formatPendingAction(getChatAction(OWNER)!);
+  const shownVersion = /"body_version":"([^"]+)"/.exec(context)?.[1];
+  assert(shownVersion === draftBodyVersion("work", tess.id, tessBody), `T34 the active record versions the body it shows: ${context}`);
+  const gmailEdit = "Hi Tess,\n\nAgenda: budget, hiring and the offsite.";
+  drafts.set(tess.id, { ...stored(tess.id), body: gmailEdit });
+  const revised = "Hi Tess,\n\nAgenda: budget, hiring and the offsite. Please send numbers by Friday.";
+  const seen: string[] = [];
+  let afterRefusal = "";
+  let step = 0;
+  chat = (params) => {
+    step += 1;
+    if (step === 1) {
+      return modelReply({ tools: [{ name: "update_draft", input: {
+        draft_id: tess.id, body: `${tessBody} Please send numbers by Friday.`, base_version: shownVersion,
+      } }] });
+    }
+    if (step === 2) {
+      afterRefusal = stored(tess.id).body;
+      return modelReply({ tools: [{ name: "read_draft", input: { draft_id: tess.id } }] });
+    }
+    if (step === 3) {
+      seen.push(...toolContents(params));
+      const all = seen.join("\n");
+      const version = /Body version: (\S+)/.exec(all)?.[1];
+      const operation = /"operation":"([^"]+)"/.exec(all)?.[1];
+      return modelReply({ tools: [{ name: "update_draft", input: {
+        draft_id: tess.id, body: revised, ...(version ? { base_version: version } : {}), ...(operation ? { retry_of: operation } : {}),
+      } }] });
+    }
+    return modelReply({ text: "Added the deadline." });
+  };
+  let reply = "";
+  try {
+    reply = await ownerTurn("Add that they should send numbers by Friday", ["update_draft", "read_draft"]);
+  } finally {
+    chat = undefined;
+  }
+  assert(normal(afterRefusal) === normal(gmailEdit), "T34 the body written from the old copy wrote nothing: his Gmail edit stayed");
+  assert(seen.some((content) => content.includes("The draft changed since I read it") && content.includes(`"tool":"read_draft"`)),
+    `T34 the model is told the draft changed and to read it: ${seen.join(" | ").slice(0, 600)}`);
+  assert(seen.some((content) => content.includes(`Body version: ${draftBodyVersion("work", tess.id, gmailEdit)}`)), "T34 the read gives the new version");
+  assert(normal(stored(tess.id).body) === normal(revised), `T34 the revision was made from what Gmail holds: ${stored(tess.id).body}`);
+  assert(!reply.includes("changed since I read it") && !INTERNAL_MARKS.test(reply), `T34 the resolved refusal is not shown: ${reply}`);
+}
+
+// T35: a version names its draft: one taken from another draft never authorizes a body.
+{
+  const before = JSON.stringify(stored(rhea.id));
+  const tessVersion = draftBodyVersion("work", tess.id, normal(stored(tess.id).body));
+  let step = 0;
+  chat = () => ++step === 1
+    ? modelReply({ tools: [{ name: "update_draft", input: { draft_id: rhea.id, body: "Hi Rhea,\n\nA new plan.", base_version: tessVersion } }] })
+    : modelReply({ text: "I left the rollout draft as it is." });
+  let reply = "";
+  try {
+    reply = await ownerTurn("Rewrite the rollout draft", ["update_draft", "read_draft"]);
+  } finally {
+    chat = undefined;
+  }
+  assert(JSON.stringify(stored(rhea.id)) === before, "T35 another draft's version changed nothing");
+  assert(reply.includes("The draft changed since I read it, so its body was not changed.") && !INTERNAL_MARKS.test(reply), `T35 told plainly: ${reply}`);
+}
+
+// T36: the quick rewrite (tryReviseLinkedDraft) never writes a body it could not see or
+// return whole, or one Gmail no longer holds. (a) A draft too long for the writer goes to the
+// read-and-version path with no writer call and no write. (b) A writer reply cut at its
+// length limit writes nothing. (c) His Gmail edit made during the rewrite is kept.
+{
+  const longNote = ["Hi Uma,", ...longPoints(80), LONG_TAIL].join("\n\n");
+  assert(longNote.length > 6000 && longNote.length <= DRAFT_READ_LIMIT, `the long note fits read_draft but not the writer: ${longNote.length}`);
+  const uma = await draft("uma@tau.example", "Long note", longNote);
+  const calls = writerCalls.length;
+  const handed = await tryReviseLinkedDraft(OWNER, "Make it shorter");
+  assert(handed.kind === "miss" && handed.scope === undefined && handed.note.includes("call read_draft") &&
+    writerCalls.length === calls && normal(stored(uma.id).body) === normal(longNote),
+    `T36a handed over with no writer call and no write: ${JSON.stringify(handed)}`);
+
+  const vicBody = "Hi Vic,\n\nThe visit is on Tuesday at 10.";
+  const vic = await draft("vic@upsilon.example", "Visit", vicBody);
+  writerCut = true;
+  let cut: Awaited<ReturnType<typeof tryReviseLinkedDraft>>;
+  try {
+    cut = await tryReviseLinkedDraft(OWNER, "Make it shorter");
+  } finally {
+    writerCut = false;
+  }
+  assert(cut.kind === "miss" && normal(stored(vic.id).body) === normal(vicBody), `T36b a cut writer reply writes nothing: ${JSON.stringify(cut)}`);
+
+  const defaultWriter = writer;
+  const meanwhile = "Hi Vic,\n\nThe visit moved to Wednesday at 11.";
+  writer = () => {
+    drafts.set(vic.id, { ...stored(vic.id), body: meanwhile });
+    return { subject: "Visit", body: "Hi Vic,\n\nVisit: Tuesday, 10." };
+  };
+  let raced: Awaited<ReturnType<typeof tryReviseLinkedDraft>>;
+  try {
+    raced = await tryReviseLinkedDraft(OWNER, "Make it shorter");
+  } finally {
+    writer = defaultWriter;
+  }
+  assert(raced.kind === "miss" && raced.scope === "read_only" && raced.note === "The draft changed since I read it, so its body was not changed." &&
+    normal(stored(vic.id).body) === normal(meanwhile), `T36c his Gmail edit during the rewrite is kept: ${JSON.stringify(raced)}`);
+}
+
 setCompleteForTests(undefined);
 console.log = log;
-console.log("draft fidelity checks passed (T01–T32).");
+console.log("draft fidelity checks passed (T01–T36).");
 process.exit(0);

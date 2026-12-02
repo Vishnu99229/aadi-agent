@@ -21,6 +21,7 @@ import { isGoogleNotFound } from "./google/auth.js";
 import { parseAddressList } from "./address_list.js";
 import { routeMiss, type PreRouteResult } from "./pre_route.js";
 import { EmailOperationError, emailOutcomeTime } from "./email_outcomes.js";
+import { draftBodyVersion } from "./draft_body.js";
 
 /**
  * The linked draft has closed. Its record goes to the model as data and nothing is said
@@ -102,14 +103,32 @@ Shorter means fewer words for the same message. If the current body is already a
 Return the current subject unless his instruction gives a new one. Do not add a sign-off, and do not add a greeting the current body does not have.
 If the body has a greeting and RECIPIENT NAME says none, that greeting must be the NEUTRAL GREETING. Never invent the recipient's name.`;
 
-/** Keep the start of the facts and the latest instruction. Room for a whole ordinary email,
- *  so a revision sees all of it; only a very long one is clipped in the middle. */
+const FACTS_LIMIT = 6000;
+
+/** Keep the start of the facts and the latest instruction. Room for a whole ordinary email;
+ *  only a very long one is clipped in the middle. A revision is never clipped: see below. */
 function boundedFacts(facts: string): string {
-  if (facts.length <= 6000) {
+  if (facts.length <= FACTS_LIMIT) {
     return facts;
   }
   return `${facts.slice(0, 4800)}\n…\n${facts.slice(-1200)}`;
 }
+
+/**
+ * A rewrite of an existing draft that could not see, or could not return, the whole body.
+ * Nothing was written. The guarded update_draft path (read_draft, then a versioned body) can
+ * still make the change.
+ */
+export class WholeDraftUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WholeDraftUnavailableError";
+  }
+}
+
+/** What the model is told when the quick rewrite hands a long draft to it. */
+const WHOLE_DRAFT_HANDOFF =
+  "The open draft is too long for the quick rewrite, so nothing was changed. To change its body, call read_draft on it, revise from the whole body it returns, and pass its body version to update_draft as base_version.";
 
 /** The Gmail draft as it is saved now: the source for any revision, whatever the chat remembers. */
 async function savedDraft(email: { draftId?: string; account: "work" | "personal" }): Promise<
@@ -135,6 +154,11 @@ export async function composeWithEmailAgent(
   const ground = grounding?.toEmail.includes("@")
     ? recipientGrounding(grounding.ownWords, grounding.toEmail, grounding.knownName)
     : undefined;
+  // A revision rewrites a body Vishnu already has. Clipping its middle would write an email
+  // without that part, so a revision that does not fit whole is not attempted at all.
+  if (mode === "revise" && facts.length > FACTS_LIMIT) {
+    throw new WholeDraftUnavailableError("the current draft does not fit the writer whole");
+  }
   const result: CompleteResult = await complete({
     system: { cacheable: mode === "revise" ? REVISER_SYSTEM : WRITER_SYSTEM },
     messages: [{
@@ -149,6 +173,10 @@ export async function composeWithEmailAgent(
     role: JOB.draftRevision,
     task: "drafting",
   });
+  // The provider's own record that the writer ran out of room: whatever came back is cut.
+  if (result.stopReason === "max_tokens") {
+    throw new WholeDraftUnavailableError("the writer stopped at its length limit");
+  }
   const raw = result.textParts.join("").trim().replace(/^```(?:json)?\s*/i, "").replace(/```$/, "");
   const parsed = JSON.parse(raw) as { subject?: unknown; body?: unknown };
   const subject = typeof parsed.subject === "string" ? parsed.subject.trim() : "";
@@ -286,6 +314,13 @@ export async function tryReviseLinkedDraft(
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Contextual revision failed (${errorType}).`);
+    if (error instanceof WholeDraftUnavailableError) {
+      // Nothing was written. A Gmail draft can still be changed through read_draft and a
+      // versioned update_draft; an email held only as a schedule cannot be read whole that way.
+      return email.draftId
+        ? routeMiss(WHOLE_DRAFT_HANDOFF)
+        : routeMiss("The email is too long to rewrite here without losing part of it, so nothing was changed.", { scope: "read_only" });
+    }
     return routeMiss("The draft revision writer failed before any write. The existing wording is still in place.", { scope: "read_only" });
   }
   const subject = newSubject || currentSubject?.trim() || written.subject;
@@ -299,15 +334,20 @@ export async function tryReviseLinkedDraft(
     }
     let result: string;
     try {
-      // No To or Cc: a body rewrite keeps exactly the people the draft has now.
+      // No To or Cc: a body rewrite keeps exactly the people the draft has now. It was
+      // revised from the body read above, so it is written only if Gmail still holds that one.
       result = await updateDraft({
         draft_id: email.draftId,
         subject,
         body: written.body,
+        ...(live ? { base_version: draftBodyVersion(email.account, email.draftId, live.body) } : {}),
       });
     } catch (error) {
       const errorType = error instanceof Error ? error.name : "UnknownError";
       console.error(`Contextual draft update failed (${errorType}).`);
+      if (error instanceof EmailOperationError && error.reason === "body_not_read") {
+        return routeMiss(error.message, { scope: "read_only" });
+      }
       if (error != null && isGoogleNotFound(error)) return draftReadMiss(chatId, email, error);
       return routeMiss("The Gmail draft update did not return a confirmed result. Verify it by reading; do not retry a write.", { scope: "read_only" });
     }
@@ -397,7 +437,11 @@ export async function publishReadyDraft(
     );
     const body = written.body;
     if (email.draftId) {
-      const result = await updateDraft({ draft_id: email.draftId, to, body });
+      // Revised from the body read above: written only if Gmail still holds that one.
+      const result = await updateDraft({
+        draft_id: email.draftId, to, body,
+        ...(live ? { base_version: draftBodyVersion(email.account, email.draftId, live.body) } : {}),
+      });
       const refused = draftUpdateNotice(result);
       if (refused && !result.startsWith("{")) {
         return { posted: true, draftId: email.draftId, notice: refused };
@@ -444,6 +488,14 @@ export async function publishReadyDraft(
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Contextual draft failed (${errorType}).`);
+    // Neither of these wrote anything: the draft could not be rewritten whole, or it
+    // changed in Gmail after it was read.
+    if (error instanceof WholeDraftUnavailableError && email.draftId) {
+      return { posted: false, recovery: routeMiss(WHOLE_DRAFT_HANDOFF) };
+    }
+    if (error instanceof EmailOperationError && error.reason === "body_not_read") {
+      return { posted: false, recovery: routeMiss(error.message, { scope: "read_only" }) };
+    }
     return { posted: false, recovery: routeMiss("Draft publication did not produce a confirmed result. Check Gmail before any new write.", { scope: "read_only" }) };
   }
 }
