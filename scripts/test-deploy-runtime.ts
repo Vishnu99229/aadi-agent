@@ -7,6 +7,9 @@
  * - nothing can be admitted during the final drain, so nothing is in flight at exit;
  * - a failure to persist an uncertain write makes the shutdown not clean;
  * - an uncertain record left by an earlier process is never cleared by a later one;
+ * - the Google client gate classifies by operation: a Calendar availability lookup (a
+ *   read sent as POST) is never refused, tracked or recorded as uncertain, while a
+ *   Calendar insert through the same gate still is;
  * - during shutdown a due scheduled send does not start;
  * - the app starts from dist/ with AADI_DATA_DIR, logs startup phase timings, and its
  *   heartbeat carries the running sha and says it reports at shutdown;
@@ -31,6 +34,8 @@ const paths = await import("../src/paths.ts");
 const heartbeat = await import("../src/heartbeat.ts");
 const { runScheduledSendTick } = await import("../src/scheduled_sends.ts");
 const { buildDeployStep } = await import("../src/build_logic.ts");
+const googleAuth = await import("../src/google/auth.ts");
+const { google } = await import("googleapis");
 
 let failures = 0;
 let passes = 0;
@@ -307,6 +312,83 @@ await section("an uncertain record left by an earlier process survives this proc
   const left = db.listUncertainExternalWrites();
   check(left.length === 1 && left[0]?.id === "write:earlier-process-calendar", "the earlier process's Calendar record is still there for the deploy check and the owner");
   db.clearUncertainExternalWrite("write:earlier-process-calendar");
+});
+
+/** Under the write gate: every request reaches "Google", then fails with no answer. */
+function droppedConnectionClient(sent: string[], onFail: () => void) {
+  return googleAuth.trackClientWritesForTests({
+    request: async (options: { method?: string; url?: string }) => {
+      sent.push(`${options.method ?? "GET"} ${options.url ?? ""}`);
+      await sleep(400);
+      onFail();
+      throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+    },
+  });
+}
+
+function connectionError(error: unknown): boolean {
+  const record = error as { code?: unknown; message?: unknown } | null;
+  return !(error instanceof lifecycle.ExternalWritesClosedError) &&
+    (record?.code === "ECONNRESET" || String(record?.message ?? "").includes("socket hang up"));
+}
+
+await section("a failed Calendar availability lookup during shutdown creates no uncertain write record", async () => {
+  installStore();
+  const sent: string[] = [];
+  let failedAt = 0;
+  const calendar = google.calendar({ version: "v3", auth: droppedConnectionClient(sent, () => { failedAt = Date.now(); }) as never });
+  const lookup = () => calendar.freebusy
+    .query({ requestBody: { timeMin: "2026-12-03T09:00:00Z", timeMax: "2026-12-03T17:00:00Z", items: [{ id: "primary" }] } })
+    .then(() => undefined, (error: unknown) => error);
+  check(!googleAuth.googleRequestWrites("POST", "https://www.googleapis.com/calendar/v3/freeBusy"), "freebusy.query is classified as a read");
+  // One lookup in flight when shutdown begins and still failing past the cap; one started
+  // after shutdown began, outside any turn (where a write is refused).
+  const before = lookup();
+  await sleep(20);
+  let exitAt = 0;
+  const reports: ShutdownReport[] = [];
+  const shutdown = lifecycle.gracefulShutdown("SIGTERM", quietHooks(() => { exitAt = Date.now(); }, reports), 100);
+  const during = lookup();
+  const report = await shutdown;
+  const errors = await Promise.all([before, during]);
+  check(sent.length === 2 && sent.every((line) => line === "POST https://www.googleapis.com/calendar/v3/freeBusy"),
+    `both lookups reached Google as the POST googleapis builds (${sent.join(", ")})`);
+  check(errors.every(connectionError), "both failed on the connection; neither was refused as a write");
+  check(report.writesInFlightAtExit === 0 && report.uncertainPersisted.length === 0 && report.uncertainNotPersisted.length === 0 &&
+    report.persistenceFailures.length === 0 && report.writesRefusedAfterClose === 0 && report.clean,
+    "the shutdown report lists no write and is clean");
+  check(exitAt > 0 && failedAt > exitAt, "shutdown did not wait for the lookups: they are not writes");
+  check(db.listUncertainExternalWrites().length === 0, "no uncertain external-write record was created");
+});
+
+await section("through the same gate a Calendar insert is still a write: refused once shutdown begins, recorded as uncertain at the cap", async () => {
+  installStore();
+  const sent: string[] = [];
+  const calendar = google.calendar({ version: "v3", auth: droppedConnectionClient(sent, () => undefined) as never });
+  const insert = () => calendar.events
+    .insert({ calendarId: "primary", requestBody: { summary: "Shutdown test" } })
+    .then(() => undefined, (error: unknown) => error);
+  const target = "www.googleapis.com/calendar/v3/calendars/primary/events";
+  check(googleAuth.googleRequestWrites("POST", `https://${target}`) && googleAuth.googleRequestWrites("PATCH", `https://${target}/x`) &&
+    googleAuth.googleRequestWrites("DELETE", `https://${target}/x`) && googleAuth.googleRequestWrites("POST", "https://gmail.googleapis.com/gmail/v1/users/me/drafts/send"),
+    "event insert, patch, delete and a Gmail draft send are writes");
+  const before = insert();
+  await sleep(20);
+  const reports: ShutdownReport[] = [];
+  const shutdown = lifecycle.gracefulShutdown("SIGTERM", quietHooks(() => undefined, reports), 100);
+  const during = insert();
+  const report = await shutdown;
+  const [beforeError, duringError] = await Promise.all([before, during]);
+  check(sent.length === 1 && sent[0] === `POST https://${target}`, `only the insert started before shutdown reached Google (${sent.join(", ")})`);
+  check(duringError instanceof lifecycle.ExternalWritesClosedError, "the insert started during shutdown was refused before it was sent");
+  check(connectionError(beforeError), "the one in flight failed with no answer");
+  check(report.uncertainPersisted.length === 1 && report.uncertainPersisted[0]?.target === target && !report.clean,
+    "it was recorded as uncertain at the cap and the shutdown is not clean");
+  const left = db.listUncertainExternalWrites();
+  check(left.length === 1 && left[0]?.target === target, "the uncertain record stays in the database");
+  for (const row of left) {
+    db.clearUncertainExternalWrite(row.id);
+  }
 });
 
 await section("during shutdown a due scheduled send does not start", async () => {

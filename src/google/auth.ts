@@ -165,18 +165,49 @@ function writeTarget(url: unknown): string {
 }
 
 /**
- * Every Gmail and Calendar call goes through client.request. Anything but a read
- * (GET/HEAD) is an external write: it is tracked until it resolves, and refused before
- * it is sent once a graceful shutdown has begun outside the current turn.
+ * Google operations that are sent as POST but only read, matched on the exact host and
+ * path googleapis builds for them. Of every Google method Aadi calls, this is the only
+ * one: the rest are GET reads or real changes (Calendar event insert, patch and delete;
+ * Gmail draft create, update, send and delete; message send). A read-only POST not
+ * listed here is treated as a write: tracked, and refused during shutdown.
+ */
+const READ_ONLY_POSTS: ReadonlyArray<{ operation: string; host: string; path: string }> = [
+  // Busy times for the given calendars. Changes nothing.
+  { operation: "calendar.freebusy.query", host: "www.googleapis.com", path: "/calendar/v3/freeBusy" },
+];
+
+/** Does this Google request change anything? Decided by the operation, not the method alone. */
+export function googleRequestWrites(method: string, url: unknown): boolean {
+  const verb = method.toUpperCase();
+  if (verb === "GET" || verb === "HEAD") {
+    return false;
+  }
+  if (verb !== "POST") {
+    return true;
+  }
+  try {
+    const parsed = new URL(String(url));
+    return !READ_ONLY_POSTS.some((read) => parsed.host === read.host && parsed.pathname === read.path);
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Every Gmail and Calendar call goes through client.request. Every request that changes
+ * something (googleRequestWrites) is an external write: it is tracked until it resolves,
+ * and refused before it is sent once a graceful shutdown has begun outside the current
+ * turn. A read is never tracked, refused or recorded as uncertain.
  */
 function trackClientWrites(client: Auth.OAuth2Client): Auth.OAuth2Client {
   const original = client.request.bind(client) as (options: unknown, callback?: unknown) => unknown;
   const tracked = (options: unknown, callback?: unknown): unknown => {
     const method = String((options as { method?: unknown } | undefined)?.method ?? "GET").toUpperCase();
-    if (callback !== undefined || method === "GET" || method === "HEAD") {
+    const url = (options as { url?: unknown } | undefined)?.url;
+    if (callback !== undefined || !googleRequestWrites(method, url)) {
       return original(options, callback);
     }
-    const target = writeTarget((options as { url?: unknown } | undefined)?.url);
+    const target = writeTarget(url);
     return trackExternalWrite({ kind: `google ${method}`, target }, () => original(options) as Promise<unknown>);
   };
   (client as unknown as { request: typeof tracked }).request = tracked;
@@ -280,6 +311,12 @@ export async function getGoogleClientFor(
 let testAccountHook:
   | ((accountId: GoogleAccountId) => LoadedGoogleAccount | undefined)
   | undefined;
+
+/** Tests only: the same write gate on a fake client. */
+export function trackClientWritesForTests<T extends { request: unknown }>(client: T): T {
+  assertTestSeam("trackClientWritesForTests");
+  return trackClientWrites(client as unknown as Auth.OAuth2Client) as unknown as T;
+}
 
 export function setGoogleAccountForTests(
   hook: ((accountId: GoogleAccountId) => LoadedGoogleAccount | undefined) | undefined,
