@@ -191,7 +191,9 @@ setCompleteForTests(async (params) => {
   const target = /Revise the existing Gmail draft with ID (\S+)\./.exec(asked)?.[1];
   if (target) {
     editedIds.push(target);
-    return modelReply({ tools: [{ name: "update_draft", input: { draft_id: target, body: "Hi,\n\nShorter version." } }] });
+    // The selected draft comes with its body version; a new body names it.
+    const version = /Body version: (\S+)/.exec(asked)?.[1];
+    return modelReply({ tools: [{ name: "update_draft", input: { draft_id: target, body: "Hi,\n\nShorter version.", ...(version ? { base_version: version } : {}) } }] });
   }
   return modelReply({ text: "No tool." });
 });

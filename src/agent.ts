@@ -7,7 +7,7 @@ import { historyForSpecialist, type ContextMeasure } from "./agents/context.js";
 import { readFile } from "node:fs/promises";
 import { JOB, noModelMessage } from "./model_settings.js";
 import { contactQuestionAsked, contactQuestionMark } from "./contact_questions.js";
-import { draftBodyFromCall, shortenDraftReply } from "./draft_confirm.js";
+import { draftBodyFromCall, DRAFT_CARD_ONLY, shortenDraftReply } from "./draft_confirm.js";
 import {
   CONVERSATION_SUMMARY_KEY,
   CONVERSATION_SUMMARY_UNTIL_KEY,
@@ -31,6 +31,7 @@ import {
   formatPendingDraftContext,
   type SendConfirmation,
 } from "./approvals.js";
+import { activeEditableEmail, getPendingAction as getChatPendingAction } from "./action_context.js";
 import { issueGrant, revokeGrant, type AuthGrant } from "./agents/auth.js";
 import {
   closeTurnContext,
@@ -45,10 +46,14 @@ import type { ReactionSession } from "./contextual_react.js";
 import { isSuccessfulToolResult, isDeliveryTool, type ToolReceipt } from "./receipt.js";
 import { confirmedSentReads, deliveryReadsFromTool, recordedReceipt } from "./receipt_records.js";
 import { emailRecoveryForModel, hasEmailRecovery, recordEmailRecovery, type EmailRecovery } from "./email_recovery.js";
-import { addEmailOutcomes, currentEmailTurn, hasEmailOutcomeLines, newEmailTurn, renderEmailOutcomes, withEmailTurn } from "./email_outcomes.js";
+import {
+  addEmailOutcomes, currentEmailTurn, hasEmailOutcomeLines, newEmailTurn, ownerVisibleOutcomes, renderEmailOutcomes,
+  withEmailTurn,
+} from "./email_outcomes.js";
 import {
   changeLines,
   checkReply,
+  failureLines,
   checkRetryPrompt,
   NOT_CHECKED_LABEL,
   NOTHING_CHANGED_TEXT,
@@ -228,7 +233,9 @@ function sendIntentContext(confirmation: SendConfirmation | undefined): string {
   if (!confirmation) {
     return "";
   }
-  return formatPendingDraftContext(confirmation);
+  // The chat's open draft is marked in the list, so both views name the same draft.
+  const active = activeEditableEmail(getChatPendingAction(confirmation.chatId));
+  return formatPendingDraftContext(confirmation, active?.draftId ? { draftId: active.draftId, account: active.account } : undefined);
 }
 
 /** What this loop may call and how each call is carried out. */
@@ -250,17 +257,27 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   executionId?: string;
   /** Ids of the outcomes the tool's write recorded (deliveries, cards). */
   recordIds?: string[];
+  /** What code already showed Vishnu for this call's writes (its card, its outcome line). */
+  shownToOwner?: string[];
 };
 
+/**
+ * The presentation contract for the model: code owns the announcement of every recorded
+ * outcome (the approval card, the delivery line), so the model's reply adds only what
+ * they leave out. Built from the outcome records, never from the reply's words.
+ */
 function toolResultForModel(result: AgentToolResult): LlmMessage {
-  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, ...raw } = result;
+  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, shownToOwner, ...raw } = result;
   const content = emailRecovery
     ? raw.content.replace(/\bTry again\./gi, "").trim() + emailRecoveryForModel(emailRecovery, executionId)
     : raw.content;
   const delegatedRecoveries = delegatedRuns?.flatMap(run =>
     run.emailRecovery ? [emailRecoveryForModel(run.emailRecovery, run.executionId)] : [],
   ).join("") ?? "";
-  return { ...raw, content: content + delegatedRecoveries };
+  const shown = shownToOwner && shownToOwner.length > 0
+    ? `\n\nAlready shown to Vishnu on Telegram by code: ${JSON.stringify(shownToOwner)}. Do not repeat or describe these in your reply; say only what they leave out (an answer, a question, a caveat), or nothing.`
+    : "";
+  return { ...raw, content: content + delegatedRecoveries + shown };
 }
 
 /** Every tool call goes to the agent that owns the tool, through the dispatcher. */
@@ -288,11 +305,13 @@ async function runTool(
       if (result.toolsRun && result.toolsRun.length > 0) {
         state.credit(result.toolsRun);
       }
+      const delegatedShown = ownerVisibleOutcomes((result.toolsRun ?? []).flatMap((run) => run.emailOutcomes ?? []));
       return {
         role: "tool",
         toolCallId: call.id,
         content: result.content,
         delegatedRuns: result.toolsRun,
+        ...(delegatedShown.length > 0 ? { shownToOwner: delegatedShown } : {}),
         ...(result.isError ? { isError: true } : {}),
       };
     } catch (error) {
@@ -301,6 +320,7 @@ async function runTool(
     }
   }
   const outcome = await dispatchTool(call, turn, state.turnContext);
+  const shown = ownerVisibleOutcomes(outcome.emailOutcomes ?? []);
   return {
     role: "tool",
     toolCallId: call.id,
@@ -308,6 +328,7 @@ async function runTool(
     ...(outcome.executionId ? { executionId: outcome.executionId } : {}),
     ...(outcome.emailRecovery ? { emailRecovery: outcome.emailRecovery } : {}),
     ...(outcome.emailOutcomes?.length ? { recordIds: outcome.emailOutcomes.map((item) => item.id) } : {}),
+    ...(shown.length > 0 ? { shownToOwner: shown } : {}),
     ...(outcome.isError ? { isError: true } : {}),
   };
 }
@@ -601,6 +622,8 @@ export async function runAgent(
       } catch (error) {
         if (options.delegation || (journal.writes.size === 0 && journal.notices.size === 0 && journal.recoveries.size === 0)) throw error;
         const reply = renderEmailOutcomes(journal, "");
+        // Every outcome is already on its card: the failure is still reported as a failure.
+        if (!reply) throw error;
         return saveAssistantReply(reply, options.saveAssistantMessage ?? true);
       }
     });
@@ -849,6 +872,8 @@ async function runAgentLoop(
           recovery: run.emailRecovery,
           isError: !run.ok,
           recordIds: run.emailOutcomes?.map((item) => item.id),
+          // Recorded into this journal just above, under the run's execution id.
+          recoveryRecorded: run.emailRecoveryUpdate !== undefined && "recovery" in run.emailRecoveryUpdate,
         });
       }
     },
@@ -894,12 +919,29 @@ async function runAgentLoop(
   const checkedTools: CheckedTool[] = [];
   const receiptReads: ReturnType<typeof deliveryReadsFromTool> = [];
   let writeFailed = false;
+  /**
+   * Tools this turn that did not finish as asked (failed, refused or uncertain) and whose
+   * outcome no code-written line shows Vishnu: a failed read, a refusal that exists only in
+   * the tool's own result, a write without a recorded recovery. Counted from the dispatch
+   * records, never from any reply's words. While one remains, the reply has to come from
+   * the model and go through the reply check, and a reply no check could confirm names them.
+   */
+  const unreportedFailures: CheckedTool[] = [];
   function noteToolReceipt(
     receipt: ToolReceipt,
-    extra: { recovery?: EmailRecovery; isError?: boolean; recordIds?: readonly string[] } = {},
+    extra: {
+      recovery?: EmailRecovery;
+      isError?: boolean;
+      recordIds?: readonly string[];
+      /** The dispatcher put this call's recovery in the turn's email journal under its
+       *  execution id, so renderEmailOutcomes shows it (or a linked retry resolved it). */
+      recoveryRecorded?: boolean;
+    } = {},
   ): void {
     receipts.push(receipt);
     const effect = toolOwnership(receipt.name)?.effect;
+    const status = toolStatus(receipt.success, extra.recovery, extra.isError);
+    let shownByCode = Boolean(extra.recovery && extra.recoveryRecorded);
     if (effect === "read" && receipt.success && receipt.content !== undefined) {
       receiptReads.push(...deliveryReadsFromTool(receipt.name, receipt.content));
     }
@@ -910,20 +952,27 @@ async function runAgentLoop(
       // leaves stale lines after a same-key acknowledge.
       if (!hasEmailRecovery(receipt.name)) {
         const reason = extra.recovery?.userMessage ?? receipt.content;
-        if (reason?.trim()) turnContext.emailTurn.notices.add(reason);
+        if (reason?.trim()) {
+          turnContext.emailTurn.notices.add(reason);
+          shownByCode = true;
+        }
       }
     }
     if (effect && effect !== "read" && receipt.success && !extra.recovery) {
       turnContext.emailTurn.changed.add(receipt.name);
     }
     const writes = effect === "draft" || effect === "write" || effect === "external";
-    checkedTools.push({
+    const checked: CheckedTool = {
       name: receipt.name,
       effect: effect ?? (metaTools.has(receipt.name) ? "task" : "unknown"),
-      status: toolStatus(receipt.success, extra.recovery, extra.isError),
+      status,
       records: [...(extra.recordIds ?? [])],
       ...(writes && receipt.content ? { note: statusLine(receipt.content) } : {}),
-    });
+    };
+    checkedTools.push(checked);
+    if (status !== "ok" && !shownByCode) {
+      unreportedFailures.push(checked);
+    }
   }
   const draftBodies: string[] = [];
   let searchSources: SearchHit[] = [];
@@ -935,10 +984,13 @@ async function runAgentLoop(
   // back to Aadi's own loop (whose reply is checked), and the morning brief is a
   // scheduled report started by code or /brief, not a reply.
   const checksReplies = !options.delegation && options.task !== "brief";
-  /** Code-written lines for writes the email journal has no line for. */
+  /** Code-written lines for writes the email journal has no line for, then one for each
+   *  tool that did not finish and that no code-written line shows: from the records, for a
+   *  reply no check could confirm. */
   const fallbackLead = (nothingLine: boolean): string[] => {
     const lines = changeLines(checkedTools, (tool) => tool.records.length > 0 || hasEmailRecovery(tool.name));
-    return lines.length > 0 || hasEmailOutcomeLines(journal) || !nothingLine ? lines : [NOTHING_CHANGED_TEXT];
+    const lead = lines.length > 0 || hasEmailOutcomeLines(journal) || !nothingLine ? lines : [NOTHING_CHANGED_TEXT];
+    return [...lead, ...failureLines(unreportedFailures)];
   };
   /** The reply as the checker sees it: his words, the draft, and this turn's records. */
   const checkInputFor = (reply: string): CheckInput => ({
@@ -973,8 +1025,10 @@ async function runAgentLoop(
       `reply check: verdict=${entry.verdict} action=${action}${entry.model ? ` model=${entry.model}` : ""}${entry.reason ? ` reason=${entry.reason}` : ""} ms=${entry.ms}`,
     );
   };
-  /** Outcome lines first, then the reply under a label: never blocked silently. */
-  const unchecked = (reply: string): string => [...fallbackLead(true), `${NOT_CHECKED_LABEL}\n${reply}`].join("\n\n");
+  /** Outcome lines first, then the reply under a label: never blocked silently. With no
+   *  reply of the model's own, the records' lines stand alone, not a stock sentence. */
+  const unchecked = (reply: string | undefined): string =>
+    [...fallbackLead(true), ...(reply ? [`${NOT_CHECKED_LABEL}\n${reply}`] : [])].join("\n\n");
   const withheld = (): string => [...fallbackLead(true), UNCONFIRMED_TEXT].join("\n\n");
   const formatProblem = (): string => [...fallbackLead(false), FORMAT_PROBLEM_TEXT].join("\n\n");
   /** A model-written reply the loop can't retry any more: one check, then send, label or withhold. */
@@ -1160,6 +1214,9 @@ async function runAgentLoop(
           recovery: result.emailRecovery,
           isError: result.isError,
           recordIds: result.recordIds,
+          // dispatchTool records a recovery in the journal exactly when it allocates an
+          // execution id for it (recordEmailRecovery with { operation, recovery }).
+          recoveryRecorded: result.emailRecovery !== undefined && result.executionId !== undefined,
         });
         const draftBody = draftBodyFromCall(call.name, call.input, success);
         if (draftBody) {
@@ -1216,6 +1273,21 @@ async function runAgentLoop(
       );
     }
 
+    // Code already showed this turn's recorded outcomes (a card, a delivery line). A model
+    // with nothing to add says nothing: the outcomes are the reply, not an empty turn.
+    // Only when they are the whole story: every tool finished, or its failure has a
+    // code-written line; nothing is unconfirmed or still running. Otherwise the empty
+    // reply goes on to the reply check below, whose hides_failure verdict makes the
+    // model say what did not happen.
+    const outcomesAreComplete =
+      unreportedFailures.length === 0 && !journal.uncertain && journal.inFlight === 0;
+    if (
+      !responseText && collectedText.length === 0 && !options.delegation && journal.writes.size > 0 &&
+      checkRetry === "none" && outcomesAreComplete
+    ) {
+      succeeded = !toolFailed;
+      return saveReply(DRAFT_CARD_ONLY, saveAssistantMessage);
+    }
     const reacted = toolsUsed.has("react_to_message");
     const finalReply =
       responseText ||
@@ -1247,7 +1319,12 @@ async function runAgentLoop(
       if (result.status === "unavailable") {
         recordCheck(result, "sent_unchecked");
         succeeded = !toolFailed;
-        return saveReply(unchecked(finalReply), saveAssistantMessage);
+        // The model wrote nothing and something did not finish: say what, from the records.
+        const modelWroteNothing = !responseText && collectedText.length === 0;
+        return saveReply(
+          unchecked(modelWroteNothing && unreportedFailures.length > 0 ? undefined : finalReply),
+          saveAssistantMessage,
+        );
       }
       if (result.verdict !== "ok") {
         if (checkRetry === "none") {

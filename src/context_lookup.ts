@@ -123,7 +123,8 @@ export function setContextEvidenceForTests(
 export type ContextLookup =
   | { kind: "none" }
   | { kind: "one"; summary: string }
-  | { kind: "many"; question: string };
+  /** options: the tied excerpts, each as shown in the question. */
+  | { kind: "many"; question: string; options: string[] };
 
 function clip(text: string, limit = CLIP): string {
   const clean = text.replace(/\s+/g, " ").trim();
@@ -296,14 +297,14 @@ export function retrieveRelevantContext(query: string): ContextLookup {
     next.text !== best.text &&
     !sameTopic(best.text, next.text, tokens)
   ) {
-    const options = ranked.filter((item) => item.score === best.score).slice(0, 3);
+    const options = ranked
+      .filter((item) => item.score === best.score)
+      .slice(0, 3)
+      .map((item) => `${item.account ? `[${item.account}] ` : ""}${clip(item.text, 80)}`);
     return {
       kind: "many",
-      question:
-        "I found more than one match. Which one?\n" +
-        options
-          .map((item) => `- ${item.account ? `[${item.account}] ` : ""}${clip(item.text, 80)}`)
-          .join("\n"),
+      question: "I found more than one match. Which one?\n" + options.map((option) => `- ${option}`).join("\n"),
+      options,
     };
   }
   const label = best.account ? `[${best.account}] ` : "";

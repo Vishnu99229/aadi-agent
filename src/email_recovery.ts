@@ -46,6 +46,9 @@ export function recordEmailRecovery(journal: EmailTurnOutcomes, update: EmailRec
   journal.recoveryUpdates.add(update);
   const previous = journal.recoveries.get(update.operation);
   if ("recovery" in update) {
+    // The diagnostic trace keeps the identity marks; the owner's reply never does.
+    const tool = typeof update.recovery.state.tool === "string" ? update.recovery.state.tool : undefined;
+    console.log(`email recovery: ${formatRecoveryDiagnostic(update.recovery, tool, update.operation)}`);
     if (update.recovery.read_only) journal.uncertain = true;
     // A blocked call cannot replace the original uncertainty with a new notice.
     if (!previous?.read_only) journal.recoveries.set(update.operation, update.recovery);
@@ -382,7 +385,7 @@ export function emailRecoveryFor(
     ? { tool: "resend_draft_card", arguments: { draft_id: draftId } }
     : readDraft;
   else if (reason === "provider_read_failed" && (tool === "draft_reply" || tool === "start_sequence") && sourceMessageId) next = { tool: "read_email", arguments: { id: sourceMessageId, account } };
-  else if ((reason === "provider_read_failed" || reason === "provider_rejected") && draftId && status !== "superseded" && status !== "discarded") next = readDraft;
+  else if ((reason === "provider_read_failed" || reason === "provider_rejected" || reason === "body_not_read") && draftId && status !== "superseded" && status !== "discarded") next = readDraft;
   else if (reason === "refused" || reason === "excluded" || reason === "already_handled") {
     next = { owner_input: reason === "excluded" ? "A different eligible thread in work Sent mail is required."
       : reason === "already_handled" ? "No further confirmation is needed for this command." : userMessage };
@@ -416,8 +419,12 @@ function operationFingerprint(operation: string): string {
   return Math.abs(hash).toString(36);
 }
 
-/** Owner-facing line for one unresolved recovery, with structured identity marks. */
-export function formatRecoveryNotice(
+/**
+ * Diagnostic identity of one unresolved recovery: tool, records and the execution
+ * fingerprint. For logs and explicitly requested diagnostics, never for an ordinary
+ * reply: the owner reads recoveryNoticesForOwner.
+ */
+export function formatRecoveryDiagnostic(
   recovery: EmailRecovery,
   tool?: string,
   operation?: string,
@@ -426,23 +433,71 @@ export function formatRecoveryNotice(
     value == null ? "" : sanitizeForSearchOrPresentation(String(value));
   const marks = [
     tool ? `tool=${tool}` : "",
+    `reason=${recovery.reason}`,
     recovery.state.draft_id != null ? `draft_id=${mark(recovery.state.draft_id)}` : "",
     recovery.state.email_id != null ? `email_id=${mark(recovery.state.email_id)}` : "",
     recovery.state.thread_id != null ? `thread_id=${mark(recovery.state.thread_id)}` : "",
-    recovery.state.recipient != null ? `to=${mark(recovery.state.recipient)}` : "",
-    recovery.state.subject != null ? `subject=${mark(recovery.state.subject)}` : "",
     recovery.state.sequence_id != null ? `sequence_id=${mark(recovery.state.sequence_id)}` : "",
     recovery.state.schedule_id != null ? `schedule_id=${mark(recovery.state.schedule_id)}` : "",
     operation ? `op=${operationFingerprint(operation)}` : "",
   ].filter(Boolean);
-  return marks.length > 0 ? `${recovery.userMessage} [${marks.join("; ")}]` : recovery.userMessage;
+  return marks.join("; ");
+}
+
+function recoveryMailbox(recovery: EmailRecovery): "work" | "personal" | undefined {
+  const account = recovery.state.account;
+  return account === "work" || account === "personal" ? account : undefined;
+}
+
+/** Who and what one recovery is about, in his words: the recipient, the subject and,
+ *  when the colliding operations span both mailboxes, which mailbox. */
+function ownerTargetLabel(recovery: EmailRecovery, withMailbox: boolean): string {
+  const recipient = typeof recovery.state.recipient === "string" ? recovery.state.recipient : "";
+  const people = parseAddressList(recipient)
+    .map(({ name, email }) => (name ? `${sanitizeForSearchOrPresentation(name).trim()} <${email}>` : email))
+    .join(", ") || sanitizeForSearchOrPresentation(recipient).trim();
+  const subject = typeof recovery.state.subject === "string"
+    ? sanitizeForSearchOrPresentation(recovery.state.subject).replace(/\s+/g, " ").trim()
+    : "";
+  const mailbox = withMailbox ? recoveryMailbox(recovery) : undefined;
+  return [people ? `to ${people}` : "", subject ? `on '${subject}'` : "", mailbox ? `from the ${mailbox} mailbox` : ""]
+    .filter(Boolean).join(" ");
 }
 
 /**
- * Tool name embedded in an argument-dedupe key (`tool:{...}`). Recovery
- * identities are tool-call ids — prefer recovery.state.tool for those.
+ * What Vishnu reads for this turn's unresolved operations: one line per operation, in
+ * order, carrying only its own message. Two operations with the same message stay two
+ * lines, told apart by recipient, subject and (across mailboxes) mailbox from their
+ * records, and by their order when those match too. Execution ids, tool names and draft ids never reach him here;
+ * they stay in the journal, the model's recovery payload and the diagnostic log.
  */
-export function toolFromOperationKey(operation: string): string | undefined {
-  const split = operation.indexOf(":");
-  return split > 0 ? operation.slice(0, split) : undefined;
+export function recoveryNoticesForOwner(recoveries: readonly EmailRecovery[]): string[] {
+  const byMessage = new Map<string, number>();
+  const mailboxes = new Map<string, Set<string>>();
+  for (const recovery of recoveries) {
+    byMessage.set(recovery.userMessage, (byMessage.get(recovery.userMessage) ?? 0) + 1);
+    const seenMailboxes = mailboxes.get(recovery.userMessage) ?? new Set<string>();
+    seenMailboxes.add(recoveryMailbox(recovery) ?? "");
+    mailboxes.set(recovery.userMessage, seenMailboxes);
+  }
+  const labels = recoveries.map((recovery) =>
+    (byMessage.get(recovery.userMessage) ?? 0) > 1
+      ? ownerTargetLabel(recovery, (mailboxes.get(recovery.userMessage)?.size ?? 0) > 1)
+      : "");
+  const byLabel = new Map<string, number>();
+  for (const [index, recovery] of recoveries.entries()) {
+    const key = `${recovery.userMessage}\u0000${labels[index]}`;
+    byLabel.set(key, (byLabel.get(key) ?? 0) + 1);
+  }
+  const seen = new Map<string, number>();
+  return recoveries.map((recovery, index) => {
+    if ((byMessage.get(recovery.userMessage) ?? 0) <= 1) return recovery.userMessage;
+    const label = labels[index]!;
+    const key = `${recovery.userMessage}\u0000${label}`;
+    const total = byLabel.get(key) ?? 1;
+    const position = (seen.get(key) ?? 0) + 1;
+    seen.set(key, position);
+    const detail = [label, total > 1 ? `${position} of ${total}` : ""].filter(Boolean).join(", ");
+    return detail ? `${recovery.userMessage} (${detail})` : recovery.userMessage;
+  });
 }

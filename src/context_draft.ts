@@ -21,6 +21,7 @@ import { isGoogleNotFound } from "./google/auth.js";
 import { parseAddressList } from "./address_list.js";
 import { routeMiss, type PreRouteResult } from "./pre_route.js";
 import { EmailOperationError, emailOutcomeTime } from "./email_outcomes.js";
+import { draftBodyVersion } from "./draft_body.js";
 
 /**
  * The linked draft has closed. Its record goes to the model as data and nothing is said
@@ -90,14 +91,44 @@ Do not add a sign-off. Match the situation: follow-up, proposal, or a first note
 No filler such as "I hope this email finds you well" or "just following up" when the facts already say what to ask.
 If RECIPIENT NAME says none, the first line must be the NEUTRAL GREETING. Never invent the recipient's name.`;
 
-/** Keep the start of the facts and the latest instruction. Room for a whole ordinary email,
- *  so a revision sees all of it; only a very long one is clipped in the middle. */
+/**
+ * A revision changes an email Vishnu already has; it is not a new composition. Used when
+ * the facts carry the current draft, so the writer starts from it and keeps its meaning.
+ */
+const REVISER_SYSTEM = `You revise an email Vishnu already wrote. Return only JSON with "subject" and "body".
+This is a revision, not a new email: start from the current body and change only what his instruction asks.
+Keep the email's purpose and every fact in it: people, prices, quantities, dates, deadlines, product names, commitments, and whether something is confirmed or only proposed.
+Never add a meeting, request, claim or commitment that is not in the current body or his instruction. A new subject line is not a reason to change what the body says.
+Shorter means fewer words for the same message. If the current body is already as short as it can be, keep its wording.
+Return the current subject unless his instruction gives a new one. Do not add a sign-off, and do not add a greeting the current body does not have.
+If the body has a greeting and RECIPIENT NAME says none, that greeting must be the NEUTRAL GREETING. Never invent the recipient's name.`;
+
+const FACTS_LIMIT = 6000;
+
+/** Keep the start of the facts and the latest instruction. Room for a whole ordinary email;
+ *  only a very long one is clipped in the middle. A revision is never clipped: see below. */
 function boundedFacts(facts: string): string {
-  if (facts.length <= 6000) {
+  if (facts.length <= FACTS_LIMIT) {
     return facts;
   }
   return `${facts.slice(0, 4800)}\n…\n${facts.slice(-1200)}`;
 }
+
+/**
+ * A rewrite of an existing draft that could not see, or could not return, the whole body.
+ * Nothing was written. The guarded update_draft path (read_draft, then a versioned body) can
+ * still make the change.
+ */
+export class WholeDraftUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WholeDraftUnavailableError";
+  }
+}
+
+/** What the model is told when the quick rewrite hands a long draft to it. */
+const WHOLE_DRAFT_HANDOFF =
+  "The open draft is too long for the quick rewrite, so nothing was changed. To change its body, call read_draft on it, revise from the whole body it returns, and pass its body version to update_draft as base_version.";
 
 /** The Gmail draft as it is saved now: the source for any revision, whatever the chat remembers. */
 async function savedDraft(email: { draftId?: string; account: "work" | "personal" }): Promise<
@@ -113,16 +144,23 @@ function withCurrentDraft(notes: readonly string[], body: string): string[] {
   return [...notes.filter((note) => !note.startsWith("Current draft:")), `Current draft:\n${body}`];
 }
 
-/** One email-agent call. Exported so tests can see which model was asked. */
+/** One email-agent call. Exported so tests can see which model was asked. A revision uses
+ *  the reviser's rules on the same model role; it is still one call. */
 export async function composeWithEmailAgent(
   facts: string,
   grounding?: { ownWords: string; toEmail: string; knownName?: string },
+  mode: "compose" | "revise" = "compose",
 ): Promise<{ subject: string; body: string; modelKey?: string }> {
   const ground = grounding?.toEmail.includes("@")
     ? recipientGrounding(grounding.ownWords, grounding.toEmail, grounding.knownName)
     : undefined;
+  // A revision rewrites a body Vishnu already has. Clipping its middle would write an email
+  // without that part, so a revision that does not fit whole is not attempted at all.
+  if (mode === "revise" && facts.length > FACTS_LIMIT) {
+    throw new WholeDraftUnavailableError("the current draft does not fit the writer whole");
+  }
   const result: CompleteResult = await complete({
-    system: { cacheable: WRITER_SYSTEM },
+    system: { cacheable: mode === "revise" ? REVISER_SYSTEM : WRITER_SYSTEM },
     messages: [{
       role: "user",
       content: ground
@@ -135,6 +173,10 @@ export async function composeWithEmailAgent(
     role: JOB.draftRevision,
     task: "drafting",
   });
+  // The provider's own record that the writer ran out of room: whatever came back is cut.
+  if (result.stopReason === "max_tokens") {
+    throw new WholeDraftUnavailableError("the writer stopped at its length limit");
+  }
   const raw = result.textParts.join("").trim().replace(/^```(?:json)?\s*/i, "").replace(/```$/, "");
   const parsed = JSON.parse(raw) as { subject?: unknown; body?: unknown };
   const subject = typeof parsed.subject === "string" ? parsed.subject.trim() : "";
@@ -254,21 +296,31 @@ export async function tryReviseLinkedDraft(
   try {
     written = await composeWithEmailAgent(
       [
-        `Current subject: ${newSubject || currentSubject || "(none)"}`,
+        `Current subject: ${currentSubject || "(none)"}`,
+        // The new subject is settled already; it is not what the email is about now.
+        newSubject ? `New subject (already set, not a reason to change the body): ${newSubject}` : "",
         `Current body:\n${current || "(empty)"}`,
         `Vishnu's correction:\n${instruction}`,
         rule,
         "Keep the same recipient. Do not add a sign-off.",
-      ].join("\n\n"),
+      ].filter(Boolean).join("\n\n"),
       {
         ownWords: instruction,
         toEmail: live?.to.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i)?.[0] ?? email.to[0]?.email ?? "",
         knownName: live?.to.split("<")[0]?.replace(/"/g, "").trim() || email.to[0]?.name,
       },
+      "revise",
     );
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Contextual revision failed (${errorType}).`);
+    if (error instanceof WholeDraftUnavailableError) {
+      // Nothing was written. A Gmail draft can still be changed through read_draft and a
+      // versioned update_draft; an email held only as a schedule cannot be read whole that way.
+      return email.draftId
+        ? routeMiss(WHOLE_DRAFT_HANDOFF)
+        : routeMiss("The email is too long to rewrite here without losing part of it, so nothing was changed.", { scope: "read_only" });
+    }
     return routeMiss("The draft revision writer failed before any write. The existing wording is still in place.", { scope: "read_only" });
   }
   const subject = newSubject || currentSubject?.trim() || written.subject;
@@ -282,15 +334,20 @@ export async function tryReviseLinkedDraft(
     }
     let result: string;
     try {
-      // No To or Cc: a body rewrite keeps exactly the people the draft has now.
+      // No To or Cc: a body rewrite keeps exactly the people the draft has now. It was
+      // revised from the body read above, so it is written only if Gmail still holds that one.
       result = await updateDraft({
         draft_id: email.draftId,
         subject,
         body: written.body,
+        ...(live ? { base_version: draftBodyVersion(email.account, email.draftId, live.body) } : {}),
       });
     } catch (error) {
       const errorType = error instanceof Error ? error.name : "UnknownError";
       console.error(`Contextual draft update failed (${errorType}).`);
+      if (error instanceof EmailOperationError && error.reason === "body_not_read") {
+        return routeMiss(error.message, { scope: "read_only" });
+      }
       if (error != null && isGoogleNotFound(error)) return draftReadMiss(chatId, email, error);
       return routeMiss("The Gmail draft update did not return a confirmed result. Verify it by reading; do not retry a write.", { scope: "read_only" });
     }
@@ -376,10 +433,15 @@ export async function publishReadyDraft(
     const written = await composeWithEmailAgent(
       email.draftId ? `${facts}\n\nRevise the email. Keep the same intent.` : facts,
       { ownWords: pending.ownerWords, toEmail: email.to[0]?.email ?? "" },
+      email.draftId ? "revise" : "compose",
     );
     const body = written.body;
     if (email.draftId) {
-      const result = await updateDraft({ draft_id: email.draftId, to, body });
+      // Revised from the body read above: written only if Gmail still holds that one.
+      const result = await updateDraft({
+        draft_id: email.draftId, to, body,
+        ...(live ? { base_version: draftBodyVersion(email.account, email.draftId, live.body) } : {}),
+      });
       const refused = draftUpdateNotice(result);
       if (refused && !result.startsWith("{")) {
         return { posted: true, draftId: email.draftId, notice: refused };
@@ -426,6 +488,14 @@ export async function publishReadyDraft(
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Contextual draft failed (${errorType}).`);
+    // Neither of these wrote anything: the draft could not be rewritten whole, or it
+    // changed in Gmail after it was read.
+    if (error instanceof WholeDraftUnavailableError && email.draftId) {
+      return { posted: false, recovery: routeMiss(WHOLE_DRAFT_HANDOFF) };
+    }
+    if (error instanceof EmailOperationError && error.reason === "body_not_read") {
+      return { posted: false, recovery: routeMiss(error.message, { scope: "read_only" }) };
+    }
     return { posted: false, recovery: routeMiss("Draft publication did not produce a confirmed result. Check Gmail before any new write.", { scope: "read_only" }) };
   }
 }

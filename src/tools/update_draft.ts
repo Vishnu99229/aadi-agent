@@ -25,6 +25,7 @@ import {
   stripSignature,
 } from "../google/mail.js";
 import { dropSelf, toAddressList } from "./draft_reply.js";
+import { revisableBody } from "../draft_body.js";
 import type { ToolTurn } from "./index.js";
 import { sameConversation } from "../subject_logic.js";
 import { parseAddressList } from "../address_list.js";
@@ -38,7 +39,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "update_draft",
   description:
-    "Update an existing Gmail draft in place without sending it: replace its subject, To list, Cc list, plain-text body, or any combination. Refreshes the existing approval card and keeps the same draft id. If the draft belongs to a scheduled email, that email gets the same change; the result's scheduled_email field says what happened and must be passed on to Vishnu. Sending requires separate Telegram approval and is not available to this tool.",
+    "Revise an existing Gmail draft in place without sending it: replace its subject, To list, Cc list, plain-text body, or any combination. Pass only the fields his request changes; every field you omit stays exactly as it is in Gmail. A revision is not a new email: keep its purpose and every fact in it (people, prices, quantities, dates, deadlines, product names, commitments, and whether something is confirmed or only proposed) unless he asked to change that. Refreshes the existing approval card and keeps the same draft id; the result's changed field lists what actually changed. If the draft belongs to a scheduled email, that email gets the same change; the result's scheduled_email field says what happened and must be passed on to Vishnu. Sending requires separate Telegram approval and is not available to this tool.",
   inputSchema: {
     type: "object",
     properties: {
@@ -48,7 +49,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       },
       subject: {
         type: "string",
-        description: "Replacement subject. Omit to keep the current subject.",
+        description: "Replacement subject. Omit to keep the current subject. A new subject does not change the body: omit body unless he also asked to change it.",
       },
       to: {
         description:
@@ -61,7 +62,12 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       body: {
         type: "string",
         description:
-          "The complete replacement plain-text body, written as Vishnu. Do not add a sign-off or name; Gmail appends the signature. Omit to keep the current body unchanged (for example when only changing recipients).",
+          "The complete replacement plain-text body, written as Vishnu, revised from the draft's whole current body: what read_draft returned, the active draft's body in context when it is marked complete, or the selected draft you were given. Pass that body's version as base_version. A partial preview is never the body: call read_draft first. A draft whose body read_draft cannot return whole (no body version) cannot have its body replaced here; only its subject, To or Cc can change. Omit body to keep the current body exactly, for example when only the subject, To or Cc change. When he asks for a shorter or differently worded body, cut or reword the current one: keep its purpose and every fact, and add no meeting, request, claim or commitment he did not ask for. Do not add a sign-off or name; Gmail appends the signature.",
+      },
+      base_version: {
+        type: "string",
+        description:
+          "Required with body: the body version of the body you revised from, exactly as read_draft, the active draft record (body_version) or the selected draft gave it. The body is replaced only if Gmail still holds that version; if the draft changed since, nothing is written and you must read it again.",
       },
       cc: {
         description:
@@ -99,6 +105,25 @@ function unavailableDraft(draftId: string, account: GoogleAccountId): string | u
   return undefined;
 }
 
+type DraftField = "To" | "Cc" | "subject" | "body";
+
+function addressSet(header: string): string {
+  return [...new Set(parseAddressList(header).map(({ email }) => email))].sort().join(",");
+}
+
+/** Which fields a write actually changed, compared field by field with what Gmail held. */
+export function changedFields(
+  before: { to: string; cc: string; subject: string; body: string },
+  after: { to: string; cc: string; subject: string; body: string },
+): DraftField[] {
+  const changed: DraftField[] = [];
+  if (addressSet(before.to) !== addressSet(after.to)) changed.push("To");
+  if (addressSet(before.cc) !== addressSet(after.cc)) changed.push("Cc");
+  if (safeHeader(before.subject) !== safeHeader(after.subject)) changed.push("subject");
+  if (before.body.trim() !== after.body.trim()) changed.push("body");
+  return changed;
+}
+
 /** What Vishnu must hear about a scheduled email after an update_draft call: a refusal,
  *  or a scheduled copy that was stopped or was already going out. Undefined when it matches. */
 export function draftUpdateNotice(result: string): string | undefined {
@@ -118,6 +143,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     cc?: unknown;
     to?: unknown;
     subject?: unknown;
+    base_version?: unknown;
   };
   if (typeof values.draft_id !== "string" || !values.draft_id.trim()) {
     throw new Error("draft_id must be a non-empty Gmail draft ID.");
@@ -221,6 +247,38 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   noteEmailTarget("update_draft", {
     account: account.id, draft_id: draftId, thread_id: writeThreadId, to, cc, bcc, subject,
   });
+  // A replacement body is only as whole and as current as the body it was revised from.
+  // Two separate requirements, both checked after the write target is recorded and before
+  // anything is written:
+  // 1. Length, for every body replacement whoever asks: the body Gmail holds must be within
+  //    COMPLETE_BODY_LIMIT, the most any path shows or revises whole. A body version does not
+  //    lift this: it proves a copy was whole and current, not that a longer body can be
+  //    written back whole. Subject, To and Cc changes carry no body and are not affected.
+  // 2. Version: a model-written body, and any body that carries a version, is written only
+  //    if that version is the one Gmail holds now. Code hands a version out only beside a
+  //    whole body, and it names this mailbox, this draft and that exact text: never a partial
+  //    view, another draft or mailbox, or a copy older than his own edits in Gmail.
+  const baseVersion = typeof values.base_version === "string" && values.base_version.trim()
+    ? values.base_version.trim()
+    : undefined;
+  if (typeof values.body === "string") {
+    const source = revisableBody(account.id, draftId, current.body);
+    const evidence = { draftId, account: account.id, recipient: to };
+    if (!source.whole) {
+      throw new EmailOperationError(
+        "This draft is too long for me to rewrite in chat without losing part of it, so its body was not changed. I can still change its subject or recipients; edit the body in Gmail.",
+        "refused", evidence,
+      );
+    }
+    if ((turn?.modelCalled || baseVersion !== undefined) && baseVersion !== source.version) {
+      throw new EmailOperationError(
+        baseVersion === undefined
+          ? "I hadn't read this whole draft yet, so its body was not changed."
+          : "The draft changed since I read it, so its body was not changed.",
+        "body_not_read", evidence,
+      );
+    }
+  }
   const result = await emailProviderWrite(() => gmail.users.drafts.update({
     userId: "me",
     id: draftId,
@@ -238,8 +296,13 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   });
 
   const savedDraftId = result.data.id ?? draftId;
+  const changed = changedFields(
+    { to: header(headers, "To"), cc: header(headers, "Cc"), subject: header(headers, "Subject"), body: current.body },
+    { to, cc, subject, body },
+  );
   recordEmailOutcome(`draft:update:${account.id}:${savedDraftId}:${randomUUID()}`,
-    `Updated the draft to ${outcomeRecipient(to)} on '${oneLine(subject)}'.`);
+    `Updated the draft to ${outcomeRecipient(to)} on '${oneLine(subject)}'${changed.length > 0 ? ` (${changed.join(", ")} changed)` : " (nothing in it changed)"}.`,
+    { draftId: savedDraftId, account: account.id, event: "updated" });
   const draftThread = leavesThread ? result.data.message?.threadId ?? threadId : threadId;
   if (leavesThread) {
     // Gmail now has it as a new conversation (no thread, no reply headers): from this
@@ -299,6 +362,8 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     tag: account.tag,
     to: safeHeader(to),
     cc: cc ? safeHeader(cc) : null,
+    subject: safeHeader(subject),
+    changed,
     ...(leavesThread ? { new_conversation: conversationNote } : {}),
     ...(sync.kind === "none" ? {} : { schedule: sync.kind, scheduled_email: scheduleNote }),
     ...(replacementNotice ? { replacement_notice: replacementNotice } : {}),

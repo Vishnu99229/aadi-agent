@@ -209,7 +209,15 @@ export async function postConfirmCard(
     : spec.kind === "schedule_confirm"
       ? `Confirmation card posted for ${outcomeRecipient(spec.to)}. Waiting for your Confirm tap.`
       : "Recipient choice card posted. Choose the intended address.";
-  const acknowledged = emailCardAcknowledgement(editing ? `${card.key}:edit:${randomUUID()}` : card.key, line);
+  // A draft card names its draft, so presentation can let the card be that draft's
+  // announcement instead of repeating it in a line.
+  const acknowledged = emailCardAcknowledgement(
+    editing ? `${card.key}:edit:${randomUUID()}` : card.key,
+    line,
+    spec.kind === "draft_send"
+      ? { draftId: spec.key, account: spec.account, event: editing ? "card_updated" : "card_posted" }
+      : undefined,
+  );
   const evidence = spec.kind === "draft_send" ? { draftId: spec.key, recipient: spec.to } :
     spec.kind === "schedule_confirm" || spec.kind === "schedule_pick" ? { scheduleId: spec.scheduleId } : {};
   const shown = (messageId: number): void => {
