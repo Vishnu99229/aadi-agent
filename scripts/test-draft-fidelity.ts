@@ -1,4 +1,4 @@
-// Regression checks for the four live-Telegram draft defects (T01–T36):
+// Regression checks for the four live-Telegram draft defects (T01–T39):
 //   P1.1 an open draft is the turn's referent, ahead of keyword-matched history;
 //   P1.2 a revision keeps every field and fact it was not asked to change;
 //   P2.1 owner-facing failures carry no internal identity marks;
@@ -9,6 +9,7 @@ import type { gmail_v1 } from "googleapis";
 import {
   activeEditableEmail,
   applyOwnerContextTurn,
+  clearPendingAction,
   focusSelectedDraft,
   formatPendingAction,
   getPendingAction as getChatAction,
@@ -27,6 +28,8 @@ import { composeWithEmailAgent, tryReviseLinkedDraft } from "../src/context_draf
 import { setContextEvidenceForTests } from "../src/context_lookup.ts";
 import { DRAFT_CARD_ONLY } from "../src/draft_confirm.ts";
 import { ACTIVE_BODY_LIMIT, draftBodyPreview, draftBodyVersion } from "../src/draft_body.ts";
+import { getPendingAction as getApprovalAction } from "../src/db.ts";
+import { bindRepliedMessageForTurn } from "../src/email_references.ts";
 import {
   newEmailTurn,
   outcomeShownByCard,
@@ -230,6 +233,8 @@ const lineFor = (context: string, draftId: string) => context.split("\n").find((
 const INCIDENT = "Make the above draft shorter and change the subject line to meeting discussion";
 const TIED_HISTORY = ["Subject line: Priya price deal memo", "Subject line: Kiran desk move plan"];
 const tiedEvidence = () => TIED_HISTORY.map((text) => ({ source: "gmail:work", text }));
+/** A question about the past that ties on the same history. It is not about any draft. */
+const HISTORY_QUESTION = "Remember the subject line from our discussion last week?";
 
 const priyaBody = "Hi Priya,\n\nThe annual plan is INR 4,80,000 for 25 seats, billed quarterly. The 12 March start is confirmed; the onboarding call is only proposed.";
 const priya = await draft("priya@acme.example", "Pricing", priyaBody);
@@ -363,9 +368,11 @@ assert(lineFor(sendList, lee.id).includes("the ACTIVE EMAIL in this conversation
   assert(!wrote && !drafts.has(sentDraft.id), "T08 no edit reaches a sent draft");
 }
 
-// T09: a calendar detour moves the chat's focus off the draft (no permanent specialist
-// lock); the draft stays reachable by its card and keyword history still does not
-// interrupt. Returning to it (Edit tap) makes it the active email again.
+// T09: a calendar detour is an intentional task switch: it moves the chat's focus off the
+// draft (no permanent specialist lock). The draft stays reachable by its card, but a card
+// left over from before the switch is not what his next message is about, so a genuinely
+// tied history question is asked, as with no draft at all. Returning to it (Edit tap) makes
+// it the active email again.
 {
   const kept = await draft("kim@epsilon.example", "Kickoff", "The kickoff is on 4 April at the Indiranagar office.");
   savePendingAction(OWNER, {
@@ -382,10 +389,11 @@ assert(lineFor(sendList, lee.id).includes("the ACTIVE EMAIL in this conversation
     "T09 during the calendar detour no draft is the active email");
   assert(lineFor(formatPendingDraftContext(confirmation()), kept.id) !== "", "T09 the draft is still reachable by its card");
   setContextEvidenceForTests(tiedEvidence);
-  const afterDetour = applyOwnerContextTurn(OWNER, INCIDENT, nextMessageId(), undefined, { deferEmailProse: true });
+  const afterDetour = applyOwnerContextTurn(OWNER, HISTORY_QUESTION, nextMessageId(), undefined, { deferEmailProse: true });
   setContextEvidenceForTests(undefined);
-  assert(!(afterDetour.handled && afterDetour.text?.includes("more than one match")),
-    `T09 a live card keeps keyword history from interrupting: ${JSON.stringify(afterDetour)}`);
+  assert(afterDetour.handled && afterDetour.text?.startsWith("I found more than one match") &&
+    TIED_HISTORY.every((text) => afterDetour.text!.includes(text)) && !afterDetour.historyNote,
+    `T09 after a task switch a leftover card does not hide a real tie: ${JSON.stringify(afterDetour)}`);
   const current = stored(kept.id);
   focusSelectedDraft(OWNER, { draftId: kept.id, to: current.to, cc: current.cc, subject: current.subject, body: current.body, account: "work" });
   assert(activeEditableEmail(getChatAction(OWNER))?.draftId === kept.id, "T09 returning to the draft makes it active again");
@@ -1053,7 +1061,73 @@ const tess = await draft("tess@sigma.example", "Agenda", tessBody);
     normal(stored(vic.id).body) === normal(meanwhile), `T36c his Gmail edit during the rewrite is kept: ${JSON.stringify(raced)}`);
 }
 
+// ---- Independent review of #53, P2.1: only a real referent demotes history ----
+// The email a turn is about is the chat's open editable email, or the pending draft whose
+// card his message replies to. An approval card he was only shown earlier is a leftover:
+// it never turns a genuine tie in his history into evidence, and never labels history as
+// "not the draft" when no draft is being worked on.
+
+// T37: leftover approval cards, no email open in the chat, an ambiguous history question:
+// asked, as with no draft at all. A single match stays plain history.
+{
+  clearPendingAction(OWNER);
+  assert(!activeEditableEmail(getChatAction(OWNER)), "T37 no email is open in the chat");
+  const live = formatPendingDraftContext(confirmation());
+  assert(lineFor(live, tess.id) !== "", `T37 approval cards are still live: ${live.slice(0, 300)}`);
+  setContextEvidenceForTests(tiedEvidence);
+  const asked = applyOwnerContextTurn(OWNER, HISTORY_QUESTION, nextMessageId(), undefined, { deferEmailProse: true });
+  setContextEvidenceForTests(() => [{ source: "gmail:work", text: TIED_HISTORY[0]! }]);
+  const single = applyOwnerContextTurn(OWNER, HISTORY_QUESTION, nextMessageId(), undefined, { deferEmailProse: true });
+  setContextEvidenceForTests(undefined);
+  assert(asked.handled && asked.text?.startsWith("I found more than one match") &&
+    TIED_HISTORY.every((text) => asked.text!.includes(text)) && !asked.historyNote,
+    `T37 a leftover card does not hide a real tie: ${JSON.stringify(asked)}`);
+  assert(!single.handled && single.historyNote?.includes(TIED_HISTORY[0]!) && !single.historyNote.includes("not the"),
+    `T37 one match with no email to be about is plain history: ${JSON.stringify(single)}`);
+}
+
+// T38: a genuine active draft with unrelated tied history. The turn is not interrupted; the
+// ties reach the model as evidence that is not the open draft, with the instruction to ask
+// which one if his message is about them. The model's ACTIVE EMAIL is that draft, and
+// nothing is written.
+{
+  const wren = await draft("wren@psi.example", "Workshop dates", "Hi Wren,\n\nThe workshop runs on 9 and 10 May.");
+  const before = JSON.stringify(stored(wren.id));
+  assert(activeEditableEmail(getChatAction(OWNER))?.draftId === wren.id, "T38 the new draft is the active email");
+  setContextEvidenceForTests(tiedEvidence);
+  const result = applyOwnerContextTurn(OWNER, HISTORY_QUESTION, nextMessageId(), undefined, { deferEmailProse: true });
+  setContextEvidenceForTests(undefined);
+  assert(!result.handled && result.historyNote?.includes("They are not the open draft") &&
+    result.historyNote.includes("ask him which one; do not pick one") &&
+    TIED_HISTORY.every((text) => result.historyNote!.includes(text)),
+    `T38 history is evidence, and a real tie is still his to resolve: ${JSON.stringify(result)}`);
+  assert(formatPendingAction(getChatAction(OWNER)!).includes(`"draft_id":"${wren.id}"`), "T38 the model's ACTIVE EMAIL is that draft");
+  assert(JSON.stringify(stored(wren.id)) === before, "T38 nothing was written");
+}
+
+// T39: an explicit reference to an older draft while no email is open: his message replies
+// to that draft's card, so the tie goes to the model as evidence that is not that draft.
+// The same question without the reply is a leftover-card turn, and is asked.
+{
+  const yara = await draft("yara@omega.example", "Venue", "Hi Yara,\n\nThe venue is booked for the offsite.");
+  clearPendingAction(OWNER);
+  assert(!activeEditableEmail(getChatAction(OWNER)), "T39 no email is open in the chat");
+  const cardMessage = getApprovalAction(yara.actionId)?.telegram_message_id;
+  assert(cardMessage, "T39 the older draft's card is on record");
+  const replyId = nextMessageId();
+  bindRepliedMessageForTurn(OWNER, replyId, cardMessage);
+  setContextEvidenceForTests(tiedEvidence);
+  const replied = applyOwnerContextTurn(OWNER, HISTORY_QUESTION, replyId, undefined, { deferEmailProse: true });
+  const notReplied = applyOwnerContextTurn(OWNER, HISTORY_QUESTION, nextMessageId(), undefined, { deferEmailProse: true });
+  setContextEvidenceForTests(undefined);
+  assert(!replied.handled && replied.historyNote?.includes("not the draft whose card he replied to") &&
+    TIED_HISTORY.every((text) => replied.historyNote!.includes(text)),
+    `T39 a reply to the card is his own reference to that draft: ${JSON.stringify(replied)}`);
+  assert(notReplied.handled && notReplied.text?.startsWith("I found more than one match"),
+    `T39 without the reply the card is a leftover: ${JSON.stringify(notReplied)}`);
+}
+
 setCompleteForTests(undefined);
 console.log = log;
-console.log("draft fidelity checks passed (T01–T36).");
+console.log("draft fidelity checks passed (T01–T39).");
 process.exit(0);

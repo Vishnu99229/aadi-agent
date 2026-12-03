@@ -10,7 +10,6 @@ import {
   getClosedEmailContext,
   getScheduledSend,
   listCanonicalContacts,
-  listDraftsShownBefore,
   listScheduledSendsForDraft,
   markTaskDone,
   transitionScheduledSend,
@@ -22,6 +21,7 @@ import {
   type ScheduledPerson,
   type ScheduledSendRecord,
 } from "./db.js";
+import { repliedDraftForTurn } from "./email_references.js";
 import { looksLikeIgnoreInstruction } from "./ignore.js";
 import { parseAddressList } from "./mail_helpers.js";
 import { sameConversation } from "./subject_logic.js";
@@ -971,15 +971,24 @@ export function activeEditableEmail(pending: PendingAction | undefined): Pending
 }
 
 /**
- * Whether this turn has an email object of its own to be about: the chat's open draft or
- * scheduled email, or a draft whose approval card he was shown before this message. Used
- * only to decide whether a keyword-found history match may interrupt the turn.
+ * The email this turn is about, from records, when it has one: the chat's open editable
+ * email ("open"), or the pending draft whose Send card this message is a Telegram reply to
+ * ("replied", his own explicit reference to that draft). An approval card he was only shown
+ * earlier is not one: cards stay pending after he moves on to another task or the chat's
+ * email closes, so a leftover card says nothing about what this message is about. Used only
+ * to decide whether a keyword-found history match may interrupt the turn; it selects,
+ * authorizes and writes nothing.
  */
-function hasEditableEmailObject(pending: PendingAction | undefined, messageId: number): boolean {
+function emailReferentForTurn(
+  pending: PendingAction | undefined,
+  chatId: number,
+  messageId: number,
+): "open" | "replied" | undefined {
   if (activeEditableEmail(pending)) {
-    return true;
+    return "open";
   }
-  return messageId > 0 && listDraftsShownBefore(messageId).length > 0;
+  const replied = messageId > 0 ? repliedDraftForTurn(chatId, messageId) : undefined;
+  return replied?.status === "pending" && replied.draft_id ? "replied" : undefined;
 }
 
 export interface OwnerTurnResult {
@@ -1039,22 +1048,29 @@ export function applyOwnerContextTurn(
   };
   if (wantsHistoricalContext(clean)) {
     const found = retrieveRelevantContext(clean);
-    // An open draft is a referent of its own. A keyword match in older chats, memories or
-    // mail must not interrupt the turn with a choice between those excerpts: they go to
-    // the model as lower-ranked evidence, beside the draft's own identity, and the model
-    // decides from his whole message which one he means (or asks).
-    const grounded = hasEditableEmailObject(pending, messageId);
-    if (found.kind === "many" && !grounded) {
+    // An email the turn is about (the chat's open email, or the draft whose card he replied
+    // to) is a referent of its own. A keyword match in older chats, memories or mail must not
+    // interrupt that turn with a choice between those excerpts: they go to the model as
+    // lower-ranked evidence, beside the email's own identity, and the model decides from his
+    // whole message which one he means, and asks when that is unclear. Without such an email,
+    // a leftover card included, a tie is his question to answer, as before.
+    const referent = emailReferentForTurn(pending, chatId, messageId);
+    if (found.kind === "many" && !referent) {
       savePendingAction(chatId, { ...base, ownerSupplied: base.ownerSupplied }, now);
       return { handled: true, text: found.question };
     }
+    const notThat = referent === "replied" ? "the draft whose card he replied to" : "the open draft";
     if (found.kind === "many") {
-      historyEvidence = `Older items that share words with his message. They are not the open draft; use one only if his message is about it:\n${found.options.map((option) => `- ${option}`).join("\n")}`;
+      historyEvidence = [
+        `Older items that share words with his message. They are not ${notThat}; use one only if his message is about it.`,
+        "If his message asks about these older items rather than that draft and it is unclear which one he means, ask him which one; do not pick one:",
+        ...found.options.map((option) => `- ${option}`),
+      ].join("\n");
     }
     if (found.kind === "one") {
       contextNote = found.summary;
-      if (grounded) {
-        historyEvidence = `An older item that shares words with his message. It is not the open draft; use it only if his message is about it:\n${found.summary}`;
+      if (referent) {
+        historyEvidence = `An older item that shares words with his message. It is not ${notThat}; use it only if his message is about it:\n${found.summary}`;
       }
     }
   }
