@@ -260,9 +260,10 @@ const commands = {
     fs.chmodSync(dest, 0o600);
     process.stdout.write(`${dest} ${fs.statSync(dest).size} ${sha256File(dest)}\n`);
   },
-  // old-aadi <oldDir> <selfPid>: every live process of the old layout (cwd or arguments in
-  // oldDir, or its tmux restart loop), one "<pid> (<state>) <args>" per line. The calling
-  // script's own process tree is never counted. Zombies are not processes.
+  // old-aadi <dir> <selfPid>: every live process running in dir or naming a path in it (the
+  // migration: the old layout and its restart loop; the deploy: a tools folder still in
+  // use), one "<pid> (<state>) <args>" per line. The calling script's own process tree is
+  // never counted. Zombies are not processes.
   "old-aadi"(oldDir, selfPid) {
     let old;
     try {
@@ -281,7 +282,8 @@ const commands = {
       self.add(pid);
     }
     // The restart loop's shell runs in oldDir once it has changed into it, as npm and node do.
-    const inOld = (proc) => proc.cwd === old || proc.cwd.startsWith(`${old}/`) || proc.args.includes(`${old}/`);
+    const given = String(oldDir).endsWith("/") ? String(oldDir).slice(0, -1) : String(oldDir);
+    const inOld = (proc) => proc.cwd === old || proc.cwd.startsWith(`${old}/`) || proc.args.includes(`${old}/`) || proc.args.includes(`${given}/`);
     const found = [...all.values()].filter((proc) => !self.has(proc.pid) && inOld(proc));
     process.stdout.write(found.map((proc) => `${proc.pid} (${proc.state}) ${proc.args.slice(0, 120) || "?"}\n`).join(""));
   },

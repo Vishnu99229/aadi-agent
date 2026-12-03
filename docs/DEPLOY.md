@@ -27,7 +27,7 @@ its own, and nothing ever sends `SIGKILL`.
   deploy.lock            exclusive deploy lock (flock)
   deploy-state.json      the last deploy, stage by stage
   settings.env           optional overrides of the settings below
-  deploy-tools/<sha>/    the deploying commit's own scripts/phone, extracted from repo.git
+  deploy-tools/<id>/     one per Mac command: that commit's scripts/phone, extracted from repo.git
 ```
 
 A release holds no runtime files and no link to `shared/`. The supervisor gives Aadi the
@@ -69,7 +69,7 @@ The Mac script:
 1. Reports the phone's current `deploy-state.json` first. If a deploy is already running, it follows that deploy instead of starting another.
 2. Runs `git fetch origin main` and refuses anything that is not a commit on `origin/main`. Branch names, tags and unmerged commits are all refused.
 3. Pushes exactly that commit to `~/aadi/repo.git` (ref `refs/deploys/<sha>`) over the SSH settings in `scripts/phone-host.sh`. It sends git objects only, never any other file.
-4. Extracts that commit's own `scripts/phone/` from `repo.git` and starts `deploy.sh <sha>` detached on the phone (`nohup`).
+4. Extracts that commit's own `scripts/phone/` from `repo.git` into a new `deploy-tools/<id>/` of its own, and starts `deploy.sh <sha>` from there, detached on the phone (`nohup`). No command deletes another's tools; the deploy records its folder, so a follow after a reconnect uses the same scripts.
 5. Streams the phone's log. If the SSH session drops, the deploy goes on. Run the same command again: it reports the state first, then follows the running deploy.
 
 On the phone, `scripts/phone/deploy.sh <sha>` runs these steps in order. After each stage
@@ -88,7 +88,7 @@ stage, the backup path and, on failure, the reason and the recovery steps.
 | h. The release check: the new release opens a copy of the backup with its own migrations and shows that it keeps every unresolved external write and will run none again (below). It reports them. It refuses only if the release would repeat one, or cannot open the database. | |
 | i. `previous` → the last release that reached `stable`, then `current` → `releases/<sha>`, each swapped atomically (`ln -sfn` + `mv -T`). Release `stop.lock`; the supervisor starts the new release. | `switched` |
 | j. Readiness within `READY_TIMEOUT_S`: the heartbeat names exactly `<sha>` and the supervisor's PID, counts at least one completed `getUpdates`, and is advancing. Then the same PID must stay up for `STABLE_WINDOW_S`. | `ready`, `stable` |
-| k. Prune releases down to `KEEP_RELEASES`, and remove leftovers of interrupted deploys. Never deleted: current, previous, or a `.build-*` folder whose builder is alive. | |
+| k. Prune releases down to `KEEP_RELEASES`, and remove leftovers of interrupted deploys. Never deleted: current, previous, or a `.build-*` folder whose builder is alive. Other commands' `deploy-tools/<id>/` are removed only when over an hour old and no process runs from them or names them. | |
 | l. Write `VERSION` into the release, then release the lock. | |
 
 `stop.lock` and `deploy.lock` belong to the deploy's process. If the deploy dies at any

@@ -26,9 +26,10 @@
  *   is set aside, never deleted), checks it with the release and requires stability; a
  *   failed start is held, and running it again finishes it;
  * - the Mac deploy refuses a commit that is not on origin/main, launches and follows the
- *   same absolute log on the phone (deploy and --migrate), follows a running deploy's
- *   recorded log after a dropped session, and refuses a phone home it cannot pass
- *   literally.
+ *   same absolute log on the phone (deploy and --migrate), extracts each command's tools
+ *   into a folder of its own and deletes none, follows a running deploy's recorded log
+ *   with that deploy's own scripts after a dropped session, and refuses a phone home it
+ *   cannot pass literally; pruning removes only old tools folders nothing uses.
  * Linux only (flock, /proc, GNU mv -T), as on CI and the phone.
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -756,6 +757,16 @@ await section("pruning keeps the active, previous and in-progress releases", () 
   mkdirSync(abandoned);
   mkdirSync(join(lab.data, "backups"), { recursive: true });
   writeFileSync(join(lab.data, "backups/.release-check-999999.db"), "left by an interrupted check");
+  // Tools folders of other Mac commands: old and unused, old but still in use, new.
+  const tools = (name: string) => join(lab.home, "deploy-tools", name);
+  for (const name of ["old-unused", "old-in-use", "new-unused"]) {
+    mkdirSync(join(tools(name), "scripts/phone"), { recursive: true });
+  }
+  const twoHoursAgo = new Date(Date.now() - 2 * 3600_000);
+  utimesSync(tools("old-unused"), twoHoursAgo, twoHoursAgo);
+  utimesSync(tools("old-in-use"), twoHoursAgo, twoHoursAgo);
+  const user = spawn("sleep", ["60"], { cwd: tools("old-in-use"), stdio: "ignore" });
+  cleanups.unshift(() => user.kill("SIGTERM"));
   const pruned = deploy(lab, "--prune");
   check(pruned.status === 0, "--prune succeeds");
   const left = readdirSync(lab.releases).sort();
@@ -764,6 +775,9 @@ await section("pruning keeps the active, previous and in-progress releases", () 
   check(left.includes(names[5]!) && !left.includes(names[2]!) && !left.includes(names[3]!) && !left.includes(names[4]!), `the newest other fills KEEP_RELEASES=3 and older ones go (${left.join(" ")})`);
   check(!existsSync(abandoned), "an abandoned build folder is removed");
   check(!existsSync(join(lab.data, "backups/.release-check-999999.db")), "a release-check copy left by an interrupted deploy is removed");
+  check(!existsSync(tools("old-unused")), "an old tools folder nothing uses is removed");
+  check(existsSync(tools("old-in-use")) && existsSync(tools("new-unused")), "a tools folder still in use, or new, is kept");
+  user.kill("SIGTERM");
   builder.kill("SIGTERM");
 });
 
@@ -1083,6 +1097,21 @@ await section("the Mac deploy launches and follows the same absolute log on the 
   check(result.status === 1, "the Mac command reports the deploy's failure");
 });
 
+await section("each Mac command extracts into a tools folder of its own and deletes none", () => {
+  const m = macLab();
+  macDeploy(m, m.sha);
+  macDeploy(m, m.sha);
+  const lines = read(m.calls).split("\n");
+  const launches = lines.filter((line) => line.includes(" nohup "));
+  const folders = launches.map((line) => /; mkdir '([^']+)'; git /.exec(line)?.[1] ?? "");
+  check(launches.length === 2 && folders.every((folder) => folder.startsWith(join(m.phoneHome, "aadi/deploy-tools/"))) && folders[0] !== folders[1],
+    `two commands, two distinct folders (${folders.join(", ")})`);
+  check(folders.every((folder) => existsSync(join(folder, "scripts/phone/deploy.sh"))), "the first command's tools are still there after the second");
+  check(!read(m.calls).includes("rm -rf"), "no command deletes tools");
+  check(folders.every((folder, index) => launches[index]!.includes(`nohup sh '${folder}/scripts/phone/deploy.sh'`) &&
+    lines.some((line) => line.startsWith(`sh '${folder}/scripts/phone/deploy.sh' --follow `))), "each command runs and follows its own copy");
+});
+
 await section("the Mac migration launches the commit's own migration script and follows its log", () => {
   const m = macLab();
   const result = macDeploy(m, "--migrate", m.sha);
@@ -1106,7 +1135,11 @@ await section("after a dropped SSH session the Mac deploy follows the running de
   // What the phone recorded when that deploy started: the absolute log path it writes to.
   const log = join(aadi, "shared/logs", `deploy-${m.sha.slice(0, 7)}-20261203T000000Z.log`);
   writeFileSync(log, "2026-12-03T00:00:00Z Deploying, started before the session dropped\n");
-  writeFileSync(join(aadi, "deploy-state.json"), JSON.stringify({ kind: "deploy", sha: m.sha, state: "stable", stages: {}, log }));
+  // ...and the scripts it runs from: its own tools folder.
+  const tools = join(aadi, "deploy-tools", "20261203T000000Z-running");
+  mkdirSync(join(tools, "scripts"), { recursive: true });
+  symlinkSync(PHONE, join(tools, "scripts/phone"));
+  writeFileSync(join(aadi, "deploy-state.json"), JSON.stringify({ kind: "deploy", sha: m.sha, state: "stable", stages: {}, log, tools: join(tools, "scripts/phone") }));
   // The running deploy holds the lock for a few more seconds.
   const holder = spawn("flock", [join(aadi, "deploy.lock"), "sleep", "4"], { stdio: "ignore" });
   cleanups.unshift(() => holder.kill("SIGTERM"));
@@ -1117,6 +1150,7 @@ await section("after a dropped SSH session the Mac deploy follows the running de
   check(result.out.includes(`A deploy is running on the phone; following ${log}`) && result.out.includes("started before the session dropped"),
     `it follows the recorded log: ${result.out.split("\n").slice(-6).join(" | ")}`);
   check(calls.includes(`--follow '${log}' ${m.sha}`), "the recorded path is passed literally");
+  check(calls.includes(`d=${join(tools, "scripts/phone")}/deploy.sh;`), "it follows with the running invocation's own scripts");
   check(!calls.includes("nohup") && !calls.includes("git-receive-pack"), "nothing was pushed or started again");
   check(result.status === 0, "it reports the deploy's result once the lock is free");
 });

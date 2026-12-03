@@ -126,7 +126,7 @@ exec 8>>"$AADI_DEPLOY_LOCK"
 flock -n 8 || refuse "a deploy holds $AADI_DEPLOY_LOCK"
 if [ ! -e "$AADI_CURRENT" ] && [ ! -L "$AADI_CURRENT" ]; then
   # Recorded from the start, with its log, so --status and the Mac's follow find it.
-  tool state-new "$AADI_DEPLOY_STATE" migration "$SHA" log="${DEPLOY_LOG:-}"
+  tool state-new "$AADI_DEPLOY_STATE" migration "$SHA" log="${DEPLOY_LOG:-}" tools="$HERE"
   STARTED=1
 fi
 

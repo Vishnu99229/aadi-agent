@@ -70,12 +70,18 @@ deploy_running() {
 }
 
 follow_running() {
-  set -- $(phone "node -e 'try{const s=require(process.argv[1]);process.stdout.write((s.log||\"-\")+\" \"+(s.sha||\"\"))}catch{}' $REMOTE_HOME/deploy-state.json" 2>/dev/null || true)
+  set -- $(phone "node -e 'try{const s=require(process.argv[1]);process.stdout.write((s.log||\"-\")+\" \"+(s.sha||\"-\")+\" \"+(s.tools||\"-\"))}catch{}' $REMOTE_HOME/deploy-state.json" 2>/dev/null || true)
   log="${1:-}"
   sha="${2:-}"
+  tools="${3:-}"
   case "$sha" in
     *[!0-9a-f]*) sha="" ;;
   esac
+  # The running invocation's own scripts, as its state records them; else current's.
+  script="$CURRENT_DEPLOY"
+  if [ -n "$tools" ] && [ "$tools" != "-" ] && plain_path "$tools"; then
+    script="$tools/deploy.sh"
+  fi
   if [ -n "$log" ] && [ "$log" != "-" ]; then
     # The phone recorded the absolute path its deploy writes to; pass it unchanged.
     if ! plain_path "$log"; then
@@ -83,8 +89,7 @@ follow_running() {
       exit 1
     fi
     echo "A deploy is running on the phone; following $log"
-    # Before the migration's switch there is no current release: use the launched copy.
-    phone "d=$CURRENT_DEPLOY; [ -f \$d ] || d=\$(ls $REMOTE_HOME/deploy-tools/*/scripts/phone/deploy.sh 2>/dev/null | head -n 1); sh \$d --follow $(quote "$log") $sha"
+    phone "d=$script; [ -f \"\$d\" ] || d=$CURRENT_DEPLOY; sh \"\$d\" --follow $(quote "$log") $sha"
   else
     echo "A deploy is running on the phone (no log recorded). Check again with: npm run deploy -- --status"
     exit 1
@@ -164,12 +169,15 @@ push_commit
 # detached from this SSH session, with its log in the data folder. Every path is the
 # phone's absolute path, quoted, so the launch, the recorded log (DEPLOY_LOG) and the
 # follow below all name the same file.
+# Each invocation extracts into a folder of its own, created new (mkdir fails if it
+# exists) and never deleted here, so no command can remove the scripts another one is
+# running. The phone's deploy prunes old ones that nothing uses any more.
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-TOOLS="$ABS_HOME/deploy-tools/$SHA"
+TOOLS="$ABS_HOME/deploy-tools/$STAMP-$(printf '%s' "$SHA" | cut -c1-7)-$$-$(od -An -N4 -tx4 /dev/urandom | tr -d ' \n')"
 LOG="$ABS_HOME/shared/logs/deploy-$(printf '%s' "$SHA" | cut -c1-7)-$STAMP.log"
 PHONE_DEPLOY="$TOOLS/scripts/phone/deploy.sh"
 PHONE_SCRIPT="$TOOLS/scripts/phone/$SCRIPT"
-phone "set -e; rm -rf $(quote "$ABS_HOME/deploy-tools"); mkdir -p $(quote "$TOOLS") $(quote "$ABS_HOME/shared/logs"); git --git-dir=$(quote "$ABS_HOME/repo.git") archive $SHA scripts/phone | tar -x -C $(quote "$TOOLS"); DEPLOY_LOG=$(quote "$LOG") nohup sh $(quote "$PHONE_SCRIPT") $SHA > $(quote "$LOG") 2>&1 < /dev/null & echo started"
+phone "set -e; mkdir -p $(quote "$ABS_HOME/deploy-tools") $(quote "$ABS_HOME/shared/logs"); mkdir $(quote "$TOOLS"); git --git-dir=$(quote "$ABS_HOME/repo.git") archive $SHA scripts/phone | tar -x -C $(quote "$TOOLS"); DEPLOY_LOG=$(quote "$LOG") nohup sh $(quote "$PHONE_SCRIPT") $SHA > $(quote "$LOG") 2>&1 < /dev/null & echo started"
 echo "Deploy log on the phone: $LOG"
 sleep 2
 set +e

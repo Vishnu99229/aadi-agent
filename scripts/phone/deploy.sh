@@ -340,6 +340,19 @@ prune_releases() {
     rm -rf "$d"
     say "Removed leftover $d"
   done
+  # Each Mac command extracts its own deploy-tools/<id>/. Another one is removed only when
+  # it is over an hour old and no process runs from it or names it, so a deploy, a
+  # migration or a follow still using it keeps it. If that cannot be checked, it is kept.
+  own="$(cd "$HERE/../.." && pwd -P)"
+  for d in "$AADI_HOME"/deploy-tools/*; do
+    [ -d "$d" ] || continue
+    [ "$(cd "$d" && pwd -P)" != "$own" ] || continue
+    [ -n "$(find "$d" -maxdepth 0 -mmin +60 2>/dev/null)" ] || continue
+    users="$(tool old-aadi "$d" "$$" 2>/dev/null)" || continue
+    [ -z "$users" ] || continue
+    rm -rf "$d"
+    say "Removed unused deploy tools $d"
+  done
 }
 
 # ================================================================ modes
@@ -461,7 +474,7 @@ case "$MODE" in
     KIND=rollback
     SHA="$prev"
     RETRY_CMD="npm run deploy -- --rollback --yes"
-    tool state-new "$STATE" rollback "$prev" previous="$CURRENT_SHA" log="${DEPLOY_LOG:-}"
+    tool state-new "$STATE" rollback "$prev" previous="$CURRENT_SHA" log="${DEPLOY_LOG:-}" tools="$HERE"
     ensure_space "$AADI_DATA/aadi.db"
     cut_over "$prev" "$PREV_REL"
     say "Rolled back: $prev is running (pid $READY_PID)."
@@ -497,7 +510,7 @@ if [ "$CURRENT_SHA" = "$SHA" ] && [ "$last_state" = stable ] && pid="$(aadi_runn
 fi
 REL="$(release_dir "$SHA")"
 
-tool state-new "$STATE" deploy "$SHA" previous="${CURRENT_SHA:-}" log="${DEPLOY_LOG:-}"
+tool state-new "$STATE" deploy "$SHA" previous="${CURRENT_SHA:-}" log="${DEPLOY_LOG:-}" tools="$HERE"
 say "Deploying $SHA (current: ${CURRENT_SHA:-none})"
 
 # Build into its own release folder while the old Aadi keeps running.
