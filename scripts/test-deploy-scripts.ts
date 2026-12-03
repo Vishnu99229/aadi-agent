@@ -13,13 +13,19 @@
  *   an unresolved write, too little disk) changes nothing and Aadi runs on or starts again;
  * - after the switch a failure holds, never rolls back; the next deploy goes on, previous
  *   stays the last stable release, and rollback runs only with --yes;
+ * - the rollback target is last_stable in deploy-state.json, written only when a release
+ *   passes readiness and stability: consecutive failures, a failing retry, a supervisor
+ *   restart and a deploy interrupted before or after the switch never replace it; a new
+ *   stable release does (A stable, B fails, C fails: A; then C stable: A; then D stable:
+ *   C); with no stable release on record nothing is guessed, so a failed release never
+ *   becomes previous;
  * - an unresolved Calendar write recorded at a shutdown is kept, reported, never deleted,
  *   and blocks no deploy;
  * - a deploy starts the supervisor when none runs, and none of its locks reach it;
  * - the shutdown report blocks only a write in flight at exit, a missing report or
  *   another process's report;
  * - rollback is refused when the previous release does not support the schema;
- * - pruning keeps the active, previous and in-progress releases;
+ * - pruning keeps the active, previous and in-progress releases, and the last stable one;
  * - the migration from 7bc7704 never stops or signals the old Aadi: it refuses, touching
  *   nothing, until the owner's one-time pause; then it installs the boot script, copies
  *   every runtime file (refusing a checksum mismatch), moves the database (an older copy
@@ -323,8 +329,24 @@ function pointsTo(link: string): string {
   }
 }
 
-/** Build releases/<sha> through the real deploy.sh, point current at it, start the supervisor. */
-async function runningLab(extraEnv: NodeJS.ProcessEnv = {}): Promise<{ lab: Lab; supervisor: ChildProcess }> {
+/** deploy-tool.cjs, as the phone scripts run it. */
+function tool(lab: Lab, ...args: string[]): void {
+  const result = spawnSync("node", [join(PHONE, "deploy-tool.cjs"), ...args], { env: lab.env, encoding: "utf8" });
+  if (result.status !== 0) {
+    throw new Error(`deploy-tool ${args[0]} failed: ${result.stdout}${result.stderr}`);
+  }
+}
+
+/** The release the rollback target record names, and the previous link. */
+function rollbackTarget(lab: Lab): { previous: string; lastStable: string } {
+  const lastStable = state(lab).last_stable;
+  return { previous: pointsTo(join(lab.home, "previous")), lastStable: typeof lastStable === "string" ? lastStable : "" };
+}
+
+/** Build releases/<sha> through the real deploy.sh, point current at it, start the supervisor.
+ *  By default the first release is then on record as stable, as the migration leaves the
+ *  phone, written with the same deploy-tool commands. */
+async function runningLab(extraEnv: NodeJS.ProcessEnv = {}, options: { recordStable?: boolean } = {}): Promise<{ lab: Lab; supervisor: ChildProcess }> {
   const lab = makeLab();
   Object.assign(lab.env, extraEnv);
   const built = deploy(lab, "--build-only", lab.shas[0]!);
@@ -332,6 +354,11 @@ async function runningLab(extraEnv: NodeJS.ProcessEnv = {}): Promise<{ lab: Lab;
   symlinkSync(`releases/${lab.shas[0]}`, join(lab.home, "current"));
   const supervisor = startSupervisor(lab);
   await waitFor("first release running", () => heartbeat(lab).sha === lab.shas[0] && alive(appPid(lab)) && heartbeat(lab).pid === appPid(lab));
+  if (options.recordStable !== false) {
+    const file = join(lab.home, "deploy-state.json");
+    tool(lab, "state-new", file, "migration", lab.shas[0]!);
+    tool(lab, "state-set", file, "stable");
+  }
   return { lab, supervisor };
 }
 
@@ -446,6 +473,7 @@ await section("a second deploy is refused while the lock is held", async () => {
 await section("a deploy killed mid-way leaves nothing held; --status says where it stopped; the same command goes on", async () => {
   const { lab, supervisor } = await runningLab();
   const firstPid = appPid(lab);
+  const targetBefore = rollbackTarget(lab);
   dbExec(lab, "CREATE TABLE fake_slow_check (id INTEGER)");
   // The phone kills every process of the deploy after the backup, during the release
   // check, while it holds the deploy lock and the stop lock.
@@ -464,6 +492,9 @@ await section("a deploy killed mid-way leaves nothing held; --status says where 
   check(restarted && heartbeat(lab).sha === lab.shas[0], "with the deploy gone, the supervisor starts the release Aadi ran, unchanged");
   check(pointsTo(join(lab.home, "current")) === `releases/${lab.shas[0]}` && !existsSync(join(lab.data, "supervisor/hold")), "nothing was switched or held");
   check(lockFree(join(lab.home, "deploy.lock")) && lockFree(join(lab.data, "supervisor/stop.lock")), "both locks went with the deploy's processes");
+  const targetAfter = rollbackTarget(lab);
+  check(targetBefore.lastStable === lab.shas[0] && targetAfter.lastStable === targetBefore.lastStable && targetAfter.previous === targetBefore.previous,
+    `interrupted before the switch: the rollback target is unchanged (${JSON.stringify(targetAfter)})`);
   const status = deploy(lab, "--status");
   check(status.status === 0 && status.out.includes("state:    backed-up") && status.out.includes(`sha:      ${lab.shas[1]}`) && status.out.includes("Deploy lock: free"),
     `--status names the stage, the sha and that no deploy runs: ${status.out}`);
@@ -472,6 +503,8 @@ await section("a deploy killed mid-way leaves nothing held; --status says where 
   check(again.status === 0 && again.out.includes("The last deploy did not finish (state: backed-up); going on from what is on disk") &&
     again.out.includes(`Release ${lab.shas[1]} is already built; reusing it unchanged.`), `the same command goes on: ${again.out.split("\n").slice(-4).join(" | ")}`);
   check(state(lab).state === "stable" && heartbeat(lab).sha === lab.shas[1], "and ends stable on the new release");
+  check(pointsTo(join(lab.home, "previous")) === `releases/${lab.shas[0]}` && rollbackTarget(lab).lastStable === lab.shas[1],
+    `previous is the last stable release; the new one is now the last stable (${JSON.stringify(rollbackTarget(lab))})`);
   check(!backupFiles(lab).some((name) => name.startsWith(".release-check-")), "the interrupted check's copy was removed");
   await stopSupervisor(supervisor);
 });
@@ -584,6 +617,7 @@ await section("a release that does not stay up is held, never rolled back; the n
   check(pointsTo(join(lab.home, "current")) === `releases/${failing}` && pointsTo(join(lab.home, "previous")) === `releases/${first}`, "nothing rolled back: current stays");
   const quiet = await waitFor("nothing running while held", () => !alive(appPid(lab)), 30_000);
   check(quiet && state(lab).state === "failed", "nothing restarts while held; the state says failed");
+  check(rollbackTarget(lab).lastStable === first, "the failed release is not recorded as stable");
   rmSync(join(lab.data, "fake-exit-after-ms"));
 
   const next = deploy(lab, fixed);
@@ -591,6 +625,7 @@ await section("a release that does not stay up is held, never rolled back; the n
   check(pointsTo(join(lab.home, "current")) === `releases/${fixed}` && pointsTo(join(lab.home, "previous")) === `releases/${first}`,
     `previous stays the last stable release, not the one that failed (${pointsTo(join(lab.home, "previous"))})`);
   check(!existsSync(join(lab.data, "supervisor/hold")) && heartbeat(lab).sha === fixed, "the hold is gone and the new release runs");
+  check(rollbackTarget(lab).lastStable === fixed, "the release that reached stable is now the last stable one");
 
   const plan = deploy(lab, "--rollback");
   check(plan.status === 0 && plan.out.includes("Rollback plan (owner-authorized only)") && plan.out.includes("Nothing was done. To proceed: npm run deploy -- --rollback --yes"),
@@ -601,6 +636,91 @@ await section("a release that does not stay up is held, never rolled back; the n
   check(pointsTo(join(lab.home, "current")) === `releases/${first}` && pointsTo(join(lab.home, "previous")) === `releases/${fixed}` && heartbeat(lab).sha === first,
     "the previous release runs; the one it left is now previous");
   check(state(lab).kind === "rollback" && state(lab).state === "stable", "the rollback ends stable");
+  check(rollbackTarget(lab).lastStable === first, "and the release it returned to is the last stable one");
+  await stopSupervisor(supervisor);
+});
+
+await section("consecutive failed deploys, a failing retry and a supervisor restart never replace the rollback target; a stable release does", async () => {
+  const started = await runningLab({ CRASH_LIMIT: "20" });
+  const lab = started.lab;
+  let supervisor = started.supervisor;
+  const [a, b, c] = lab.shas as [string, string, string];
+  const failing = async (sha: string) => {
+    const result = run(lab, join(PHONE, "deploy.sh"), [sha], { STABLE_WINDOW_S: "5" });
+    await waitFor("nothing running while held", () => !alive(appPid(lab)), 30_000);
+    return result;
+  };
+  const current = () => pointsTo(join(lab.home, "current"));
+  writeFileSync(join(lab.data, "fake-exit-after-ms"), "3000");
+
+  const bFails = await failing(b);
+  check(bFails.status === 1 && state(lab).state === "failed" && current() === `releases/${b}`, `B fails after the switch: ${bFails.out.split("\n").slice(-3).join(" | ")}`);
+  check(JSON.stringify(rollbackTarget(lab)) === JSON.stringify({ previous: `releases/${a}`, lastStable: a }), `A stable, B fails: the target is A (${JSON.stringify(rollbackTarget(lab))})`);
+
+  const cFails = await failing(c);
+  check(cFails.status === 1 && cFails.out.includes("The last deploy did not finish (state: failed)") && current() === `releases/${c}`, "C fails after B");
+  check(JSON.stringify(rollbackTarget(lab)) === JSON.stringify({ previous: `releases/${a}`, lastStable: a }), `A stable, B fails, C fails: still A (${JSON.stringify(rollbackTarget(lab))})`);
+
+  const bFailsAgain = await failing(b);
+  check(bFailsAgain.status === 1 && bFailsAgain.out.includes(`Release ${b} is already built; reusing it unchanged.`), "a retry of B fails again");
+  check(JSON.stringify(rollbackTarget(lab)) === JSON.stringify({ previous: `releases/${a}`, lastStable: a }), `a failing retry: still A (${JSON.stringify(rollbackTarget(lab))})`);
+
+  await stopSupervisor(supervisor);
+  supervisor = startSupervisor(lab);
+  await sleep(1_500);
+  check(JSON.stringify(rollbackTarget(lab)) === JSON.stringify({ previous: `releases/${a}`, lastStable: a }) && existsSync(join(lab.data, "supervisor/hold")),
+    "a supervisor restart changes neither the target nor the hold");
+
+  const plan = deploy(lab, "--rollback");
+  check(plan.status === 0 && plan.out.includes(`point current at releases/${a} and start it`), `the owner's rollback would go to A: ${plan.out.split("\n").filter((line) => line.includes("point current")).join("")}`);
+
+  rmSync(join(lab.data, "fake-exit-after-ms"));
+  const cStable = deploy(lab, c);
+  check(cStable.status === 0 && current() === `releases/${c}` && heartbeat(lab).sha === c, `C reaches stable: ${cStable.out.split("\n").slice(-2).join(" | ")}`);
+  check(JSON.stringify(rollbackTarget(lab)) === JSON.stringify({ previous: `releases/${a}`, lastStable: c }), `A stable, B fails, C stable: previous is A, C is the last stable (${JSON.stringify(rollbackTarget(lab))})`);
+
+  // D: B again, now working.
+  const dStable = deploy(lab, b);
+  check(dStable.status === 0 && current() === `releases/${b}` && heartbeat(lab).sha === b, "D reaches stable");
+  check(JSON.stringify(rollbackTarget(lab)) === JSON.stringify({ previous: `releases/${c}`, lastStable: b }), `C stable, D stable: previous is C (${JSON.stringify(rollbackTarget(lab))})`);
+  check(existsSync(join(lab.releases, c)) && existsSync(join(lab.releases, b)), "pruning kept current and previous");
+  await stopSupervisor(supervisor);
+});
+
+await section("a deploy interrupted after the switch never becomes the rollback target", async () => {
+  const { lab, supervisor } = await runningLab();
+  const [a, b, c] = lab.shas as [string, string, string];
+  // Killed while it waits for stability: B runs, switched but never proven stable.
+  const interrupted = spawn("sh", [join(PHONE, "deploy.sh"), b], { env: { ...lab.env, STABLE_WINDOW_S: "120" }, detached: true, stdio: "ignore" });
+  cleanups.unshift(() => {
+    try {
+      process.kill(-interrupted.pid!, "SIGKILL");
+    } catch {
+      // gone
+    }
+  });
+  const reached = await waitFor("the deploy switched and B is ready", () => state(lab).state === "ready", 90_000);
+  process.kill(-interrupted.pid!, "SIGKILL");
+  check(reached && pointsTo(join(lab.home, "current")) === `releases/${b}`, "the deploy was killed after the switch, while B was being proven");
+  check(JSON.stringify(rollbackTarget(lab)) === JSON.stringify({ previous: `releases/${a}`, lastStable: a }), `B, never proven stable, is not recorded (${JSON.stringify(rollbackTarget(lab))})`);
+  const next = deploy(lab, c);
+  check(next.status === 0 && next.out.includes("The last deploy did not finish (state: ready)"), `the next deploy goes on: ${next.out.split("\n").slice(-3).join(" | ")}`);
+  check(JSON.stringify(rollbackTarget(lab)) === JSON.stringify({ previous: `releases/${a}`, lastStable: c }), `previous is A, never the unproven B (${JSON.stringify(rollbackTarget(lab))})`);
+  await stopSupervisor(supervisor);
+});
+
+await section("with no stable release on record nothing is guessed: a failed release never becomes previous", async () => {
+  const { lab, supervisor } = await runningLab({ CRASH_LIMIT: "20" }, { recordStable: false });
+  const [, b, c] = lab.shas as [string, string, string];
+  writeFileSync(join(lab.data, "fake-exit-after-ms"), "3000");
+  const failed = run(lab, join(PHONE, "deploy.sh"), [b], { STABLE_WINDOW_S: "5" });
+  check(failed.status === 1 && failed.out.includes("No release has reached stable on record; previous is left as it is (none)."), `B fails; previous is left alone: ${failed.out.split("\n").filter((line) => line.includes("previous")).join(" | ")}`);
+  check(JSON.stringify(rollbackTarget(lab)) === JSON.stringify({ previous: "", lastStable: "" }), `nothing is recorded as stable (${JSON.stringify(rollbackTarget(lab))})`);
+  await waitFor("nothing running while held", () => !alive(appPid(lab)), 30_000);
+  rmSync(join(lab.data, "fake-exit-after-ms"));
+  const next = deploy(lab, c);
+  check(next.status === 0 && pointsTo(join(lab.home, "current")) === `releases/${c}`, "C deploys and reaches stable");
+  check(JSON.stringify(rollbackTarget(lab)) === JSON.stringify({ previous: "", lastStable: c }), `the failed B is not made previous; C is the last stable (${JSON.stringify(rollbackTarget(lab))})`);
   await stopSupervisor(supervisor);
 });
 
@@ -779,6 +899,19 @@ await section("pruning keeps the active, previous and in-progress releases", () 
   check(existsSync(tools("old-in-use")) && existsSync(tools("new-unused")), "a tools folder still in use, or new, is kept");
   user.kill("SIGTERM");
   builder.kill("SIGTERM");
+});
+
+await section("pruning never removes the last stable release on record", () => {
+  const lab = makeLab();
+  const names = ["1", "2", "3", "4", "5"].map((digit) => digit.repeat(40));
+  names.forEach((sha, index) => fakeRelease(lab, sha, [0, 1], new Date(Date.now() - (10 - index) * 60_000)));
+  symlinkSync(`releases/${names[4]}`, join(lab.home, "current"));
+  symlinkSync(`releases/${names[3]}`, join(lab.home, "previous"));
+  writeFileSync(join(lab.home, "deploy-state.json"), `${JSON.stringify({ kind: "deploy", sha: names[4], state: "failed", last_stable: names[0] })}\n`);
+  const pruned = deploy(lab, "--prune");
+  const left = readdirSync(lab.releases).sort();
+  check(pruned.status === 0 && left.includes(names[0]!) && left.includes(names[3]!) && left.includes(names[4]!), `the oldest release, the last stable one, is kept with current and previous (${left.join(" ")})`);
+  check(!left.includes(names[1]!) && !left.includes(names[2]!), "together they fill KEEP_RELEASES=3; the others go");
 });
 
 await section("the migration refuses on a token-file mismatch", () => {

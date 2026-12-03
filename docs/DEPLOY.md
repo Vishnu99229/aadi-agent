@@ -22,10 +22,10 @@ its own, and nothing ever sends `SIGKILL`.
     supervisor/          supervisor.lock, supervisor.pid, app.pid, stop.lock, hold, stopped
   releases/<sha>/        one build per commit: git archive + node_modules + dist/
   current  -> releases/<sha>   what the supervisor starts
-  previous -> releases/<sha>   the last release that reached stable before current
+  previous -> releases/<sha>   the rollback target: the last release that reached stable before current
   repo.git/              bare repository the Mac pushes exact commits to
   deploy.lock            exclusive deploy lock (flock)
-  deploy-state.json      the last deploy, stage by stage
+  deploy-state.json      the last deploy, stage by stage, and last_stable (below)
   settings.env           optional overrides of the settings below
   deploy-tools/<id>/     one per Mac command: that commit's scripts/phone, extracted from repo.git
 ```
@@ -46,7 +46,7 @@ Set these in `~/aadi/settings.env` (shell syntax), or in the environment:
 | `READY_TIMEOUT_S` | 300 | Time the new release has to become ready. |
 | `STABLE_WINDOW_S` | 120 | Time the ready process must then stay up. |
 | `CRASH_LIMIT` / `CRASH_WINDOW_S` | 5 / 300 | The supervisor stops after this many crashes inside the window. |
-| `KEEP_RELEASES` | 3 | Releases kept on disk. current, previous and a release being built are always kept. |
+| `KEEP_RELEASES` | 3 | Releases kept on disk. current, previous, the last stable release and a release being built are always kept. |
 | `MIN_FREE_MB` | 1024 | Free space a deploy needs on `~/aadi` for a build, on top of twice the database (its backup and the release check's copy). Checked before the build and again before the stop. |
 
 The supervisor passes these to Aadi, so Aadi's own shutdown cap is the same
@@ -86,10 +86,26 @@ stage, the backup path and, on failure, the reason and the recovery steps.
 | f. Take `supervisor/stop.lock`, so the supervisor starts nothing. Start the supervisor if it is not running (after `npm run phone:pause`, a crash stop or a reboot). Send `SIGTERM` and wait for Aadi to exit; a write in flight is waited for, however long. Require `shutdown-report.json` for that PID with no write in flight at exit. The report is kept in `shared/backups/`. | `quiesced` |
 | g. Back up `aadi.db` with SQLite's backup API to `shared/backups/aadi-pre-deploy-<sha7>-<time>.db`, then run `integrity_check` on the copy. Any failure stops the deploy. | `backed-up` |
 | h. The release check: the new release opens a copy of the backup with its own migrations and shows that it keeps every unresolved external write and will run none again (below). It reports them. It refuses only if the release would repeat one, or cannot open the database. | |
-| i. `previous` → the last release that reached `stable`, then `current` → `releases/<sha>`, each swapped atomically (`ln -sfn` + `mv -T`). Release `stop.lock`; the supervisor starts the new release. | `switched` |
+| i. `previous` → `last_stable` (below), then `current` → `releases/<sha>`, each swapped atomically (`ln -sfn` + `mv -T`). With no stable release on record, `previous` is left as it is. Release `stop.lock`; the supervisor starts the new release. | `switched` |
 | j. Readiness within `READY_TIMEOUT_S`: the heartbeat names exactly `<sha>` and the supervisor's PID, counts at least one completed `getUpdates`, and is advancing. Then the same PID must stay up for `STABLE_WINDOW_S`. | `ready`, `stable` |
-| k. Prune releases down to `KEEP_RELEASES`, and remove leftovers of interrupted deploys. Never deleted: current, previous, or a `.build-*` folder whose builder is alive. Other commands' `deploy-tools/<id>/` are removed only when over an hour old and no process runs from them or names them. | |
+| k. Prune releases down to `KEEP_RELEASES`, and remove leftovers of interrupted deploys. Never deleted: current, previous, the last stable release, or a `.build-*` folder whose builder is alive. Other commands' `deploy-tools/<id>/` are removed only when over an hour old and no process runs from them or names them. | |
 | l. Write `VERSION` into the release, then release the lock. | |
+
+**The rollback target.** `deploy-state.json` keeps one record of it, `last_stable`: the
+last release that passed readiness and stability (step j). Only reaching `stable` writes
+it (a deploy, a rollback or the migration). Every new attempt carries it over unchanged,
+so a failed, held, interrupted or unfinished attempt, a retry, a dropped SSH session or a
+supervisor restart never replaces it. `--resume` does not either: a held release is
+started, not proven. Step i makes `previous` point at it, and nothing is guessed from
+`current`. Each record also says which release it `replaced`.
+
+| Sequence | `previous` (the rollback target) |
+|---|---|
+| A stable, B fails | A |
+| A stable, B fails, C fails | A |
+| A stable, B fails, C becomes stable | A |
+| C stable, D becomes stable | C |
+| A deploy interrupted before or after the switch | unchanged, then the last stable release |
 
 `stop.lock` and `deploy.lock` belong to the deploy's process. If the deploy dies at any
 point (phone restart, killed shell), both go with it. Before the switch the supervisor
@@ -103,8 +119,8 @@ npm run deploy -- --status        # Mac
 sh ~/aadi/current/scripts/phone/deploy.sh --status   # phone
 ```
 
-It shows the last deploy's kind, sha, stage, stage times, backup, reason and recovery
-steps. It also shows whether a deploy holds the lock, the `current` and `previous`
+It shows the last deploy's kind, sha, the release it replaced, `last_stable`, stage,
+stage times, backup, reason and recovery steps. It also shows whether a deploy holds the lock, the `current` and `previous`
 releases, the supervisor (running, held or stopped, and why), the Aadi PID, and the
 heartbeat (sha, PID, `getUpdates` count, time).
 

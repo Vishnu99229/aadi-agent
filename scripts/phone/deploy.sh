@@ -262,12 +262,17 @@ backup_db() {
 
 # ---------------------------------------------------------------- switch
 switch_to() {
-  # $1 sha to make current. previous becomes the last release that reached stable.
+  # $1 sha to make current. previous becomes last_stable from deploy-state.json: the last
+  # release that passed readiness and stability, written only when one does. A release
+  # that failed, was interrupted or never finished is never written there, so it never
+  # becomes previous. Nothing is guessed from current, which may be a release that just
+  # failed: with no stable release on record, previous is left as it is.
   _keep="$(tool state-get "$STATE" last_stable)"
-  if [ -z "$_keep" ] || [ ! -d "$AADI_RELEASES/$_keep" ]; then
-    _keep="$(link_sha "$AADI_CURRENT" || true)"
-  fi
-  if [ -n "$_keep" ] && [ "$_keep" != "$1" ]; then
+  if [ -z "$_keep" ]; then
+    say "No release has reached stable on record; previous is left as it is ($(link_sha "$AADI_PREVIOUS" || echo none))."
+  elif [ ! -d "$AADI_RELEASES/$_keep" ]; then
+    say "The last stable release $_keep is not on disk; previous is left as it is ($(link_sha "$AADI_PREVIOUS" || echo none))."
+  elif [ "$_keep" != "$1" ]; then
     ln -sfn "releases/$_keep" "$AADI_HOME/.previous.tmp" && mv -T "$AADI_HOME/.previous.tmp" "$AADI_PREVIOUS"
   fi
   ln -sfn "releases/$1" "$AADI_HOME/.current.tmp" && mv -T "$AADI_HOME/.current.tmp" "$AADI_CURRENT"
@@ -302,10 +307,12 @@ cut_over() {
 
 # ---------------------------------------------------------------- prune
 prune_releases() {
-  # current and previous are always kept and count toward KEEP_RELEASES; the newest
-  # others fill what is left. Folders still being built (.build-*) are never in this list.
+  # current, previous and the last stable release (the rollback target on record) are
+  # always kept and count toward KEEP_RELEASES; the newest others fill what is left.
+  # Folders still being built (.build-*) are never in this list.
   keep_cur="$(link_sha "$AADI_CURRENT" || true)"
   keep_prev="$(link_sha "$AADI_PREVIOUS" || true)"
+  keep_stable="$(tool state-get "$STATE" last_stable)"
   slots="$KEEP_RELEASES"
   if [ -n "$keep_cur" ] && [ -d "$AADI_RELEASES/$keep_cur" ]; then
     slots=$((slots - 1))
@@ -313,9 +320,12 @@ prune_releases() {
   if [ -n "$keep_prev" ] && [ "$keep_prev" != "$keep_cur" ] && [ -d "$AADI_RELEASES/$keep_prev" ]; then
     slots=$((slots - 1))
   fi
+  if [ -n "$keep_stable" ] && [ "$keep_stable" != "$keep_cur" ] && [ "$keep_stable" != "$keep_prev" ] && [ -d "$AADI_RELEASES/$keep_stable" ]; then
+    slots=$((slots - 1))
+  fi
   for d in $(ls -1t "$AADI_RELEASES" 2>/dev/null); do
     case "$d" in
-      "$keep_cur"|"$keep_prev")
+      "$keep_cur"|"$keep_prev"|"$keep_stable")
         continue
         ;;
     esac
@@ -474,7 +484,7 @@ case "$MODE" in
     KIND=rollback
     SHA="$prev"
     RETRY_CMD="npm run deploy -- --rollback --yes"
-    tool state-new "$STATE" rollback "$prev" previous="$CURRENT_SHA" log="${DEPLOY_LOG:-}" tools="$HERE"
+    tool state-new "$STATE" rollback "$prev" replaced="$CURRENT_SHA" log="${DEPLOY_LOG:-}" tools="$HERE"
     ensure_space "$AADI_DATA/aadi.db"
     cut_over "$prev" "$PREV_REL"
     say "Rolled back: $prev is running (pid $READY_PID)."
@@ -510,7 +520,7 @@ if [ "$CURRENT_SHA" = "$SHA" ] && [ "$last_state" = stable ] && pid="$(aadi_runn
 fi
 REL="$(release_dir "$SHA")"
 
-tool state-new "$STATE" deploy "$SHA" previous="${CURRENT_SHA:-}" log="${DEPLOY_LOG:-}" tools="$HERE"
+tool state-new "$STATE" deploy "$SHA" replaced="${CURRENT_SHA:-}" log="${DEPLOY_LOG:-}" tools="$HERE"
 say "Deploying $SHA (current: ${CURRENT_SHA:-none})"
 
 # Build into its own release folder while the old Aadi keeps running.

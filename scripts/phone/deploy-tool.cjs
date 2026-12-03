@@ -125,7 +125,10 @@ const STATES = ["started", "built", "quiesced", "backed-up", "switched", "ready"
 
 const commands = {
   // state-new <file> <kind> <sha> [key=value...]: a new deploy record (state "started").
-  // It carries last_stable, the last release that reached stable, across attempts.
+  // last_stable is the one record of the rollback target: the last release that passed
+  // readiness and stability (state-set stable writes it). Every new attempt carries it
+  // unchanged, so a failed, interrupted or unfinished attempt never replaces it. A record
+  // written before last_stable named its own release takes its sha when it reached stable.
   "state-new"(file, kind, sha, ...rest) {
     const at = new Date().toISOString();
     const before = readJson(file) || {};
@@ -143,6 +146,11 @@ const commands = {
     record.state = state;
     record.stages = { ...(record.stages || {}), [state]: at };
     Object.assign(record, pairs(rest));
+    // Only a release that passed readiness and stability is written as stable: it is now
+    // the last stable release, the target a later deploy makes previous.
+    if (state === "stable" && record.sha) {
+      record.last_stable = record.sha;
+    }
     record.updated_at = at;
     writeDurable(file, `${JSON.stringify(record, null, 2)}\n`);
   },
@@ -172,7 +180,7 @@ const commands = {
       `state:    ${record.state || "?"}`,
       `updated:  ${record.updated_at || "?"}`,
     ];
-    for (const key of ["previous", "last_stable", "backup", "unresolved_writes", "reason", "log", "release"]) {
+    for (const key of ["replaced", "last_stable", "backup", "unresolved_writes", "reason", "log", "release"]) {
       if (record[key]) {
         lines.push(`${(key + ":").padEnd(10)}${record[key]}`);
       }
