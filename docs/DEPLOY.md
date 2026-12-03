@@ -207,7 +207,8 @@ start a release that cannot read the data.
    - An external write in flight is never abandoned: shutdown waits until it resolves or hits its own request timeout (Google: 30 s).
    - A write still unresolved at the cap is recorded at once in `uncertain_external_writes`. The record is cleared if the write later resolves.
    - After the last write settles, shutdown yields so callers can record their outcomes, then checks again. That final check, the report and the exit run with no `await` in between.
-5. **Shutdown files.** `shared/shutdown-state.json` shows the writes in flight while it runs. `shared/shutdown-report.json` is written before exit 0; the deploy reads it.
+5. **Refreshed Google tokens.** A token save still running after the last write is finished before exit (up to 10 s). Each save replaces the file atomically, so a process stopped at any moment leaves the previous token file whole.
+6. **Shutdown files.** `shared/shutdown-state.json` shows the writes in flight while it runs. `shared/shutdown-report.json` is written before exit 0; the deploy reads it.
    - The report lists: writes still in flight at exit; uncertain writes recorded; uncertain writes that could **not** be recorded; every record that failed to be written or cleared; and writes refused after admission closed.
    - It says `clean` only when the first three are empty and no record failed.
    - The deploy requires the report for the PID it stopped with no write in flight at exit. That is what a safe stop means. The other lists are history: the deploy prints their counts and keeps the report in `shared/backups/`.
@@ -279,7 +280,7 @@ folder). None of it ever lives inside a release.
 |---|---|---|
 | `.env` (+ `.env.bak*`, `.env.phone` if present) | owner | Configuration and secrets. Read from the data folder at startup. |
 | `google-credentials.json` | owner / `npm run google:auth` | OAuth client. |
-| `google-token.json`, `google-token-work.json` | Aadi (token refresh), `google:auth` | Rewritten whenever Google refreshes a token. |
+| `google-token.json`, `google-token-work.json` | Aadi (token refresh), `google:auth` | Rewritten whenever Google refreshes a token, atomically (temp file, fsync, rename), keeping the refresh token. |
 | `aadi.db` (+ `aadi.db-journal` while writing) | Aadi | All state, including the outbox: scheduled sends, sequence steps, command sends, pending cards, uncertain writes. No WAL, so no `-wal`/`-shm`. |
 | `.aadi-heartbeat` | Aadi | JSON: time, running sha, PID, start time, completed `getUpdates`. |
 | `shutdown-state.json`, `shutdown-report.json` | Aadi | Graceful-shutdown progress and result. |

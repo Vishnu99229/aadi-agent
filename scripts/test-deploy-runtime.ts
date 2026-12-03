@@ -11,6 +11,10 @@
  *   read sent as POST) is never refused, tracked or recorded as uncertain, while a
  *   Calendar insert through the same gate still is;
  * - during shutdown a due scheduled send does not start;
+ * - refreshed Google tokens: shutdown finishes a pending save before exit, the file is
+ *   replaced atomically (0600, no temp left), the refresh token is kept and the other
+ *   account's file is untouched; a saving process killed at any moment leaves a whole
+ *   token file;
  * - the release check: every unresolved external write (a scheduled send, a sequence
  *   step, a command send, a tapped draft, a recorded Calendar write) is listed and
  *   refused by the next release's own claims, the check changes nothing, and a write the
@@ -23,10 +27,11 @@
  * Run with AADI_DB_PATH=:memory: (package.json test:deploy-runtime).
  */
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { ShutdownHooks, ShutdownReport } from "../src/lifecycle.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -505,6 +510,98 @@ await section("the release check: every unresolved write is kept and refused, an
   check(db.getScheduledSend(open.id)?.status === "scheduled" && db.getScheduledSend(open.id)?.claimed_at === null, "and that schedule is left as it was");
   repeatableDatabase = handle.serialize();
   handle.prepare("UPDATE scheduled_sends SET status = 'cancelled' WHERE id = ?").run(open.id);
+});
+
+interface SavedTokens {
+  access_token?: string;
+  refresh_token?: string;
+}
+
+function readTokens(path: string): SavedTokens | undefined {
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) as SavedTokens;
+  } catch {
+    return undefined;
+  }
+}
+
+await section("shutdown finishes a pending Google token save before exit; one account's save never touches the other's", async () => {
+  writeFileSync(join(DATA, "google-credentials.json"), JSON.stringify({ installed: { client_id: "test-client", client_secret: "test-secret", redirect_uris: ["http://localhost"] } }));
+  const personalPath = join(DATA, "google-token.json");
+  const workPath = join(DATA, "google-token-work.json");
+  // Large enough that reading and rewriting it takes several turns of the event loop.
+  const padding = "x".repeat(4_000_000);
+  writeFileSync(personalPath, JSON.stringify({ access_token: "personal-old", refresh_token: "personal-refresh", id_token: padding }));
+  writeFileSync(workPath, JSON.stringify({ access_token: "work-old", refresh_token: "work-refresh" }));
+  const workBefore = readFileSync(workPath, "utf8");
+  const personal = await googleAuth.createGoogleClient(personalPath, readTokens(personalPath) ?? {});
+  await googleAuth.createGoogleClient(workPath, readTokens(workPath) ?? {});
+  const inodeBefore = statSync(personalPath).ino;
+  // Google refreshes the personal access token as shutdown begins; it does not send the
+  // refresh token again.
+  personal.emit("tokens", { access_token: "personal-new", expiry_date: 1 });
+  check(googleAuth.pendingTokenSaves().length === 1, "the token save is pending");
+  let atExit: SavedTokens | undefined;
+  let pendingAtExit = -1;
+  const reports: ShutdownReport[] = [];
+  const hooks: ShutdownHooks = {
+    ...quietHooks(() => {
+      atExit = readTokens(personalPath);
+      pendingAtExit = googleAuth.pendingTokenSaves().length;
+    }, reports),
+    localWrites: googleAuth.pendingTokenSaves,
+  };
+  const report = await lifecycle.gracefulShutdown("SIGTERM", hooks, 2_000);
+  check(atExit?.access_token === "personal-new" && pendingAtExit === 0, `the refreshed token was saved before exit (at exit: ${atExit?.access_token ?? "unreadable"}, pending ${pendingAtExit})`);
+  check(atExit?.refresh_token === "personal-refresh", "the refresh token is kept");
+  check(report.clean && report.writesInFlightAtExit === 0, "a token save is no external write: the report stays clean");
+  check(statSync(personalPath).ino !== inodeBefore && (statSync(personalPath).mode & 0o777) === 0o600, "the file was replaced whole (rename), not rewritten in place, and stays 0600");
+  check(!readdirSync(DATA).some((name) => name.startsWith("google-token") && name.endsWith(".tmp")), "no temporary file is left");
+  check(readFileSync(workPath, "utf8") === workBefore, "the work account's token file is untouched");
+});
+
+await section("a token save killed at any moment leaves a whole token file that keeps its refresh token", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "aadi-token-kill-"));
+  const tokenPath = join(dir, "google-token.json");
+  writeFileSync(tokenPath, JSON.stringify({ access_token: "start", refresh_token: "kept-refresh" }));
+  // A separate process saving refreshed tokens in a loop, killed with SIGKILL: as the
+  // phone ending a process with no warning, whatever the save is doing at that moment.
+  const saver = join(dir, "save-loop.mts");
+  writeFileSync(saver, `
+import { saveGoogleTokens } from ${JSON.stringify(pathToFileURL(join(ROOT, "src/google/auth.ts")).href)};
+const padding = "x".repeat(4_000_000);
+for (let i = 0; i < 500; i += 1) {
+  await saveGoogleTokens({ access_token: "access-" + i, id_token: padding }, process.argv[2]);
+  process.stdout.write("saved " + i + "\\n");
+}
+`);
+  try {
+    for (const delayMs of [0, 7, 23, 61, 150]) {
+      const child = spawn(process.execPath, ["--import", "tsx", saver, tokenPath], {
+        cwd: ROOT,
+        env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? dir, AADI_DATA_DIR: dir },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let out = "";
+      child.stdout.on("data", (chunk: Buffer) => { out += chunk.toString(); });
+      const exited = new Promise((resolveExit) => child.on("exit", resolveExit));
+      const deadline = Date.now() + 60_000;
+      while (Date.now() < deadline && !out.includes("saved 2\n") && child.exitCode === null) {
+        await sleep(10);
+      }
+      await sleep(delayMs);
+      child.kill("SIGKILL");
+      await exited;
+      const saved = readTokens(tokenPath);
+      check(out.includes("saved 2\n") && saved?.refresh_token === "kept-refresh" && (saved.access_token ?? "").startsWith("access-"),
+        `killed ${delayMs} ms after its third save, the token file is whole and keeps the refresh token (${saved?.access_token ?? "unreadable"})`);
+    }
+    await googleAuth.saveGoogleTokens({ access_token: "after" }, tokenPath);
+    const after = readTokens(tokenPath);
+    check(after?.access_token === "after" && after.refresh_token === "kept-refresh", "the next save after an interrupted one works and keeps the refresh token");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 await section("the data folder never lives inside a release", () => {

@@ -340,6 +340,8 @@ export interface ShutdownHooks {
   /** Writes the report where the deploy reads it. */
   report: (report: ShutdownReport) => void;
   exit: (code: number) => void;
+  /** Local files still being saved (refreshed Google tokens): finished before exit. */
+  localWrites?: () => Array<Promise<unknown>>;
 }
 
 let shutdownPromise: Promise<ShutdownReport> | undefined;
@@ -358,6 +360,28 @@ function timer(ms: number, onFire?: () => void): { done: Promise<void>; cancel: 
 
 function yieldTurn(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
+}
+
+/** How long shutdown waits for local file saves. Each is atomic, so one still running at
+ *  this bound leaves the file it replaces whole. */
+export const LOCAL_WRITES_WAIT_MS = 10_000;
+
+/** Waits for local saves, including any queued while waiting, up to the bound. */
+async function settleLocalWrites(pending: (() => Array<Promise<unknown>>) | undefined): Promise<void> {
+  let waiting = pending?.() ?? [];
+  if (waiting.length === 0) {
+    return;
+  }
+  const bound = timer(LOCAL_WRITES_WAIT_MS);
+  while (waiting.length > 0) {
+    const done = await Promise.race([Promise.allSettled(waiting).then(() => true), bound.done.then(() => false)]);
+    if (!done) {
+      console.error(`Shutdown: ${waiting.length} local file save(s) still running after ${LOCAL_WRITES_WAIT_MS} ms; the files they replace stay whole.`);
+      break;
+    }
+    waiting = pending?.() ?? [];
+  }
+  bound.cancel();
 }
 
 export function shutdownTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
@@ -426,6 +450,8 @@ async function runShutdown(signal: string, hooks: ShutdownHooks, timeoutMs: numb
       await Promise.race([nextSettle(), wait.done]);
       wait.cancel();
     }
+    // A write's response can refresh Google tokens: let those saves finish.
+    await settleLocalWrites(hooks.localWrites);
     // Let each caller record the outcome of the write it awaited before we exit.
     await yieldTurn();
     await yieldTurn();

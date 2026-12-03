@@ -5,7 +5,7 @@ import { recoveryTick } from "./agents/engine.js";
 import { localSpecialists } from "./agents/index.js";
 import { setLateNotifier } from "./agents/orchestrator.js";
 import type { Stoppable } from "./agents/specialist.js";
-import { logGoogleAccounts } from "./google/auth.js";
+import { logGoogleAccounts, pendingTokenSaves } from "./google/auth.js";
 import { registerWeeklyBackup } from "./backup.js";
 import { applyPendingDeployResult } from "./builds.js";
 import { config } from "./config.js";
@@ -74,6 +74,7 @@ function shutdown(signal: NodeJS.Signals): void {
     ordinaryWork: () => [polling, ...activeJobWork()],
     report: writeShutdownReport,
     exit: (code) => process.exit(code),
+    localWrites: pendingTokenSaves,
   });
 }
 

@@ -1,5 +1,6 @@
-import { access, readFile, writeFile } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import { google, type Auth } from "googleapis";
+import { writeDurableFile } from "../heartbeat.js";
 import { trackExternalWrite } from "../lifecycle.js";
 import { dataPath } from "../paths.js";
 import { assertTestSeam } from "../test_seam.js";
@@ -134,22 +135,33 @@ export async function saveGoogleTokens(
     refresh_token: tokens.refresh_token ?? existing.refresh_token,
   };
 
-  await writeFile(tokenPath, `${JSON.stringify(merged, null, 2)}\n`, {
-    mode: 0o600,
-  });
+  // Atomic (temp file, fsync, rename, mode 0600): a process that stops at any moment
+  // leaves the previous token file whole, never a truncated one.
+  writeDurableFile(tokenPath, `${JSON.stringify(merged, null, 2)}\n`);
+}
+
+/** Token saves still running, every account's. Shutdown waits for them before exit. */
+const tokenSaves = new Set<Promise<void>>();
+
+export function pendingTokenSaves(): Array<Promise<void>> {
+  return [...tokenSaves];
 }
 
 function attachTokenSaver(
   client: Auth.OAuth2Client,
   tokenPath: string,
 ): Auth.OAuth2Client {
+  // One chain per client, so one account's saves never interleave; each writes only its own file.
   let pendingTokenWrite = Promise.resolve();
   client.on("tokens", (tokens) => {
-    pendingTokenWrite = pendingTokenWrite
+    const save = pendingTokenWrite
       .then(() => saveGoogleTokens(tokens, tokenPath))
       .catch((error: unknown) => {
         console.error("Failed to save refreshed Google tokens:", error);
       });
+    pendingTokenWrite = save;
+    tokenSaves.add(save);
+    void save.finally(() => tokenSaves.delete(save));
   });
   return client;
 }
