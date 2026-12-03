@@ -73,6 +73,7 @@ import {
 import { isSelfEmail } from "./mom_logic.js";
 import { bookResolvedMeeting, freeSlotsText, parseCommandTimes } from "./owner_meeting.js";
 import {
+  CommandSendPostponedError,
   CommandSendRefusedError,
   CommandSendRejectedError,
   CommandSendUnconfirmedError,
@@ -104,7 +105,13 @@ export interface Outcome {
   hint?: string;
   /** He has already seen this in Telegram. */
   shown?: boolean;
-  result?: "sent" | "not_sent" | "unknown" | "write_failed" | "cancelled" | "recent_send" | "recipient_unconfirmed";
+  /** postponed: Aadi began shutting down and its write gate refused the send before
+   *  Gmail, so nothing went out. The command claim is already released; the caller
+   *  releases its own. Never a delivery failure.
+   *  rejected: Gmail answered and refused it, so nothing went out. The command claim is
+   *  already released; the caller settles its own as failed. Never retried by itself.
+   *  unknown: Gmail may have taken it. Every claim stays and nothing is retried. */
+  result?: "sent" | "not_sent" | "unknown" | "write_failed" | "cancelled" | "recent_send" | "recipient_unconfirmed" | "postponed" | "rejected";
   messageId?: string;
   /** For recent_send: who was emailed in the window, from records, when it was held. */
   recentSends?: RecentSend[];
@@ -686,13 +693,22 @@ export async function writeAndSend(
       unconfirmed = false;
       return gateRefusal(error.reason);
     }
+    if (error instanceof CommandSendPostponedError) {
+      unconfirmed = false;
+      return {
+        text: "Not sent: Aadi is restarting, so nothing went out.",
+        hint: "Tell Vishnu to ask again once Aadi is back.",
+        result: "postponed",
+        recoverable: true,
+      };
+    }
     if (error instanceof CommandSendRejectedError) {
       unconfirmed = false;
       noteEmailFailure(new EmailOperationError("Gmail refused the send. Check the thread or recipient before issuing a new command.", "provider_rejected",
         { account: account.id, recipient: toHeader, threadId: threadId ?? undefined }));
       return {
         text: `Not sent: Gmail refused the email (${error.status}), so nothing went out.`,
-        result: "not_sent",
+        result: "rejected",
         recoverable: true,
       };
     }

@@ -1,8 +1,12 @@
 import Database from "better-sqlite3";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { addOneMonthYmd } from "./bill_cycle.js";
 import { sameConversation } from "./subject_logic.js";
 import { assertTestSeam } from "./test_seam.js";
 import { parseAddressList } from "./address_list.js";
+import { appRoot, defaultDbPath } from "./paths.js";
+import { markStartup } from "./startup_timing.js";
 
 export type MessageRole = "user" | "assistant" | "tool";
 
@@ -152,9 +156,62 @@ const SALES_SEQUENCE_STEPS_BODY = `
     PRIMARY KEY (sequence_id, step_no)
 `;
 
-export const DB_PATH = process.env.AADI_DB_PATH?.trim() || "./aadi.db";
+export const DB_PATH = defaultDbPath();
 
 export const db = new Database(DB_PATH);
+
+/** What a release declares in package.json "aadiRelease": the schema version it
+ *  writes and every database schema version it can run against. */
+export interface ReleaseSchema {
+  schemaVersion: number;
+  supportsSchemaVersions: number[];
+}
+
+export function releaseSchema(root: string = appRoot()): ReleaseSchema {
+  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
+    aadiRelease?: { schemaVersion?: unknown; supportsSchemaVersions?: unknown };
+  };
+  const declared = pkg.aadiRelease;
+  const version = declared?.schemaVersion;
+  const supports = declared?.supportsSchemaVersions;
+  if (
+    typeof version !== "number" || !Number.isSafeInteger(version) ||
+    !Array.isArray(supports) || !supports.every((item) => typeof item === "number" && Number.isSafeInteger(item)) ||
+    !supports.includes(version)
+  ) {
+    throw new Error("package.json aadiRelease must declare schemaVersion and supportsSchemaVersions (including schemaVersion).");
+  }
+  return { schemaVersion: version, supportsSchemaVersions: supports as number[] };
+}
+
+/** The database's schema version (SQLite user_version; 0 before releases declared one). */
+export function databaseSchemaVersion(handle: typeof db = db): number {
+  return Number(handle.pragma("user_version", { simple: true }));
+}
+
+/** Checked before any migration runs: a release never touches a database it does not support. */
+export function assertSchemaSupported(handle: typeof db, schema: ReleaseSchema): number {
+  const current = databaseSchemaVersion(handle);
+  if (!schema.supportsSchemaVersions.includes(current)) {
+    throw new Error(
+      `Database schema version ${current} is not supported by this release (it supports ${schema.supportsSchemaVersions.join(", ")}). Nothing was changed.`,
+    );
+  }
+  return current;
+}
+
+/** After the migrations: record this release's version. Never lowers it. */
+export function recordSchemaVersion(handle: typeof db, schema: ReleaseSchema): number {
+  const current = databaseSchemaVersion(handle);
+  if (current < schema.schemaVersion) {
+    handle.pragma(`user_version = ${schema.schemaVersion}`);
+    return schema.schemaVersion;
+  }
+  return current;
+}
+
+const RELEASE_SCHEMA = releaseSchema();
+assertSchemaSupported(db, RELEASE_SCHEMA);
 
 export async function backupDatabaseTo(destPath: string): Promise<void> {
   await db.backup(destPath);
@@ -6150,7 +6207,8 @@ export function claimSalesStepSending(
   );
 }
 
-/** Only for a send Gmail definitely refused. */
+/** Only for a send that never reached Gmail (the shutdown gate refused it) or that Gmail
+ *  definitely refused. */
 export function releaseSalesStepClaim(sequenceId: number, stepNo: number): void {
   db.prepare(
     `UPDATE sales_sequence_steps
@@ -7046,7 +7104,8 @@ export function listScheduledSendsForDraft(draftId: string, account: string): Sc
 export type DraftDeliveryClaim =
   | { state: "none" }
   | { state: "superseded" }
-  | { state: "claimed"; id: number; taskId: number }
+  /** from: what the row was before this claim, so a send the shutdown gate refused puts it back. */
+  | { state: "claimed"; id: number; taskId: number; from: "scheduled" | "held" }
   | { state: "already_sent"; id: number; itemText: string }
   | { state: "in_progress"; id: number; itemText: string }
   | { state: "unconfirmed"; id: number; itemText: string };
@@ -7121,7 +7180,7 @@ export function claimDraftDelivery(
             markTaskDone(other.task_id);
           }
         }
-        return { state: "claimed", id: open.id, taskId: open.task_id };
+        return { state: "claimed", id: open.id, taskId: open.task_id, from: open.status === "held" ? "held" : "scheduled" };
       }
       const current = getScheduledSend(open.id);
       if (current && (current.status === "scheduled" || current.status === "held")) {
@@ -7321,6 +7380,58 @@ export function recordScheduledSendSent(id: number, sentMessageId: string | null
     const row = getScheduledSend(id);
     const ref = row && scheduleEmailReference(row, "sent");
     if (ref) closeEmailContext(ref);
+  }).immediate();
+}
+
+/**
+ * Undoes one claim whose send the shutdown gate refused before it reached Gmail, so
+ * nothing went out. Only that attempt's own claim (same claimed_at, still 'sending') goes
+ * back to the status it was claimed from, unclaimed, with its time, request, retry state
+ * and failure count untouched: the next process sends it as if this attempt never ran.
+ * Never for an unknown outcome: that claim stays.
+ */
+export function releaseScheduledSendClaim(id: number, claimedAt: string, status: "scheduled" | "held"): boolean {
+  return (
+    db
+      .prepare("UPDATE scheduled_sends SET status = ?, claimed_at = NULL WHERE id = ? AND status = 'sending' AND claimed_at = ?")
+      .run(status, id, claimedAt).changes === 1
+  );
+}
+
+/**
+ * Settles one claim whose send Gmail answered and refused: nothing went out. The row is
+ * failed and unclaimed in one statement, and never retried by itself (the scheduled-send
+ * failure policy; he can still send the email himself). Only that attempt's own claim
+ * (same claimed_at, still 'sending'). A failed row with no claim is a settled outcome; a
+ * failed row that keeps its claim is an unknown one, and stays blocking.
+ */
+export function settleRejectedScheduledSend(id: number, claimedAt: string): boolean {
+  return (
+    db
+      .prepare("UPDATE scheduled_sends SET status = 'failed', claimed_at = NULL WHERE id = ? AND status = 'sending' AND claimed_at = ?")
+      .run(id, claimedAt).changes === 1
+  );
+}
+
+/**
+ * Settles a Gmail draft send that delivered nothing, in one transaction: the attempt's
+ * unconfirmed-delivery record is cleared and a schedule it claimed is settled with it.
+ * postponed (the shutdown gate refused it): the schedule goes back as it was. rejected
+ * (Gmail answered and refused it): the schedule is failed and unclaimed. Never for an
+ * unknown outcome. True when a claimed schedule was settled.
+ */
+export function settleUnsentDraftDelivery(input: {
+  draftId: string;
+  account: string;
+  outcome: "postponed" | "rejected";
+  schedule?: { id: number; claimedAt: string; from: "scheduled" | "held" };
+}): boolean {
+  return db.transaction((): boolean => {
+    clearUnconfirmedDraftDelivery(input.draftId, input.account);
+    if (!input.schedule) return false;
+    return input.outcome === "postponed"
+      ? releaseScheduledSendClaim(input.schedule.id, input.schedule.claimedAt, input.schedule.from)
+      : settleRejectedScheduledSend(input.schedule.id, input.schedule.claimedAt);
   }).immediate();
 }
 
@@ -7566,3 +7677,52 @@ export function expireDueIgnoreRules(nowIso: string): IgnoreRuleRecord[] {
   }
   return expired;
 }
+
+// ---------------------------------------------------------------- uncertain external writes
+// A Gmail or Calendar write still unresolved when a graceful shutdown reached its cap
+// (or whose outcome stayed unknown) is kept here durably. Email sends also keep their
+// own claim rows (scheduled_sends, sales_sequence_steps, command_sends,
+// unconfirmed_draft_deliveries) that the existing reconciliation reads; this table
+// covers every write, calendar included, and the deploy checks it after a quiesce.
+db.exec(`CREATE TABLE IF NOT EXISTS uncertain_external_writes (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  target TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  recorded_at TEXT NOT NULL,
+  pid INTEGER NOT NULL,
+  release_sha TEXT NOT NULL DEFAULT ''
+)`);
+
+export interface UncertainExternalWrite {
+  id: string;
+  kind: string;
+  target: string;
+  started_at: string;
+  recorded_at: string;
+  pid: number;
+  release_sha: string;
+}
+
+export function recordUncertainExternalWrite(
+  entry: { id: string; kind: string; target: string; startedAt: string; releaseSha: string },
+  recordedAt = new Date(),
+): void {
+  db.prepare(
+    `INSERT OR REPLACE INTO uncertain_external_writes (id, kind, target, started_at, recorded_at, pid, release_sha)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run(entry.id, entry.kind, entry.target, entry.startedAt, recordedAt.toISOString(), process.pid, entry.releaseSha);
+}
+
+export function clearUncertainExternalWrite(id: string): void {
+  db.prepare("DELETE FROM uncertain_external_writes WHERE id = ?").run(id);
+}
+
+export function listUncertainExternalWrites(): UncertainExternalWrite[] {
+  return db
+    .prepare("SELECT id, kind, target, started_at, recorded_at, pid, release_sha FROM uncertain_external_writes ORDER BY recorded_at")
+    .all() as UncertainExternalWrite[];
+}
+
+export const SCHEMA_VERSION = recordSchemaVersion(db, RELEASE_SCHEMA);
+markStartup("db");

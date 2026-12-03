@@ -26,6 +26,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { checkUnresolvedWrites } from "../src/release_check.ts";
 import { bot } from "../src/bot.ts";
 import { buildMorningBrief } from "../src/brief.ts";
 import { formatHealthReport, HEALTH_JOBS } from "../src/scheduler.ts";
@@ -82,6 +83,7 @@ import { setSequenceTestHooks, startSequenceFromTool } from "../src/sequences.ts
 import { setGoogleAccountForTests, type LoadedGoogleAccount } from "../src/google/auth.ts";
 import { setGmailClientForTests } from "../src/google/mail.ts";
 import { setCompleteForTests, type CompleteParams, type CompleteResult } from "../src/llm.ts";
+import { setLifecyclePhaseForTests, trackExternalWrite } from "../src/lifecycle.ts";
 import { JOB, setRoleModel } from "../src/model_settings.ts";
 import { parseAddressList } from "../src/mail_helpers.ts";
 import { evaluateCommandSendGate } from "../src/security/command_send.ts";
@@ -250,6 +252,9 @@ function headerOf(block: string, name: string): string {
   return new RegExp(`^${name}: (.*)$`, "im").exec(block)?.[1]?.trim() ?? "";
 }
 
+/** Gmail sends pass Aadi's shutdown gate, as the real Google client's requests do. */
+const GMAIL_SEND = { kind: "google POST", target: "gmail.googleapis.com/gmail/v1/users/me/messages/send" };
+
 const gmail = {
   users: {
     getProfile: async () => ({ data: { emailAddress: ME } }),
@@ -259,7 +264,7 @@ const gmail = {
         data: { messages: search(q).slice(0, maxResults).map((item) => ({ id: item.id, threadId: item.threadId })) },
       }),
       get: async ({ id }: { id: string }) => ({ data: toGmail(world.find((item) => item.id === id)!) }),
-      send: async ({ requestBody }: { requestBody: { raw: string; threadId?: string } }) => {
+      send: ({ requestBody }: { requestBody: { raw: string; threadId?: string } }) => trackExternalWrite(GMAIL_SEND, async () => {
         if (sendFails === "network") {
           throw new Error("socket hang up");
         }
@@ -280,7 +285,7 @@ const gmail = {
           plain: Buffer.from(base64.replace(/\s/g, ""), "base64").toString("utf8"),
         });
         return { data: { id: `sent-${sends.length}` } };
-      },
+      }),
     },
     threads: {
       get: async ({ id }: { id: string }) => {
@@ -380,11 +385,14 @@ setApprovalsTestHooks({ telegram, gmailFor: () => gmail });
 // ---- the writer model ----
 let written = { subject: "Quick note", body: "Hi,\n\nThe note he asked for." };
 let writerFails = false;
+/** Runs while the writer is writing a command email. */
+let duringWrite: (() => void) | undefined;
 const writerCalls: CompleteParams[] = [];
 let chatScript: ((params: CompleteParams) => CompleteResult) | undefined;
 setCompleteForTests(async (params: CompleteParams): Promise<CompleteResult> => {
   if (params.task === "command_send") {
     writerCalls.push(params);
+    duringWrite?.();
     if (writerFails) {
       throw new Error("claude down");
     }
@@ -1186,6 +1194,23 @@ function istDate(at: Date): string {
 const SOON = istDate(new Date(Date.now() + 3 * DAY_MS));
 const atIst = (date: string, time: string) => new Date(`${date}T${time}:00+05:30`);
 const AFTER = atIst(SOON, "10:01");
+/** Command claims with no recorded outcome: in flight, or unconfirmed. */
+function openCommandClaims(): number {
+  return (db.prepare("SELECT COUNT(*) AS n FROM command_sends WHERE status IN ('sending', 'unconfirmed')").get() as { n: number }).n;
+}
+/** What every deploy's release check (src/release_check.ts, run by the next release on a
+ *  copy of this database) finds: status 1 when anything is unresolved, out lists it, and
+ *  unprotected counts what that release would repeat (any one stops the deploy). */
+function deployWriteCheck(): { status: number; out: string; count: (table: string) => number; unprotected: number } {
+  const { unresolved, unprotected } = checkUnresolvedWrites();
+  return {
+    status: unresolved.length > 0 ? 1 : 0,
+    out: JSON.stringify(unresolved.map((write) => write.ref).sort()),
+    count: (table) => unresolved.filter((write) => write.table === table).length,
+    unprotected: unprotected.length,
+  };
+}
+
 let personCounter = 0;
 function person(first: string): string {
   personCounter += 1;
@@ -1562,6 +1587,9 @@ await expectCancelled("delete_task", async (row) => {
     await runScheduledSendTick(AFTER);
     sendFails = undefined;
     assert(getScheduledSend(row.id)!.status === "failed", `${failure}: failed`);
+    // Gmail's refusal is settled (no claim left); an unknown outcome keeps its claim.
+    assert((getScheduledSend(row.id)!.claimed_at === null) === (failure === 403),
+      `${failure}: ${failure === 403 ? "a refusal leaves no claim" : "an unknown outcome keeps its claim"}`);
     assert(told[before]!.text.includes(failure === 403 ? "403" : "Sent mail"), `${failure}: he's told`);
     await runScheduledSendTick(new Date(AFTER.getTime() + 60_000));
     assert(sends.length === count, `${failure}: not retried`);
@@ -1582,6 +1610,74 @@ await expectCancelled("delete_task", async (row) => {
   assert(getScheduledSend(row.id)!.status === "failed", "then gives up");
   assert(told[before]!.text.includes("won't resend"), "and says so");
   assert(sends.length === count, "nothing was resent");
+}
+
+{
+  // Codex P2: shutdown begins while a due scheduled email is being written. The gate
+  // refuses the send before Gmail, which is a postponement, not a failure: every claim is
+  // released, its schedule is kept, he hears nothing, the release check finds
+  // nothing new, and the next process sends it exactly once.
+  const name = person("Omar");
+  await schedule(name);
+  const row = newestRow();
+  const count = sends.length;
+  const before = told.length;
+  const writes = writerCalls.length;
+  const claims = openCommandClaims();
+  const checkBefore = deployWriteCheck();
+  duringWrite = () => setLifecyclePhaseForTests("draining");
+  try {
+    await runScheduledSendTick(AFTER);
+  } finally {
+    duringWrite = undefined;
+  }
+  const kept = getScheduledSend(row.id)!;
+  assert(writerCalls.length === writes + 1, "shutdown began while it was being written");
+  assert(sends.length === count, "nothing reached Gmail");
+  assert(kept.status === "scheduled" && kept.claimed_at === null, `the schedule claim is released, got ${kept.status} ${kept.claimed_at}`);
+  assert(kept.send_at === row.send_at && kept.request === row.request && kept.retry_at === row.retry_at && kept.write_failures === row.write_failures,
+    "its time, request and retry state are as they were");
+  assert(openCommandClaims() === claims, "the command claim is released");
+  assert(told.length === before, "he isn't told it failed");
+  assert(getTask(row.task_id)!.status === "open", "its task stays open");
+  assert(logged.some((line) => line.includes(`Scheduled send ${row.id}: postponed`)) &&
+    logged.some((line) => line.includes("status=postponed reason=shutdown")) &&
+    !logged.some((line) => line.includes("status=rejected code=423")), "logged as postponed, not as Gmail refusing it");
+  const checkAfter = deployWriteCheck();
+  assert(checkAfter.status === checkBefore.status && checkAfter.out === checkBefore.out, `the release check finds nothing new: ${checkAfter.out}`);
+
+  // The next process.
+  setLifecyclePhaseForTests("running");
+  await runScheduledSendTick(new Date(AFTER.getTime() + 60_000));
+  assert(sends.length === count + 1 && sends[count]!.to.includes(`@co${personCounter}.example`), "the next process sends it");
+  assert(getScheduledSend(row.id)!.status === "sent" && getTask(row.task_id)!.status === "done", "recorded as sent");
+  assert(told.slice(before).every((entry) => entry.text.startsWith("Sent to")), "he is told only that it went out");
+  await runScheduledSendTick(new Date(AFTER.getTime() + 120_000));
+  assert(sends.length === count + 1, "it goes exactly once");
+  const checkSent = deployWriteCheck();
+  assert(checkSent.status === checkBefore.status && checkSent.out === checkBefore.out, "and leaves nothing unresolved");
+}
+{
+  // The contrast: Gmail took the send and never answered. The outcome is unknown, so
+  // nothing is released or retried, and the release check lists it, refused, without blocking a deploy.
+  const name = person("Omar");
+  await schedule(name);
+  const row = newestRow();
+  const count = sends.length;
+  const claims = openCommandClaims();
+  const checkBefore = deployWriteCheck();
+  sendFails = "network";
+  await runScheduledSendTick(AFTER);
+  sendFails = undefined;
+  const kept = getScheduledSend(row.id)!;
+  assert(kept.status === "failed" && kept.claimed_at !== null, "an unknown outcome keeps its schedule claim");
+  assert(openCommandClaims() === claims + 1, "and its command claim, as unconfirmed");
+  const checkAfter = deployWriteCheck();
+  assert(checkAfter.status === 1 && checkAfter.count("scheduled_sends") === checkBefore.count("scheduled_sends") + 1 &&
+    checkAfter.count("command_sends") === checkBefore.count("command_sends") + 1 && checkAfter.unprotected === checkBefore.unprotected,
+    `the release check lists it as unresolved, and the next release refuses to repeat it: ${checkAfter.out}`);
+  await runScheduledSendTick(new Date(AFTER.getTime() + 60_000));
+  assert(sends.length === count && getScheduledSend(row.id)!.status === "failed", "it is never retried");
 }
 
 // ---- the morning brief, and a real restart ----

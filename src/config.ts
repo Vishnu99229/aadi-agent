@@ -1,4 +1,4 @@
-import "dotenv/config";
+import "./env_load.js";
 import {
   REQUIRED_ENV_VARS,
   failIfMissingEnv,

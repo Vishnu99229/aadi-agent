@@ -1,6 +1,6 @@
 import "dotenv/config";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -105,21 +105,15 @@ function testWriteVersionScript(): void {
 }
 
 function testDeployScriptsWriteVersion(): void {
-  const deploy = readFileSync(join(ROOT, "deploy.sh"), "utf8");
-  assert(deploy.includes("--exclude VERSION"), "Mac deploy does not rsync VERSION");
+  // The release deploy (docs/DEPLOY.md) writes VERSION into the release it started,
+  // from the exact sha it deployed, once that release is stable.
+  const deploy = readFileSync(join(ROOT, "scripts/phone/deploy.sh"), "utf8");
   assert(
-    deploy.includes("scripts/write-version.sh"),
-    "Mac deploy writes VERSION on the phone",
+    deploy.includes('sh "$REL/scripts/write-version.sh" "$REL" "$SHA"'),
+    "the phone deploy writes VERSION into the new release from the deployed sha",
   );
-  assert(deploy.includes("git rev-parse HEAD"), "Mac deploy uses the current commit");
-
-  const self = readFileSync(join(ROOT, "scripts/phone-self-deploy.sh"), "utf8");
-  assert(/\nVERSION\n/.test(self), "/build rsync keeps the live VERSION file");
-  assert(
-    self.includes("scripts/write-version.sh"),
-    "/build writes VERSION after switching the live tree",
-  );
-  assert(self.includes("INNER_SHA="), "/build reads the zipball commit hash");
+  assert(!existsSync(join(ROOT, "deploy.sh")), "the old rsync deploy is gone");
+  assert(!existsSync(join(ROOT, "scripts/phone-self-deploy.sh")), "the old /build self-deploy is gone");
 }
 
 assert(/^[0-9a-f]{7}$/.test(readLocalGitHash(ROOT)), "this checkout has a local commit hash");

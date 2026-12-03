@@ -5,7 +5,8 @@ import { config } from "./config.js";
 import {
   cancelOpenDraftSchedules,
   claimDraftDelivery,
-  clearUnconfirmedDraftDelivery,
+  releaseScheduledSendClaim,
+  settleUnsentDraftDelivery,
   createPendingEventAction,
   draftCardMessageIds,
   draftDeliveryBlocksDiscard,
@@ -37,6 +38,7 @@ import {
 } from "./db.js";
 import { draftRecentSendWarningKey, recentSendsFor, sameRecentSendWarnings, toAddresses } from "./recent_sends.js";
 import { getGoogleClientFor } from "./google/auth.js";
+import { ExternalWritesClosedError } from "./lifecycle.js";
 import {
   allowCreateEvent,
   allowOwnerChatSendDraft,
@@ -695,7 +697,7 @@ type SendOutcome =
   | { ok: true; sentMessageId?: string; replacementNotice: string }
   | {
       ok: false;
-      reason: "send_failed" | "already_sent" | "in_progress" | "unconfirmed" | "not_decided" | "reread_failed" | "gate_refused" | "superseded" | "to_changed" | "recent_send";
+      reason: "send_failed" | "already_sent" | "in_progress" | "unconfirmed" | "not_decided" | "reread_failed" | "gate_refused" | "superseded" | "to_changed" | "recent_send" | "postponed";
       /** The content gate's reason, for gate_refused. */
       detail?: string;
       /** For recent_send: who was emailed since the decision, from records. */
@@ -834,20 +836,37 @@ function sendFailureText(reason: Exclude<SendOutcome, { ok: true }>["reason"], d
   if (reason === "unconfirmed") {
     return detail ?? "Gmail didn't confirm an earlier send, so I won't try again. Check your Sent mail.";
   }
-  return "Gmail rejected the send. The draft is still pending. Check the draft in Gmail.";
+  if (reason === "postponed") {
+    return "Not sent: Aadi is restarting, so nothing went out. The draft is still pending. Tap Send again once Aadi is back.";
+  }
+  return ["Gmail rejected the send. The draft is still pending. Check the draft in Gmail.", detail].filter(Boolean).join(" ");
 }
 
+/** A tapped send that Gmail refused also ends the schedule it claimed. */
+const SCHEDULE_STOPPED = "Its scheduled send is stopped too, so it won't go out by itself. It stays on your task list.";
+
+/**
+ * The one Gmail draft send. Every claim this attempt holds is settled here, by outcome:
+ * - refused (the decision check) or postponed (the shutdown gate): nothing reached Gmail,
+ *   so a schedule it claimed goes back exactly as it was;
+ * - rejected: Gmail answered and refused it, so its unconfirmed-delivery record is cleared
+ *   and a schedule it claimed is failed and unclaimed, in one transaction, never retried;
+ * - unconfirmed: the outcome is unknown, so every claim stays and nothing is retried.
+ */
 async function deliverGmailDraft(gmail: gmail_v1.Gmail, delivery: {
   account: GoogleAccountId; draftId: string; recipient: string;
   /** decideSendAction's "send" for exactly these people. Without it nothing goes out. */
   decision: SendVerdict; recipients: readonly string[];
-}): Promise<{ id: string; threadId?: string } | { reason: "send_failed" | "unconfirmed" }> {
-  const { decision, recipients, ...input } = delivery;
+  /** The schedule this attempt claimed through claimDraftDelivery, if any. */
+  schedule?: { id: number; claimedAt: string; from: "scheduled" | "held" };
+}): Promise<{ id: string; threadId?: string } | { reason: "refused" | "rejected" | "unconfirmed" | "postponed"; scheduleSettled?: boolean }> {
+  const { decision, recipients, schedule, ...input } = delivery;
   // The one Gmail draft send checks the decision itself, right before Gmail.
   try {
     assertSendDecision(decision, recipients);
   } catch {
-    return { reason: "send_failed" };
+    if (schedule) releaseScheduledSendClaim(schedule.id, schedule.claimedAt, schedule.from);
+    return { reason: "refused" };
   }
   const unconfirmed = (): { reason: "unconfirmed" } => {
     noteEmailFailure(new EmailOperationError("Gmail didn't confirm the draft send. Check Sent mail before any further action.", "write_unconfirmed", { ...input, lookup: "sent" }));
@@ -862,10 +881,18 @@ async function deliverGmailDraft(gmail: gmail_v1.Gmail, delivery: {
     if (!sent.data.id) return unconfirmed();
     return { id: sent.data.id, threadId: sent.data.threadId ?? undefined };
   } catch (error) {
+    // Shutdown began and the gate refused it before Gmail: nothing went out, and it is
+    // not Gmail's rejection (the gate's 423 is checked first).
+    if (error instanceof ExternalWritesClosedError) {
+      settleUnsentDraftDelivery({ draftId: input.draftId, account: input.account, outcome: "postponed", schedule });
+      console.log(`Draft ${input.draftId}: send postponed, Aadi is restarting; nothing was sent`);
+      return { reason: "postponed" };
+    }
     if (!definitelyRejectedWrite(error)) return unconfirmed();
-    clearUnconfirmedDraftDelivery(input.draftId, input.account);
+    const scheduleSettled = settleUnsentDraftDelivery({ draftId: input.draftId, account: input.account, outcome: "rejected", schedule });
+    console.log(`Draft ${input.draftId}: Gmail refused the send${schedule ? `; schedule ${schedule.id} ${scheduleSettled ? "-> failed" : "not settled"}` : ""}`);
     noteEmailFailure(new EmailOperationError("Gmail rejected the send. The draft is still pending. Check the draft in Gmail.", "provider_rejected", input));
-    return { reason: "send_failed" };
+    return { reason: "rejected", scheduleSettled };
   }
 }
 
@@ -960,7 +987,8 @@ async function performDraftSend(
       console.log(`Approval action ${action.id}: send held at delivery, recipient emailed recently`);
       return { ok: false, reason: "recent_send", recentSends: repeats };
     }
-    const claim = claimDraftDelivery(draftId, action.google_account, new Date().toISOString());
+    const claimedAt = new Date().toISOString();
+    const claim = claimDraftDelivery(draftId, action.google_account, claimedAt);
     if (claim.state === "superseded") return { ok: false, reason: "superseded" };
     if (claim.state === "already_sent" || claim.state === "unconfirmed" || claim.state === "in_progress") {
       if (claim.state === "already_sent") transitionPendingAction(action.id, "pending", "sent");
@@ -971,9 +999,16 @@ async function performDraftSend(
       account: action.google_account, draft_id: draftId, thread_id: threadId, to, cc, bcc, subject,
     });
     unconfirmed = true;
-    const delivery = await deliverGmailDraft(gmail, { account: action.google_account, draftId, recipient: to, decision, recipients });
+    const delivery = await deliverGmailDraft(gmail, {
+      account: action.google_account, draftId, recipient: to, decision, recipients,
+      schedule: claim.state === "claimed" ? { id: claim.id, claimedAt, from: claim.from } : undefined,
+    });
     if ("reason" in delivery) {
       unconfirmed = delivery.reason === "unconfirmed";
+      if (delivery.reason === "refused") return { ok: false, reason: "not_decided" };
+      if (delivery.reason === "rejected") {
+        return { ok: false, reason: "send_failed", detail: delivery.scheduleSettled ? SCHEDULE_STOPPED : undefined };
+      }
       return { ok: false, reason: delivery.reason };
     }
     sentMessageId = delivery.id;
@@ -1090,7 +1125,8 @@ export async function sendCreatedDraftNow(params: {
     if (repeats.length > 0) {
       return { ok: false, reason: "card", message: cardReason({ action: "card", newAddresses: [], notOwnTurn: false, recentSends: repeats }, to) };
     }
-    const claim = claimDraftDelivery(params.draftId, params.googleAccount, new Date().toISOString());
+    const claimedAt = new Date().toISOString();
+    const claim = claimDraftDelivery(params.draftId, params.googleAccount, claimedAt);
     if (claim.state === "already_sent" || claim.state === "in_progress" || claim.state === "unconfirmed" || claim.state === "superseded") {
       console.log(`Draft ${params.draftId}: immediate send blocked reason=${claim.state}`);
       return claim.state === "unconfirmed" || claim.state === "in_progress"
@@ -1105,7 +1141,10 @@ export async function sendCreatedDraftNow(params: {
       intent: "send",
     });
     unconfirmed = true;
-    const delivery = await deliverGmailDraft(gmail, { account: params.googleAccount, draftId: params.draftId, recipient: to, decision: verdict, recipients });
+    const delivery = await deliverGmailDraft(gmail, {
+      account: params.googleAccount, draftId: params.draftId, recipient: to, decision: verdict, recipients,
+      schedule: claim.state === "claimed" ? { id: claim.id, claimedAt, from: claim.from } : undefined,
+    });
     if ("reason" in delivery) {
       unconfirmed = delivery.reason === "unconfirmed";
       return unconfirmed ? { ok: false, reason: "unconfirmed", message: unconfirmedMessage } : { ok: false, reason: "send_failed" };

@@ -24,6 +24,7 @@ import {
 import { setGoogleAccountForTests, type LoadedGoogleAccount } from "../src/google/auth.ts";
 import { setGmailClientForTests } from "../src/google/mail.ts";
 import { setCompleteForTests, type CompleteParams, type CompleteResult } from "../src/llm.ts";
+import { setLifecyclePhaseForTests, trackExternalWrite } from "../src/lifecycle.ts";
 import {
   blockedAutoSendDomains,
   PERSONAL_DOMAINS,
@@ -233,7 +234,9 @@ function parseRaw(raw: string): { headers: Record<string, string>; plain: string
   return { headers, plain: decodePart("text\\/plain"), html: decodePart("text\\/html"), text };
 }
 
-type SendMode = "ok" | "deliver_then_throw" | "throw_no_deliver" | "reject_403" | "reject_400";
+/** shutdown: Aadi begins shutting down as the send is handed to Gmail's client. */
+type SendMode = "ok" | "deliver_then_throw" | "throw_no_deliver" | "reject_403" | "reject_400" | "shutdown";
+const GMAIL_SEND = { kind: "google POST", target: "gmail.googleapis.com/gmail/v1/users/me/messages/send" };
 let sendMode: SendMode = "ok";
 const sends: Array<{ threadId: string; raw: string; parsed: ReturnType<typeof parseRaw>; id: string }> = [];
 let gmailCalls = 0;
@@ -288,26 +291,32 @@ const gmail = {
         }
         return { data: toGmail(found) };
       },
-      send: async ({ requestBody }: { requestBody: { threadId: string; raw: string } }) => {
-        if (sendMode === "throw_no_deliver") {
-          throw new Error("socket hang up");
+      send: ({ requestBody }: { requestBody: { threadId: string; raw: string } }) => {
+        if (sendMode === "shutdown") {
+          setLifecyclePhaseForTests("draining");
         }
-        if (sendMode === "reject_403" || sendMode === "reject_400") {
-          throw Object.assign(new Error("rejected"), {
-            response: { status: sendMode === "reject_403" ? 403 : 400 },
+        // Sends pass Aadi's shutdown gate, as the real Google client's requests do.
+        return trackExternalWrite(GMAIL_SEND, async () => {
+          if (sendMode === "throw_no_deliver") {
+            throw new Error("socket hang up");
+          }
+          if (sendMode === "reject_403" || sendMode === "reject_400") {
+            throw Object.assign(new Error("rejected"), {
+              response: { status: sendMode === "reject_403" ? 403 : 400 },
+            });
+          }
+          const message = deliver(requestBody.raw, requestBody.threadId);
+          sends.push({
+            threadId: requestBody.threadId,
+            raw: requestBody.raw,
+            parsed: parseRaw(requestBody.raw),
+            id: message.id,
           });
-        }
-        const message = deliver(requestBody.raw, requestBody.threadId);
-        sends.push({
-          threadId: requestBody.threadId,
-          raw: requestBody.raw,
-          parsed: parseRaw(requestBody.raw),
-          id: message.id,
+          if (sendMode === "deliver_then_throw") {
+            throw new Error("socket hang up");
+          }
+          return { data: { id: message.id } };
         });
-        if (sendMode === "deliver_then_throw") {
-          throw new Error("socket hang up");
-        }
-        return { data: { id: message.id } };
       },
     },
     drafts: {
@@ -2353,6 +2362,30 @@ for (const domain of ["supertronindia.com", "mail.supertronindia.com", "supertro
   sendMode = "ok";
   await tick(after(HOUR));
   assert(sends.length === before + 1, "the retry sends it once");
+}
+{
+  // Codex P2, for sequences: shutdown begins as the follow-up is sent, and the gate
+  // refuses it before Gmail. A postponement, not Gmail refusing it: the claim is
+  // released, its time is kept (no retry delay), he hears nothing, and the next process
+  // sends it exactly once.
+  nextScenario();
+  const before = sends.length;
+  const item = enrol();
+  const due = getSalesSequence(item.id)!.next_step_at;
+  const toldBefore = telegram.sent.length;
+  sendMode = "shutdown";
+  await tick();
+  sendMode = "ok";
+  const step = getSalesSequenceStep(item.id, 1)!;
+  assert(sends.length === before, "nothing reached Gmail");
+  assert(step.status === "planned" && step.claimed_at === null, `the step claim is released, got ${step.status}`);
+  assert(getSalesSequence(item.id)!.next_step_at === due && getSalesSequence(item.id)!.status === "active", "its time is kept and the sequence stays active");
+  assert(telegram.sent.length === toldBefore, "he isn't told anything");
+  setLifecyclePhaseForTests("running");
+  await tick(after(MIN));
+  assert(sends.length === before + 1 && getSalesSequenceStep(item.id, 1)!.status === "sent", "the next process sends it");
+  await tick(after(2 * MIN));
+  assert(sends.length === before + 1, "it goes exactly once");
 }
 {
   nextScenario();

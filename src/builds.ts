@@ -1,10 +1,9 @@
 import { assertTestSeam } from "./test_seam.js";
-import { spawn } from "node:child_process";
-import { join } from "node:path";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import { installOutgoingTextGuard } from "./telegram_io.js";
 import { everyMs, type IntervalJob } from "./scheduler.js";
 import {
+  buildDeployStep,
   confirmBuildText,
   failedChecksText,
   failedStartText,
@@ -58,11 +57,11 @@ import {
 
 const TIME_ZONE = "Asia/Kolkata";
 const awaitingFollowup = new Map<number, number>();
+// "merged" is not polled: /build's deploy step only hands the merge commit to the Mac.
 const ACTIVE_POLL_STATUSES = [
   "running",
   "waiting_checks",
   "review",
-  "merged",
   "deploying",
 ] as const;
 
@@ -302,53 +301,20 @@ export async function sendBuildsPanel(ctx: Context): Promise<void> {
   });
 }
 
-function spawnDetachedBash(
-  script: string,
-  buildId: number,
-  prNumber: number,
-): void {
-  const child = spawn("bash", [script, String(buildId), String(prNumber)], {
-    detached: true,
-    stdio: "ignore",
-    cwd: process.cwd(),
-  });
-  child.unref();
-}
-
-function spawnPhoneDeploy(buildId: number, prNumber: number): void {
-  const script = join(process.cwd(), "scripts/phone-self-deploy.sh");
-  const tmux = spawn(
-    "tmux",
-    [
-      "new-window",
-      "-t",
-      "aadi",
-      "-n",
-      `deploy-${buildId}`,
-      `bash ${script} ${buildId} ${prNumber}`,
-    ],
-    { stdio: "ignore" },
-  );
-  tmux.unref();
-  tmux.on("error", () => {
-    spawnDetachedBash(script, buildId, prNumber);
-  });
-  tmux.on("exit", (code) => {
-    if (code !== 0) {
-      spawnDetachedBash(script, buildId, prNumber);
-    }
-  });
-  console.log(`Build ${buildId}: detached deploy pr=${prNumber}`);
-}
-
+/**
+ * /build's deploy step is disabled: the phone deploys only an exact origin/main commit
+ * pushed from the Mac (docs/DEPLOY.md). A merged build is handed over with the Mac
+ * command for its merge commit; nothing is started on the phone.
+ */
 async function startPhoneDeploy(build: BuildRecord): Promise<void> {
-  const prNumber = build.pr_number;
-  if (!prNumber) {
+  const step = buildDeployStep(build);
+  if (step.action === "refuse") {
+    console.log(`Build ${build.id}: deploy step refused (${step.reason})`);
     return;
   }
-  updateBuild(build.id, { status: "deploying", error: null });
-  console.log(`Build ${build.id}: status -> deploying pr=${prNumber}`);
-  spawnPhoneDeploy(build.id, prNumber);
+  updateBuild(build.id, { status: "merged", error: null });
+  console.log(`Build ${build.id}: merged sha=${step.sha}; deploy is from the Mac`);
+  await notifyBuild(step.text, build.id);
 }
 
 async function collectPrFiles(build: BuildRecord): Promise<{
@@ -804,9 +770,12 @@ export async function handleBuildCallback(ctx: Context): Promise<void> {
       );
       return;
     }
-    updateBuild(id, { status: "deploying", error: "undo" });
-    spawnPhoneDeploy(id, 0);
-    await editOrReply(ctx, "Reverted on GitHub. Deploying main on the phone.");
+    updateBuild(id, { error: "undo: reverted on GitHub, not deployed" });
+    console.log(`Build ${id}: reverted on GitHub; deploy is from the Mac`);
+    await editOrReply(
+      ctx,
+      "Reverted on GitHub. /build no longer deploys to the phone: on the Mac, git fetch origin and run npm run deploy -- <the revert commit's sha>.",
+    );
     return;
   }
 
@@ -839,14 +808,12 @@ export async function handleBuildCallback(ctx: Context): Promise<void> {
       await editOrReply(ctx, text, reviewKeyboard(id));
       return;
     }
+    const latest = getBuild(id);
+    const step = latest ? buildDeployStep(latest) : undefined;
     await editOrReply(
       ctx,
-      "Deploying on the phone. I'll message you when it's done.",
+      step?.action === "deploy_from_mac" ? step.text : "Merged. /build no longer deploys to the phone; deploy the merge commit from the Mac.",
     );
-    const latest = getBuild(id);
-    if (latest) {
-      await startPhoneDeploy(latest);
-    }
   }
 }
 

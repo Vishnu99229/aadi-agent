@@ -194,7 +194,7 @@ async function main(): Promise<void> {
     await access(GOOGLE_CREDENTIALS_PATH);
   } catch {
     throw new Error(
-      "google-credentials.json was not found in the project root. Download an OAuth Desktop client file from Google Cloud first.",
+      `google-credentials.json was not found in the data folder (${GOOGLE_CREDENTIALS_PATH}). Download an OAuth Desktop client file from Google Cloud first.`,
     );
   }
 

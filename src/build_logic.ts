@@ -214,8 +214,9 @@ const PROTECTED_RULES: Array<{ area: string; test: (path: string) => boolean }> 
       area: "phone deploy",
       test: (path) =>
         path === "deploy.sh" ||
+        path === "scripts/deploy.sh" ||
         path.startsWith("scripts/phone-") ||
-        path === "scripts/phone-self-deploy.sh",
+        path.startsWith("scripts/phone/"),
     },
     {
       area: "backup logic",
@@ -329,4 +330,32 @@ export function rollbackTelegram(params: {
   }
   const fix = macFixMainCommand(params.revert.mergeSha);
   return `${prefix} GitHub main is still broken — the revert failed. On the Mac run: ${fix}`;
+}
+
+/**
+ * What /build's deploy step does with a build. It never deploys: the phone deploys
+ * only an exact commit pushed from the Mac (scripts/deploy.sh checks it is on
+ * origin/main), and the phone holds no GitHub credentials for deploys. A build whose
+ * pull request was merged gets the Mac command for that merge commit; anything else
+ * (no merge commit, so not on origin/main) is refused.
+ */
+export type BuildDeployStep =
+  | { action: "refuse"; reason: string }
+  | { action: "deploy_from_mac"; sha: string; command: string; text: string };
+
+export function buildDeployStep(build: { id: number; merge_sha: string | null }): BuildDeployStep {
+  const sha = (build.merge_sha ?? "").trim().toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(sha)) {
+    return {
+      action: "refuse",
+      reason: `Build #${build.id} has no merge commit on origin/main, so there is nothing to deploy.`,
+    };
+  }
+  const command = `npm run deploy -- ${sha}`;
+  return {
+    action: "deploy_from_mac",
+    sha,
+    command,
+    text: `Build #${build.id} is merged (${sha.slice(0, 7)}). /build no longer deploys to the phone. To deploy it, on the Mac run: ${command}`,
+  };
 }

@@ -11,6 +11,7 @@ import {
   releaseSalesStepClaim,
 } from "../db.js";
 import type { LoadedGoogleAccount } from "../google/auth.js";
+import { ExternalWritesClosedError } from "../lifecycle.js";
 import { buildThreadReplyMime, gmailClient, mimeHeaderBlock } from "../google/mail.js";
 import { blockedAutoSendDomains } from "../meeting_book.js";
 import { htmlFromSequenceBody } from "../sequence_writer.js";
@@ -45,6 +46,15 @@ export class SequenceSendRejectedError extends Error {
   constructor(readonly status: number) {
     super(`sequence send rejected: ${status}`);
     this.name = "SequenceSendRejectedError";
+  }
+}
+
+/** Aadi began shutting down and its write gate refused the send before it left: nothing
+ *  reached Gmail. The step is unclaimed and keeps its time; the next process sends it. */
+export class SequenceSendPostponedError extends Error {
+  constructor() {
+    super("sequence send postponed: Aadi is restarting");
+    this.name = "SequenceSendPostponedError";
   }
 }
 
@@ -335,6 +345,12 @@ export async function sendSequenceStep(
     });
     messageId = sent.data.id;
   } catch (error) {
+    // Checked first: the gate's refusal also carries 423, but it is not Gmail's answer.
+    if (error instanceof ExternalWritesClosedError) {
+      releaseSalesStepClaim(params.sequenceId, params.stepNo);
+      console.log(`${tag} status=postponed reason=shutdown`);
+      throw new SequenceSendPostponedError();
+    }
     const status = httpStatus(error);
     if (status !== undefined && status >= 400 && status < 500 && status !== 408) {
       releaseSalesStepClaim(params.sequenceId, params.stepNo);

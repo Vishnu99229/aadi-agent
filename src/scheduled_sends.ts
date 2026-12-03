@@ -1,4 +1,5 @@
 import { InlineKeyboard, type Context } from "grammy";
+import { externalWritesOpen } from "./lifecycle.js";
 import {
   commandApi,
   readThread,
@@ -16,6 +17,8 @@ import {
   claimDraftDelivery,
   claimScheduledSend,
   getScheduledSend,
+  releaseScheduledSendClaim,
+  settleRejectedScheduledSend,
   holdScheduledSend,
   listDueScheduledSends,
   listOpenScheduledSends,
@@ -221,6 +224,9 @@ export async function fireScheduledSend(due: ScheduledSendRecord, now: Date, res
   }
   const late = now.getTime() - new Date(row.send_at).getTime() > LATE_AFTER_MS;
   const snapshot = finalizedCopy(request);
+  // This attempt's claim, if it takes one: when, and what the row was before.
+  const claimedAt = now.toISOString();
+  const claim: { from?: "scheduled" | "held" } = {};
   const outcome = await writeAndSend(
     snapshot
       ? request
@@ -232,13 +238,18 @@ export async function fireScheduledSend(due: ScheduledSendRecord, now: Date, res
     { chatId: row.confirm_chat, messageId: row.confirm_message },
     now,
     {
-      beforeSend: () =>
-        request.draftId
-          ? claimDraftDelivery(request.draftId, request.account, now.toISOString(), {
-              scheduleId: row.id,
-              request: row.request,
-            }).state === "claimed"
-          : claimScheduledSend(row.id, now.toISOString(), row.request),
+      beforeSend: () => {
+        if (request.draftId) {
+          const draft = claimDraftDelivery(request.draftId, request.account, claimedAt, {
+            scheduleId: row.id,
+            request: row.request,
+          });
+          claim.from = draft.state === "claimed" ? draft.from : undefined;
+        } else {
+          claim.from = claimScheduledSend(row.id, claimedAt, row.request) ? "scheduled" : undefined;
+        }
+        return claim.from !== undefined;
+      },
       note: late ? `This went out late: it was due ${scheduledWhen(row.send_at)}.` : undefined,
       prepared: snapshot,
       explicitSubject: request.subjectEdited ? request.finalSubject || request.subject : undefined,
@@ -260,6 +271,30 @@ export async function fireScheduledSend(due: ScheduledSendRecord, now: Date, res
         recentSends: outcome.recentSends ?? [],
       });
     }
+    return;
+  }
+  if (outcome.result === "postponed") {
+    // Shutdown began and the gate refused it before Gmail: nothing went out. Not a
+    // failure: its claim is undone as it was, keeping its time, request and retry state,
+    // so the next process sends it once. Nothing to tell him.
+    if (claim.from && releaseScheduledSendClaim(row.id, claimedAt, claim.from)) {
+      console.log(`Scheduled send ${row.id}: postponed, Aadi is restarting; nothing was sent, status -> ${claim.from}`);
+    } else {
+      // Not released: the claim stays, and the stale-claim check reports it as unconfirmed.
+      console.error(`Scheduled send ${row.id}: postponed, but its claim could not be released`);
+    }
+    return;
+  }
+  if (outcome.result === "rejected") {
+    // Gmail answered and refused it: nothing went out. Failed and unclaimed in one
+    // statement, for this attempt's claim only, so nothing is left unresolved. Never
+    // retried by itself; he is told, and the task stays as his reminder.
+    if (claim.from && settleRejectedScheduledSend(row.id, claimedAt)) {
+      console.log(`Scheduled send ${row.id}: status -> failed (Gmail refused it)`);
+    } else {
+      console.error(`Scheduled send ${row.id}: Gmail refused it, but its claim could not be settled`);
+    }
+    await tell(`${row.item_text}\n${outcome.text}\nIt's still on your task list.`);
     return;
   }
   if (outcome.result === "sent") {
@@ -334,6 +369,12 @@ export async function runScheduledSendTick(now = new Date()): Promise<void> {
     }
   }
   for (const row of listDueScheduledSends(now.toISOString(), MAX_FIRES_PER_TICK)) {
+    // Shutdown has begun: a due send is not started (no claim, nothing sent); the
+    // next process picks it up.
+    if (!externalWritesOpen()) {
+      console.log(`Scheduled send ${row.id}: not started, Aadi is restarting`);
+      break;
+    }
     try {
       await fireScheduledSend(row, now);
     } catch (error) {

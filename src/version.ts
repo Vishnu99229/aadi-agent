@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { appRoot } from "./paths.js";
 
 export const VERSION_FILE = "VERSION";
 
@@ -9,7 +10,7 @@ export interface DeployVersion {
   deployed: string;
 }
 
-export function versionPath(cwd = process.cwd()): string {
+export function versionPath(cwd = appRoot()): string {
   return join(cwd, VERSION_FILE);
 }
 
@@ -34,7 +35,7 @@ export function parseVersionFile(text: string): DeployVersion | undefined {
   };
 }
 
-export function readDeployVersion(cwd = process.cwd()): DeployVersion | undefined {
+export function readDeployVersion(cwd = appRoot()): DeployVersion | undefined {
   const path = versionPath(cwd);
   if (!existsSync(path)) {
     return undefined;
@@ -47,7 +48,7 @@ export function readDeployVersion(cwd = process.cwd()): DeployVersion | undefine
 }
 
 /** The checkout's commit, when this process was not deployed (no VERSION file). */
-export function readLocalGitHash(cwd = process.cwd()): string {
+export function readLocalGitHash(cwd = appRoot()): string {
   try {
     const hash = execFileSync("git", ["-C", cwd, "rev-parse", "--short=7", "HEAD"], {
       encoding: "utf8",

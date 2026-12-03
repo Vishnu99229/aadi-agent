@@ -1,4 +1,5 @@
 import { Api, InlineKeyboard, type Context } from "grammy";
+import { externalWritesOpen } from "./lifecycle.js";
 import { google, type gmail_v1 } from "googleapis";
 import { accountMatchesEmail } from "./account_logic.js";
 import { decodedAccounts } from "./accounts.js";
@@ -36,6 +37,7 @@ import {
 import {
   sendSequenceStep,
   SequenceSendRefusedError,
+  SequenceSendPostponedError,
   SequenceSendRejectedError,
   SequenceSendUnconfirmedError,
 } from "./security/sequence_send.js";
@@ -506,7 +508,7 @@ export async function runSequenceTick(
   const selfAddresses = await loadFollowupSelfAddresses();
   let prepares = 0;
   for (const listed of listActiveSalesSequences()) {
-    if (prepares >= MAX_PREPARES_PER_TICK) {
+    if (prepares >= MAX_PREPARES_PER_TICK || !externalWritesOpen()) {
       break;
     }
     if (
@@ -563,6 +565,11 @@ export async function runSequenceTick(
         result.stopped += 1;
         continue;
       }
+      // Shutdown has begun: no new follow-up is started; the next process sends it.
+      if (!externalWritesOpen()) {
+        console.log(`Sequence ${row.id}: step not started, Aadi is restarting`);
+        break;
+      }
       await sendSequenceStep({
         sequenceId: fresh.id,
         stepNo,
@@ -594,6 +601,12 @@ export async function runSequenceTick(
         );
         result.stopped += 1;
         continue;
+      }
+      if (error instanceof SequenceSendPostponedError) {
+        // Shutdown began and the gate refused it before Gmail. The claim is already
+        // released; its time is kept, so the next process sends it as planned.
+        console.log(`Sequence ${row.id}: step ${stepNo} postponed, Aadi is restarting; nothing was sent`);
+        break;
       }
       if (error instanceof SequenceSendRejectedError) {
         if (error.status === 400) {
