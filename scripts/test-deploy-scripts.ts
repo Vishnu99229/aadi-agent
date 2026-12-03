@@ -9,6 +9,10 @@
  * - the backup happens only after the quiesce; a failure after the shutdown leaves the
  *   state "failed" and nothing restarts;
  * - the build environment holds no .env values, credential paths or data folder;
+ * - an unresolved Calendar write recorded at a shutdown keeps blocking deploys across a
+ *   restart, after --resume and on --retry, and is never deleted;
+ * - check-writes ignores process start times and excludes only reconciled claims; a
+ *   shutdown report that is not clean is refused even with nothing in flight;
  * - rollback is refused when the previous release does not support the schema;
  * - pruning keeps the active, previous and in-progress releases;
  * - the migration refuses on a token-file mismatch;
@@ -115,8 +119,20 @@ const timer = setInterval(beat, 300);
 process.on("SIGTERM", () => {
   clearInterval(timer);
   const unclean = flag("fake-unclean");
+  // As lifecycle.ts does for a Calendar insert still unresolved at the shutdown cap.
+  const persisted = [];
+  if (flag("fake-uncertain-calendar")) {
+    const Database = require("better-sqlite3");
+    const db = new Database(path.join(data, "aadi.db"));
+    db.exec("CREATE TABLE IF NOT EXISTS uncertain_external_writes (id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL, started_at TEXT NOT NULL, recorded_at TEXT NOT NULL, pid INTEGER NOT NULL, release_sha TEXT NOT NULL DEFAULT '')");
+    const entry = { id: "write:calendar-" + process.pid, kind: "google POST", target: "www.googleapis.com/calendar/v3/calendars/primary/events", startedAt: new Date().toISOString() };
+    db.prepare("INSERT INTO uncertain_external_writes VALUES (?, ?, ?, ?, ?, ?, ?)").run(entry.id, entry.kind, entry.target, entry.startedAt, new Date().toISOString(), process.pid, sha);
+    db.close();
+    persisted.push(entry);
+  }
   fs.writeFileSync(path.join(data, "shutdown-report.json"), JSON.stringify({
-    pid: process.pid, sha, writesInFlightAtExit: unclean ? 1 : 0, uncertainPersisted: [], clean: !unclean,
+    pid: process.pid, sha, writesInFlightAtExit: unclean ? 1 : 0, uncertainPersisted: persisted, uncertainNotPersisted: [],
+    persistenceFailures: [], clean: !unclean && persisted.length === 0,
   }));
   setTimeout(() => process.exit(0), 200);
 });
@@ -357,7 +373,7 @@ await section("a deploy: held through quiesce, backup and switch; the restart is
   check(inOrder(result.out, [
     "Supervisor held",
     `Aadi pid ${firstPid} exited`,
-    "No external write in flight or uncertain",
+    "No external write in flight or unresolved",
     "Backup verified (integrity ok)",
     `current -> releases/${target}`,
     "Hold released",
@@ -409,6 +425,102 @@ await section("a deploy: held through quiesce, backup and switch; the restart is
   const status = deploy(lab, "--status");
   check(status.out.includes("state:    failed") && status.out.includes("Supervisor: held") && status.out.includes("Aadi: not running"), "--status reports the failure and the hold");
   await stopSupervisor(supervisor);
+});
+
+await section("an unresolved Calendar write keeps blocking deploys across a restart, --resume and --retry", async () => {
+  const { lab, supervisor } = await runningLab();
+  const target = lab.shas[1]!;
+  const dbPath = join(lab.data, "aadi.db");
+  // 1. The shutdown for a deploy leaves a Calendar insert unresolved and records it.
+  writeFileSync(join(lab.data, "fake-uncertain-calendar"), "1");
+  const first = deploy(lab, target);
+  check(first.status === 1 && first.out.includes("FAILED: the shutdown was not clean"), `the deploy stops on the uncertain write: ${first.out.split("\n").slice(-6).join(" | ")}`);
+  rmSync(join(lab.data, "fake-uncertain-calendar"));
+  const recorded = (() => {
+    const handle = new Database(dbPath, { readonly: true });
+    try {
+      return handle.prepare("SELECT id, recorded_at FROM uncertain_external_writes").all() as Array<{ id: string; recorded_at: string }>;
+    } finally {
+      handle.close();
+    }
+  })();
+  check(recorded.length === 1, "the uncertain Calendar write is in the database");
+  // 2. The documented recovery: --resume starts a new process on the old release.
+  const resumed = deploy(lab, "--resume");
+  check(resumed.status === 0, "--resume releases the hold");
+  await waitFor("a new process", () => alive(appPid(lab)) && heartbeat(lab).pid === appPid(lab) && heartbeat(lab).sha === lab.shas[0]);
+  const restartedPid = appPid(lab);
+  const beat = JSON.parse(read(join(lab.data, ".aadi-heartbeat"))) as { startedAt: string };
+  check(Date.parse(beat.startedAt) > Date.parse(recorded[0]?.recorded_at ?? ""), "the new process started after the record was written");
+  // 3. A retry refuses before stopping anything.
+  const retry = deploy(lab, target, "--retry");
+  check(retry.status === 1 && retry.out.includes("FAILED (Aadi untouched): external writes are unresolved") && retry.out.includes("uncertain_external_writes") && retry.out.includes("calendar"),
+    `--retry is refused while the record remains: ${retry.out.split("\n").slice(-4).join(" | ")}`);
+  check(appPid(lab) === restartedPid && alive(restartedPid) && !existsSync(join(lab.data, "supervisor/hold")), "Aadi was not stopped or held");
+  check(pointsTo(join(lab.home, "current")) === `releases/${lab.shas[0]}` && state(lab).state === "failed", "nothing was switched; the state says failed");
+  // 4. The check itself, after the stop, ignores when any process started.
+  const direct = spawnSync(process.execPath, [join(PHONE, "deploy-tool.cjs"), "check-writes", join(lab.releases, lab.shas[0]!), dbPath, "all"], { encoding: "utf8" });
+  check(direct.status === 1 && direct.stdout.includes(recorded[0]?.id ?? "missing"), "check-writes all names the record");
+  const again = new Database(dbPath, { readonly: true });
+  check((again.prepare("SELECT COUNT(*) AS n FROM uncertain_external_writes").get() as { n: number }).n === 1, "the record was never deleted");
+  again.close();
+  await stopSupervisor(supervisor);
+});
+
+await section("check-writes ignores process start times and excludes only reconciled claims", () => {
+  const dir = mkdtempSync(join(tmpdir(), "aadi-writes-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, "aadi.db");
+  const handle = new Database(dbPath);
+  handle.exec(`
+    CREATE TABLE scheduled_sends (id INTEGER PRIMARY KEY, status TEXT, claimed_at TEXT);
+    CREATE TABLE sales_sequences (id INTEGER PRIMARY KEY, status TEXT, stop_reason TEXT);
+    CREATE TABLE sales_sequence_steps (sequence_id INTEGER, step_no INTEGER, status TEXT, claimed_at TEXT);
+    CREATE TABLE command_sends (idem_key TEXT, status TEXT, created_at TEXT);
+    CREATE TABLE pending_actions (draft_id TEXT, google_account TEXT, status TEXT);
+    CREATE TABLE unconfirmed_draft_deliveries (account TEXT, draft_id TEXT, attempted_at TEXT);
+    INSERT INTO scheduled_sends VALUES (1, 'sending', '2020-01-01T00:00:00.000Z'), (2, 'failed', '2020-01-01T00:00:00.000Z');
+    INSERT INTO sales_sequences VALUES (1, 'stopped', 'send_unconfirmed'), (2, 'active', NULL);
+    INSERT INTO sales_sequence_steps VALUES (1, 2, 'sending', '2020-01-01T00:00:00.000Z'), (2, 1, 'sending', '2020-01-01T00:00:00.000Z');
+    INSERT INTO command_sends VALUES ('old-unconfirmed', 'unconfirmed', '2020-01-01 00:00:00'), ('old-sending', 'sending', '2020-01-01 00:00:00'),
+      ('running-process', 'sending', '2030-01-01 00:00:00');
+    INSERT INTO pending_actions VALUES ('d-sent', 'personal', 'sent');
+    INSERT INTO unconfirmed_draft_deliveries VALUES ('personal', 'd-sent', '2020-01-01 00:00:00'), ('work', 'd-unknown', '2020-01-01 00:00:00');
+  `);
+  handle.close();
+  const tool = (...args: string[]) => spawnSync(process.execPath, [join(PHONE, "deploy-tool.cjs"), ...args], { encoding: "utf8" });
+  const all = tool("check-writes", ROOT, dbPath, "all");
+  const found = JSON.parse(all.stdout || "{}") as Record<string, { count: number; rows: Array<{ ref: string }> }>;
+  check(all.status === 1, "unresolved claims block");
+  check(found.scheduled_sends?.count === 1 && found.scheduled_sends.rows[0]?.ref === "scheduled send 1", "a 'sending' scheduled send blocks however old; a reconciled 'failed' one does not");
+  check(found.sales_sequence_steps?.count === 1 && found.sales_sequence_steps.rows[0]?.ref === "sequence 2 step 1", "a 'sending' step blocks unless its sequence was stopped as send_unconfirmed");
+  check(found.command_sends?.count === 2 && !JSON.stringify(found.command_sends).includes("old-unconfirmed"), "'sending' command sends block; 'unconfirmed' ones (owner told, never retried) do not");
+  check(found.unconfirmed_draft_deliveries?.count === 1 && found.unconfirmed_draft_deliveries.rows[0]?.ref === "draft work:d-unknown", "a draft delivery blocks unless its card was recorded as sent");
+  const before = tool("check-writes", ROOT, dbPath, "before-stop", "2026-12-03T00:00:00.000Z");
+  const early = JSON.parse(before.stdout || "{}") as Record<string, { count: number }>;
+  check(before.status === 1 && early.command_sends?.count === 1, "before the stop, claims older than the running process already block; its own may still be in flight");
+  const clean = new Database(dbPath);
+  clean.exec("DELETE FROM scheduled_sends WHERE status = 'sending'; DELETE FROM sales_sequence_steps WHERE sequence_id = 2; DELETE FROM command_sends WHERE status = 'sending'; DELETE FROM unconfirmed_draft_deliveries WHERE draft_id = 'd-unknown';");
+  clean.close();
+  check(tool("check-writes", ROOT, dbPath, "all").status === 0, "only reconciled rows left: nothing blocks");
+});
+
+await section("a shutdown report that is not clean is refused even with nothing in flight", () => {
+  const dir = mkdtempSync(join(tmpdir(), "aadi-report-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "shutdown-report.json");
+  const verdict = (report: Record<string, unknown>) => {
+    writeFileSync(file, JSON.stringify(report));
+    return spawnSync(process.execPath, [join(PHONE, "deploy-tool.cjs"), "shutdown-report", file, "4242"], { encoding: "utf8" }).status;
+  };
+  const base = { pid: 4242, writesInFlightAtExit: 0, uncertainPersisted: [], uncertainNotPersisted: [], persistenceFailures: [] };
+  check(verdict({ ...base, clean: true }) === 0, "a clean report passes");
+  const lost = { id: "write:x", kind: "google POST", target: "calendar", startedAt: "2026-12-03T00:00:00.000Z" };
+  check(verdict({ ...base, uncertainNotPersisted: [lost], persistenceFailures: [{ ...lost, operation: "record" }], clean: false }) === 1,
+    "an uncertain write that could not be recorded is refused");
+  check(verdict({ ...base, persistenceFailures: [{ ...lost, operation: "clear" }], clean: false }) === 1, "a record that could not be cleared is refused");
+  check(verdict({ ...base }) === 1, "a report that does not say clean is refused");
+  check(verdict({ ...base, pid: 1, clean: true }) === 1, "another process's report is refused");
 });
 
 await section("the supervisor stops after CRASH_LIMIT crashes and says why", async () => {

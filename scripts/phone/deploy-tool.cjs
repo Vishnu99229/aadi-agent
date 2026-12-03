@@ -77,6 +77,64 @@ function tableCounts(db) {
   return counts;
 }
 
+/**
+ * Unresolved external writes. No check depends on when the stopped or current process
+ * started, so a restart, --resume or --retry never hides a record. A row is excluded
+ * only where the existing reconciliation has durably resolved it; nothing here deletes,
+ * changes or retries anything.
+ */
+const WRITE_CHECKS = [
+  {
+    // Written only for a write still unresolved during a graceful shutdown (lifecycle.ts).
+    // Nothing in Aadi reads it back or reconciles it, so every row blocks until the owner
+    // has checked the calendar or Gmail and removed it by hand (docs/DEPLOY.md).
+    table: "uncertain_external_writes",
+    durable: true,
+    sql: "SELECT id AS ref, kind || ' ' || target AS what, recorded_at AS at FROM uncertain_external_writes",
+  },
+  {
+    // A stale claim is moved to 'failed' and the owner told it won't be resent
+    // (scheduled_sends.ts runScheduledSendTick). A row still 'sending' has not been.
+    table: "scheduled_sends",
+    sql: "SELECT 'scheduled send ' || id AS ref, 'gmail send' AS what, claimed_at AS at FROM scheduled_sends WHERE status = 'sending'",
+  },
+  {
+    // A stale step claim stops the sequence with stop_reason 'send_unconfirmed' and tells
+    // the owner it won't be resent (sequence_rules.ts, sequence_runner.ts stopNotice); a
+    // step found in Gmail becomes 'sent' (recoverSalesStepSent). Only that stop resolves a
+    // step still 'sending'.
+    table: "sales_sequence_steps",
+    needs: ["sales_sequences"],
+    sql: `SELECT 'sequence ' || s.sequence_id || ' step ' || s.step_no AS ref, 'gmail send' AS what, s.claimed_at AS at
+          FROM sales_sequence_steps s
+          WHERE s.status = 'sending' AND NOT EXISTS (
+            SELECT 1 FROM sales_sequences q
+            WHERE q.id = s.sequence_id AND q.status = 'stopped' AND q.stop_reason = 'send_unconfirmed')`,
+    strictSql: "SELECT 'sequence ' || sequence_id || ' step ' || step_no AS ref, 'gmail send' AS what, claimed_at AS at FROM sales_sequence_steps WHERE status = 'sending'",
+  },
+  {
+    // 'unconfirmed' is only ever set together with an "unknown, I won't try again, check
+    // Sent/your calendar" answer, and the key blocks any retry (command_email.ts,
+    // owner_meeting.ts markCommandSendUnconfirmed): resolved. 'sending' has no
+    // reconciliation.
+    table: "command_sends",
+    sql: "SELECT 'command send ' || idem_key AS ref, 'gmail or calendar write' AS what, created_at AS at FROM command_sends WHERE status = 'sending'",
+  },
+  {
+    // Written before a draft send and cleared once the delivery is recorded or Gmail
+    // refused it (approvals.ts deliverGmailDraft, db.ts settleDraftDelivery). A row left
+    // behind is resolved only if that draft's card was recorded as sent.
+    table: "unconfirmed_draft_deliveries",
+    needs: ["pending_actions"],
+    sql: `SELECT 'draft ' || u.account || ':' || u.draft_id AS ref, 'gmail draft send' AS what, u.attempted_at AS at
+          FROM unconfirmed_draft_deliveries u
+          WHERE NOT EXISTS (
+            SELECT 1 FROM pending_actions p
+            WHERE p.draft_id = u.draft_id AND p.google_account = u.account AND p.status = 'sent')`,
+    strictSql: "SELECT 'draft ' || account || ':' || draft_id AS ref, 'gmail draft send' AS what, attempted_at AS at FROM unconfirmed_draft_deliveries",
+  },
+];
+
 const STATES = ["started", "built", "quiesced", "backed-up", "switched", "starting", "ready", "stable", "failed"];
 
 const commands = {
@@ -213,34 +271,46 @@ const commands = {
     fs.chmodSync(dest, 0o600);
     process.stdout.write(`${dest} ${fs.statSync(dest).size} ${sha256File(dest)}\n`);
   },
-  // check-writes <releaseDir> <db> <sinceIso>: external writes left in flight or
-  // uncertain by the process that started at sinceIso. Exit 1 if any.
-  "check-writes"(releaseDir, dbFile, since) {
+  // check-writes <releaseDir> <db> all
+  //   After Aadi has stopped: every unresolved external write (WRITE_CHECKS). Exit 1 if any.
+  // check-writes <releaseDir> <db> before-stop <runningProcessStartIso|->
+  //   While Aadi still runs, so a deploy refuses before stopping it: every durable
+  //   record, plus claims older than the running process (so not its own work in flight).
+  //   The full check still runs after the stop.
+  "check-writes"(releaseDir, dbFile, mode = "all", runningSince = "-") {
+    if (mode !== "all" && mode !== "before-stop") {
+      fail(`check-writes: unknown mode ${mode}`, 64);
+    }
     const Database = sqlite(releaseDir);
     const db = new Database(dbFile, { readonly: true, fileMustExist: true, timeout: 5000 });
     const found = {};
-    const count = (table, where) => {
-      if (!tableExists(db, table)) {
-        return;
-      }
-      const n = db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where}`).get(since).n;
-      if (n > 0) {
-        found[table] = n;
-      }
-    };
     try {
-      count("scheduled_sends", "status = 'sending' AND julianday(claimed_at) >= julianday(?)");
-      count("sales_sequence_steps", "status = 'sending' AND julianday(claimed_at) >= julianday(?)");
-      count("command_sends", "status IN ('sending', 'unconfirmed') AND julianday(created_at) >= julianday(?)");
-      count("unconfirmed_draft_deliveries", "julianday(attempted_at) >= julianday(?)");
-      count("uncertain_external_writes", "julianday(recorded_at) >= julianday(?)");
+      for (const check of WRITE_CHECKS) {
+        if (!tableExists(db, check.table)) {
+          continue;
+        }
+        // If a table the exclusion needs is missing, nothing is excluded.
+        const base = (check.needs || []).every((name) => tableExists(db, name)) ? check.sql : (check.strictSql || check.sql);
+        let rows;
+        if (mode === "all" || check.durable) {
+          rows = db.prepare(base).all();
+        } else if (runningSince && runningSince !== "-") {
+          rows = db.prepare(`SELECT * FROM (${base}) WHERE julianday(at) < julianday(?)`).all(runningSince);
+        } else {
+          rows = [];
+        }
+        if (rows.length > 0) {
+          found[check.table] = { count: rows.length, rows: rows.slice(0, 10) };
+        }
+      }
     } finally {
       db.close();
     }
     process.stdout.write(`${JSON.stringify(found)}\n`);
     process.exit(Object.keys(found).length > 0 ? 1 : 0);
   },
-  // shutdown-report <file> <pid>: exit 0 only for this PID's clean report.
+  // shutdown-report <file> <pid>: exit 0 only for this PID's report saying clean, with
+  // nothing in flight, nothing uncertain and no record that failed to be written.
   "shutdown-report"(file, pid) {
     const report = readJson(file);
     if (!report) {
@@ -250,7 +320,13 @@ const commands = {
       fail(`The shutdown report is for pid ${report.pid}, not ${pid}.`);
     }
     process.stdout.write(`${JSON.stringify(report)}\n`);
-    if (report.writesInFlightAtExit !== 0 || (report.uncertainPersisted || []).length > 0) {
+    if (
+      report.clean !== true ||
+      report.writesInFlightAtExit !== 0 ||
+      (report.uncertainPersisted || []).length > 0 ||
+      (report.uncertainNotPersisted || []).length > 0 ||
+      (report.persistenceFailures || []).length > 0
+    ) {
       process.exit(1);
     }
   },

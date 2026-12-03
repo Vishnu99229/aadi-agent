@@ -191,18 +191,13 @@ build_release() {
 
 # ---------------------------------------------------------------- quiesce (f)
 quiesce() {
-  # $1 label for the hold/intent. Sets STOPPED_PID and SINCE.
+  # $1 label for the hold/intent. Sets STOPPED_PID.
   label="$1"
   printf '%s at %s\n' "$label" "$(now_iso)" > "$AADI_SUP/hold"
   say "Supervisor held ($label)"
   STOPPED_PID=""
-  SINCE=""
   if pid="$(aadi_running_pid)"; then
     STOPPED_PID="$pid"
-    set -- $(tool heartbeat-line "$AADI_DATA/.aadi-heartbeat")
-    if [ "$2" = "$pid" ] && [ "$5" != "-" ]; then
-      SINCE="$5"
-    fi
     printf 'pid=%s\nreason=%s\n' "$pid" "$label" > "$AADI_SUP/intent"
     say "Graceful stop: SIGTERM to Aadi pid $pid (ordinary work capped at ${SHUTDOWN_TIMEOUT_S}s; writes in flight are waited for)"
     kill -TERM "$pid" 2>/dev/null || true
@@ -230,22 +225,40 @@ quiesce() {
     fi
   else
     say "Aadi is not running; nothing to stop"
-    set -- $(tool heartbeat-line "$AADI_DATA/.aadi-heartbeat" 2>/dev/null || echo "- - - - -")
-    if [ "${5:--}" != "-" ]; then
-      SINCE="$5"
-    fi
-  fi
-  if [ -z "$SINCE" ]; then
-    SINCE="1970-01-01T00:00:00Z"
   fi
 }
 
+# Unresolved external writes (deploy-tool.cjs WRITE_CHECKS). Never filtered by when a
+# process started, so restarting, --resume or --retry cannot hide one; nothing here
+# deletes, changes or retries a record.
+unresolved_writes_text() {
+  printf '%s. Check each one (Gmail Sent, the calendar) and resolve it by hand as docs/DEPLOY.md says; nothing resolves it automatically' "$1"
+}
+
+# Before anything is stopped: every durable uncertain record, and claims older than the
+# running process (so not its own work in flight). Aadi is untouched if this refuses.
+precheck_writes() {
+  # $1 release dir with node_modules
+  _since="-"
+  if _pid="$(aadi_running_pid)"; then
+    set -- "$1" $(tool heartbeat-line "$AADI_DATA/.aadi-heartbeat" 2>/dev/null || echo "- - - - -")
+    if [ "$3" = "$_pid" ] && [ "$6" != "-" ]; then
+      _since="$6"
+    fi
+  fi
+  if ! PRECHECK_FOUND="$(tool check-writes "$1" "$AADI_DATA/aadi.db" before-stop "$_since" 2>&1)"; then
+    return 1
+  fi
+  return 0
+}
+
+# After the stop: every unresolved write, whatever its age.
 check_writes() {
   # $1 release dir with node_modules
-  if ! found="$(tool check-writes "$1" "$AADI_DATA/aadi.db" "$SINCE" 2>&1)"; then
-    fail_after_stop "external writes are still in flight or uncertain since $SINCE: $found. Check them (Gmail Sent, Calendar) before deploying"
+  if ! found="$(tool check-writes "$1" "$AADI_DATA/aadi.db" all 2>&1)"; then
+    fail_after_stop "external writes are unresolved: $(unresolved_writes_text "$found")"
   fi
-  say "No external write in flight or uncertain (since $SINCE)"
+  say "No external write in flight or unresolved"
 }
 
 # ---------------------------------------------------------------- backup (g)
@@ -484,6 +497,10 @@ case "$MODE" in
       say "Refused: the supervisor is not running, so nothing could start $prev. Nothing was changed."
       exit 5
     fi
+    if ! precheck_writes "$PREV_REL"; then
+      say "Refused: external writes are unresolved: $(unresolved_writes_text "$PRECHECK_FOUND"). Nothing was changed."
+      exit 8
+    fi
     pid="$(aadi_running_pid || echo none)"
     echo "Rollback plan (owner-authorized only):"
     echo "  1. hold the supervisor, then stop Aadi $cur (pid $pid) gracefully: no new turns or writes,"
@@ -568,7 +585,11 @@ fi
 tool state-merge "$STATE" db_schema="$DB_SCHEMA" release_supports="$SUPPORTS"
 say "Database schema version $DB_SCHEMA; release supports [$SUPPORTS]"
 
-# f. hold, graceful stop, confirm no write is in flight or uncertain
+# f. refuse before stopping anything while a write is unresolved; then hold, graceful
+# stop, and confirm again that no write is in flight or unresolved
+if ! precheck_writes "$REL"; then
+  fail_before_stop "external writes are unresolved: $(unresolved_writes_text "$PRECHECK_FOUND")"
+fi
 if ! supervisor_alive; then
   fail_before_stop "the supervisor is not running (start it in tmux: scripts/phone/supervise.sh), so nothing could start the new release"
 fi

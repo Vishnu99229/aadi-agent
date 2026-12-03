@@ -10,16 +10,31 @@ import { dataDir, releaseSha } from "./paths.js";
  *   so Telegram delivers it again to the next process);
  * - schedulers, background jobs, sequence sends, meeting/pre-brief jobs and delegated
  *   workflows cannot start a new external write;
- * - the turn already running may finish, including its own writes.
+ * - the turn already running may finish, including its own writes, until the
+ *   ordinary-work deadline. From the deadline (or as soon as ordinary work has
+ *   finished) no write may start at all, that turn's included.
  * SHUTDOWN_TIMEOUT_S caps ordinary work only. An external write in flight is never
  * abandoned: shutdown waits until it resolves or hits its own request timeout. A write
  * still unresolved at the cap is recorded durably as uncertain at once; the record is
- * cleared only if the write later resolves with a known outcome.
+ * cleared only if the write later resolves with a known outcome. If a record cannot be
+ * written or cleared, the shutdown is reported as not clean.
  */
 
 export type LifecyclePhase = "running" | "draining" | "stopped";
 
 let phase: LifecyclePhase = "running";
+
+/**
+ * Who may start an external write.
+ * - open: running; anyone.
+ * - turn: draining before the deadline; only the Telegram turn still being handled.
+ * - closed: from the deadline until exit; nobody. It never reopens in this process.
+ */
+type WriteAdmission = "open" | "turn" | "closed";
+
+let admission: WriteAdmission = "open";
+let admissionClosedAt = "";
+let refusedAfterClose = 0;
 
 /** The Telegram turn being handled. Work it started keeps the store but loses the right
  *  to write once the turn itself has returned. */
@@ -35,8 +50,11 @@ export function isShuttingDown(): boolean {
 
 /** May an external write (Gmail, Calendar) start here and now? */
 export function externalWritesOpen(): boolean {
-  if (phase === "running") {
+  if (admission === "open") {
     return true;
+  }
+  if (admission === "closed") {
+    return false;
   }
   return turnScope.getStore()?.active === true;
 }
@@ -75,6 +93,12 @@ interface InFlightWrite {
   recordedUncertain: boolean;
 }
 
+export type WriteSummary = { id: string; kind: string; target: string; startedAt: string };
+
+function summary({ id, kind, target, startedAt }: InFlightWrite): WriteSummary {
+  return { id, kind, target, startedAt };
+}
+
 type WriteOutcome = "resolved" | "rejected" | "unknown";
 
 /** Where an unresolved write is kept durably (the database). Installed at startup, so
@@ -92,8 +116,17 @@ export function setUncertainWriteStore(store: UncertainWriteStore | undefined): 
 
 const inFlight = new Map<string, InFlightWrite>();
 const settleWaiters = new Set<() => void>();
-/** Writes recorded as uncertain during this shutdown whose outcome stayed unknown. */
+/** Outcome unknown during this shutdown, durably recorded as uncertain. */
 const uncertainKept = new Map<string, InFlightWrite>();
+/** Outcome unknown during this shutdown, and the uncertain record could not be written. */
+const uncertainUnrecorded = new Map<string, InFlightWrite>();
+/** Every uncertain record that could not be written or cleared during this shutdown,
+ *  once per write and operation (a later retry may still succeed; it stays listed). */
+const persistenceFailures = new Map<string, WriteSummary & { operation: "record" | "clear" }>();
+
+function notePersistenceFailure(entry: InFlightWrite, operation: "record" | "clear"): void {
+  persistenceFailures.set(`${operation}:${entry.id}`, { ...summary(entry), operation });
+}
 
 function definitelyRejected(error: unknown): boolean {
   const record = error as { status?: unknown; code?: unknown; response?: { status?: unknown } } | null;
@@ -126,53 +159,73 @@ function nextSettle(): Promise<void> {
   });
 }
 
-function recordUncertain(entry: InFlightWrite): void {
+/** True once the write is durably recorded as uncertain. A failure is kept for the report. */
+function recordUncertain(entry: InFlightWrite): boolean {
   if (entry.recordedUncertain) {
-    return;
+    return true;
   }
   if (!uncertainStore) {
     console.error(`Shutdown: ${entry.kind} ${entry.target} is unresolved and no store is installed to record it (${entry.id}).`);
-    return;
+    notePersistenceFailure(entry, "record");
+    return false;
   }
   try {
-    uncertainStore.record({ ...entry, releaseSha: releaseSha() });
+    uncertainStore.record({ ...summary(entry), releaseSha: releaseSha() });
     entry.recordedUncertain = true;
     console.log(`Shutdown: ${entry.kind} ${entry.target} is still unresolved; recorded as uncertain (${entry.id}).`);
+    return true;
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Shutdown: could not record ${entry.id} as uncertain (${errorType}).`);
+    notePersistenceFailure(entry, "record");
+    return false;
   }
 }
 
 function settle(entry: InFlightWrite, outcome: WriteOutcome): void {
-  if (outcome === "unknown" && phase !== "running") {
+  if (outcome === "unknown") {
+    if (phase === "running") {
+      // Not shutting down: the caller's own reconciliation records it, as before.
+      return;
+    }
     // The caller may not get to record what happened before the process exits.
-    recordUncertain(entry);
-    if (entry.recordedUncertain) {
+    if (recordUncertain(entry)) {
       uncertainKept.set(entry.id, entry);
+      uncertainUnrecorded.delete(entry.id);
+    } else {
+      uncertainUnrecorded.set(entry.id, entry);
     }
     return;
   }
-  if (entry.recordedUncertain && outcome !== "unknown") {
+  uncertainKept.delete(entry.id);
+  uncertainUnrecorded.delete(entry.id);
+  if (entry.recordedUncertain) {
     try {
-      uncertainStore?.clear(entry.id);
-    } catch {
-      // the record stays; the deploy reports it
+      if (!uncertainStore) {
+        throw new Error("no uncertain-write store installed");
+      }
+      uncertainStore.clear(entry.id);
+      entry.recordedUncertain = false;
+    } catch (error) {
+      // The record stays (the deploy refuses on it) and the report says why.
+      const errorType = error instanceof Error ? error.name : "UnknownError";
+      console.error(`Shutdown: ${entry.id} resolved but its uncertain record could not be cleared (${errorType}).`);
+      notePersistenceFailure(entry, "clear");
     }
-    entry.recordedUncertain = false;
-    uncertainKept.delete(entry.id);
   }
 }
 
 /**
- * Wraps one external write. Refused (never sent) once shutdown has begun, unless it
- * belongs to the turn still running. Tracked until it resolves either way.
+ * Admission and registration in one synchronous step. trackExternalWrite calls this
+ * before its first await, and closing admission is a synchronous assignment, so a write
+ * either passed the check and is already in inFlight (the drain waits for it) or was
+ * refused. None can slip in after admission closes.
  */
-export async function trackExternalWrite<T>(
-  info: { kind: string; target: string },
-  operation: () => Promise<T>,
-): Promise<T> {
+function admitExternalWrite(info: { kind: string; target: string }): InFlightWrite {
   if (!externalWritesOpen()) {
+    if (admission === "closed") {
+      refusedAfterClose += 1;
+    }
     console.log(`Shutdown: refused to start ${info.kind} ${info.target}; nothing was sent.`);
     throw new ExternalWritesClosedError(`${info.kind} ${info.target}`);
   }
@@ -184,6 +237,29 @@ export async function trackExternalWrite<T>(
     recordedUncertain: false,
   };
   inFlight.set(entry.id, entry);
+  return entry;
+}
+
+function closeWriteAdmission(reason: string): void {
+  if (admission === "closed") {
+    return;
+  }
+  admission = "closed";
+  admissionClosedAt = new Date().toISOString();
+  console.log(`Shutdown: no external write may start from now on, the running turn's included (${reason}).`);
+}
+
+/**
+ * Wraps one external write. Refused (never sent) once shutdown has begun, unless it
+ * belongs to the turn still running and the ordinary-work deadline has not passed.
+ * Tracked until it resolves either way.
+ */
+export async function trackExternalWrite<T>(
+  info: { kind: string; target: string },
+  operation: () => Promise<T>,
+): Promise<T> {
+  // Synchronous, before any await: see admitExternalWrite.
+  const entry = admitExternalWrite(info);
   let outcome: WriteOutcome = "unknown";
   try {
     const value = await operation();
@@ -210,8 +286,18 @@ export interface ShutdownReport {
   startedAt: string;
   finishedAt: string;
   ordinaryWorkCapped: boolean;
+  /** When no external write could start any more (the deadline, or ordinary work done). */
+  writeAdmissionClosedAt: string;
+  /** Writes refused after that point (never sent). */
+  writesRefusedAfterClose: number;
   writesInFlightAtExit: number;
-  uncertainPersisted: Array<{ id: string; kind: string; target: string; startedAt: string }>;
+  /** Outcome unknown, durably recorded in uncertain_external_writes. */
+  uncertainPersisted: WriteSummary[];
+  /** Outcome unknown and NOT durably recorded: the record could not be written. */
+  uncertainNotPersisted: WriteSummary[];
+  /** Any uncertain record that could not be written or cleared. */
+  persistenceFailures: Array<WriteSummary & { operation: "record" | "clear" }>;
+  /** True only when nothing was in flight, nothing stayed uncertain and every record write succeeded. */
   clean: boolean;
 }
 
@@ -229,6 +315,7 @@ function writeShutdownState(): void {
       `${JSON.stringify({
         pid: process.pid,
         phase,
+        writeAdmission: admission,
         signal: shutdownSignal,
         since: shutdownStartedAt,
         inFlightWrites: inFlight.size,
@@ -254,10 +341,14 @@ export interface ShutdownHooks {
 
 let shutdownPromise: Promise<ShutdownReport> | undefined;
 
-function timer(ms: number): { done: Promise<void>; cancel: () => void } {
+/** onFire runs synchronously inside the timer callback, before anything awaiting done. */
+function timer(ms: number, onFire?: () => void): { done: Promise<void>; cancel: () => void } {
   let handle: NodeJS.Timeout | undefined;
   const done = new Promise<void>((resolve) => {
-    handle = setTimeout(resolve, Math.max(0, ms));
+    handle = setTimeout(() => {
+      onFire?.();
+      resolve();
+    }, Math.max(0, ms));
   });
   return { done, cancel: () => clearTimeout(handle) };
 }
@@ -283,6 +374,7 @@ async function runShutdown(signal: string, hooks: ShutdownHooks, timeoutMs: numb
   const started = Date.now();
   const deadline = started + timeoutMs;
   phase = "draining";
+  admission = "turn";
   shutdownSignal = signal;
   shutdownStartedAt = new Date(started).toISOString();
   console.log(`Shutdown (${signal}): no new turns, jobs or external writes; waiting up to ${Math.round(timeoutMs / 1000)} s for ordinary work.`);
@@ -299,9 +391,10 @@ async function runShutdown(signal: string, hooks: ShutdownHooks, timeoutMs: numb
       console.error(`Shutdown: stopping Telegram polling failed (${error instanceof Error ? error.name : "UnknownError"}).`);
     });
 
-  // Ordinary work: capped.
+  // Ordinary work: capped. At the deadline write admission closes in the timer callback
+  // itself, so not even a microtask queued at that moment can start a write.
   const work = [intake, ...hooks.ordinaryWork()].map((item) => item.then(() => undefined, () => undefined));
-  const cap = timer(deadline - Date.now());
+  const cap = timer(deadline - Date.now(), () => closeWriteAdmission("ordinary-work deadline"));
   const finished = await Promise.race([
     Promise.all(work).then(() => true),
     cap.done.then(() => false),
@@ -311,25 +404,39 @@ async function runShutdown(signal: string, hooks: ShutdownHooks, timeoutMs: numb
   if (capped) {
     console.log(`Shutdown: ordinary work still running at the ${Math.round(timeoutMs / 1000)} s cap; it is abandoned.`);
   }
+  // From here no write may start, the abandoned turn's included (already closed at the
+  // deadline; closed now if ordinary work finished first). inFlight can only shrink.
+  closeWriteAdmission("ordinary work finished");
+  writeShutdownState();
 
-  // External writes: never abandoned.
-  while (inFlight.size > 0) {
-    if (Date.now() >= deadline) {
-      for (const entry of inFlight.values()) {
-        recordUncertain(entry);
+  // External writes: never abandoned. Drain everything admitted before the close.
+  for (;;) {
+    while (inFlight.size > 0) {
+      if (Date.now() >= deadline) {
+        for (const entry of inFlight.values()) {
+          recordUncertain(entry);
+        }
       }
+      writeShutdownState();
+      console.log(`Shutdown: waiting for ${inFlight.size} external write(s) to resolve.`);
+      const wait = timer(Date.now() < deadline ? deadline - Date.now() : 5_000);
+      await Promise.race([nextSettle(), wait.done]);
+      wait.cancel();
     }
-    writeShutdownState();
-    console.log(`Shutdown: waiting for ${inFlight.size} external write(s) to resolve.`);
-    const wait = timer(Date.now() < deadline ? deadline - Date.now() : 5_000);
-    await Promise.race([nextSettle(), wait.done]);
-    wait.cancel();
+    // Let each caller record the outcome of the write it awaited before we exit.
+    await yieldTurn();
+    await yieldTurn();
+    // Admission is closed, so nothing can have started; never exit with a write in flight anyway.
+    if (inFlight.size === 0) {
+      break;
+    }
   }
-  // Let each caller record the outcome of the write it awaited before we exit.
-  await yieldTurn();
-  await yieldTurn();
 
+  // The check above, the report and exit run in one synchronous block: no other code,
+  // and so no write, can run between them.
   phase = "stopped";
+  const uncertainPersisted = [...uncertainKept.values()].map(summary);
+  const uncertainNotPersisted = [...uncertainUnrecorded.values()].map(summary);
   const report: ShutdownReport = {
     pid: process.pid,
     sha: releaseSha(),
@@ -337,9 +444,13 @@ async function runShutdown(signal: string, hooks: ShutdownHooks, timeoutMs: numb
     startedAt: shutdownStartedAt,
     finishedAt: new Date().toISOString(),
     ordinaryWorkCapped: capped,
+    writeAdmissionClosedAt: admissionClosedAt,
+    writesRefusedAfterClose: refusedAfterClose,
     writesInFlightAtExit: inFlight.size,
-    uncertainPersisted: [...uncertainKept.values()].map(({ id, kind, target, startedAt }) => ({ id, kind, target, startedAt })),
-    clean: inFlight.size === 0 && uncertainKept.size === 0,
+    uncertainPersisted,
+    uncertainNotPersisted,
+    persistenceFailures: [...persistenceFailures.values()],
+    clean: inFlight.size === 0 && uncertainPersisted.length === 0 && uncertainNotPersisted.length === 0 && persistenceFailures.size === 0,
   };
   writeShutdownState();
   try {
@@ -348,7 +459,9 @@ async function runShutdown(signal: string, hooks: ShutdownHooks, timeoutMs: numb
     console.error(`Shutdown: could not write the report (${error instanceof Error ? error.name : "UnknownError"}).`);
   }
   console.log(
-    `Shutdown complete in ${Date.now() - started} ms: writes in flight 0, uncertain ${report.uncertainPersisted.length}${capped ? ", ordinary work capped" : ""}.`,
+    `Shutdown complete in ${Date.now() - started} ms: writes in flight ${report.writesInFlightAtExit}, uncertain recorded ${uncertainPersisted.length}, ` +
+      `uncertain NOT recorded ${uncertainNotPersisted.length}, record failures ${persistenceFailures.size}, refused after close ${refusedAfterClose}` +
+      `${capped ? ", ordinary work capped" : ""}${report.clean ? "" : "; NOT clean"}.`,
   );
   hooks.exit(0);
   return report;
@@ -365,8 +478,13 @@ export function setLifecyclePhaseForTests(next: LifecyclePhase): void {
     throw new Error("setLifecyclePhaseForTests is only available in tests (AADI_DB_PATH=:memory:).");
   }
   phase = next;
+  admission = next === "running" ? "open" : next === "draining" ? "turn" : "closed";
   if (next === "running") {
     shutdownPromise = undefined;
     uncertainKept.clear();
+    uncertainUnrecorded.clear();
+    persistenceFailures.clear();
+    admissionClosedAt = "";
+    refusedAfterClose = 0;
   }
 }

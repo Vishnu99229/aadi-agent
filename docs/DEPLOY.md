@@ -76,7 +76,7 @@ stage, the backup path and, on failure, the reason and the recovery steps.
 | c. Dependencies: copy `node_modules` from the current release only if the `package-lock.json` hash, `node -v` and platform-arch all match. Otherwise run `npm ci` in the new folder. npm never runs in, and nothing modifies, the running release. | |
 | d. `npm run build` (esbuild, `src/` → `dist/`). Steps c and d run under `env -i` with only `HOME`, `PATH`, `TMPDIR`, `LANG` and Termux's own variables: no `.env` value, no data folder, no credential path. The folder is renamed to `releases/<sha>` only after the build succeeds. | `built` |
 | e. Read the database schema version (`PRAGMA user_version`). Refuse if the release's `aadiRelease.supportsSchemaVersions` does not include it. | |
-| f. Hold the supervisor, write `supervisor/intent` naming the PID, and send `SIGTERM`. Wait for Aadi to exit, then confirm a clean `shutdown-report.json` for that PID. Then confirm the database shows no claim in flight and no uncertain write since that process started (`scheduled_sends`, `sales_sequence_steps`, `command_sends`, `unconfirmed_draft_deliveries`, `uncertain_external_writes`). | `quiesced` |
+| f. First, while Aadi still runs, refuse if any write is unresolved (below): every `uncertain_external_writes` record, and any claim older than the running process. Aadi is untouched if this refuses. Then hold the supervisor, write `supervisor/intent` naming the PID, and send `SIGTERM`. Wait for Aadi to exit, and require a `shutdown-report.json` for that PID that says `clean`. Then check every unresolved write again, whatever its age. | `quiesced` |
 | g. Back up `aadi.db` with SQLite's backup API to `shared/backups/aadi-pre-<sha7>-<time>.db`, then run `integrity_check` on the copy. Any failure stops the deploy. | `backed-up` |
 | h. `previous` → the old target, then `current` → `releases/<sha>`, each swapped atomically (`ln -sfn` + `mv -T`). Release the hold; the supervisor starts the new release. | `switched`, `starting` |
 | i. Readiness within `READY_TIMEOUT_S`: the heartbeat names exactly `<sha>` and the supervisor's PID, counts at least one completed `getUpdates`, and is advancing. Then the same PID must stay up for `STABLE_WINDOW_S`. | `ready`, `stable` |
@@ -106,9 +106,37 @@ heartbeat (sha, PID, `getUpdates` count, time).
     - Keep the new one: `npm run deploy -- --resume`.
     - Go back: `npm run deploy -- --rollback --yes` (below).
     - Retry: `npm run deploy -- <sha> --retry`.
-- **A write is uncertain** (`uncertain_external_writes`, or a `sending`/`unconfirmed` row): check Gmail Sent or the calendar first. The existing reconciliation reports these to the owner on the next start. Then `--resume` or `--retry`.
+- **A write is unresolved**: the deploy names each one (table, reference, time). Neither a restart, `--resume` nor `--retry` clears it; it blocks every deploy and rollback until it is resolved. See "Unresolved external writes" below.
 - **Aadi did not exit** within `SHUTDOWN_TIMEOUT_S + EXIT_GRACE_S` and reports no write in flight: the deploy reports it and stops. Aadi is not killed. Look at `shared/logs/aadi.log`. If it has a write in flight, the deploy keeps waiting.
 - **Supervisor stopped after crashes**: `shared/supervisor/stopped` and `shared/logs/supervisor.log` say why. Fix the cause, then start the supervisor again (below).
+
+## Unresolved external writes
+
+The deploy never filters these by when a process started, so restarting Aadi, `--resume`
+and `--retry` never hide one. A record is excluded only where the existing
+reconciliation has durably resolved it. Nothing in the deploy deletes, changes or
+retries a record.
+
+| Table | Blocks | Not blocking (resolved by existing reconciliation) |
+|---|---|---|
+| `uncertain_external_writes` | every row | none. Nothing in Aadi reads or reconciles this table. |
+| `scheduled_sends` | `status = 'sending'` | `failed`: a stale claim is moved there and the owner is told it won't be resent. |
+| `sales_sequence_steps` | `status = 'sending'` | the sequence was stopped with `stop_reason = 'send_unconfirmed'`: the owner was told it won't be resent. |
+| `command_sends` | `status = 'sending'` | `unconfirmed`: set only with an "I won't try again, check Sent / your calendar" answer; the key blocks any retry. |
+| `unconfirmed_draft_deliveries` | every row | the draft's card was recorded as sent (`pending_actions.status = 'sent'`). |
+
+To resolve one, first check Gmail Sent or the calendar yourself. Then:
+
+- **`uncertain_external_writes`**: once you know what happened (and have fixed it by hand if needed), remove the record. List and remove from the phone:
+  ```sh
+  cd ~/aadi/current && node -e 'const D=require("better-sqlite3");const d=new D(process.argv[1]);console.table(d.prepare("SELECT * FROM uncertain_external_writes").all())' ~/aadi/shared/aadi.db
+  cd ~/aadi/current && node -e 'const D=require("better-sqlite3");const d=new D(process.argv[1]);console.log(d.prepare("DELETE FROM uncertain_external_writes WHERE id = ?").run(process.argv[2]).changes)' ~/aadi/shared/aadi.db '<id>'
+  ```
+- **Claims left `sending`**:
+  - Scheduled sends resolve themselves within 30 minutes while Aadi runs with send-on-command enabled.
+  - A sequence step resolves when its sequence is next scanned, unless the sequence is no longer active.
+  - Command sends and draft deliveries have no in-app resolution.
+  - Do not delete an `unconfirmed_draft_deliveries` row unless you are sure the email did not go out. The row is what stops Aadi sending that draft twice.
 
 ## Rollback (owner-authorized only)
 
@@ -117,10 +145,11 @@ npm run deploy -- --rollback        # states the plan, does nothing
 npm run deploy -- --rollback --yes  # does it
 ```
 
-It refuses in these cases:
+It refuses in these cases (and changes nothing):
 
 - there is no complete previous release;
 - the supervisor is not running;
+- an external write is unresolved (exit 8; see below);
 - the database's schema version is not in the previous release's `supportsSchemaVersions`.
 
 Otherwise it runs the same steps as a deploy, with `previous` as the target:
@@ -153,9 +182,16 @@ start a release that cannot read the data.
 
 1. **Polling stops and no new turn starts.** Telegram polling stops. An update that arrives during the drain is not confirmed, so Telegram delivers it again to the next process.
 2. **Background work starts no new external write.** This covers schedulers, background jobs, scheduled sends, sequence steps, meeting and pre-brief jobs, and delegated workflows. Every Gmail and Calendar write goes through one gate in `createGoogleClient`. Once the drain begins, a write outside the running turn is refused before it is sent, with HTTP 423, so its claim is released, not marked unconfirmed. Job loops also check before they claim anything.
-3. **The current turn may finish**, including its own sends.
-4. **The cap covers ordinary work only.** `SHUTDOWN_TIMEOUT_S` caps the turn and the job runs. An external write in flight is never abandoned: shutdown waits until it resolves or hits its own request timeout (Google: 30 s). A write still unresolved at the cap is recorded at once in `uncertain_external_writes`. The record is cleared if the write later resolves.
+3. **The current turn may finish**, including its own sends, until the deadline.
+4. **The cap covers ordinary work only.** `SHUTDOWN_TIMEOUT_S` caps the turn and the job runs.
+   - At the deadline, or as soon as ordinary work has finished, write admission closes for good. No write may start after that, the abandoned turn's included. It gets the same 423 refusal before anything is sent.
+   - The admission check and the in-flight registration are one synchronous step, and admission closes inside the deadline timer itself. So every write either is already tracked or is refused.
+   - An external write in flight is never abandoned: shutdown waits until it resolves or hits its own request timeout (Google: 30 s).
+   - A write still unresolved at the cap is recorded at once in `uncertain_external_writes`. The record is cleared if the write later resolves.
+   - After the last write settles, shutdown yields so callers can record their outcomes, then checks again. That final check, the report and the exit run with no `await` in between.
 5. **Shutdown files.** `shared/shutdown-state.json` shows the writes in flight while it runs. `shared/shutdown-report.json` is written before exit 0; the deploy reads it.
+   - The report lists: writes still in flight at exit; uncertain writes recorded; uncertain writes that could **not** be recorded; every record that failed to be written or cleared; and writes refused after admission closed.
+   - It says `clean` only when the first three are empty and no record failed. The deploy accepts nothing else.
 
 The supervisor and the deploy only ever send `SIGTERM`.
 

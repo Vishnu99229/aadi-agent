@@ -2,7 +2,11 @@
  * Release-deploy runtime checks (docs/DEPLOY.md), app side:
  * - graceful shutdown waits for an in-flight send and never exits mid-write;
  * - a write still unresolved at the cap is persisted as uncertain;
- * - once shutdown begins, no write starts outside the running turn;
+ * - once shutdown begins, no write starts outside the running turn, and from the
+ *   ordinary-work deadline not even the running turn may start one;
+ * - nothing can be admitted during the final drain, so nothing is in flight at exit;
+ * - a failure to persist an uncertain write makes the shutdown not clean;
+ * - an uncertain record left by an earlier process is never cleared by a later one;
  * - during shutdown a due scheduled send does not start;
  * - the app starts from dist/ with AADI_DATA_DIR, logs startup phase timings, and its
  *   heartbeat carries the running sha;
@@ -130,6 +134,7 @@ await section("a write unresolved at the cap is persisted as uncertain", async (
   check(outcome === "failed", "the send ended without a known result");
   check(exitAt >= settledAt && settledAt > 0, "exit waited for the send to end");
   check(report.uncertainPersisted.length === 1 && !report.clean, "the report names the uncertain write and is not clean");
+  check(report.uncertainNotPersisted.length === 0 && report.persistenceFailures.length === 0, "the record was written, so nothing is listed as unrecorded");
   check(db.listUncertainExternalWrites().length === 1, "the uncertain record stays for reconciliation");
   check(calls.filter((call) => call.kind === "record").length === 1, "it is recorded once");
   const shutdownState = JSON.parse(readFileSync(join(DATA, lifecycle.SHUTDOWN_STATE_FILE), "utf8")) as { inFlightWrites: number; pid: number };
@@ -167,6 +172,141 @@ await section("once shutdown begins, only the running turn may still write", asy
   check(insideTurn === "sent", "the turn that is running may finish its own send");
   await sleep(150);
   check(lateError instanceof lifecycle.ExternalWritesClosedError, "work left behind by the turn cannot write after the turn returned");
+});
+
+await section("after the ordinary-work deadline the running turn cannot start another write", async () => {
+  // Codex P1 repro: the turn awaits its first write, yields once with setImmediate,
+  // then starts a second write while shutdown is between its drain and exit.
+  installStore();
+  let firstSettledAt = 0;
+  let exitAt = 0;
+  let secondStarted = false;
+  let secondError: unknown;
+  const reports: ShutdownReport[] = [];
+  let turn: Promise<void> = Promise.resolve();
+  await new Promise<void>((resolveStarted) => {
+    turn = lifecycle.runOwnerTurn(async () => {
+      const first = lifecycle.trackExternalWrite({ kind: "gmail send", target: "first" }, async () => {
+        await sleep(400);
+        firstSettledAt = Date.now();
+        return "one";
+      });
+      resolveStarted();
+      await first;
+      await new Promise<void>((resolveImmediate) => setImmediate(resolveImmediate));
+      try {
+        await lifecycle.trackExternalWrite({ kind: "google POST", target: "calendar second" }, async () => {
+          secondStarted = true;
+          await sleep(300);
+          return "two";
+        });
+      } catch (error) {
+        secondError = error;
+      }
+    });
+  });
+  const report = await lifecycle.gracefulShutdown(
+    "SIGTERM",
+    { ...quietHooks(() => { exitAt = Date.now(); }, reports), ordinaryWork: () => [turn] },
+    100,
+  );
+  await turn;
+  check(report.ordinaryWorkCapped && report.writeAdmissionClosedAt !== "", "the turn outlived the cap and write admission closed at the deadline");
+  check(!secondStarted, "the turn's second write never started");
+  check(secondError instanceof lifecycle.ExternalWritesClosedError && (secondError as { status: number }).status === 423,
+    "it was refused with 423, a definite rejection, so its claim is released");
+  check(report.writesRefusedAfterClose === 1, `the report counts the refusal (${report.writesRefusedAfterClose})`);
+  check(report.writesInFlightAtExit === 0 && firstSettledAt > 0 && exitAt >= firstSettledAt, "exit came after the first write resolved, with nothing in flight");
+  check(report.clean && db.listUncertainExternalWrites().length === 0, "the first write resolved, so its uncertain record was cleared and the shutdown is clean");
+});
+
+await section("no write can be admitted during the final drain", async () => {
+  installStore();
+  let exitAt = 0;
+  let drainingSettledAt = 0;
+  const reports: ShutdownReport[] = [];
+  const started: string[] = [];
+  const refused: unknown[] = [];
+  const attempt = (target: string) => lifecycle
+    .trackExternalWrite({ kind: "google POST", target }, async () => {
+      started.push(target);
+      return target;
+    })
+    .catch((error: unknown) => {
+      refused.push(error);
+      return undefined;
+    });
+  // Admitted while running; still in flight when shutdown starts.
+  const background = lifecycle.trackExternalWrite({ kind: "gmail send", target: "background" }, async () => {
+    await sleep(500);
+    drainingSettledAt = Date.now();
+    return "sent";
+  });
+  // Right after it settles, before shutdown's final check: a continuation tries again.
+  const chained = background.then(() => attempt("chained after the last settle"));
+  // Ordinary work is already done, so admission closes at once and the drain begins.
+  const shutdown = lifecycle.gracefulShutdown("SIGTERM", quietHooks(() => { exitAt = Date.now(); }, reports), 1_000);
+  await sleep(50);
+  const fromTimer = attempt("from a timer during the drain");
+  const fromTurn = lifecycle.runOwnerTurn(() => attempt("from a turn scope during the drain"));
+  const report = await shutdown;
+  await Promise.all([chained, fromTimer, fromTurn]);
+  check(started.length === 0, `nothing started during the drain (${started.join(", ")})`);
+  check(refused.length === 3 && refused.every((error) => error instanceof lifecycle.ExternalWritesClosedError), "all three were refused before being sent");
+  check(report.writeAdmissionClosedAt !== "" && !report.ordinaryWorkCapped, "admission closed as soon as ordinary work had finished");
+  check(report.writesRefusedAfterClose === 3, `the report counts every refusal (${report.writesRefusedAfterClose})`);
+  check(report.writesInFlightAtExit === 0 && exitAt >= drainingSettledAt && drainingSettledAt > 0, "exit waited for the admitted write and nothing else was in flight");
+});
+
+await section("a failure to persist an uncertain write makes the shutdown not clean", async () => {
+  const attempts: string[] = [];
+  lifecycle.setUncertainWriteStore({
+    record: (entry) => {
+      attempts.push(entry.id);
+      throw new Error("disk I/O error");
+    },
+    clear: () => undefined,
+  });
+  let exitAt = 0;
+  let settledAt = 0;
+  const reports: ShutdownReport[] = [];
+  const unknown = lifecycle.trackExternalWrite({ kind: "google POST", target: "calendar insert" }, async () => {
+    await sleep(500);
+    settledAt = Date.now();
+    throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+  }).then(() => "resolved", () => "failed");
+  const resolved = lifecycle.trackExternalWrite({ kind: "gmail send", target: "resolved later" }, async () => {
+    await sleep(300);
+    return "sent";
+  });
+  const report = await lifecycle.gracefulShutdown("SIGTERM", quietHooks(() => { exitAt = Date.now(); }, reports), 100);
+  check((await unknown) === "failed" && (await resolved) === "sent", "both writes ended on their own");
+  check(exitAt >= settledAt && settledAt > 0 && report.writesInFlightAtExit === 0, "exit still waited for both writes; nothing was killed");
+  check(attempts.length >= 2, `recording was attempted for both writes (${attempts.length})`);
+  check(report.uncertainNotPersisted.length === 1 && report.uncertainNotPersisted[0]?.target === "calendar insert",
+    "the write whose outcome stayed unknown is listed as NOT persisted");
+  check(report.uncertainPersisted.length === 0, "it is not claimed as persisted");
+  check(report.persistenceFailures.length === 2 && report.persistenceFailures.every((failure) => failure.operation === "record"),
+    "each failed record is listed once, the resolved write's included");
+  check(!report.clean, "the shutdown is not reported clean");
+  check(db.listUncertainExternalWrites().length === 0, "nothing was written to the database");
+});
+
+await section("an uncertain record left by an earlier process survives this process", async () => {
+  installStore();
+  db.recordUncertainExternalWrite({
+    id: "write:earlier-process-calendar",
+    kind: "google POST",
+    target: "www.googleapis.com/calendar/v3/calendars/primary/events",
+    startedAt: "2026-12-01T10:00:00.000Z",
+    releaseSha: "0".repeat(40),
+  }, new Date("2026-12-01T10:00:31.000Z"));
+  const reports: ShutdownReport[] = [];
+  const report = await lifecycle.gracefulShutdown("SIGTERM", quietHooks(() => undefined, reports), 100);
+  check(report.clean, "this process had nothing uncertain of its own");
+  const left = db.listUncertainExternalWrites();
+  check(left.length === 1 && left[0]?.id === "write:earlier-process-calendar", "the earlier process's Calendar record is still there for the deploy check and the owner");
+  db.clearUncertainExternalWrite("write:earlier-process-calendar");
 });
 
 await section("during shutdown a due scheduled send does not start", async () => {
