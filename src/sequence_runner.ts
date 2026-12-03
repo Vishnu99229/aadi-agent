@@ -1,4 +1,5 @@
 import { Api, InlineKeyboard, type Context } from "grammy";
+import { externalWritesOpen } from "./lifecycle.js";
 import { google, type gmail_v1 } from "googleapis";
 import { accountMatchesEmail } from "./account_logic.js";
 import { decodedAccounts } from "./accounts.js";
@@ -506,7 +507,7 @@ export async function runSequenceTick(
   const selfAddresses = await loadFollowupSelfAddresses();
   let prepares = 0;
   for (const listed of listActiveSalesSequences()) {
-    if (prepares >= MAX_PREPARES_PER_TICK) {
+    if (prepares >= MAX_PREPARES_PER_TICK || !externalWritesOpen()) {
       break;
     }
     if (
@@ -562,6 +563,11 @@ export async function runSequenceTick(
         await stopSequence(fresh, "followups_used_up");
         result.stopped += 1;
         continue;
+      }
+      // Shutdown has begun: no new follow-up is started; the next process sends it.
+      if (!externalWritesOpen()) {
+        console.log(`Sequence ${row.id}: step not started, Aadi is restarting`);
+        break;
       }
       await sendSequenceStep({
         sequenceId: fresh.id,

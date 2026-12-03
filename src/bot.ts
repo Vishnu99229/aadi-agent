@@ -1,4 +1,6 @@
 import { Bot, InlineKeyboard, Keyboard, type Api, type Context } from "grammy";
+import { isShuttingDown, runOwnerTurn } from "./lifecycle.js";
+import { inTestRun } from "./test_seam.js";
 import { isDraftCardOnly } from "./draft_confirm.js";
 import { defaultToolNames, runAgent, type RunReport } from "./agent.js";
 import { issueGrant, revokeGrant } from "./agents/auth.js";
@@ -204,10 +206,27 @@ import {
 
 const TYPING_REFRESH_MS = 4_000;
 
-export const bot = new Bot(config.telegramBotToken);
+/** Tests only (in-memory database): a local fake of the Telegram Bot API. */
+function testTelegramApiRoot(): string | undefined {
+  return inTestRun() ? process.env.AADI_TEST_TELEGRAM_API_ROOT?.trim() || undefined : undefined;
+}
+
+const testApiRoot = testTelegramApiRoot();
+export const bot = new Bot(config.telegramBotToken, testApiRoot ? { client: { apiRoot: testApiRoot } } : undefined);
 installNetworkRetry(bot.api);
 installCaptionEditFallback(bot.api);
 installOutgoingTextGuard(bot.api);
+
+// Graceful shutdown: once it has begun, no new turn starts. The update is left
+// unhandled and unconfirmed, so Telegram delivers it again to the next process. A turn
+// already running finishes, and only it may still start an external write.
+bot.use(async (ctx, next) => {
+  if (isShuttingDown()) {
+    console.log(`Shutdown: not starting a turn for update ${ctx.update.update_id}; Telegram will deliver it again after the restart.`);
+    return;
+  }
+  await runOwnerTurn(() => next());
+});
 
 bot.use(ownerOnly(config.ownerTelegramId));
 

@@ -1,8 +1,12 @@
 import Database from "better-sqlite3";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { addOneMonthYmd } from "./bill_cycle.js";
 import { sameConversation } from "./subject_logic.js";
 import { assertTestSeam } from "./test_seam.js";
 import { parseAddressList } from "./address_list.js";
+import { appRoot, defaultDbPath } from "./paths.js";
+import { markStartup } from "./startup_timing.js";
 
 export type MessageRole = "user" | "assistant" | "tool";
 
@@ -152,9 +156,62 @@ const SALES_SEQUENCE_STEPS_BODY = `
     PRIMARY KEY (sequence_id, step_no)
 `;
 
-export const DB_PATH = process.env.AADI_DB_PATH?.trim() || "./aadi.db";
+export const DB_PATH = defaultDbPath();
 
 export const db = new Database(DB_PATH);
+
+/** What a release declares in package.json "aadiRelease": the schema version it
+ *  writes and every database schema version it can run against. */
+export interface ReleaseSchema {
+  schemaVersion: number;
+  supportsSchemaVersions: number[];
+}
+
+export function releaseSchema(root: string = appRoot()): ReleaseSchema {
+  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
+    aadiRelease?: { schemaVersion?: unknown; supportsSchemaVersions?: unknown };
+  };
+  const declared = pkg.aadiRelease;
+  const version = declared?.schemaVersion;
+  const supports = declared?.supportsSchemaVersions;
+  if (
+    typeof version !== "number" || !Number.isSafeInteger(version) ||
+    !Array.isArray(supports) || !supports.every((item) => typeof item === "number" && Number.isSafeInteger(item)) ||
+    !supports.includes(version)
+  ) {
+    throw new Error("package.json aadiRelease must declare schemaVersion and supportsSchemaVersions (including schemaVersion).");
+  }
+  return { schemaVersion: version, supportsSchemaVersions: supports as number[] };
+}
+
+/** The database's schema version (SQLite user_version; 0 before releases declared one). */
+export function databaseSchemaVersion(handle: typeof db = db): number {
+  return Number(handle.pragma("user_version", { simple: true }));
+}
+
+/** Checked before any migration runs: a release never touches a database it does not support. */
+export function assertSchemaSupported(handle: typeof db, schema: ReleaseSchema): number {
+  const current = databaseSchemaVersion(handle);
+  if (!schema.supportsSchemaVersions.includes(current)) {
+    throw new Error(
+      `Database schema version ${current} is not supported by this release (it supports ${schema.supportsSchemaVersions.join(", ")}). Nothing was changed.`,
+    );
+  }
+  return current;
+}
+
+/** After the migrations: record this release's version. Never lowers it. */
+export function recordSchemaVersion(handle: typeof db, schema: ReleaseSchema): number {
+  const current = databaseSchemaVersion(handle);
+  if (current < schema.schemaVersion) {
+    handle.pragma(`user_version = ${schema.schemaVersion}`);
+    return schema.schemaVersion;
+  }
+  return current;
+}
+
+const RELEASE_SCHEMA = releaseSchema();
+assertSchemaSupported(db, RELEASE_SCHEMA);
 
 export async function backupDatabaseTo(destPath: string): Promise<void> {
   await db.backup(destPath);
@@ -7566,3 +7623,52 @@ export function expireDueIgnoreRules(nowIso: string): IgnoreRuleRecord[] {
   }
   return expired;
 }
+
+// ---------------------------------------------------------------- uncertain external writes
+// A Gmail or Calendar write still unresolved when a graceful shutdown reached its cap
+// (or whose outcome stayed unknown) is kept here durably. Email sends also keep their
+// own claim rows (scheduled_sends, sales_sequence_steps, command_sends,
+// unconfirmed_draft_deliveries) that the existing reconciliation reads; this table
+// covers every write, calendar included, and the deploy checks it after a quiesce.
+db.exec(`CREATE TABLE IF NOT EXISTS uncertain_external_writes (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  target TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  recorded_at TEXT NOT NULL,
+  pid INTEGER NOT NULL,
+  release_sha TEXT NOT NULL DEFAULT ''
+)`);
+
+export interface UncertainExternalWrite {
+  id: string;
+  kind: string;
+  target: string;
+  started_at: string;
+  recorded_at: string;
+  pid: number;
+  release_sha: string;
+}
+
+export function recordUncertainExternalWrite(
+  entry: { id: string; kind: string; target: string; startedAt: string; releaseSha: string },
+  recordedAt = new Date(),
+): void {
+  db.prepare(
+    `INSERT OR REPLACE INTO uncertain_external_writes (id, kind, target, started_at, recorded_at, pid, release_sha)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run(entry.id, entry.kind, entry.target, entry.startedAt, recordedAt.toISOString(), process.pid, entry.releaseSha);
+}
+
+export function clearUncertainExternalWrite(id: string): void {
+  db.prepare("DELETE FROM uncertain_external_writes WHERE id = ?").run(id);
+}
+
+export function listUncertainExternalWrites(): UncertainExternalWrite[] {
+  return db
+    .prepare("SELECT id, kind, target, started_at, recorded_at, pid, release_sha FROM uncertain_external_writes ORDER BY recorded_at")
+    .all() as UncertainExternalWrite[];
+}
+
+export const SCHEMA_VERSION = recordSchemaVersion(db, RELEASE_SCHEMA);
+markStartup("db");

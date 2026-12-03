@@ -2,12 +2,15 @@ import { agentModelSummary } from "./models/agent_models.js";
 import { formatGovernorLine, runWithPriority, type Priority } from "./governor.js";
 import { formatProviderHealth } from "./models/circuit.js";
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { isShuttingDown } from "./lifecycle.js";
+import { appRoot, dataDir } from "./paths.js";
 import { config } from "./config.js";
 import { getJobRun, isMorningBriefEnabled, listJobRuns, recordJobRun } from "./db.js";
 import { msUntilDeepSeekOffPeak } from "./usage.js";
 import {
   HEARTBEAT_FILE,
   heartbeatPath,
+  parseHeartbeat,
   writeHeartbeat,
 } from "./heartbeat.js";
 import { formatVersionLine, readDeployVersion, readLocalGitHash } from "./version.js";
@@ -21,6 +24,22 @@ export const CATCH_UP_MS = 4 * 60 * 60 * 1000;
 export const WEEKLY_CATCH_UP_MS = 12 * 60 * 60 * 1000;
 const TIME_ZONE = "Asia/Kolkata";
 const clockInFlight = new Set<string>();
+/** Job runs in progress, so a graceful shutdown can let them finish (up to its cap). */
+const activeTicks = new Set<Promise<unknown>>();
+
+function trackTick<T>(work: Promise<T>): Promise<T> {
+  activeTicks.add(work);
+  work.then(
+    () => activeTicks.delete(work),
+    () => activeTicks.delete(work),
+  );
+  return work;
+}
+
+/** The job runs still in progress. No new run starts once shutdown has begun. */
+export function activeJobWork(): Promise<unknown>[] {
+  return [...activeTicks];
+}
 const dueChecks = new Set<() => void>();
 let flushingClockJobs = false;
 
@@ -346,7 +365,7 @@ export function everyMs(
   };
 
   const runTick = async () => {
-    if (stopped) {
+    if (stopped || isShuttingDown()) {
       return;
     }
     arm(intervalMs);
@@ -361,7 +380,7 @@ export function everyMs(
     stats.started += 1;
     const startedAt = Date.now();
     try {
-      await withTimeout(runWithPriority(priorityForJob(name), fn), timeoutMs, `job-timeout:${name}`);
+      await trackTick(withTimeout(runWithPriority(priorityForJob(name), fn), timeoutMs, `job-timeout:${name}`));
       stats.succeeded += 1;
       recordJobRun(name, "ok");
       if (process.env.AADI_DB_PATH !== ":memory:") {
@@ -396,6 +415,10 @@ export async function runTrackedJob(
   name: string,
   fn: () => Promise<void>,
 ): Promise<void> {
+  if (isShuttingDown()) {
+    console.log(`Job ${name}: skip=shutdown`);
+    return;
+  }
   if (clockInFlight.has(name)) {
     recordJobRun(name, "overlap");
     console.log(`Job ${name}: skip=overlap`);
@@ -403,7 +426,7 @@ export async function runTrackedJob(
   }
   clockInFlight.add(name);
   try {
-    await runWithPriority(priorityForJob(name), fn);
+    await trackTick(runWithPriority(priorityForJob(name), fn));
     recordJobRun(name, "ok");
   } catch (error) {
     recordJobFailure(name, error);
@@ -453,7 +476,7 @@ export function everyClock(
   };
 
   const runTick = async (reason: "scheduled" | "catch_up") => {
-    if (stopped) {
+    if (stopped || isShuttingDown()) {
       return;
     }
     const now = nowFn();
@@ -501,7 +524,7 @@ export function everyClock(
   };
 
   const catchUpIfDue = (): boolean => {
-    if (stopped || clockInFlight.has(name)) {
+    if (stopped || isShuttingDown() || clockInFlight.has(name)) {
       return false;
     }
     const now = nowFn();
@@ -590,21 +613,22 @@ export function formatAgentHealthLines(): string[] {
   ];
 }
 
-export function formatHealthReport(now = new Date(), cwd = process.cwd()): string {
+/** versionDir holds VERSION (the release or checkout); runtimeDir holds the heartbeat. */
+export function formatHealthReport(now = new Date(), versionDir = appRoot(), runtimeDir = dataDir()): string {
   const runs = new Map(listJobRuns().map((row) => [row.name, row]));
   const lines = [
     "Aadi health",
-    formatVersionLine(readDeployVersion(cwd), readLocalGitHash(cwd)),
+    formatVersionLine(readDeployVersion(versionDir), readLocalGitHash(versionDir)),
     formatTurnsHealthLine(now),
     formatCreditHealthLine(now.getTime()),
     formatLocalModelHealthLine(now),
     ...formatAgentHealthLines(),
   ];
-  const beatPath = heartbeatPath(cwd);
+  const beatPath = heartbeatPath(runtimeDir);
   if (existsSync(beatPath)) {
     let iso = "";
     try {
-      iso = readFileSync(beatPath, "utf8").trim();
+      iso = parseHeartbeat(readFileSync(beatPath, "utf8"))?.at ?? "";
     } catch {
       iso = "";
     }

@@ -1,4 +1,5 @@
 import { InlineKeyboard, type Context } from "grammy";
+import { externalWritesOpen } from "./lifecycle.js";
 import {
   commandApi,
   readThread,
@@ -334,6 +335,12 @@ export async function runScheduledSendTick(now = new Date()): Promise<void> {
     }
   }
   for (const row of listDueScheduledSends(now.toISOString(), MAX_FIRES_PER_TICK)) {
+    // Shutdown has begun: a due send is not started (no claim, nothing sent); the
+    // next process picks it up.
+    if (!externalWritesOpen()) {
+      console.log(`Scheduled send ${row.id}: not started, Aadi is restarting`);
+      break;
+    }
     try {
       await fireScheduledSend(row, now);
     } catch (error) {

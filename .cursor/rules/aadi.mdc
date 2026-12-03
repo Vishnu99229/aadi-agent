@@ -50,8 +50,8 @@ Aadi is Vishnu's personal AI agent. Vishnu talks to it on Telegram. It answers q
 - Aadi runs permanently on Vishnu's Android phone (Termux), reachable over SSH at `u0_a289@i2301` port `8022` (Tailscale MagicDNS; IP `100.79.235.3`). The host is `PHONE_HOST` in `scripts/phone-host.sh`. Only **one** copy of Aadi may run at a time (Mac or phone), or Telegram long polling will conflict.
 - The Mac's Tailscale must be connected to the PERSONAL account (vishnu.rajan294@gmail.com) to reach the phone. If Tailscale is on the Epicode account, switch to personal before deploying. Deploys work from any network.
 - Before testing on the Mac with `npm run dev`, run `npm run phone:pause`.
-- After a stage passes: stop the Mac copy, confirm `.env` on the Mac has real values (not test placeholders), run `npm run deploy`, then `npm run phone:resume`.
-- `deploy.sh` / `npm run deploy` rsyncs the project to `~/aadi-agent` on the phone, runs `npm install`, and kills the running process so the tmux auto-restart loop brings Aadi back. It never copies `*.db` or `google-token.json`; the phone's SQLite database and Google OAuth token are the live ones. Before rsync it snapshots the phone `aadi.db` into Mac `backups/` (latest 10).
+- After a stage passes and is merged: stop the Mac copy, then deploy the merged commit with `npm run deploy -- <sha>` (docs/DEPLOY.md).
+- `npm run deploy -- <sha>` deploys one exact commit on origin/main: the Mac pushes it to the phone's `~/aadi/repo.git`, the phone builds it into `~/aadi/releases/<sha>`, stops Aadi gracefully, backs up the database, switches `~/aadi/current` and starts it. Runtime files (`.env`, Google tokens, `aadi.db`) live only in `~/aadi/shared` on the phone and are never copied from the Mac.
 - Never run a local LLM (Ollama/Gemma) on the phone while Aadi is running — they exceed the phone's RAM together and crash it. Local models are Mac-only, or require pausing Aadi first. Ollama is never in the boot script.
 - Run git pull before starting work on the Mac; Aadi can deploy changes from Telegram via /build.
 - Builds from Telegram auto-merge to main when checks pass; always git pull on the Mac before working there.

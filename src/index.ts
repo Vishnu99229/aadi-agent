@@ -9,11 +9,44 @@ import { logGoogleAccounts } from "./google/auth.js";
 import { registerWeeklyBackup } from "./backup.js";
 import { applyPendingDeployResult } from "./builds.js";
 import { config } from "./config.js";
-import { writeHeartbeat } from "./heartbeat.js";
+import { clearUncertainExternalWrite, recordUncertainExternalWrite } from "./db.js";
+import { noteGetUpdatesCompleted, writeHeartbeat } from "./heartbeat.js";
+import { gracefulShutdown, isShuttingDown, setUncertainWriteStore, writeShutdownReport } from "./lifecycle.js";
 import { onMeetingDraftSent } from "./meeting_book.js";
 import { runMwfAudit } from "./mwf_audit.js";
-import { everyMs, registerMwfAuditJob } from "./scheduler.js";
+import { dataDir, releaseSha } from "./paths.js";
+import { activeJobWork, everyMs, registerMwfAuditJob } from "./scheduler.js";
+import { logStartup } from "./startup_timing.js";
 import { splitForTelegram } from "./telegram_io.js";
+
+// The database opened (and migrated) while the modules above loaded.
+logStartup("db");
+logStartup("modules");
+console.log(`Release ${releaseSha() || "unknown"}; data folder ${dataDir()}.`);
+setUncertainWriteStore({ record: recordUncertainExternalWrite, clear: clearUncertainExternalWrite });
+
+// The heartbeat says which commit is running and that Telegram polling works: it is
+// rewritten after each completed getUpdates (at most every few seconds) and after jobs.
+const HEARTBEAT_MIN_GAP_MS = 5_000;
+let lastPollHeartbeatAt = 0;
+bot.api.config.use(async (prev, method, payload, signal) => {
+  const result = await prev(method, payload, signal);
+  if (method === "getUpdates" && result.ok) {
+    if (noteGetUpdatesCompleted() === 1) {
+      logStartup("first_get_updates");
+    }
+    const now = Date.now();
+    if (now - lastPollHeartbeatAt >= HEARTBEAT_MIN_GAP_MS) {
+      lastPollHeartbeatAt = now;
+      try {
+        writeHeartbeat();
+      } catch (error) {
+        console.error(`Heartbeat write failed (${error instanceof Error ? error.name : "UnknownError"}).`);
+      }
+    }
+  }
+  return result;
+});
 
 installOutboundHistory(bot.api);
 setAfterDraftSend(onMeetingDraftSent);
@@ -21,6 +54,33 @@ setAfterDraftSend(onMeetingDraftSent);
 // Each agent starts the scheduled work it owns. Aadi keeps only what belongs to
 // no domain: the backup, the audit and the recovery scan for delegated tasks.
 const jobs: Stoppable[] = [];
+let a2aServer: { close: () => unknown } | undefined;
+let polling: Promise<void> = Promise.resolve();
+
+// Graceful shutdown (docs/DEPLOY.md): no new turns, jobs or external writes; the
+// current turn may finish; ordinary work is capped at SHUTDOWN_TIMEOUT_S; an external
+// write in flight is always waited for; then a report and exit 0. A hangup (the tmux
+// pane closing) is handled the same way rather than killing Aadi mid-write. Installed
+// before any job starts, so a signal during startup takes the same path.
+function shutdown(signal: NodeJS.Signals): void {
+  void gracefulShutdown(signal, {
+    stopJobs: () => {
+      for (const job of jobs) {
+        job.stop();
+      }
+      a2aServer?.close();
+    },
+    stopIntake: () => bot.stop(),
+    ordinaryWork: () => [polling, ...activeJobWork()],
+    report: writeShutdownReport,
+    exit: (code) => process.exit(code),
+  });
+}
+
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+  process.on(signal, () => shutdown(signal));
+}
+
 for (const agent of localSpecialists()) {
   const started = (await agent.definition.jobs?.(bot.api)) ?? [];
   jobs.push(...started);
@@ -49,7 +109,7 @@ setLateNotifier(async (text) => {
     await bot.api.sendMessage(config.ownerTelegramId, chunk);
   }
 });
-const a2aServer = config.a2aServerEnabled
+a2aServer = config.a2aServerEnabled
   ? await (await import("./agents/a2a/server.js")).startA2aServer()
   : undefined;
 await applyPendingDeployResult();
@@ -89,6 +149,7 @@ async function replaceBotCommandMenu(): Promise<void> {
 }
 
 await logGoogleAccounts();
+logStartup("google_auth");
 {
   const { initMetrics } = await import("./metrics.js");
   const { agentModelSummary } = await import("./models/agent_models.js");
@@ -107,8 +168,12 @@ await logGoogleAccounts();
   console.log(`Measurements counting since ${initMetrics()}.`);
   console.log(`Agent models: ${agentModelSummary().join(" ")}`);
 }
-bot.start({
+if (isShuttingDown()) {
+  console.log("Shutdown began during startup; Telegram polling was not started.");
+}
+polling = isShuttingDown() ? Promise.resolve() : bot.start({
   onStart: async () => {
+    logStartup("telegram_init");
     await replaceBotCommandMenu();
     try {
       if (await refreshReplyKeyboardOnce(bot.api)) {
@@ -126,13 +191,3 @@ bot.start({
   },
 });
 
-function shutdown(): void {
-  for (const job of jobs) {
-    job.stop();
-  }
-  a2aServer?.close();
-  bot.stop();
-}
-
-process.once("SIGINT", shutdown);
-process.once("SIGTERM", shutdown);

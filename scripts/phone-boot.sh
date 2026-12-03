@@ -31,4 +31,10 @@ nohup sh -c "
 " >/dev/null 2>&1 &
 
 sshd
-tmux new-session -d -s aadi "cd ~/aadi-agent && while true; do npm start; sleep 5; done"
+# Release layout (docs/DEPLOY.md): the supervisor starts ~/aadi/current. Before the
+# one-time migration there is no ~/aadi/current and the old loop runs as before.
+if [ -f "$HOME/aadi/current/scripts/phone/supervise.sh" ]; then
+  tmux new-session -d -s aadi "sh $HOME/aadi/current/scripts/phone/supervise.sh"
+else
+  tmux new-session -d -s aadi "cd ~/aadi-agent && while true; do npm start; sleep 5; done"
+fi

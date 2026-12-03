@@ -1,10 +1,10 @@
 # Restore Aadi's database
 
-The live database is `~/aadi-agent/aadi.db` on the phone. Deploy never overwrites it. Two kinds of backup exist.
+The live database is `~/aadi/shared/aadi.db` on the phone after the move to the release layout (`docs/DEPLOY.md`), and `~/aadi-agent/aadi.db` before it. Deploy never overwrites it. Two kinds of backup exist.
 
-## Mac snapshots (unencrypted)
+## Pre-deploy backups on the phone (unencrypted)
 
-Each `npm run deploy` copies the phone database to `backups/aadi-YYYYMMDD-HHMMSS.db` on the Mac (Asia/Kolkata timestamp). Latest 10 are kept. These files are already SQLite — do not decrypt them.
+Each deploy and rollback backs up the phone database, after Aadi has stopped, to `~/aadi/shared/backups/aadi-pre-<sha7>-YYYYMMDDTHHMMSSZ.db` (SQLite backup API, integrity-checked; `deploy-state.json` records the path). These files are already SQLite — do not decrypt them. Older Mac snapshots in the repo's `backups/` came from the removed rsync deploy.
 
 ## Telegram backups (encrypted)
 
@@ -50,7 +50,7 @@ After a reboot, network ADB is off: plug in USB and run `phone:wifi` again. If t
 
 ## Phone boot script
 
-`scripts/phone-boot.sh` is the source of truth for `~/.termux/boot/start-aadi.sh`. Termux:Boot runs it on power-up: wake lock, wait ~20s, broadcast Tailscale `CONNECT_VPN` to `com.tailscale.ipn/.IPNReceiver` with a `MainActivity` fallback, a 10-minute reconnect loop, `sshd`, then the Aadi tmux loop (`cd ~/aadi-agent && npm start`). `deploy.sh` and `/build` never install or overwrite this file.
+`scripts/phone-boot.sh` is the source of truth for `~/.termux/boot/start-aadi.sh`. Termux:Boot runs it on power-up: wake lock, wait ~20s, broadcast Tailscale `CONNECT_VPN` to `com.tailscale.ipn/.IPNReceiver` with a `MainActivity` fallback, a 10-minute reconnect loop, `sshd`, then Aadi in tmux: the supervisor (`~/aadi/current/scripts/phone/supervise.sh`) once the release layout exists, otherwise the old loop (`cd ~/aadi-agent && npm start`). Deploys and `/build` never install or overwrite this file.
 
 On a fresh phone, after Termux SSH works:
 

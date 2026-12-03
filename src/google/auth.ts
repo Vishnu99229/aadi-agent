@@ -1,6 +1,7 @@
 import { access, readFile, writeFile } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
 import { google, type Auth } from "googleapis";
+import { trackExternalWrite } from "../lifecycle.js";
+import { dataPath } from "../paths.js";
 import { assertTestSeam } from "../test_seam.js";
 
 export const GOOGLE_API_TIMEOUT_MS = 30_000;
@@ -22,17 +23,12 @@ export const WORK_GOOGLE_SCOPES = [
   "https://www.googleapis.com/auth/calendar.events",
 ] as const;
 
-export const GOOGLE_CREDENTIALS_PATH = fileURLToPath(
-  new URL("../../google-credentials.json", import.meta.url),
-);
+// Runtime files: the data folder (AADI_DATA_DIR), never the code folder.
+export const GOOGLE_CREDENTIALS_PATH = dataPath("google-credentials.json");
 
-export const GOOGLE_TOKEN_PATH = fileURLToPath(
-  new URL("../../google-token.json", import.meta.url),
-);
+export const GOOGLE_TOKEN_PATH = dataPath("google-token.json");
 
-export const GOOGLE_TOKEN_WORK_PATH = fileURLToPath(
-  new URL("../../google-token-work.json", import.meta.url),
-);
+export const GOOGLE_TOKEN_WORK_PATH = dataPath("google-token-work.json");
 
 export interface GoogleAccountConfig {
   id: GoogleAccountId;
@@ -97,7 +93,7 @@ export async function loadDesktopCredentials(): Promise<{
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       throw new Error(
-        "google-credentials.json was not found in the project root.",
+        `google-credentials.json was not found in the data folder (${GOOGLE_CREDENTIALS_PATH}).`,
       );
     }
     throw error;
@@ -158,6 +154,35 @@ function attachTokenSaver(
   return client;
 }
 
+/** The API path a request writes to, without its query or body (never message content). */
+function writeTarget(url: unknown): string {
+  try {
+    const parsed = new URL(String(url));
+    return `${parsed.host}${parsed.pathname}`;
+  } catch {
+    return "google api";
+  }
+}
+
+/**
+ * Every Gmail and Calendar call goes through client.request. Anything but a read
+ * (GET/HEAD) is an external write: it is tracked until it resolves, and refused before
+ * it is sent once a graceful shutdown has begun outside the current turn.
+ */
+function trackClientWrites(client: Auth.OAuth2Client): Auth.OAuth2Client {
+  const original = client.request.bind(client) as (options: unknown, callback?: unknown) => unknown;
+  const tracked = (options: unknown, callback?: unknown): unknown => {
+    const method = String((options as { method?: unknown } | undefined)?.method ?? "GET").toUpperCase();
+    if (callback !== undefined || method === "GET" || method === "HEAD") {
+      return original(options, callback);
+    }
+    const target = writeTarget((options as { url?: unknown } | undefined)?.url);
+    return trackExternalWrite({ kind: `google ${method}`, target }, () => original(options) as Promise<unknown>);
+  };
+  (client as unknown as { request: typeof tracked }).request = tracked;
+  return client;
+}
+
 export async function createGoogleClient(
   tokenPath: string,
   savedTokens: Auth.Credentials,
@@ -168,6 +193,7 @@ export async function createGoogleClient(
     installed.clientSecret,
     installed.redirectUri,
   );
+  trackClientWrites(client);
   attachTokenSaver(client, tokenPath);
   client.setCredentials(savedTokens);
   return client;
