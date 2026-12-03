@@ -15,11 +15,44 @@ ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/phone-host.sh"
 cd "$ROOT"
 
+# Expanded by the phone's shell where it appears unquoted in a remote command. A path
+# that must name one file across several commands (the deploy log) is built from the
+# absolute home instead (resolve_remote_home), so quoting can never change it.
 REMOTE_HOME='$HOME/aadi'
 CURRENT_DEPLOY="$REMOTE_HOME/current/scripts/phone/deploy.sh"
 
 phone() {
   ssh -p "$PHONE_PORT" "$PHONE" "$@"
+}
+
+# One argument for the phone's shell, taken literally.
+quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# Absolute, and only characters no shell treats specially.
+plain_path() {
+  case "$1" in
+    /*) ;;
+    *) return 1 ;;
+  esac
+  case "$1" in
+    *[!A-Za-z0-9._/-]*) return 1 ;;
+  esac
+  return 0
+}
+
+# Sets ABS_HOME to the phone's ~/aadi as an absolute path, or refuses.
+resolve_remote_home() {
+  if ! home="$(phone 'printf "%s\n" "$HOME"')" || [ -z "$home" ]; then
+    echo "Refused: could not read the phone's home directory. Nothing was pushed or started."
+    exit 1
+  fi
+  if ! plain_path "$home"; then
+    echo "Refused: the phone's home directory ($home) is not a plain absolute path. Nothing was pushed or started."
+    exit 1
+  fi
+  ABS_HOME="$home/aadi"
 }
 
 usage() {
@@ -38,9 +71,18 @@ deploy_running() {
 follow_running() {
   set -- $(phone "node -e 'try{const s=require(process.argv[1]);process.stdout.write((s.log||\"-\")+\" \"+(s.sha||\"\"))}catch{}' $REMOTE_HOME/deploy-state.json" 2>/dev/null || true)
   log="${1:-}"
+  sha="${2:-}"
+  case "$sha" in
+    *[!0-9a-f]*) sha="" ;;
+  esac
   if [ -n "$log" ] && [ "$log" != "-" ]; then
+    # The phone recorded the absolute path its deploy writes to; pass it unchanged.
+    if ! plain_path "$log"; then
+      echo "A deploy is running on the phone, but its recorded log ($log) is not a plain absolute path. Check: npm run deploy -- --status"
+      exit 1
+    fi
     echo "A deploy is running on the phone; following $log"
-    phone "sh $CURRENT_DEPLOY --follow '$log' ${2:-}"
+    phone "sh $CURRENT_DEPLOY --follow $(quote "$log") $sha"
   else
     echo "A deploy is running on the phone (no log recorded). Check again with: npm run deploy -- --status"
     exit 1
@@ -115,17 +157,22 @@ RETRY=""
 for arg in "$@"; do
   [ "$arg" = "--retry" ] && RETRY="--retry"
 done
+resolve_remote_home
 push_commit
 
 # Run the target commit's own deploy script, extracted from repo.git (git content only),
-# detached from this SSH session, with its log in the data folder.
+# detached from this SSH session, with its log in the data folder. Every path is the
+# phone's absolute path, quoted, so the launch, the recorded log (DEPLOY_LOG) and the
+# follow below all name the same file.
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-TOOLS="$REMOTE_HOME/deploy-tools/$SHA"
-LOG="$REMOTE_HOME/shared/logs/deploy-$(printf '%s' "$SHA" | cut -c1-7)-$STAMP.log"
-phone "set -e; rm -rf $REMOTE_HOME/deploy-tools; mkdir -p $TOOLS $REMOTE_HOME/shared/logs; git --git-dir=$REMOTE_HOME/repo.git archive $SHA scripts/phone | tar -x -C $TOOLS; DEPLOY_LOG=$LOG nohup sh $TOOLS/scripts/phone/deploy.sh $SHA $RETRY > $LOG 2>&1 < /dev/null & echo started"
+TOOLS="$ABS_HOME/deploy-tools/$SHA"
+LOG="$ABS_HOME/shared/logs/deploy-$(printf '%s' "$SHA" | cut -c1-7)-$STAMP.log"
+PHONE_DEPLOY="$TOOLS/scripts/phone/deploy.sh"
+phone "set -e; rm -rf $(quote "$ABS_HOME/deploy-tools"); mkdir -p $(quote "$TOOLS") $(quote "$ABS_HOME/shared/logs"); git --git-dir=$(quote "$ABS_HOME/repo.git") archive $SHA scripts/phone | tar -x -C $(quote "$TOOLS"); DEPLOY_LOG=$(quote "$LOG") nohup sh $(quote "$PHONE_DEPLOY") $SHA $RETRY > $(quote "$LOG") 2>&1 < /dev/null & echo started"
+echo "Deploy log on the phone: $LOG"
 sleep 2
 set +e
-phone "sh $TOOLS/scripts/phone/deploy.sh --follow '$LOG' $SHA"
+phone "sh $(quote "$PHONE_DEPLOY") --follow $(quote "$LOG") $SHA"
 result=$?
 set -e
 echo

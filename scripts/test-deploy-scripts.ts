@@ -19,7 +19,10 @@
  * - the migration never stops old code that cannot show its writes finished (7bc7704),
  *   never takes elapsed time as proof, never kills, closes the old tmux session only
  *   after a clean stop, and requires STABLE_WINDOW_S of stability like a deploy;
- * - the Mac deploy refuses a commit that is not on origin/main.
+ * - the Mac deploy refuses a commit that is not on origin/main;
+ * - the Mac deploy launches and follows the same absolute log on the phone, follows a
+ *   running deploy's recorded log after a dropped session, and refuses a phone home it
+ *   cannot pass literally.
  * Linux only (flock, /proc, GNU mv -T), as on CI and the phone.
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -900,6 +903,107 @@ await section("the Mac deploy refuses a commit that is not on origin/main", () =
   check(branch.status === 64 && branch.stdout.includes("not a branch or tag"), "a branch name is refused");
   const calls = read(join(lab.dir, "ssh-calls.log"));
   check(!calls.includes("git-receive-pack") && !calls.includes("nohup"), "nothing was pushed or started");
+});
+
+/**
+ * A Mac checkout (scripts/deploy.sh and the phone scripts, committed on origin/main) and
+ * a fake phone: ssh runs the remote command with sh -c as OpenSSH does, with HOME set to
+ * the phone's home, and logs it.
+ */
+function macLab(phoneHomeName = "phone-home"): { mac: string; phoneHome: string; calls: string; sha: string; env: NodeJS.ProcessEnv } {
+  const dir = mkdtempSync(join(tmpdir(), "aadi-mac-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const mac = join(dir, "mac");
+  const origin = join(dir, "origin.git");
+  const phoneHome = join(dir, phoneHomeName);
+  const calls = join(dir, "ssh-calls.log");
+  mkdirSync(join(mac, "scripts/phone"), { recursive: true });
+  mkdirSync(phoneHome);
+  copyFileSync(join(ROOT, "scripts/deploy.sh"), join(mac, "scripts/deploy.sh"));
+  copyFileSync(join(ROOT, "scripts/phone-host.sh"), join(mac, "scripts/phone-host.sh"));
+  for (const name of readdirSync(PHONE)) {
+    copyFileSync(join(PHONE, name), join(mac, "scripts/phone", name));
+  }
+  const git = (...args: string[]) => sh(mac, "git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args]);
+  sh(dir, "git", ["init", "-q", "--bare", origin]);
+  git("init", "-q", "-b", "main");
+  git("add", "-A");
+  git("commit", "-q", "-m", "main");
+  git("remote", "add", "origin", origin);
+  git("push", "-q", "origin", "main");
+  const sshBin = join(dir, "ssh-bin");
+  mkdirSync(sshBin);
+  writeExecutable(join(sshBin, "ssh"), `#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p|-o|-l|-i|-F) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+shift
+printf '%s\\n' "$*" >> "${calls}"
+unset AADI_HOME AADI_DATA_DIR
+HOME="${phoneHome}" exec sh -c "$*"
+`);
+  return { mac, phoneHome, calls, sha: git("rev-parse", "HEAD"), env: { ...process.env, PATH: `${sshBin}:${process.env.PATH ?? ""}` } };
+}
+
+function macDeploy(m: { mac: string; env: NodeJS.ProcessEnv }, ...args: string[]): { status: number | null; out: string } {
+  const result = spawnSync("sh", [join(m.mac, "scripts/deploy.sh"), ...args], { cwd: m.mac, env: m.env, encoding: "utf8", timeout: 120_000 });
+  return { status: result.status, out: `${result.stdout}${result.stderr}` };
+}
+
+await section("the Mac deploy launches and follows the same absolute log on the phone", () => {
+  const m = macLab();
+  const result = macDeploy(m, m.sha);
+  const calls = read(m.calls);
+  const launch = calls.split("\n").find((line) => line.includes(" nohup ")) ?? "";
+  const follow = calls.split("\n").find((line) => line.includes(" --follow ")) ?? "";
+  const launched = /DEPLOY_LOG='([^']+)'/.exec(launch)?.[1] ?? "";
+  const followed = /--follow '([^']+)'/.exec(follow)?.[1] ?? "";
+  check(launched.startsWith(join(m.phoneHome, "aadi/shared/logs/deploy-")) && launched.endsWith(".log"),
+    `the launch records the phone's absolute log path (${launched || launch})`);
+  check(followed === launched && !calls.includes("$HOME/aadi/shared/logs"), `--follow is given exactly that path, nothing left for quoting to break (${follow})`);
+  check(launch.includes(`> '${launched}'`), "the deploy's output goes to that same file");
+  check(read(launched).includes("Refused: this phone is not on the release layout yet"), "the phone deploy wrote its output there");
+  check(result.out.includes("Refused: this phone is not on the release layout yet") && !result.out.includes("wrote nothing"),
+    `the follow printed the deploy's own output: ${result.out.split("\n").slice(-6).join(" | ")}`);
+  check(result.status === 1, "the Mac command reports the deploy's failure");
+});
+
+await section("after a dropped SSH session the Mac deploy follows the running deploy's recorded log", async () => {
+  const m = macLab();
+  const aadi = join(m.phoneHome, "aadi");
+  const release = join(aadi, "releases", m.sha);
+  mkdirSync(join(aadi, "shared/logs"), { recursive: true });
+  mkdirSync(join(release, "scripts"), { recursive: true });
+  symlinkSync(PHONE, join(release, "scripts/phone"));
+  symlinkSync(`releases/${m.sha}`, join(aadi, "current"));
+  // What the phone recorded when that deploy started: the absolute log path it writes to.
+  const log = join(aadi, "shared/logs", `deploy-${m.sha.slice(0, 7)}-20261203T000000Z.log`);
+  writeFileSync(log, "2026-12-03T00:00:00Z Deploying, started before the session dropped\n");
+  writeFileSync(join(aadi, "deploy-state.json"), JSON.stringify({ kind: "deploy", sha: m.sha, state: "stable", stages: {}, log }));
+  // The running deploy holds the lock for a few more seconds.
+  const holder = spawn("flock", [join(aadi, "deploy.lock"), "sleep", "4"], { stdio: "ignore" });
+  cleanups.unshift(() => holder.kill("SIGTERM"));
+  await waitFor("the deploy lock held", () => existsSync(join(aadi, "deploy.lock")));
+  await sleep(300);
+  const result = macDeploy(m, m.sha);
+  const calls = read(m.calls);
+  check(result.out.includes(`A deploy is running on the phone; following ${log}`) && result.out.includes("started before the session dropped"),
+    `it follows the recorded log: ${result.out.split("\n").slice(-6).join(" | ")}`);
+  check(calls.includes(`--follow '${log}' ${m.sha}`), "the recorded path is passed literally");
+  check(!calls.includes("nohup") && !calls.includes("git-receive-pack"), "nothing was pushed or started again");
+  check(result.status === 0, "it reports the deploy's result once the lock is free");
+});
+
+await section("the Mac deploy refuses a phone home it cannot pass literally, before pushing or starting anything", () => {
+  const m = macLab("phone home");
+  const result = macDeploy(m, m.sha);
+  const calls = read(m.calls);
+  check(result.status === 1 && result.out.includes("is not a plain absolute path. Nothing was pushed or started."), `refused: ${result.out.split("\n").slice(-3).join(" | ")}`);
+  check(!calls.includes("git-receive-pack") && !calls.includes("nohup") && !calls.includes("--follow"), "nothing was pushed, started or followed");
 });
 
 for (const cleanup of cleanups) {
