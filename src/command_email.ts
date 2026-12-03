@@ -107,8 +107,11 @@ export interface Outcome {
   shown?: boolean;
   /** postponed: Aadi began shutting down and its write gate refused the send before
    *  Gmail, so nothing went out. The command claim is already released; the caller
-   *  releases its own. Never a delivery failure. */
-  result?: "sent" | "not_sent" | "unknown" | "write_failed" | "cancelled" | "recent_send" | "recipient_unconfirmed" | "postponed";
+   *  releases its own. Never a delivery failure.
+   *  rejected: Gmail answered and refused it, so nothing went out. The command claim is
+   *  already released; the caller settles its own as failed. Never retried by itself.
+   *  unknown: Gmail may have taken it. Every claim stays and nothing is retried. */
+  result?: "sent" | "not_sent" | "unknown" | "write_failed" | "cancelled" | "recent_send" | "recipient_unconfirmed" | "postponed" | "rejected";
   messageId?: string;
   /** For recent_send: who was emailed in the window, from records, when it was held. */
   recentSends?: RecentSend[];
@@ -705,7 +708,7 @@ export async function writeAndSend(
         { account: account.id, recipient: toHeader, threadId: threadId ?? undefined }));
       return {
         text: `Not sent: Gmail refused the email (${error.status}), so nothing went out.`,
-        result: "not_sent",
+        result: "rejected",
         recoverable: true,
       };
     }

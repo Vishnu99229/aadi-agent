@@ -7,8 +7,9 @@ import { join } from "node:path";
 import type { Api, Context } from "grammy";
 import type { gmail_v1 } from "googleapis";
 import { applyOwnerContextTurn, focusSelectedDraft, getPendingAction } from "../src/action_context.ts";
-import { queueDraftApproval, setApprovalsTestHooks } from "../src/approvals.ts";
+import { handleApprovalCallback, queueDraftApproval, setApprovalsTestHooks } from "../src/approvals.ts";
 import { sendEmailFromTool, setCommandEmailTestHooks } from "../src/command_email.ts";
+import { config } from "../src/config.ts";
 import { publishReadyDraft, reviseLinkedDraft } from "../src/context_draft.ts";
 import {
   createScheduledSend,
@@ -70,6 +71,9 @@ interface SentMail {
 }
 const sends: SentMail[] = [];
 const GMAIL_SEND = { kind: "google POST", target: "gmail.googleapis.com/gmail/v1/users/me/messages/send" };
+const GMAIL_DRAFT_SEND = { kind: "google POST", target: "gmail.googleapis.com/gmail/v1/users/me/drafts/send" };
+/** How Gmail answers a draft send (his tap on a card). never: no case here should send one. */
+const draftSend = { mode: "never" as "never" | "ok" | "reject" | "silent" | "shutdown", sent: [] as string[] };
 type StoredDraft = {
   to: string;
   cc: string;
@@ -245,8 +249,24 @@ function mailbox(account: "work" | "personal"): gmail_v1.Gmail {
         drafts.delete(id);
         return { data: {} };
       },
-      send: async () => {
-        throw new Error("a scheduled email must not send the Gmail draft");
+      send: ({ requestBody }: { requestBody: { id: string } }) => {
+        if (draftSend.mode === "shutdown") {
+          setLifecyclePhaseForTests("draining");
+        }
+        // Draft sends pass Aadi's shutdown gate, as the real Google client's requests do.
+        return trackExternalWrite(GMAIL_DRAFT_SEND, async () => {
+          if (draftSend.mode === "reject") {
+            throw Object.assign(new Error("Invalid draft"), { response: { status: 400 }, code: 400 });
+          }
+          if (draftSend.mode === "silent") {
+            throw new Error("socket hang up");
+          }
+          if (draftSend.mode !== "ok") {
+            throw new Error("a scheduled email must not send the Gmail draft");
+          }
+          draftSend.sent.push(requestBody.id);
+          return { data: { id: `sent-${requestBody.id}-${draftSend.sent.length}`, threadId: `thread-${requestBody.id}` } };
+        });
       },
     },
   },
@@ -1087,14 +1107,16 @@ const newestOpen = () => listOpenScheduledSends().sort((left, right) => right.id
 // tell him) and the next process sends it exactly once.
 /** The deploy's write check (deploy-tool.cjs check-writes, as the phone runs it with Aadi
  *  stopped) on a copy of this database. */
-function deployWriteCheck(): { status: number | null; out: string } {
+function deployWriteCheck(): { status: number | null; out: string; count: (table: string) => number } {
   const root = join(import.meta.dirname, "..");
   const dir = mkdtempSync(join(tmpdir(), "aadi-writes-"));
   try {
     const file = join(dir, "aadi.db");
     writeFileSync(file, db.serialize());
     const result = spawnSync(process.execPath, [join(root, "scripts/phone/deploy-tool.cjs"), "check-writes", root, file, "all"], { encoding: "utf8" });
-    return { status: result.status, out: result.stdout.trim() };
+    const out = result.stdout.trim();
+    const found = JSON.parse(out || "{}") as Record<string, { count: number }>;
+    return { status: result.status, out, count: (table) => found[table]?.count ?? 0 };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1131,6 +1153,150 @@ function deployWriteCheck(): { status: number | null; out: string } {
   assert(sends.length === count + 1, "it goes exactly once");
   const checkSent = deployWriteCheck();
   assert(checkSent.status === checkBefore.status && checkSent.out === checkBefore.out, "and leaves nothing unresolved");
+}
+
+// ---- his tap on Send for a draft that also has a schedule: every outcome settles ----
+/** His tap on the card's Send. Returns what he was told. */
+async function tapSend(actionId: number): Promise<string[]> {
+  const answers: string[] = [];
+  await handleApprovalCallback({
+    callbackQuery: {
+      data: `approval:send:${actionId}`,
+      message: { chat: { id: config.ownerTelegramId }, message_id: getApprovalActionById(actionId)?.telegram_message_id ?? 1 },
+    },
+    from: { id: config.ownerTelegramId },
+    chat: { id: config.ownerTelegramId },
+    answerCallbackQuery: async (answer?: string | { text?: string }) => {
+      answers.push(typeof answer === "string" ? answer : answer?.text ?? "");
+      return true;
+    },
+    editMessageText: async () => true,
+    editMessageReplyMarkup: async () => true,
+    reply: async (text: string) => {
+      answers.push(text);
+      return {};
+    },
+  } as unknown as Context, "send", actionId);
+  return answers;
+}
+const deliveriesOf = (draftId: string) => draftSend.sent.filter((id) => id === draftId).length;
+/** A draft with its card and a schedule bound to it, to someone he has emailed before. */
+async function tappableSchedule(chat: number, address: string, subject: string) {
+  recordKnownRecipient(address, "test");
+  const made = await draftThenSchedule(chat, address, subject);
+  const action = latestDraftAction(made.draftId, "work");
+  assert(action?.status === "pending", "the draft has a pending card");
+  return { ...made, actionId: action!.id };
+}
+
+// Shutdown refusal: the schedule the tap claimed goes back exactly as it was, and the
+// next process's schedule sends it once.
+{
+  const { draftId, row, actionId } = await tappableSchedule(171, "tap.postponed@example.com", "Tap postponed");
+  const checkBefore = deployWriteCheck();
+  draftSend.mode = "shutdown";
+  const answers = await tapSend(actionId);
+  draftSend.mode = "never";
+  setLifecyclePhaseForTests("running");
+  const kept = getScheduledSend(row.id)!;
+  assert(deliveriesOf(draftId) === 0, "nothing reached Gmail");
+  assert(kept.status === "scheduled" && kept.claimed_at === null && kept.send_at === row.send_at && kept.request === row.request,
+    `the schedule the tap claimed is back as it was, got ${kept.status} ${kept.claimed_at}`);
+  assert(!unconfirmedDraftDelivery(draftId, "work") && getApprovalActionById(actionId)!.status === "pending", "no unconfirmed delivery, and the card is still pending");
+  assert(answers.some((text) => text.includes("Aadi is restarting")), `he is told nothing went out: ${answers.join(" | ")}`);
+  assert(deployWriteCheck().out === checkBefore.out, "the deploy's write check finds nothing new");
+  const mailBefore = sends.length;
+  await runScheduledSendTick(new Date(FIRE.getTime() + 60_000));
+  assert(sends.length === mailBefore + 1 && getScheduledSend(row.id)!.status === "sent", "the next process's schedule sends it");
+  await runScheduledSendTick(new Date(FIRE.getTime() + 120_000));
+  assert(sends.length === mailBefore + 1 && deliveriesOf(draftId) === 0, "exactly once");
+}
+
+// Gmail refuses the tapped send: the schedule it claimed is settled as failed with no
+// claim, in the same transaction as the draft's delivery record. Nothing is left
+// unresolved, nothing retries by itself, and his own taps (even together) send it once.
+{
+  const { draftId, row, actionId } = await tappableSchedule(172, "tap.rejected@example.com", "Tap rejected");
+  const checkBefore = deployWriteCheck();
+  draftSend.mode = "reject";
+  const answers = await tapSend(actionId);
+  draftSend.mode = "never";
+  const settled = getScheduledSend(row.id)!;
+  assert(deliveriesOf(draftId) === 0, "nothing was delivered");
+  assert(settled.status === "failed" && settled.claimed_at === null, `no orphaned sending claim: the schedule is failed and unclaimed, got ${settled.status} ${settled.claimed_at}`);
+  assert(settled.send_at === row.send_at && settled.request === row.request, "its saved email is unchanged");
+  assert(!unconfirmedDraftDelivery(draftId, "work"), "no unconfirmed draft delivery is left");
+  assert(getApprovalActionById(actionId)!.status === "pending" && getTask(row.task_id)!.status === "open", "the card stays pending and the task stays as his reminder");
+  assert(answers.some((text) => text.includes("Gmail rejected the send") && text.includes("scheduled send is stopped")),
+    `he is told, including that the schedule stopped: ${answers.join(" | ")}`);
+  const checkAfter = deployWriteCheck();
+  assert(checkAfter.status === checkBefore.status && checkAfter.out === checkBefore.out, `the deploy's write check does not block on it: ${checkAfter.out}`);
+  const mailBefore = sends.length;
+  await runScheduledSendTick(new Date(FIRE.getTime() + 60_000));
+  assert(sends.length === mailBefore && getScheduledSend(row.id)!.status === "failed", "the schedule is not retried by itself");
+
+  // His own taps may send it again: two at once deliver it once, and a later tap never again.
+  draftSend.mode = "ok";
+  await Promise.all([tapSend(actionId), tapSend(actionId)]);
+  assert(deliveriesOf(draftId) === 1, `two taps together deliver it once, got ${deliveriesOf(draftId)}`);
+  await tapSend(actionId);
+  draftSend.mode = "never";
+  assert(deliveriesOf(draftId) === 1 && sends.length === mailBefore, "a later tap doesn't deliver it again, and nothing else sends it");
+  assert(getApprovalActionById(actionId)!.status === "sent", "the card is recorded as sent");
+  assert(deployWriteCheck().out === checkBefore.out, "and nothing is left unresolved");
+}
+
+// Gmail refuses the scheduled send of a draft: settled the same way (failed, no claim).
+// It is not an unconfirmed send, so his own tap on the card can still send it, once.
+{
+  const { draftId, row, actionId } = await tappableSchedule(173, "sched.rejected@example.com", "Schedule rejected");
+  const checkBefore = deployWriteCheck();
+  const mailBefore = sends.length;
+  const toldBefore = told.length;
+  duringSend = async () => {
+    throw Object.assign(new Error("refused"), { response: { status: 403 } });
+  };
+  await fireScheduledSend(getScheduledSend(row.id)!, FIRE);
+  duringSend = undefined;
+  const settled = getScheduledSend(row.id)!;
+  assert(sends.length === mailBefore, "nothing was sent");
+  assert(settled.status === "failed" && settled.claimed_at === null, `Gmail's refusal settles the schedule, got ${settled.status} ${settled.claimed_at}`);
+  assert(told.slice(toldBefore).some((text) => text.includes("Gmail refused the email (403)")), "he is told");
+  assert(deployWriteCheck().out === checkBefore.out, "the deploy's write check does not block on it");
+  await runScheduledSendTick(new Date(FIRE.getTime() + 60_000));
+  assert(sends.length === mailBefore, "it is not retried by itself");
+  draftSend.mode = "ok";
+  await tapSend(actionId);
+  await tapSend(actionId);
+  draftSend.mode = "never";
+  assert(deliveriesOf(draftId) === 1, "his tap sends it, once");
+}
+
+// The outcome is unknown (Gmail took the request and never answered): every claim stays,
+// nothing retries, and the deploy's write check keeps refusing.
+{
+  const { draftId, row, actionId } = await tappableSchedule(174, "tap.unknown@example.com", "Tap unknown");
+  const checkBefore = deployWriteCheck();
+  draftSend.mode = "silent";
+  await tapSend(actionId);
+  draftSend.mode = "never";
+  const kept = getScheduledSend(row.id)!;
+  assert(kept.status === "sending" && kept.claimed_at !== null, "an unknown outcome keeps the schedule claimed");
+  assert(Boolean(unconfirmedDraftDelivery(draftId, "work")), "and the draft's delivery unconfirmed");
+  const checkAfter = deployWriteCheck();
+  assert(checkAfter.status === 1 &&
+    checkAfter.count("scheduled_sends") === checkBefore.count("scheduled_sends") + 1 &&
+    checkAfter.count("unconfirmed_draft_deliveries") === checkBefore.count("unconfirmed_draft_deliveries") + 1,
+    `the deploy's write check refuses on it: ${checkAfter.out}`);
+  const mailBefore = sends.length;
+  draftSend.mode = "ok";
+  await tapSend(actionId);
+  draftSend.mode = "never";
+  await runScheduledSendTick(new Date(FIRE.getTime() + 60_000));
+  assert(deliveriesOf(draftId) === 0 && sends.length === mailBefore, "neither another tap nor the schedule sends it again");
+  const later = getScheduledSend(row.id)!;
+  assert(later.claimed_at !== null && (later.status === "sending" || later.status === "failed"), "its claim is never cleared");
+  assert(deployWriteCheck().status === 1, "and the deploy keeps refusing");
 }
 
 console.log = log;

@@ -1589,6 +1589,9 @@ await expectCancelled("delete_task", async (row) => {
     await runScheduledSendTick(AFTER);
     sendFails = undefined;
     assert(getScheduledSend(row.id)!.status === "failed", `${failure}: failed`);
+    // Gmail's refusal is settled (no claim left); an unknown outcome keeps its claim.
+    assert((getScheduledSend(row.id)!.claimed_at === null) === (failure === 403),
+      `${failure}: ${failure === 403 ? "a refusal leaves no claim" : "an unknown outcome keeps its claim"}`);
     assert(told[before]!.text.includes(failure === 403 ? "403" : "Sent mail"), `${failure}: he's told`);
     await runScheduledSendTick(new Date(AFTER.getTime() + 60_000));
     assert(sends.length === count, `${failure}: not retried`);

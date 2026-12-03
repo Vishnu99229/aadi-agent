@@ -96,11 +96,12 @@ const WRITE_CHECKS = [
     sql: "SELECT id AS ref, kind || ' ' || target AS what, recorded_at AS at, 0 AS live FROM uncertain_external_writes",
   },
   {
-    // 'sending': claimed, outcome unknown. 'failed' with a claim: either a stale claim
-    // moved there with "I can't confirm this went out" or a failure after the claim;
-    // nothing records which, and Aadi itself treats both as unconfirmed
-    // (db.ts emailDeliveryUnsettled, claimDraftDelivery). 'failed' without a claim
-    // never reached Gmail.
+    // 'sending': claimed, outcome unknown. 'failed' with a claim: a stale claim moved
+    // there with "I can't confirm this went out", a failure whose outcome is unknown, or
+    // a row from before definite rejections were settled; Aadi itself treats all of them
+    // as unconfirmed (db.ts emailDeliveryUnsettled, claimDraftDelivery). 'failed' without
+    // a claim delivered nothing: it never reached Gmail, or Gmail answered and refused it
+    // (db.ts settleRejectedScheduledSend clears the claim in the same statement).
     table: "scheduled_sends",
     sql: `SELECT 'scheduled send ' || id || ' (' || status || ')' AS ref, 'gmail send' AS what, claimed_at AS at,
             status = 'sending' AS live

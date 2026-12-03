@@ -18,6 +18,7 @@ import {
   claimScheduledSend,
   getScheduledSend,
   releaseScheduledSendClaim,
+  settleRejectedScheduledSend,
   holdScheduledSend,
   listDueScheduledSends,
   listOpenScheduledSends,
@@ -282,6 +283,18 @@ export async function fireScheduledSend(due: ScheduledSendRecord, now: Date, res
       // Not released: the claim stays, and the stale-claim check reports it as unconfirmed.
       console.error(`Scheduled send ${row.id}: postponed, but its claim could not be released`);
     }
+    return;
+  }
+  if (outcome.result === "rejected") {
+    // Gmail answered and refused it: nothing went out. Failed and unclaimed in one
+    // statement, for this attempt's claim only, so nothing is left unresolved. Never
+    // retried by itself; he is told, and the task stays as his reminder.
+    if (claim.from && settleRejectedScheduledSend(row.id, claimedAt)) {
+      console.log(`Scheduled send ${row.id}: status -> failed (Gmail refused it)`);
+    } else {
+      console.error(`Scheduled send ${row.id}: Gmail refused it, but its claim could not be settled`);
+    }
+    await tell(`${row.item_text}\n${outcome.text}\nIt's still on your task list.`);
     return;
   }
   if (outcome.result === "sent") {

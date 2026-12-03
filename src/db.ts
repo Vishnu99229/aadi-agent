@@ -7398,6 +7398,43 @@ export function releaseScheduledSendClaim(id: number, claimedAt: string, status:
   );
 }
 
+/**
+ * Settles one claim whose send Gmail answered and refused: nothing went out. The row is
+ * failed and unclaimed in one statement, and never retried by itself (the scheduled-send
+ * failure policy; he can still send the email himself). Only that attempt's own claim
+ * (same claimed_at, still 'sending'). A failed row with no claim is a settled outcome; a
+ * failed row that keeps its claim is an unknown one, and stays blocking.
+ */
+export function settleRejectedScheduledSend(id: number, claimedAt: string): boolean {
+  return (
+    db
+      .prepare("UPDATE scheduled_sends SET status = 'failed', claimed_at = NULL WHERE id = ? AND status = 'sending' AND claimed_at = ?")
+      .run(id, claimedAt).changes === 1
+  );
+}
+
+/**
+ * Settles a Gmail draft send that delivered nothing, in one transaction: the attempt's
+ * unconfirmed-delivery record is cleared and a schedule it claimed is settled with it.
+ * postponed (the shutdown gate refused it): the schedule goes back as it was. rejected
+ * (Gmail answered and refused it): the schedule is failed and unclaimed. Never for an
+ * unknown outcome. True when a claimed schedule was settled.
+ */
+export function settleUnsentDraftDelivery(input: {
+  draftId: string;
+  account: string;
+  outcome: "postponed" | "rejected";
+  schedule?: { id: number; claimedAt: string; from: "scheduled" | "held" };
+}): boolean {
+  return db.transaction((): boolean => {
+    clearUnconfirmedDraftDelivery(input.draftId, input.account);
+    if (!input.schedule) return false;
+    return input.outcome === "postponed"
+      ? releaseScheduledSendClaim(input.schedule.id, input.schedule.claimedAt, input.schedule.from)
+      : settleRejectedScheduledSend(input.schedule.id, input.schedule.claimedAt);
+  }).immediate();
+}
+
 /** Retries a send that is still scheduled. A cancel that landed meanwhile stays cancelled. */
 export function retryScheduledSend(id: number, retryAt: string): number {
   const changed = db.prepare(
