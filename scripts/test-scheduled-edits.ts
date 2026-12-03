@@ -1,5 +1,9 @@
 // Scheduled emails follow every approved edit, and the worker never sends a stale copy.
 // Fake Gmail, fake Telegram, stub models, an in-memory database. Nothing real is sent.
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Api, Context } from "grammy";
 import type { gmail_v1 } from "googleapis";
 import { applyOwnerContextTurn, focusSelectedDraft, getPendingAction } from "../src/action_context.ts";
@@ -8,7 +12,10 @@ import { sendEmailFromTool, setCommandEmailTestHooks } from "../src/command_emai
 import { publishReadyDraft, reviseLinkedDraft } from "../src/context_draft.ts";
 import {
   createScheduledSend,
+  db,
   getClosedEmailContext,
+  listDueScheduledSends,
+  unconfirmedDraftDelivery,
   getScheduledSend,
   getPendingAction as getApprovalActionById,
   latestDraftAction,
@@ -22,9 +29,10 @@ import {
 import { setGoogleAccountForTests, type LoadedGoogleAccount } from "../src/google/auth.ts";
 import { setGmailClientForTests } from "../src/google/mail.ts";
 import { setCompleteForTests, setRouteModelCompleteForTests, type CompleteParams, type CompleteResult } from "../src/llm.ts";
+import { setLifecyclePhaseForTests, trackExternalWrite } from "../src/lifecycle.ts";
 import { JOB, setRoleModel } from "../src/model_settings.ts";
 import { setAgentModelSetting } from "../src/models/agent_models.ts";
-import { handleScheduledSendCallback, runScheduledSendTick } from "../src/scheduled_sends.ts";
+import { fireScheduledSend, handleScheduledSendCallback, runScheduledSendTick } from "../src/scheduled_sends.ts";
 import { handler as draftNewEmail } from "../src/tools/draft_new_email.ts";
 import { handler as updateDraft } from "../src/tools/update_draft.ts";
 import { modelReply } from "./fakes.ts";
@@ -61,6 +69,7 @@ interface SentMail {
   inReplyTo: string;
 }
 const sends: SentMail[] = [];
+const GMAIL_SEND = { kind: "google POST", target: "gmail.googleapis.com/gmail/v1/users/me/messages/send" };
 type StoredDraft = {
   to: string;
   cc: string;
@@ -145,7 +154,8 @@ function mailbox(account: "work" | "personal"): gmail_v1.Gmail {
           },
         };
       },
-      send: async ({ requestBody }: { requestBody: { raw: string } }) => {
+      // Sends pass Aadi's shutdown gate, as the real Google client's requests do.
+      send: ({ requestBody }: { requestBody: { raw: string } }) => trackExternalWrite(GMAIL_SEND, async () => {
         if (duringSend) {
           const hook = duringSend;
           duringSend = undefined;
@@ -161,7 +171,7 @@ function mailbox(account: "work" | "personal"): gmail_v1.Gmail {
           inReplyTo: headerOf(raw, "In-Reply-To"),
         });
         return { data: { id: `sent-${sends.length}` } };
-      },
+      }),
     },
     threads: {
       get: async ({ id }: { id: string }) => {
@@ -1069,6 +1079,58 @@ const newestOpen = () => listOpenScheduledSends().sort((left, right) => right.id
     { userText: `reply to ${raghav} on ${SEND_DAY}` },
   );
   assert(unowned.startsWith("Not sent") && unowned.includes("own message"), "only his own message can schedule a reply");
+}
+
+// Codex P2: shutdown begins while a draft-bound scheduled email is being prepared. Its
+// claim goes through claimDraftDelivery; the gate refuses the send before Gmail. The
+// schedule is put back as it was (no failure, no unconfirmed draft delivery, nothing to
+// tell him) and the next process sends it exactly once.
+/** The deploy's write check (deploy-tool.cjs check-writes, as the phone runs it with Aadi
+ *  stopped) on a copy of this database. */
+function deployWriteCheck(): { status: number | null; out: string } {
+  const root = join(import.meta.dirname, "..");
+  const dir = mkdtempSync(join(tmpdir(), "aadi-writes-"));
+  try {
+    const file = join(dir, "aadi.db");
+    writeFileSync(file, db.serialize());
+    const result = spawnSync(process.execPath, [join(root, "scripts/phone/deploy-tool.cjs"), "check-writes", root, file, "all"], { encoding: "utf8" });
+    return { status: result.status, out: result.stdout.trim() };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+{
+  const chat = 160;
+  const address = "postponed.draft@example.com";
+  recordKnownRecipient(address, "test");
+  const { draftId, row } = await draftThenSchedule(chat, address, "Postponed note");
+  const count = sends.length;
+  const toldBefore = told.length;
+  const checkBefore = deployWriteCheck();
+  duringPrepare = () => setLifecyclePhaseForTests("draining");
+  await fireScheduledSend(getScheduledSend(row.id)!, FIRE);
+  duringPrepare = undefined;
+  const kept = getScheduledSend(row.id)!;
+  assert(sends.length === count, "nothing reached Gmail");
+  assert(kept.status === "scheduled" && kept.claimed_at === null, `the draft delivery claim is released, got ${kept.status} ${kept.claimed_at}`);
+  assert(kept.send_at === row.send_at && kept.request === row.request && kept.retry_at === row.retry_at && kept.write_failures === row.write_failures,
+    "its time, request and retry state are as they were");
+  assert(!unconfirmedDraftDelivery(draftId, "work") && drafts.has(draftId), "no draft delivery is left unconfirmed, and the draft is kept");
+  assert(getTask(row.task_id)!.status === "open" && told.length === toldBefore, "its task stays open and he isn't told it failed");
+  const checkAfter = deployWriteCheck();
+  assert(checkAfter.status === checkBefore.status && checkAfter.out === checkBefore.out, `the deploy's write check finds nothing new: ${checkAfter.out}`);
+
+  // The next process.
+  setLifecyclePhaseForTests("running");
+  const later = new Date(FIRE.getTime() + 60_000);
+  assert(listDueScheduledSends(later.toISOString(), 50).some((due) => due.id === row.id), "the next process's tick finds it due");
+  await runScheduledSendTick(later);
+  assert(sends.length === count + 1 && sends.at(-1)!.to.includes(address) && sends.at(-1)!.subject === "Postponed note", "the next process sends it");
+  assert(getScheduledSend(row.id)!.status === "sent", "recorded as sent");
+  await runScheduledSendTick(new Date(FIRE.getTime() + 120_000));
+  assert(sends.length === count + 1, "it goes exactly once");
+  const checkSent = deployWriteCheck();
+  assert(checkSent.status === checkBefore.status && checkSent.out === checkBefore.out, "and leaves nothing unresolved");
 }
 
 console.log = log;

@@ -6207,7 +6207,8 @@ export function claimSalesStepSending(
   );
 }
 
-/** Only for a send Gmail definitely refused. */
+/** Only for a send that never reached Gmail (the shutdown gate refused it) or that Gmail
+ *  definitely refused. */
 export function releaseSalesStepClaim(sequenceId: number, stepNo: number): void {
   db.prepare(
     `UPDATE sales_sequence_steps
@@ -7103,7 +7104,8 @@ export function listScheduledSendsForDraft(draftId: string, account: string): Sc
 export type DraftDeliveryClaim =
   | { state: "none" }
   | { state: "superseded" }
-  | { state: "claimed"; id: number; taskId: number }
+  /** from: what the row was before this claim, so a send the shutdown gate refused puts it back. */
+  | { state: "claimed"; id: number; taskId: number; from: "scheduled" | "held" }
   | { state: "already_sent"; id: number; itemText: string }
   | { state: "in_progress"; id: number; itemText: string }
   | { state: "unconfirmed"; id: number; itemText: string };
@@ -7178,7 +7180,7 @@ export function claimDraftDelivery(
             markTaskDone(other.task_id);
           }
         }
-        return { state: "claimed", id: open.id, taskId: open.task_id };
+        return { state: "claimed", id: open.id, taskId: open.task_id, from: open.status === "held" ? "held" : "scheduled" };
       }
       const current = getScheduledSend(open.id);
       if (current && (current.status === "scheduled" || current.status === "held")) {
@@ -7379,6 +7381,21 @@ export function recordScheduledSendSent(id: number, sentMessageId: string | null
     const ref = row && scheduleEmailReference(row, "sent");
     if (ref) closeEmailContext(ref);
   }).immediate();
+}
+
+/**
+ * Undoes one claim whose send the shutdown gate refused before it reached Gmail, so
+ * nothing went out. Only that attempt's own claim (same claimed_at, still 'sending') goes
+ * back to the status it was claimed from, unclaimed, with its time, request, retry state
+ * and failure count untouched: the next process sends it as if this attempt never ran.
+ * Never for an unknown outcome: that claim stays.
+ */
+export function releaseScheduledSendClaim(id: number, claimedAt: string, status: "scheduled" | "held"): boolean {
+  return (
+    db
+      .prepare("UPDATE scheduled_sends SET status = ?, claimed_at = NULL WHERE id = ? AND status = 'sending' AND claimed_at = ?")
+      .run(status, id, claimedAt).changes === 1
+  );
 }
 
 /** Retries a send that is still scheduled. A cancel that landed meanwhile stays cancelled. */

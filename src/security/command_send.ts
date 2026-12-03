@@ -9,6 +9,7 @@ import {
 } from "../db.js";
 import { parseAddressList } from "../address_list.js";
 import type { LoadedGoogleAccount } from "../google/auth.js";
+import { ExternalWritesClosedError } from "../lifecycle.js";
 import {
   buildMimeMessage,
   buildThreadReplyMime,
@@ -30,6 +31,15 @@ export class CommandSendRejectedError extends Error {
   constructor(readonly status: number) {
     super(`command send rejected: ${status}`);
     this.name = "CommandSendRejectedError";
+  }
+}
+
+/** Aadi began shutting down and its write gate refused the send before it left: nothing
+ *  reached Gmail. Not a rejection and not a failure. The command claim is released. */
+export class CommandSendPostponedError extends Error {
+  constructor() {
+    super("command send postponed: Aadi is restarting");
+    this.name = "CommandSendPostponedError";
   }
 }
 
@@ -195,6 +205,12 @@ export async function sendCommandEmail(
     });
     messageId = sent.data.id;
   } catch (error) {
+    // Checked first: the gate's refusal also carries 423, but it is not Gmail's answer.
+    if (error instanceof ExternalWritesClosedError) {
+      releaseCommandSend(params.key);
+      console.log(`${tag} status=postponed reason=shutdown`);
+      throw new CommandSendPostponedError();
+    }
     const status = httpStatus(error);
     if (status !== undefined && status >= 400 && status < 500 && status !== 408) {
       releaseCommandSend(params.key);

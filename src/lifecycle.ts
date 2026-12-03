@@ -70,9 +70,12 @@ export async function runOwnerTurn<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 /**
- * Thrown before a write is sent once shutdown has begun. It carries HTTP 423 so every
- * existing classifier treats it as a definite rejection: the request never went out,
- * so a claim taken for it is released rather than marked unconfirmed.
+ * Thrown before a write is sent once shutdown has begun: the request never went out.
+ * It is a postponement, not a rejection or a failure. Every sender that holds a claim
+ * checks for this class first and releases its claim as it was, so the next process does
+ * the work on its original schedule (command_send, sequence_send, approvals, scheduled
+ * sends). It also carries HTTP 423, so any other classifier still treats it as never
+ * sent (a definite rejection), never as an unknown outcome.
  */
 export class ExternalWritesClosedError extends Error {
   readonly status = 423;

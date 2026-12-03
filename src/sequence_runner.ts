@@ -37,6 +37,7 @@ import {
 import {
   sendSequenceStep,
   SequenceSendRefusedError,
+  SequenceSendPostponedError,
   SequenceSendRejectedError,
   SequenceSendUnconfirmedError,
 } from "./security/sequence_send.js";
@@ -600,6 +601,12 @@ export async function runSequenceTick(
         );
         result.stopped += 1;
         continue;
+      }
+      if (error instanceof SequenceSendPostponedError) {
+        // Shutdown began and the gate refused it before Gmail. The claim is already
+        // released; its time is kept, so the next process sends it as planned.
+        console.log(`Sequence ${row.id}: step ${stepNo} postponed, Aadi is restarting; nothing was sent`);
+        break;
       }
       if (error instanceof SequenceSendRejectedError) {
         if (error.status === 400) {

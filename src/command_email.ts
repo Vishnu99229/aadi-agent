@@ -73,6 +73,7 @@ import {
 import { isSelfEmail } from "./mom_logic.js";
 import { bookResolvedMeeting, freeSlotsText, parseCommandTimes } from "./owner_meeting.js";
 import {
+  CommandSendPostponedError,
   CommandSendRefusedError,
   CommandSendRejectedError,
   CommandSendUnconfirmedError,
@@ -104,7 +105,10 @@ export interface Outcome {
   hint?: string;
   /** He has already seen this in Telegram. */
   shown?: boolean;
-  result?: "sent" | "not_sent" | "unknown" | "write_failed" | "cancelled" | "recent_send" | "recipient_unconfirmed";
+  /** postponed: Aadi began shutting down and its write gate refused the send before
+   *  Gmail, so nothing went out. The command claim is already released; the caller
+   *  releases its own. Never a delivery failure. */
+  result?: "sent" | "not_sent" | "unknown" | "write_failed" | "cancelled" | "recent_send" | "recipient_unconfirmed" | "postponed";
   messageId?: string;
   /** For recent_send: who was emailed in the window, from records, when it was held. */
   recentSends?: RecentSend[];
@@ -685,6 +689,15 @@ export async function writeAndSend(
     if (error instanceof CommandSendRefusedError) {
       unconfirmed = false;
       return gateRefusal(error.reason);
+    }
+    if (error instanceof CommandSendPostponedError) {
+      unconfirmed = false;
+      return {
+        text: "Not sent: Aadi is restarting, so nothing went out.",
+        hint: "Tell Vishnu to ask again once Aadi is back.",
+        result: "postponed",
+        recoverable: true,
+      };
     }
     if (error instanceof CommandSendRejectedError) {
       unconfirmed = false;
