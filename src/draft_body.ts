@@ -15,6 +15,16 @@ export function draftBodyPreview(body: string): { text: string; complete: boolea
 }
 
 /**
+ * The longest draft body that is ever revised whole, on every path: read_draft returns it
+ * whole, the Edit tap shows it whole, and update_draft replaces a body only while the draft
+ * Gmail holds is within it. A longer body is shown cut, with no body version, and its body is
+ * never replaced in chat: a model asked to reproduce it in one call can drop or elide part of
+ * it, and a body version proves only that a copy was whole and current, not that it can be
+ * written back whole. Its subject, To and Cc can still change. ACTIVE_BODY_LIMIT is below it.
+ */
+export const COMPLETE_BODY_LIMIT = 8000;
+
+/**
  * The version of one draft's body: a digest of its mailbox, its draft id and the whole
  * plain-text body (signature removed, line endings and outer whitespace normalized). Code
  * hands it out only beside a complete body (read_draft, the active draft record, the
@@ -26,4 +36,22 @@ export function draftBodyVersion(account: string, draftId: string, body: string)
   const normalized = body.replace(/\r\n?/g, "\n").trim();
   const digest = createHash("sha256").update(`${account}\n${draftId}\n${normalized}`, "utf8").digest("hex");
   return `bv-${digest.slice(0, 16)}`;
+}
+
+/** One draft body as the source of a revision: whole with its body version, or cut with none. */
+export type RevisableBody =
+  | { whole: true; text: string; characters: number; version: string }
+  | { whole: false; text: string; characters: number };
+
+/**
+ * The one complete-body rule, counted in characters as draftBodyPreview counts them. Every
+ * path that hands a draft body to the model for a revision (read_draft, the Edit tap) and the
+ * write that checks it (update_draft) use this, so a body version never sits beside a body
+ * that is too long to revise whole, and a version alone never makes such a body writable.
+ */
+export function revisableBody(account: string, draftId: string, body: string): RevisableBody {
+  const characters = Array.from(body);
+  return characters.length <= COMPLETE_BODY_LIMIT
+    ? { whole: true, text: body, characters: characters.length, version: draftBodyVersion(account, draftId, body) }
+    : { whole: false, text: characters.slice(0, COMPLETE_BODY_LIMIT).join(""), characters: characters.length };
 }

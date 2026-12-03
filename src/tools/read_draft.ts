@@ -1,7 +1,7 @@
 import type { LlmTool } from "../llm.js";
 import type { ToolTurn } from "./index.js";
 import { headerPeople, noteShownPeople } from "../conversation_people.js";
-import { draftBodyVersion } from "../draft_body.js";
+import { COMPLETE_BODY_LIMIT, revisableBody } from "../draft_body.js";
 import {
   getLatestPendingSendAction,
   getPendingActionForDraft,
@@ -13,8 +13,9 @@ import {
   stripSignature,
 } from "../google/mail.js";
 
-/** The longest body read_draft returns whole. A longer one comes back cut and marked [truncated]. */
-export const DRAFT_READ_LIMIT = 8000;
+/** The longest body read_draft returns whole. A longer one comes back cut and marked [truncated].
+ *  The same limit update_draft keeps for any body replacement (COMPLETE_BODY_LIMIT). */
+export const DRAFT_READ_LIMIT = COMPLETE_BODY_LIMIT;
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -56,9 +57,8 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   const { body: text, signed } = stripSignature(
     payload ? plainTextBody(payload).trim() : "",
   );
-  const characters = Array.from(text);
-  const whole = characters.length <= DRAFT_READ_LIMIT;
-  const body = whole ? characters.join("") : `${characters.slice(0, DRAFT_READ_LIMIT).join("")}\n[truncated]`;
+  const source = revisableBody(account.id, draftId, text);
+  const body = source.whole ? source.text : `${source.text}\n[truncated]`;
 
   noteShownPeople(turn, headerPeople(messageHeader(headers, "To"), messageHeader(headers, "Cc")), "draft", draftId);
   return [
@@ -69,8 +69,8 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     `Subject: ${messageHeader(headers, "Subject")}`,
     `Signature: ${signed ? "included" : "none"}`,
     // Only a whole body is versioned: a cut one can never be the source of a new body.
-    whole
-      ? `Body version: ${draftBodyVersion(account.id, draftId, text)}`
+    source.whole
+      ? `Body version: ${source.version}`
       : "Body version: none (the body is cut off here, so it cannot be revised in chat)",
     "",
     body || "(No plain-text body found.)",

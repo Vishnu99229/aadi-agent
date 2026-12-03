@@ -1,4 +1,4 @@
-// Regression checks for the four live-Telegram draft defects (T01–T39):
+// Regression checks for the four live-Telegram draft defects (T01–T41):
 //   P1.1 an open draft is the turn's referent, ahead of keyword-matched history;
 //   P1.2 a revision keeps every field and fact it was not asked to change;
 //   P2.1 owner-facing failures carry no internal identity marks;
@@ -21,13 +21,15 @@ import { runOwnerTurn } from "../src/agents/orchestrator.ts";
 import {
   formatPendingDraftContext,
   handleApprovalCallback,
+  readDraftSnapshot,
+  selectedDraftEditInstruction,
   sendPendingDraftByText,
   setApprovalsTestHooks,
 } from "../src/approvals.ts";
 import { composeWithEmailAgent, tryReviseLinkedDraft } from "../src/context_draft.ts";
 import { setContextEvidenceForTests } from "../src/context_lookup.ts";
 import { DRAFT_CARD_ONLY } from "../src/draft_confirm.ts";
-import { ACTIVE_BODY_LIMIT, draftBodyPreview, draftBodyVersion } from "../src/draft_body.ts";
+import { ACTIVE_BODY_LIMIT, COMPLETE_BODY_LIMIT, draftBodyPreview, draftBodyVersion } from "../src/draft_body.ts";
 import { getPendingAction as getApprovalAction } from "../src/db.ts";
 import { bindRepliedMessageForTurn } from "../src/email_references.ts";
 import {
@@ -53,7 +55,7 @@ import { setCompleteForTests, type CompleteParams, type CompleteResult } from ".
 import { NOT_CHECKED_LABEL, setReplyCheckerForTests, type CheckInput } from "../src/reply_checker.ts";
 import { JOB } from "../src/model_settings.ts";
 import { handler as draftNewEmail } from "../src/tools/draft_new_email.ts";
-import { DRAFT_READ_LIMIT } from "../src/tools/read_draft.ts";
+import { DRAFT_READ_LIMIT, handler as readDraft } from "../src/tools/read_draft.ts";
 import { changedFields, definition as updateDraftDefinition, handler as updateDraft } from "../src/tools/update_draft.ts";
 import { modelReply, nextMessageId } from "./fakes.ts";
 
@@ -1127,7 +1129,122 @@ const tess = await draft("tess@sigma.example", "Agenda", tessBody);
     `T39 without the reply the card is a leftover: ${JSON.stringify(notReplied)}`);
 }
 
+// ---- Independent review of #53, P2.2: one complete-body rule on every revision path ----
+// COMPLETE_BODY_LIMIT is the most any path shows or revises whole. A body version proves a
+// copy was whole and current; it never makes a longer body writable. Subject, To and Cc
+// changes carry no body and are not affected.
+const kaiBody = ["Hi Kai,", ...longPoints(100), LONG_TAIL].join("\n\n");
+assert(Array.from(kaiBody).length > COMPLETE_BODY_LIMIT, `the Edit-tap body is past the complete-body limit: ${kaiBody.length}`);
+const editTurn = (prompt: string) => runAgent(prompt, {
+  skipHistory: true, saveUserMessage: false, saveAssistantMessage: false, toolNames: ["update_draft", "read_draft"],
+});
+
+// T40: an Edit tap on a draft over the limit, with the prompt the bot builds.
+// (a) The model sees its start, marked [truncated], with no body version, and is told only
+//     its subject, To and Cc can change here. A short draft's prompt still carries its whole
+//     body and version.
+// (b) A model that writes a body anyway, even with the version of the very body Gmail holds
+//     (the old bypass), is refused: nothing is written and the model hears why.
+// (c) A subject-only change from the same prompt, and a Cc-only change, go through with the
+//     long body exact.
+{
+  const kai = await draft("kai@phi.example", "Site plan", kaiBody);
+  const held = stored(kai.id);
+  const snapshot = await readDraftSnapshot(kai.id, "work");
+  const tapped = { draftId: kai.id, account: "work" as const, ...snapshot };
+  const prompt = selectedDraftEditInstruction(tapped, "Make it shorter");
+  const wholeVersion = draftBodyVersion("work", kai.id, snapshot.body);
+  assert(prompt.startsWith(`Revise the existing Gmail draft with ID ${kai.id}.`) && prompt.includes("Body version: none") &&
+    prompt.includes("[truncated]") && !prompt.includes(LONG_TAIL) && !prompt.includes(wholeVersion) &&
+    prompt.includes("its body cannot be changed here") && prompt.includes(`Subject: ${snapshot.subject}`),
+    `T40a the long draft is shown cut, unversioned and marked: ${prompt.slice(-900)}`);
+  const tessNow = await readDraftSnapshot(tess.id, "work");
+  const shortPrompt = selectedDraftEditInstruction({ draftId: tess.id, account: "work", ...tessNow }, "Make it shorter");
+  assert(shortPrompt.includes(`Body version: ${draftBodyVersion("work", tess.id, tessNow.body)}\n\n${tessNow.body}\n</current_draft>`) &&
+    !shortPrompt.includes("[truncated]"), `T40a a short draft is still shown whole with its version: ${shortPrompt.slice(0, 600)}`);
+
+  const shorter = ["Hi Kai,", "Every site keeps its owner, budget line and review date.", LONG_TAIL].join("\n\n");
+  const seen: string[] = [];
+  let step = 0;
+  chat = (params) => {
+    step += 1;
+    if (step === 1) {
+      return modelReply({ tools: [{ name: "update_draft", input: { draft_id: kai.id, body: shorter, base_version: wholeVersion } }] });
+    }
+    seen.push(...toolContents(params));
+    return modelReply({ text: "I left its body as it is." });
+  };
+  try {
+    await editTurn(prompt);
+  } finally {
+    chat = undefined;
+  }
+  assert(normal(stored(kai.id).body) === normal(held.body), "T40b a valid body version did not make the long body writable: nothing was written");
+  assert(seen.some((content) => content.includes("too long for me to rewrite in chat")),
+    `T40b the model hears why: ${seen.join(" | ").slice(0, 600)}`);
+
+  step = 0;
+  chat = () => ++step === 1
+    ? modelReply({ tools: [{ name: "update_draft", input: { draft_id: kai.id, subject: "Site plan v2" } }] })
+    : modelReply({ text: "Changed the subject." });
+  try {
+    await editTurn(selectedDraftEditInstruction(tapped, "Change the subject to Site plan v2"));
+  } finally {
+    chat = undefined;
+  }
+  assert(stored(kai.id).subject === "Site plan v2" && normal(stored(kai.id).body) === normal(held.body),
+    `T40c a subject-only change on the long draft keeps the body exact: ${stored(kai.id).subject}`);
+  const ccOnly = JSON.parse(await updateDraft({ draft_id: kai.id, cc: "lea@phi.example" },
+    { iteration: 1, calledTools: ["update_draft"], modelCalled: true, userText: "Cc lea@phi.example" })) as { changed: string[] };
+  assert(ccOnly.changed.join() === "Cc" && stored(kai.id).cc.includes("lea@phi.example") && normal(stored(kai.id).body) === normal(held.body),
+    `T40c a Cc-only change on the long draft keeps the body exact: ${JSON.stringify(ccOnly)}`);
+}
+
+// T41: the rule itself, at the limit. (a) Over it, a body is refused whoever asks, with or
+// without a valid version, and nothing is written. (b) At the limit, read_draft returns the
+// body whole with its version, and a much shorter revision is written: shortening is never
+// refused for its length. One character past it, read_draft cuts it with no version.
+{
+  assert(DRAFT_READ_LIMIT === COMPLETE_BODY_LIMIT && ACTIVE_BODY_LIMIT < COMPLETE_BODY_LIMIT, "T41 one complete-body limit; the chat preview is below it");
+  const lou = await draft("lou@alpha.example", "Limits", "Hi Lou,\n\nShort for now.");
+  const attempt = async (input: Record<string, unknown>, modelTurn: boolean): Promise<string> => {
+    try {
+      return `written: ${await updateDraft({ draft_id: lou.id, ...input },
+        modelTurn ? { iteration: 1, calledTools: ["update_draft"], modelCalled: true, userText: "Make it shorter" } : undefined)}`;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  };
+  const over = `Hi Lou,\n\n${"b".repeat(COMPLETE_BODY_LIMIT)}`;
+  drafts.set(lou.id, { ...stored(lou.id), body: over });
+  const overVersion = draftBodyVersion("work", lou.id, over);
+  const cases: Array<[string, Record<string, unknown>, boolean]> = [
+    ["a model with the valid version", { body: "Hi Lou,\n\nShorter.", base_version: overVersion }, true],
+    ["code with the valid version", { body: "Hi Lou,\n\nShorter.", base_version: overVersion }, false],
+    ["code with no version", { body: "Hi Lou,\n\nShorter." }, false],
+  ];
+  for (const [label, input, modelTurn] of cases) {
+    const outcome = await attempt(input, modelTurn);
+    assert(outcome.startsWith("This draft is too long for me to rewrite in chat") && normal(stored(lou.id).body) === normal(over),
+      `T41a ${label}: refused, nothing written: ${outcome.slice(0, 200)}`);
+  }
+
+  const atLimit = `Hi Lou,\n\n${"c".repeat(COMPLETE_BODY_LIMIT - "Hi Lou,\n\n".length)}`;
+  assert(Array.from(atLimit).length === COMPLETE_BODY_LIMIT, "T41 the boundary body is exactly at the limit");
+  drafts.set(lou.id, { ...stored(lou.id), body: atLimit });
+  const readAt = await readDraft({ draft_id: lou.id });
+  const atVersion = draftBodyVersion("work", lou.id, atLimit);
+  assert(readAt.includes(`Body version: ${atVersion}`) && !readAt.includes("[truncated]"), "T41b at the limit the body is whole and versioned");
+  const written = await attempt({ body: "Hi Lou,\n\nShort again.", base_version: atVersion }, true);
+  assert(written.startsWith("written: ") && normal(stored(lou.id).body) === "Hi Lou,\n\nShort again.",
+    `T41b a much shorter revision at the limit is written: ${written.slice(0, 200)}`);
+
+  drafts.set(lou.id, { ...stored(lou.id), body: `${atLimit}d` });
+  const readPast = await readDraft({ draft_id: lou.id });
+  assert(readPast.includes("Body version: none") && readPast.includes("[truncated]"), "T41b one character past the limit, read_draft cuts it with no version");
+}
+
 setCompleteForTests(undefined);
 console.log = log;
-console.log("draft fidelity checks passed (T01–T39).");
+console.log("draft fidelity checks passed (T01–T41).");
 process.exit(0);

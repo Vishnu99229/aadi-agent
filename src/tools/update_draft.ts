@@ -25,8 +25,7 @@ import {
   stripSignature,
 } from "../google/mail.js";
 import { dropSelf, toAddressList } from "./draft_reply.js";
-import { draftBodyPreview, draftBodyVersion } from "../draft_body.js";
-import { DRAFT_READ_LIMIT } from "./read_draft.js";
+import { revisableBody } from "../draft_body.js";
 import type { ToolTurn } from "./index.js";
 import { sameConversation } from "../subject_logic.js";
 import { parseAddressList } from "../address_list.js";
@@ -63,7 +62,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       body: {
         type: "string",
         description:
-          "The complete replacement plain-text body, written as Vishnu, revised from the draft's whole current body: what read_draft returned, the active draft's body in context when it is marked complete, or the selected draft you were given. Pass that body's version as base_version. A partial preview is never the body: call read_draft first. Omit body to keep the current body exactly, for example when only the subject, To or Cc change. When he asks for a shorter or differently worded body, cut or reword the current one: keep its purpose and every fact, and add no meeting, request, claim or commitment he did not ask for. Do not add a sign-off or name; Gmail appends the signature.",
+          "The complete replacement plain-text body, written as Vishnu, revised from the draft's whole current body: what read_draft returned, the active draft's body in context when it is marked complete, or the selected draft you were given. Pass that body's version as base_version. A partial preview is never the body: call read_draft first. A draft whose body read_draft cannot return whole (no body version) cannot have its body replaced here; only its subject, To or Cc can change. Omit body to keep the current body exactly, for example when only the subject, To or Cc change. When he asks for a shorter or differently worded body, cut or reword the current one: keep its purpose and every fact, and add no meeting, request, claim or commitment he did not ask for. Do not add a sign-off or name; Gmail appends the signature.",
       },
       base_version: {
         type: "string",
@@ -249,29 +248,36 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     account: account.id, draft_id: draftId, thread_id: writeThreadId, to, cc, bcc, subject,
   });
   // A replacement body is only as whole and as current as the body it was revised from.
-  // Code hands out a body version only beside a complete body, and it names this mailbox,
-  // this draft and that exact text. A model-written body must carry one, and any body that
-  // carries one is written only if it is still the version Gmail holds: never from a partial
-  // view, another draft or mailbox, or a copy older than his own edits in Gmail. Checked
-  // after the write target is recorded and before anything is written.
+  // Two separate requirements, both checked after the write target is recorded and before
+  // anything is written:
+  // 1. Length, for every body replacement whoever asks: the body Gmail holds must be within
+  //    COMPLETE_BODY_LIMIT, the most any path shows or revises whole. A body version does not
+  //    lift this: it proves a copy was whole and current, not that a longer body can be
+  //    written back whole. Subject, To and Cc changes carry no body and are not affected.
+  // 2. Version: a model-written body, and any body that carries a version, is written only
+  //    if that version is the one Gmail holds now. Code hands a version out only beside a
+  //    whole body, and it names this mailbox, this draft and that exact text: never a partial
+  //    view, another draft or mailbox, or a copy older than his own edits in Gmail.
   const baseVersion = typeof values.base_version === "string" && values.base_version.trim()
     ? values.base_version.trim()
     : undefined;
-  if (typeof values.body === "string" && (turn?.modelCalled || baseVersion !== undefined) &&
-      baseVersion !== draftBodyVersion(account.id, draftId, current.body)) {
+  if (typeof values.body === "string") {
+    const source = revisableBody(account.id, draftId, current.body);
     const evidence = { draftId, account: account.id, recipient: to };
-    if (baseVersion === undefined && draftBodyPreview(current.body).characters > DRAFT_READ_LIMIT) {
+    if (!source.whole) {
       throw new EmailOperationError(
         "This draft is too long for me to rewrite in chat without losing part of it, so its body was not changed. I can still change its subject or recipients; edit the body in Gmail.",
         "refused", evidence,
       );
     }
-    throw new EmailOperationError(
-      baseVersion === undefined
-        ? "I hadn't read this whole draft yet, so its body was not changed."
-        : "The draft changed since I read it, so its body was not changed.",
-      "body_not_read", evidence,
-    );
+    if ((turn?.modelCalled || baseVersion !== undefined) && baseVersion !== source.version) {
+      throw new EmailOperationError(
+        baseVersion === undefined
+          ? "I hadn't read this whole draft yet, so its body was not changed."
+          : "The draft changed since I read it, so its body was not changed.",
+        "body_not_read", evidence,
+      );
+    }
   }
   const result = await emailProviderWrite(() => gmail.users.drafts.update({
     userId: "me",
