@@ -16,6 +16,10 @@ export interface Heartbeat {
   getUpdatesCompleted: number;
   lastGetUpdatesAt: string | null;
   startup: Record<string, number>;
+  /** This process drains its external writes on SIGTERM, SIGINT or SIGHUP and writes
+   *  shutdown-report.json before it exits (lifecycle.ts). The one-time migration stops
+   *  an old-layout process only when its own heartbeat says this. */
+  shutdownReport: true;
 }
 
 const processStartedAt = new Date(Date.now() - Math.round(process.uptime() * 1000)).toISOString();
@@ -46,6 +50,7 @@ export function currentHeartbeat(now = new Date()): Heartbeat {
     getUpdatesCompleted,
     lastGetUpdatesAt,
     startup: startupMarks(),
+    shutdownReport: true,
   };
 }
 

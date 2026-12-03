@@ -235,21 +235,21 @@ unresolved_writes_text() {
   printf '%s. Check each one (Gmail Sent, the calendar) and resolve it by hand as docs/DEPLOY.md says; nothing resolves it automatically' "$1"
 }
 
-# Before anything is stopped: every durable uncertain record, and claims older than the
-# running process (so not its own work in flight). Aadi is untouched if this refuses.
+# Before anything is stopped: every unresolved row except a live claim the running
+# process may hold for a write in flight now (claimed since it started). With no Aadi
+# running nothing is in flight, so every row counts. Aadi is untouched if this refuses.
 precheck_writes() {
   # $1 release dir with node_modules
+  if ! _pid="$(aadi_running_pid)"; then
+    PRECHECK_FOUND="$(tool check-writes "$1" "$AADI_DATA/aadi.db" all 2>&1)"
+    return $?
+  fi
   _since="-"
-  if _pid="$(aadi_running_pid)"; then
-    set -- "$1" $(tool heartbeat-line "$AADI_DATA/.aadi-heartbeat" 2>/dev/null || echo "- - - - -")
-    if [ "$3" = "$_pid" ] && [ "$6" != "-" ]; then
-      _since="$6"
-    fi
+  set -- "$1" $(tool heartbeat-line "$AADI_DATA/.aadi-heartbeat" 2>/dev/null || echo "- - - - -")
+  if [ "$3" = "$_pid" ] && [ "$6" != "-" ]; then
+    _since="$6"
   fi
-  if ! PRECHECK_FOUND="$(tool check-writes "$1" "$AADI_DATA/aadi.db" before-stop "$_since" 2>&1)"; then
-    return 1
-  fi
-  return 0
+  PRECHECK_FOUND="$(tool check-writes "$1" "$AADI_DATA/aadi.db" before-stop "$_since" 2>&1)"
 }
 
 # After the stop: every unresolved write, whatever its age.

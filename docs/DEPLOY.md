@@ -112,18 +112,24 @@ heartbeat (sha, PID, `getUpdates` count, time).
 
 ## Unresolved external writes
 
-The deploy never filters these by when a process started, so restarting Aadi, `--resume`
-and `--retry` never hide one. A record is excluded only where the existing
-reconciliation has durably resolved it. Nothing in the deploy deletes, changes or
-retries a record.
+A write is unresolved while its provider outcome (sent, created, or rejected) is unknown.
+Telling the owner "I can't confirm this, I won't retry" does not settle the outcome, so it
+never unblocks a deploy. A row passes only in a state that records the outcome itself.
 
-| Table | Blocks | Not blocking (resolved by existing reconciliation) |
+The deploy never filters by when a process started, so restarting Aadi, `--resume` and
+`--retry` never hide a row. Nothing in the deploy deletes, changes or retries a record.
+
+| Table | Blocks (outcome unknown) | Passes (outcome recorded) |
 |---|---|---|
 | `uncertain_external_writes` | every row | none. Nothing in Aadi reads or reconciles this table. |
-| `scheduled_sends` | `status = 'sending'` | `failed`: a stale claim is moved there and the owner is told it won't be resent. |
-| `sales_sequence_steps` | `status = 'sending'` | the sequence was stopped with `stop_reason = 'send_unconfirmed'`: the owner was told it won't be resent. |
-| `command_sends` | `status = 'sending'` | `unconfirmed`: set only with an "I won't try again, check Sent / your calendar" answer; the key blocks any retry. |
-| `unconfirmed_draft_deliveries` | every row | the draft's card was recorded as sent (`pending_actions.status = 'sent'`). |
+| `scheduled_sends` | `sending`; `failed` with a `claimed_at`: a stale claim moved there with "I can't confirm this went out", or a failure after the claim. Nothing records which, and Aadi itself treats both as unconfirmed. | `sent`; `failed` with no claim (never reached Gmail); `scheduled`, `held`, `cancelled`. |
+| `sales_sequence_steps` | `sending`, including in a sequence stopped as `send_unconfirmed` (stopping leaves the step `sending`). | `sent` (with Gmail's id, also when recovered from Sent mail); `planned` (a rejected send is released back); `blocked`, `skipped`. |
+| `command_sends` | `sending`; `unconfirmed` (Gmail or Calendar did not answer; the key only blocks a retry). | `sent`. A rejected write deletes its claim. |
+| `unconfirmed_draft_deliveries` | every row. It is written before the send and cleared on a rejection, or in the same transaction that records the delivery, so a row left behind is an attempt with no recorded outcome. | none |
+
+Before stopping Aadi the deploy already refuses on every blocking row, except a live
+claim (`sending`, or a draft delivery row) made since the running process started: that
+may be a write in flight now, so it is checked again after the stop.
 
 To resolve one, first check Gmail Sent or the calendar yourself. Then:
 
@@ -132,11 +138,10 @@ To resolve one, first check Gmail Sent or the calendar yourself. Then:
   cd ~/aadi/current && node -e 'const D=require("better-sqlite3");const d=new D(process.argv[1]);console.table(d.prepare("SELECT * FROM uncertain_external_writes").all())' ~/aadi/shared/aadi.db
   cd ~/aadi/current && node -e 'const D=require("better-sqlite3");const d=new D(process.argv[1]);console.log(d.prepare("DELETE FROM uncertain_external_writes WHERE id = ?").run(process.argv[2]).changes)' ~/aadi/shared/aadi.db '<id>'
   ```
-- **Claims left `sending`**:
-  - Scheduled sends resolve themselves within 30 minutes while Aadi runs with send-on-command enabled.
-  - A sequence step resolves when its sequence is next scanned, unless the sequence is no longer active.
-  - Command sends and draft deliveries have no in-app resolution.
-  - Do not delete an `unconfirmed_draft_deliveries` row unless you are sure the email did not go out. The row is what stops Aadi sending that draft twice.
+- **Claim tables**: Aadi has no command that records a checked outcome, and the deploy reads these tables only.
+  - A stale scheduled send moves from `sending` to `failed` on its own; it still blocks, because the outcome is still unknown.
+  - A sequence step moves to `sent` only when its sequence is next scanned and the follow-up is found in Sent mail.
+  - Anything else needs a hand edit once you know the outcome. Make it the state that records what you found: `sent` if it went out. If it did not go out, use the state of a write that never started (`failed` with `claimed_at` cleared, a step back to `planned`, or the `command_sends` or `unconfirmed_draft_deliveries` row deleted). That last kind of edit lets Aadi send it again later, so make it only when you are sure nothing went out.
 
 ## Rollback (owner-authorized only)
 
@@ -225,15 +230,27 @@ unaffected.
    sh ~/aadi/deploy-tools/<sha>/scripts/phone/migrate-to-releases.sh prepare <sha>
    ```
    This creates the layout, copies the non-database runtime files with checksum verification (keeping the originals), and builds `releases/<sha>`.
-4. Cutover, which is quiesced:
+4. Cutover, which stops the old Aadi only on evidence:
    ```sh
    sh ~/aadi/deploy-tools/<sha>/scripts/phone/migrate-to-releases.sh cutover <sha>
    ```
-   1. It sends `SIGTERM` to the old Aadi and waits `SHUTDOWN_TIMEOUT_S + 35` s. The old code stops polling and jobs but cannot report writes in flight; the 35 s covers Google's 30 s request timeout. It then closes the old tmux session.
-   2. It copies every mutable runtime file again: `.env*`, Google credential and token files, heartbeat, and the old deploy result files. The outbox and pending-operation state are database rows, so they move with the database.
-   3. It moves `aadi.db` only through SQLite's backup API, then compares `integrity_check` and the row count of every table.
-   4. On any checksum or row-count mismatch it refuses: nothing is started, and it prints the command that restarts the old Aadi unchanged.
-   5. It starts the supervisor on the new layout and waits for readiness.
+   1. It finds the old Aadi's processes by their folder under tmux session `aadi`.
+      - It refuses, touching nothing, if a process from `~/aadi-agent` runs outside that session, or the session runs something else.
+   2. **If the old Aadi is running**, its own heartbeat must name its running PID and say that it drains external writes and writes `shutdown-report.json` at shutdown (`shutdownReport: true`).
+      - Code from before this PR, including 7bc7704 now on the phone, cannot: on SIGTERM it stops polling but never exits, and it keeps no record of a Gmail or Calendar write in flight. The cutover then refuses before touching anything: no signal is sent and the old Aadi keeps running.
+      - Otherwise it pauses the restart loop (`SIGSTOP`, so nothing restarts the old Aadi) and records the stop in `shared/supervisor/old-aadi-stop`. It then sends `SIGTERM` to that PID only, and waits until the process exits on its own.
+      - It requires that process's clean shutdown report, then waits for the rest of the old process tree to exit.
+      - Time only bounds the wait (`SHUTDOWN_TIMEOUT_S + EXIT_GRACE_S`); past it the cutover refuses. Elapsed time is never proof, and nothing is ever killed.
+   3. **If the old Aadi is not running**, it pauses the loop. If an earlier cutover asked a process to stop, it requires that process's clean report.
+   4. Every unresolved write in the old database blocks, as in a deploy.
+   5. Only then does it end the paused loop and close the old tmux session. On any refusal it says exactly what it touched and how to put it back: `kill -CONT <loop pid>` resumes the old loop unchanged. Nothing is moved.
+   6. It copies every mutable runtime file again: `.env*`, Google credential and token files, heartbeat, and the old deploy result files. The outbox and pending-operation state are database rows, so they move with the database.
+   7. It moves `aadi.db` only through SQLite's backup API, then compares `integrity_check` and the row count of every table.
+   8. On any checksum or row-count mismatch it refuses: nothing is started, and it prints the command that restarts the old Aadi unchanged.
+   9. It starts the supervisor on the new layout and requires the same readiness and stability as a deploy: ready within `READY_TIMEOUT_S`, then the same PID up for `STABLE_WINDOW_S` (120 s). Only then is the state `stable` and `VERSION` written. If either fails, it holds the supervisor and reports. Nothing rolls back.
+
+**Blocker today:** the phone runs 7bc7704, which cannot show that its writes are
+finished, so the cutover refuses while it runs. Moving past it is the owner's decision.
 
 `~/aadi-agent` is never deleted or modified, except for a `MOVED-TO-RELEASE-LAYOUT.txt`
 note. Once the new Aadi has run, its database is newer than the old folder's.

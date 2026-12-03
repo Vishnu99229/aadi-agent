@@ -78,62 +78,105 @@ function tableCounts(db) {
 }
 
 /**
- * Unresolved external writes. No check depends on when the stopped or current process
- * started, so a restart, --resume or --retry never hides a record. A row is excluded
- * only where the existing reconciliation has durably resolved it; nothing here deletes,
- * changes or retries anything.
+ * Unresolved external writes: every row whose provider outcome (sent, created, or
+ * rejected) is unknown. Telling the owner and refusing to retry does not settle an
+ * outcome, so no row is excluded for that. A row passes only in a state that records
+ * the outcome itself: sent with Gmail's id, released after a definite rejection, or
+ * never claimed. No check depends on when a process started, so a restart, --resume or
+ * --retry never hides a row. Nothing here deletes, changes or retries anything.
+ *
+ * Each query also says whether the row could be a claim the running process holds for
+ * a write in flight right now (live = 1): only those wait for the check after the stop.
  */
 const WRITE_CHECKS = [
   {
     // Written only for a write still unresolved during a graceful shutdown (lifecycle.ts).
-    // Nothing in Aadi reads it back or reconciles it, so every row blocks until the owner
-    // has checked the calendar or Gmail and removed it by hand (docs/DEPLOY.md).
+    // Nothing in Aadi reads it back or reconciles it.
     table: "uncertain_external_writes",
-    durable: true,
-    sql: "SELECT id AS ref, kind || ' ' || target AS what, recorded_at AS at FROM uncertain_external_writes",
+    sql: "SELECT id AS ref, kind || ' ' || target AS what, recorded_at AS at, 0 AS live FROM uncertain_external_writes",
   },
   {
-    // A stale claim is moved to 'failed' and the owner told it won't be resent
-    // (scheduled_sends.ts runScheduledSendTick). A row still 'sending' has not been.
+    // 'sending': claimed, outcome unknown. 'failed' with a claim: either a stale claim
+    // moved there with "I can't confirm this went out" or a failure after the claim;
+    // nothing records which, and Aadi itself treats both as unconfirmed
+    // (db.ts emailDeliveryUnsettled, claimDraftDelivery). 'failed' without a claim
+    // never reached Gmail.
     table: "scheduled_sends",
-    sql: "SELECT 'scheduled send ' || id AS ref, 'gmail send' AS what, claimed_at AS at FROM scheduled_sends WHERE status = 'sending'",
+    sql: `SELECT 'scheduled send ' || id || ' (' || status || ')' AS ref, 'gmail send' AS what, claimed_at AS at,
+            status = 'sending' AS live
+          FROM scheduled_sends
+          WHERE status = 'sending' OR (status = 'failed' AND claimed_at IS NOT NULL)`,
   },
   {
-    // A stale step claim stops the sequence with stop_reason 'send_unconfirmed' and tells
-    // the owner it won't be resent (sequence_rules.ts, sequence_runner.ts stopNotice); a
-    // step found in Gmail becomes 'sent' (recoverSalesStepSent). Only that stop resolves a
-    // step still 'sending'.
+    // A definite rejection releases the claim back to 'planned'; Gmail evidence moves it
+    // to 'sent' with the message id (recoverSalesStepSent). Stopping the sequence as
+    // send_unconfirmed leaves the step 'sending': its outcome is still unknown.
     table: "sales_sequence_steps",
-    needs: ["sales_sequences"],
-    sql: `SELECT 'sequence ' || s.sequence_id || ' step ' || s.step_no AS ref, 'gmail send' AS what, s.claimed_at AS at
-          FROM sales_sequence_steps s
-          WHERE s.status = 'sending' AND NOT EXISTS (
-            SELECT 1 FROM sales_sequences q
-            WHERE q.id = s.sequence_id AND q.status = 'stopped' AND q.stop_reason = 'send_unconfirmed')`,
-    strictSql: "SELECT 'sequence ' || sequence_id || ' step ' || step_no AS ref, 'gmail send' AS what, claimed_at AS at FROM sales_sequence_steps WHERE status = 'sending'",
+    sql: "SELECT 'sequence ' || sequence_id || ' step ' || step_no AS ref, 'gmail send' AS what, claimed_at AS at, 1 AS live FROM sales_sequence_steps WHERE status = 'sending'",
   },
   {
-    // 'unconfirmed' is only ever set together with an "unknown, I won't try again, check
-    // Sent/your calendar" answer, and the key blocks any retry (command_email.ts,
-    // owner_meeting.ts markCommandSendUnconfirmed): resolved. 'sending' has no
-    // reconciliation.
+    // 'unconfirmed' is set when Gmail or Calendar did not answer (markCommandSendUnconfirmed):
+    // the owner is told and the key blocks a retry, but the outcome is unknown. A definite
+    // rejection deletes the claim; success records 'sent'.
     table: "command_sends",
-    sql: "SELECT 'command send ' || idem_key AS ref, 'gmail or calendar write' AS what, created_at AS at FROM command_sends WHERE status = 'sending'",
+    sql: "SELECT 'command send ' || idem_key || ' (' || status || ')' AS ref, 'gmail or calendar write' AS what, created_at AS at, status = 'sending' AS live FROM command_sends WHERE status IN ('sending', 'unconfirmed')",
   },
   {
-    // Written before a draft send and cleared once the delivery is recorded or Gmail
-    // refused it (approvals.ts deliverGmailDraft, db.ts settleDraftDelivery). A row left
-    // behind is resolved only if that draft's card was recorded as sent.
+    // Written before a draft send; cleared on a definite rejection (approvals.ts
+    // deliverGmailDraft) or in the same transaction that records the delivery
+    // (db.ts settleDraftDelivery). A row still here is an attempt with no recorded outcome.
     table: "unconfirmed_draft_deliveries",
-    needs: ["pending_actions"],
-    sql: `SELECT 'draft ' || u.account || ':' || u.draft_id AS ref, 'gmail draft send' AS what, u.attempted_at AS at
-          FROM unconfirmed_draft_deliveries u
-          WHERE NOT EXISTS (
-            SELECT 1 FROM pending_actions p
-            WHERE p.draft_id = u.draft_id AND p.google_account = u.account AND p.status = 'sent')`,
-    strictSql: "SELECT 'draft ' || account || ':' || draft_id AS ref, 'gmail draft send' AS what, attempted_at AS at FROM unconfirmed_draft_deliveries",
+    sql: "SELECT 'draft ' || account || ':' || draft_id AS ref, 'gmail draft send' AS what, attempted_at AS at, 1 AS live FROM unconfirmed_draft_deliveries",
   },
 ];
+
+/** Every live process this user can see, from /proc: pid, parent, state, arguments, folder. */
+function listProcesses() {
+  if (!fs.existsSync("/proc/self/stat")) {
+    fail("No /proc here, so the old Aadi's processes cannot be listed.", 2);
+  }
+  const all = new Map();
+  for (const name of fs.readdirSync("/proc")) {
+    if (!/^\d+$/.test(name)) {
+      continue;
+    }
+    try {
+      const stat = fs.readFileSync(`/proc/${name}/stat`, "utf8");
+      const rest = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      let args = "";
+      let cwd = "";
+      try {
+        args = fs.readFileSync(`/proc/${name}/cmdline`, "utf8").split("\0").filter(Boolean).join(" ");
+      } catch {
+        // not readable
+      }
+      try {
+        cwd = fs.readlinkSync(`/proc/${name}/cwd`);
+      } catch {
+        // another user's process
+      }
+      all.set(Number(name), { pid: Number(name), state: rest[0], ppid: Number(rest[1]), args, cwd });
+    } catch {
+      // gone while listing
+    }
+  }
+  return all;
+}
+
+function descendants(all, root) {
+  const found = new Set();
+  const queue = [root];
+  while (queue.length > 0) {
+    const parent = queue.shift();
+    for (const proc of all.values()) {
+      if (proc.ppid === parent && !found.has(proc.pid)) {
+        found.add(proc.pid);
+        queue.push(proc.pid);
+      }
+    }
+  }
+  return found;
+}
 
 const STATES = ["started", "built", "quiesced", "backed-up", "switched", "starting", "ready", "stable", "failed"];
 
@@ -207,14 +250,14 @@ const commands = {
     const value = record && typeof record === "object" ? record[field] : undefined;
     process.stdout.write(value === undefined || value === null ? "\n" : `${typeof value === "object" ? JSON.stringify(value) : value}\n`);
   },
-  // heartbeat-line <file>: "<sha> <pid> <getUpdatesCompleted> <at> <startedAt>" ("-" when unknown).
+  // heartbeat-line <file>: "<sha> <pid> <getUpdatesCompleted> <at> <startedAt> <shutdownReport>" ("-" when unknown).
   "heartbeat-line"(file) {
     const record = readJson(file);
     const field = (name) => {
       const value = record && typeof record === "object" ? record[name] : undefined;
       return value === undefined || value === null || value === "" ? "-" : String(value);
     };
-    process.stdout.write(`${["sha", "pid", "getUpdatesCompleted", "at", "startedAt"].map(field).join(" ")}\n`);
+    process.stdout.write(`${["sha", "pid", "getUpdatesCompleted", "at", "startedAt", "shutdownReport"].map(field).join(" ")}\n`);
   },
   // release-schema <releaseDir>: "<schemaVersion> <supported,...>" from package.json.
   "release-schema"(releaseDir) {
@@ -272,11 +315,12 @@ const commands = {
     process.stdout.write(`${dest} ${fs.statSync(dest).size} ${sha256File(dest)}\n`);
   },
   // check-writes <releaseDir> <db> all
-  //   After Aadi has stopped: every unresolved external write (WRITE_CHECKS). Exit 1 if any.
+  //   When no Aadi process runs: every unresolved external write (WRITE_CHECKS). Exit 1 if any.
   // check-writes <releaseDir> <db> before-stop <runningProcessStartIso|->
-  //   While Aadi still runs, so a deploy refuses before stopping it: every durable
-  //   record, plus claims older than the running process (so not its own work in flight).
-  //   The full check still runs after the stop.
+  //   While Aadi still runs, so a deploy refuses before stopping it: every unresolved row
+  //   except a live claim the running process may hold for a write in flight (a live row
+  //   claimed since it started; every live row when its start is unknown, "-").
+  //   The full check runs again after the stop.
   "check-writes"(releaseDir, dbFile, mode = "all", runningSince = "-") {
     if (mode !== "all" && mode !== "before-stop") {
       fail(`check-writes: unknown mode ${mode}`, 64);
@@ -289,15 +333,14 @@ const commands = {
         if (!tableExists(db, check.table)) {
           continue;
         }
-        // If a table the exclusion needs is missing, nothing is excluded.
-        const base = (check.needs || []).every((name) => tableExists(db, name)) ? check.sql : (check.strictSql || check.sql);
+        const base = check.sql;
         let rows;
-        if (mode === "all" || check.durable) {
+        if (mode === "all") {
           rows = db.prepare(base).all();
         } else if (runningSince && runningSince !== "-") {
-          rows = db.prepare(`SELECT * FROM (${base}) WHERE julianday(at) < julianday(?)`).all(runningSince);
+          rows = db.prepare(`SELECT * FROM (${base}) WHERE live = 0 OR at IS NULL OR julianday(at) < julianday(?)`).all(runningSince);
         } else {
-          rows = [];
+          rows = db.prepare(`SELECT * FROM (${base}) WHERE live = 0`).all();
         }
         if (rows.length > 0) {
           found[check.table] = { count: rows.length, rows: rows.slice(0, 10) };
@@ -308,6 +351,49 @@ const commands = {
     }
     process.stdout.write(`${JSON.stringify(found)}\n`);
     process.exit(Object.keys(found).length > 0 ? 1 : 0);
+  },
+  // old-aadi <oldDir> <selfPid> <loopPid|->: the old layout's processes (the migration).
+  //   loop <pid|->      the tmux pane process, if it is alive and runs from oldDir
+  //   family <pid...>   every live process under that loop except an idle sleep
+  //   outside <pid...>  node/npm/tsx processes running from oldDir that are not under it
+  //   text <...>        the same, readable
+  // The calling script's own process tree is never counted. Zombies are not processes.
+  "old-aadi"(oldDir, selfPid, loopPid = "-") {
+    let old;
+    try {
+      old = fs.realpathSync(oldDir);
+    } catch {
+      fail(`${oldDir} does not exist.`, 2);
+    }
+    const all = listProcesses();
+    for (const [pid, proc] of all) {
+      if (proc.state === "Z") {
+        all.delete(pid);
+      }
+    }
+    const self = descendants(all, Number(selfPid));
+    for (let pid = Number(selfPid); pid > 1 && all.has(pid) && !self.has(pid); pid = all.get(pid).ppid) {
+      self.add(pid);
+    }
+    const inOld = (proc) => proc.cwd === old || proc.cwd.startsWith(`${old}/`) || proc.args.includes(`${old}/`);
+    const looksLikeAadi = (proc) => {
+      const first = path.basename(proc.args.split(" ")[0] || "");
+      return ["node", "npm", "npx", "tsx"].includes(first) || /\bnpm start\b|\bindex\.(ts|js)\b/.test(proc.args);
+    };
+    const loop = loopPid !== "-" && all.has(Number(loopPid)) ? all.get(Number(loopPid)) : undefined;
+    const loopOk = loop && inOld(loop) ? loop : undefined;
+    const under = loopOk ? descendants(all, loopOk.pid) : new Set();
+    const family = [...under].map((pid) => all.get(pid))
+      .filter((proc) => proc && !self.has(proc.pid) && path.basename(proc.args.split(" ")[0] || "") !== "sleep");
+    const outside = [...all.values()]
+      .filter((proc) => !self.has(proc.pid) && !under.has(proc.pid) && proc !== loopOk && inOld(proc) && looksLikeAadi(proc));
+    const describe = (proc) => `${proc.pid} (${proc.state}) ${proc.args.slice(0, 120) || "?"}`;
+    process.stdout.write([
+      `loop ${loopOk ? loopOk.pid : loop ? "elsewhere" : "-"}`,
+      `family ${family.map((proc) => proc.pid).join(" ")}`,
+      `outside ${outside.map((proc) => proc.pid).join(" ")}`,
+      `text ${[...family.map(describe), ...outside.map((proc) => `${describe(proc)} [outside tmux aadi]`)].join("; ") || "none"}`,
+    ].join("\n") + "\n");
   },
   // shutdown-report <file> <pid>: exit 0 only for this PID's report saying clean, with
   // nothing in flight, nothing uncertain and no record that failed to be written.

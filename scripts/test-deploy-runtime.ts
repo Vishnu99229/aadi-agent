@@ -9,7 +9,7 @@
  * - an uncertain record left by an earlier process is never cleared by a later one;
  * - during shutdown a due scheduled send does not start;
  * - the app starts from dist/ with AADI_DATA_DIR, logs startup phase timings, and its
- *   heartbeat carries the running sha;
+ *   heartbeat carries the running sha and says it reports at shutdown;
  * - the data folder is never inside a release;
  * - /build hands deploys to the Mac command and refuses a build with no merge commit.
  * Run with AADI_DB_PATH=:memory: (package.json test:deploy-runtime).
@@ -358,8 +358,9 @@ await section("the data folder never lives inside a release", () => {
 
 await section("the heartbeat carries the running sha", () => {
   heartbeat.writeHeartbeat(DATA);
-  const beat = JSON.parse(readFileSync(heartbeat.heartbeatPath(DATA), "utf8")) as { sha: string; pid: number; at: string };
+  const beat = JSON.parse(readFileSync(heartbeat.heartbeatPath(DATA), "utf8")) as { sha: string; pid: number; at: string; shutdownReport?: unknown };
   check(beat.sha === paths.releaseSha() && /^[0-9a-f]{40}$/.test(beat.sha), "the heartbeat sha is the checkout's commit");
+  check(beat.shutdownReport === true, "the heartbeat says this process drains writes and reports at shutdown (the migration relies on it)");
   check(beat.pid === process.pid && heartbeat.parseHeartbeat(readFileSync(heartbeat.heartbeatPath(DATA), "utf8"))?.at === beat.at,
     "the heartbeat names this process and still parses for /health");
 });

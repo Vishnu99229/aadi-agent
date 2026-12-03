@@ -11,18 +11,21 @@
  * - the build environment holds no .env values, credential paths or data folder;
  * - an unresolved Calendar write recorded at a shutdown keeps blocking deploys across a
  *   restart, after --resume and on --retry, and is never deleted;
- * - check-writes ignores process start times and excludes only reconciled claims; a
- *   shutdown report that is not clean is refused even with nothing in flight;
+ * - check-writes blocks every unknown provider outcome, whatever the owner was told and
+ *   however old; a shutdown report that is not clean is refused even with nothing in flight;
  * - rollback is refused when the previous release does not support the schema;
  * - pruning keeps the active, previous and in-progress releases;
  * - the migration refuses on a token-file mismatch;
+ * - the migration never stops old code that cannot show its writes finished (7bc7704),
+ *   never takes elapsed time as proof, never kills, closes the old tmux session only
+ *   after a clean stop, and requires STABLE_WINDOW_S of stability like a deploy;
  * - the Mac deploy refuses a commit that is not on origin/main.
  * Linux only (flock, /proc, GNU mv -T), as on CI and the phone.
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import {
   chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync,
-  rmSync, symlinkSync, utimesSync, writeFileSync,
+  rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -107,6 +110,7 @@ const startedAt = new Date().toISOString();
 const flag = (name) => fs.existsSync(path.join(data, name));
 fs.appendFileSync(path.join(data, "fake-app-starts.log"), process.pid + " " + sha + "\\n");
 if (flag("fake-crash")) process.exit(1);
+if (flag("fake-exit-after-ms")) setTimeout(() => process.exit(1), Number(fs.readFileSync(path.join(data, "fake-exit-after-ms"), "utf8")));
 let count = 0;
 function beat() {
   count += 1;
@@ -467,7 +471,7 @@ await section("an unresolved Calendar write keeps blocking deploys across a rest
   await stopSupervisor(supervisor);
 });
 
-await section("check-writes ignores process start times and excludes only reconciled claims", () => {
+await section("check-writes blocks every unknown provider outcome, however old and whatever the owner was told", () => {
   const dir = mkdtempSync(join(tmpdir(), "aadi-writes-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const dbPath = join(dir, "aadi.db");
@@ -477,32 +481,48 @@ await section("check-writes ignores process start times and excludes only reconc
     CREATE TABLE sales_sequences (id INTEGER PRIMARY KEY, status TEXT, stop_reason TEXT);
     CREATE TABLE sales_sequence_steps (sequence_id INTEGER, step_no INTEGER, status TEXT, claimed_at TEXT);
     CREATE TABLE command_sends (idem_key TEXT, status TEXT, created_at TEXT);
-    CREATE TABLE pending_actions (draft_id TEXT, google_account TEXT, status TEXT);
+    CREATE TABLE pending_actions (draft_id TEXT, google_account TEXT, status TEXT, sent_message_id TEXT);
     CREATE TABLE unconfirmed_draft_deliveries (account TEXT, draft_id TEXT, attempted_at TEXT);
-    INSERT INTO scheduled_sends VALUES (1, 'sending', '2020-01-01T00:00:00.000Z'), (2, 'failed', '2020-01-01T00:00:00.000Z');
+    -- Outcome unknown: a live claim, a stale claim the owner was told about ('failed' with a claim).
+    -- Outcome recorded: sent, never claimed, or released.
+    INSERT INTO scheduled_sends VALUES (1, 'sending', '2020-01-01T00:00:00.000Z'), (2, 'failed', '2020-01-01T00:00:00.000Z'),
+      (3, 'failed', NULL), (4, 'sent', '2020-01-01T00:00:00.000Z'), (5, 'cancelled', NULL);
     INSERT INTO sales_sequences VALUES (1, 'stopped', 'send_unconfirmed'), (2, 'active', NULL);
-    INSERT INTO sales_sequence_steps VALUES (1, 2, 'sending', '2020-01-01T00:00:00.000Z'), (2, 1, 'sending', '2020-01-01T00:00:00.000Z');
+    INSERT INTO sales_sequence_steps VALUES (1, 2, 'sending', '2020-01-01T00:00:00.000Z'), (2, 1, 'sending', '2030-01-01T00:00:00.000Z'),
+      (2, 2, 'planned', NULL), (1, 1, 'sent', '2020-01-01T00:00:00.000Z');
     INSERT INTO command_sends VALUES ('old-unconfirmed', 'unconfirmed', '2020-01-01 00:00:00'), ('old-sending', 'sending', '2020-01-01 00:00:00'),
-      ('running-process', 'sending', '2030-01-01 00:00:00');
-    INSERT INTO pending_actions VALUES ('d-sent', 'personal', 'sent');
+      ('running-process', 'sending', '2030-01-01 00:00:00'), ('done', 'sent', '2020-01-01 00:00:00');
+    INSERT INTO pending_actions VALUES ('d-sent', 'personal', 'sent', 'gmail-id-1');
     INSERT INTO unconfirmed_draft_deliveries VALUES ('personal', 'd-sent', '2020-01-01 00:00:00'), ('work', 'd-unknown', '2020-01-01 00:00:00');
   `);
   handle.close();
   const tool = (...args: string[]) => spawnSync(process.execPath, [join(PHONE, "deploy-tool.cjs"), ...args], { encoding: "utf8" });
+  type Found = Record<string, { count: number; rows: Array<{ ref: string }> }>;
+  const refs = (found: Found, table: string) => (found[table]?.rows ?? []).map((row) => row.ref).sort();
   const all = tool("check-writes", ROOT, dbPath, "all");
-  const found = JSON.parse(all.stdout || "{}") as Record<string, { count: number; rows: Array<{ ref: string }> }>;
-  check(all.status === 1, "unresolved claims block");
-  check(found.scheduled_sends?.count === 1 && found.scheduled_sends.rows[0]?.ref === "scheduled send 1", "a 'sending' scheduled send blocks however old; a reconciled 'failed' one does not");
-  check(found.sales_sequence_steps?.count === 1 && found.sales_sequence_steps.rows[0]?.ref === "sequence 2 step 1", "a 'sending' step blocks unless its sequence was stopped as send_unconfirmed");
-  check(found.command_sends?.count === 2 && !JSON.stringify(found.command_sends).includes("old-unconfirmed"), "'sending' command sends block; 'unconfirmed' ones (owner told, never retried) do not");
-  check(found.unconfirmed_draft_deliveries?.count === 1 && found.unconfirmed_draft_deliveries.rows[0]?.ref === "draft work:d-unknown", "a draft delivery blocks unless its card was recorded as sent");
+  const found = JSON.parse(all.stdout || "{}") as Found;
+  check(all.status === 1, "unknown outcomes block");
+  check(JSON.stringify(refs(found, "scheduled_sends")) === JSON.stringify(["scheduled send 1 (sending)", "scheduled send 2 (failed)"]),
+    `a claimed scheduled send blocks while 'sending' and after a stale claim is moved to 'failed'; never-claimed, sent and cancelled ones pass (${refs(found, "scheduled_sends").join(", ")})`);
+  check(JSON.stringify(refs(found, "sales_sequence_steps")) === JSON.stringify(["sequence 1 step 2", "sequence 2 step 1"]),
+    "a 'sending' step blocks even though its sequence was stopped as send_unconfirmed and the owner told");
+  check(JSON.stringify(refs(found, "command_sends")) === JSON.stringify(["command send old-sending (sending)", "command send old-unconfirmed (unconfirmed)", "command send running-process (sending)"]),
+    "'sending' and 'unconfirmed' command sends block (being told and never retried settles nothing); 'sent' passes");
+  check(JSON.stringify(refs(found, "unconfirmed_draft_deliveries")) === JSON.stringify(["draft personal:d-sent", "draft work:d-unknown"]),
+    "every leftover draft delivery attempt blocks, even beside a card recorded as sent");
   const before = tool("check-writes", ROOT, dbPath, "before-stop", "2026-12-03T00:00:00.000Z");
-  const early = JSON.parse(before.stdout || "{}") as Record<string, { count: number }>;
-  check(before.status === 1 && early.command_sends?.count === 1, "before the stop, claims older than the running process already block; its own may still be in flight");
+  const early = JSON.parse(before.stdout || "{}") as Found;
+  check(before.status === 1 && JSON.stringify(refs(early, "command_sends")) === JSON.stringify(["command send old-sending (sending)", "command send old-unconfirmed (unconfirmed)"]),
+    "before the stop only the running process's own live claims wait; old claims and settled unknowns already block");
+  check(refs(early, "sales_sequence_steps").join() === "sequence 1 step 2" && refs(early, "scheduled_sends").length === 2, "the same holds for steps and scheduled sends");
+  const unknownStart = JSON.parse(tool("check-writes", ROOT, dbPath, "before-stop", "-").stdout || "{}") as Found;
+  check(refs(unknownStart, "command_sends").join() === "command send old-unconfirmed (unconfirmed)" && refs(unknownStart, "scheduled_sends").join() === "scheduled send 2 (failed)",
+    "with the running process's start unknown, settled unknowns still block before the stop");
   const clean = new Database(dbPath);
-  clean.exec("DELETE FROM scheduled_sends WHERE status = 'sending'; DELETE FROM sales_sequence_steps WHERE sequence_id = 2; DELETE FROM command_sends WHERE status = 'sending'; DELETE FROM unconfirmed_draft_deliveries WHERE draft_id = 'd-unknown';");
+  clean.exec(`DELETE FROM scheduled_sends WHERE id IN (1, 2); DELETE FROM sales_sequence_steps WHERE status = 'sending';
+    DELETE FROM command_sends WHERE status != 'sent'; DELETE FROM unconfirmed_draft_deliveries;`);
   clean.close();
-  check(tool("check-writes", ROOT, dbPath, "all").status === 0, "only reconciled rows left: nothing blocks");
+  check(tool("check-writes", ROOT, dbPath, "all").status === 0, "only recorded outcomes left: nothing blocks");
 });
 
 await section("a shutdown report that is not clean is refused even with nothing in flight", () => {
@@ -601,8 +621,8 @@ await section("the migration refuses on a token-file mismatch", () => {
   writeFileSync(boot, "sh $HOME/aadi/current/scripts/phone/supervise.sh\n");
   const migrateBin = join(lab.dir, "migrate-bin");
   mkdirSync(migrateBin);
-  writeExecutable(join(migrateBin, "tmux"), "#!/bin/sh\nexit 0\n");
-  writeExecutable(join(migrateBin, "pgrep"), "#!/bin/sh\nexit 1\n");
+  // No old tmux session and no old process: nothing to stop.
+  writeExecutable(join(migrateBin, "tmux"), "#!/bin/sh\ncase \"$1\" in has-session) exit 1 ;; esac\nexit 0\n");
   // cp that changes the token copy, as a disk error or a write during the copy would.
   writeExecutable(join(migrateBin, "cp"), `#!/bin/sh
 "${REAL_CP}" "$@" || exit $?
@@ -621,6 +641,234 @@ esac
   check(result.out.includes("checksum mismatch for google-token.json"), "it names the checksum mismatch");
   check(!existsSync(join(lab.data, "aadi.db")) && !existsSync(join(lab.home, "current")), "no database was moved and nothing was started");
   check(["aadi.db", ".env", "google-token.json"].every((name, index) => read(join(old, name)) === before[index]), "the old folder is unchanged");
+});
+
+// The old layout's Aadi, run by the test as `cd ~/aadi-agent && while true; ...` would be.
+// 7bc7704: a bare ISO heartbeat; SIGTERM stops its polling but nothing ends the process.
+const OLD_LEGACY_APP = `
+const fs = require("fs");
+fs.appendFileSync("old-starts.log", process.pid + "\\n");
+const beat = () => fs.writeFileSync(".aadi-heartbeat", new Date().toISOString());
+beat();
+const timer = setInterval(beat, 300);
+process.once("SIGTERM", () => {
+  clearInterval(timer);
+  fs.appendFileSync("old-sigterm.log", process.pid + "\\n");
+  setInterval(() => {}, 1000);
+});
+`;
+
+// Newer code in the old folder: says in its heartbeat that it drains and reports, and on
+// SIGTERM drains (old-drain-ms), writes shutdown-report.json and exits; old-unclean makes
+// the report not clean; old-never-exits keeps it draining.
+const OLD_CAPABLE_APP = `
+const fs = require("fs");
+const flag = (name) => fs.existsSync(name);
+fs.appendFileSync("old-starts.log", process.pid + "\\n");
+const startedAt = new Date().toISOString();
+let count = 0;
+const beat = () => {
+  count += 1;
+  fs.writeFileSync(".aadi-heartbeat.tmp", JSON.stringify({ at: new Date().toISOString(), sha: "", pid: process.pid, startedAt, getUpdatesCompleted: count, shutdownReport: true }));
+  fs.renameSync(".aadi-heartbeat.tmp", ".aadi-heartbeat");
+};
+beat();
+const timer = setInterval(beat, 300);
+process.on("SIGTERM", () => {
+  clearInterval(timer);
+  fs.appendFileSync("old-sigterm.log", process.pid + "\\n");
+  const draining = setInterval(() => {}, 1000);
+  if (flag("old-never-exits")) return;
+  const drainMs = flag("old-drain-ms") ? Number(fs.readFileSync("old-drain-ms", "utf8")) : 0;
+  setTimeout(() => {
+    const unclean = flag("old-unclean");
+    const lost = { id: "write:old", kind: "google POST", target: "calendar", startedAt };
+    fs.writeFileSync("shutdown-report.json", JSON.stringify({
+      pid: process.pid, writesInFlightAtExit: 0, uncertainPersisted: [],
+      uncertainNotPersisted: unclean ? [lost] : [], persistenceFailures: unclean ? [{ ...lost, operation: "record" }] : [],
+      clean: !unclean,
+    }));
+    fs.appendFileSync("old-exits.log", process.pid + " " + Date.now() + "\\n");
+    clearInterval(draining);
+    process.exit(0);
+  }, drainMs);
+});
+`;
+
+interface MigrationLab {
+  lab: Lab;
+  old: string;
+  sha: string;
+  tmux: string;
+  env: NodeJS.ProcessEnv;
+  loopPid?: number;
+}
+
+function procState(pid: number | undefined): string {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0] ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/** Exited, even if its parent has not collected it yet. */
+function gone(pid: number | undefined): boolean {
+  return !alive(pid) || procState(pid) === "Z";
+}
+
+function oldStarts(m: MigrationLab): number[] {
+  return read(join(m.old, "old-starts.log")).split("\n").filter(Boolean).map(Number);
+}
+
+/** A phone still on ~/aadi-agent, with releases/<sha> prepared and a fake tmux. */
+function migrationLab(app?: "legacy" | "capable", extraEnv: NodeJS.ProcessEnv = {}): MigrationLab {
+  const lab = makeLab();
+  const old = join(lab.dir, "aadi-agent");
+  mkdirSync(old);
+  const sqlite = new Database(join(old, "aadi.db"));
+  sqlite.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, text TEXT); INSERT INTO notes (text) VALUES ('old');");
+  sqlite.pragma("user_version = 1");
+  sqlite.close();
+  writeFileSync(join(old, ".env"), "TELEGRAM_BOT_TOKEN=x\n");
+  writeFileSync(join(old, "google-token.json"), "{\"refresh_token\":\"r\"}\n");
+  rmSync(join(lab.data, "aadi.db"));
+  const sha = "d".repeat(40);
+  fakeRelease(lab, sha, [0, 1], new Date());
+  // A built release carries the phone scripts.
+  mkdirSync(join(lab.releases, sha, "scripts"));
+  symlinkSync(PHONE, join(lab.releases, sha, "scripts/phone"));
+  copyFileSync(join(ROOT, "scripts/write-version.sh"), join(lab.releases, sha, "scripts/write-version.sh"));
+  const boot = join(lab.dir, "start-aadi.sh");
+  writeFileSync(boot, "sh $HOME/aadi/current/scripts/phone/supervise.sh\n");
+  const tmux = join(lab.dir, "tmux");
+  const fakeBin = join(lab.dir, "migrate-bin");
+  mkdirSync(tmux);
+  mkdirSync(fakeBin);
+  // tmux: the pane file holds session aadi's pane process. new-session really starts the
+  // command, detached from the caller's output, as tmux would.
+  writeExecutable(join(fakeBin, "tmux"), `#!/bin/sh
+dir="${tmux}"
+echo "$*" >> "$dir/calls.log"
+case "$1" in
+  has-session) [ -f "$dir/pane" ] && kill -0 "$(cat "$dir/pane")" 2>/dev/null ;;
+  list-panes) cat "$dir/pane" 2>/dev/null ;;
+  kill-session) [ -f "$dir/pane" ] && kill -HUP "$(cat "$dir/pane")" 2>/dev/null; rm -f "$dir/pane"; exit 0 ;;
+  new-session) for last; do :; done; sh -c "$last" > "$dir/session.log" 2>&1 < /dev/null & echo $! > "$dir/pane"; echo $! > "$dir/new-session.pid"; exit 0 ;;
+  *) exit 0 ;;
+esac
+`);
+  cleanups.unshift(() => {
+    const supervisor = Number(read(join(tmux, "new-session.pid")).trim());
+    if (supervisor) {
+      try {
+        process.kill(supervisor, "SIGTERM");
+      } catch {
+        // gone
+      }
+    }
+  });
+  const m: MigrationLab = {
+    lab, old, sha, tmux,
+    env: { PATH: `${fakeBin}:${lab.env.PATH ?? ""}`, AADI_OLD_DIR: old, AADI_BOOT_SCRIPT: boot, EXIT_GRACE_S: "4", ...extraEnv },
+  };
+  if (app) {
+    writeFileSync(join(old, "old-app.js"), app === "legacy" ? OLD_LEGACY_APP : OLD_CAPABLE_APP);
+    const loop = spawn("sh", ["-c", "while true; do node old-app.js; sleep 1; done"], { cwd: old, detached: true, stdio: "ignore" });
+    m.loopPid = loop.pid;
+    writeFileSync(join(tmux, "pane"), `${loop.pid}\n`);
+    cleanups.unshift(() => {
+      for (const signal of ["SIGCONT", "SIGKILL"] as const) {
+        try {
+          process.kill(-loop.pid!, signal);
+        } catch {
+          // gone
+        }
+      }
+    });
+  }
+  return m;
+}
+
+function migrate(m: MigrationLab): { status: number | null; out: string } {
+  return run(m.lab, join(PHONE, "migrate-to-releases.sh"), ["cutover", m.sha], m.env, 180_000);
+}
+
+function nothingMoved(m: MigrationLab): boolean {
+  return !existsSync(join(m.lab.data, "aadi.db")) && !existsSync(join(m.lab.home, "current")) && !existsSync(join(m.old, "MOVED-TO-RELEASE-LAYOUT.txt"));
+}
+
+await section("the migration never stops old code that cannot show its writes finished (7bc7704), and touches nothing", async () => {
+  const m = migrationLab("legacy");
+  await waitFor("the old Aadi running", () => oldStarts(m).length === 1 && read(join(m.old, ".aadi-heartbeat")) !== "");
+  const oldApp = oldStarts(m)[0];
+  const result = migrate(m);
+  check(result.status === 1 && result.out.includes("REFUSED: the old Aadi") && result.out.includes("cannot show that its external writes have finished") && result.out.includes("7bc7704"),
+    `the cutover refuses and names the blocker: ${result.out.split("\n").slice(-3).join(" | ")}`);
+  check(result.out.includes("The old Aadi was not touched and runs as before. Nothing was moved."), "it says nothing was touched");
+  check(!existsSync(join(m.old, "old-sigterm.log")) && alive(oldApp), "no SIGTERM was sent; the old Aadi still runs");
+  check(alive(m.loopPid) && procState(m.loopPid) !== "T", "its restart loop runs and was not paused");
+  check(!read(join(m.tmux, "calls.log")).includes("kill-session") && !existsSync(join(m.lab.data, "supervisor/old-aadi-stop")), "the old tmux session was not closed; no stop was recorded");
+  check(nothingMoved(m), "nothing was moved or started");
+});
+
+await section("the migration waits for the old Aadi's own exit and clean report, then requires stability", async () => {
+  const m = migrationLab("capable", { STABLE_WINDOW_S: "3" });
+  writeFileSync(join(m.old, "old-drain-ms"), "3000");
+  await waitFor("the old Aadi running", () => oldStarts(m).length === 1 && read(join(m.old, ".aadi-heartbeat")).includes("shutdownReport"));
+  const oldApp = oldStarts(m)[0];
+  const result = migrate(m);
+  check(result.status === 0 && result.out.includes("Migrated:"), `the cutover completes: ${result.out.split("\n").slice(-4).join(" | ")}`);
+  check(inOrder(result.out, [
+    "Paused the old restart loop", `Graceful stop of the old Aadi (pid ${oldApp})`, `The old Aadi (pid ${oldApp}) exited on its own`,
+    `Clean shutdown report for pid ${oldApp}`, "No external write in flight or unresolved in the old database", "The old Aadi is stopped",
+    "Moving the database with the SQLite backup API", "Ready: pid", "Waiting 3s for stability", "Migrated:",
+  ]), "pause, signal, own exit, clean report, write check, close, move, ready, stable: in that order");
+  const exitedAt = Number(read(join(m.old, "old-exits.log")).trim().split(" ")[1]);
+  check(exitedAt > 0 && statSync(join(m.old, "MOVED-TO-RELEASE-LAYOUT.txt")).mtimeMs >= exitedAt, "the database moved only after the old Aadi had exited");
+  check(oldStarts(m).length === 1 && gone(m.loopPid), "the paused loop never restarted it, and ended only afterwards");
+  const calls = read(join(m.tmux, "calls.log"));
+  check(calls.indexOf("kill-session") > 0 && calls.indexOf("kill-session") < calls.indexOf("new-session"), "the old tmux session closed only after the clean stop, before the new one started");
+  check(read(join(m.lab.data, "supervisor/old-aadi-stop")).includes(`pid=${oldApp}`), "the stop was recorded before the signal");
+  const stages = (state(m.lab).stages ?? {}) as Record<string, string>;
+  check(state(m.lab).state === "stable" && Date.parse(stages.stable ?? "") - Date.parse(stages.ready ?? "") >= 2_000,
+    `stable only after the stability window (${stages.ready} -> ${stages.stable})`);
+});
+
+await section("the migration refuses an unclean old shutdown, keeps the old loop paused and says how to resume it", async () => {
+  const m = migrationLab("capable");
+  writeFileSync(join(m.old, "old-unclean"), "1");
+  await waitFor("the old Aadi running", () => oldStarts(m).length === 1 && read(join(m.old, ".aadi-heartbeat")).includes("shutdownReport"));
+  const result = migrate(m);
+  check(result.status === 1 && result.out.includes("REFUSED: the old Aadi's shutdown was not shown clean"), `refused: ${result.out.split("\n").slice(-5).join(" | ")}`);
+  check(result.out.includes(`kill -CONT ${m.loopPid}`) && procState(m.loopPid) === "T", "the loop stays paused and the output says how to resume it");
+  check(!read(join(m.tmux, "calls.log")).includes("kill-session") && nothingMoved(m), "the old session was not closed and nothing was moved");
+  process.kill(m.loopPid!, "SIGCONT");
+  await waitFor("the old Aadi started again", () => oldStarts(m).length === 2);
+  check(oldStarts(m).length === 2, "resuming the loop starts the old Aadi again unchanged");
+});
+
+await section("the migration never takes elapsed time as proof: an old Aadi still draining is never killed and nothing moves", async () => {
+  const m = migrationLab("capable", { SHUTDOWN_TIMEOUT_S: "2", EXIT_GRACE_S: "4" });
+  writeFileSync(join(m.old, "old-never-exits"), "1");
+  await waitFor("the old Aadi running", () => oldStarts(m).length === 1 && read(join(m.old, ".aadi-heartbeat")).includes("shutdownReport"));
+  const oldApp = oldStarts(m)[0];
+  const result = migrate(m);
+  check(result.status === 1 && result.out.includes(`the old Aadi (pid ${oldApp}) has not exited after 6s`), `refused: ${result.out.split("\n").slice(-5).join(" | ")}`);
+  check(existsSync(join(m.old, "old-sigterm.log")) && alive(oldApp), "it was asked to stop and is still draining: never killed");
+  check(procState(m.loopPid) === "T" && !read(join(m.tmux, "calls.log")).includes("kill-session"), "the loop is paused, not ended; the session is open");
+  check(nothingMoved(m), "nothing was moved or started");
+});
+
+await section("the migration fails, held and without rollback, when the new Aadi does not stay up for the stability window", async () => {
+  const m = migrationLab(undefined, { STABLE_WINDOW_S: "6" });
+  writeFileSync(join(m.lab.data, "fake-exit-after-ms"), "4000");
+  const result = migrate(m);
+  check(result.status === 1 && result.out.includes("The old Aadi is not running; nothing to stop") && result.out.includes("did not stay up for 6s"),
+    `the cutover fails on stability: ${result.out.split("\n").slice(-4).join(" | ")}`);
+  check(state(m.lab).state === "failed" && existsSync(join(m.lab.data, "supervisor/hold")), "the state is failed and the supervisor is held");
+  check(pointsTo(join(m.lab.home, "current")) === `releases/${m.sha}` && !existsSync(join(m.old, "old-starts.log")), "nothing rolled back: current stays, the old Aadi was not started");
 });
 
 await section("the Mac deploy refuses a commit that is not on origin/main", () => {
