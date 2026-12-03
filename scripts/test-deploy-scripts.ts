@@ -1,34 +1,40 @@
 /**
  * Release-deploy script checks (docs/DEPLOY.md), run against a temporary ~/aadi with a
  * fake app (writes a JSON heartbeat, exits on SIGTERM with a shutdown report), a fake
- * npm (records its environment, builds dist/index.js) and a local repo.git:
- * - a second deploy is refused while the lock is held; --status reports an interrupted
- *   deploy and a new deploy refuses to start over it;
- * - the supervisor refuses a second instance, stays held during quiesce -> backup ->
- *   switch, does not count a deploy restart as a crash, and stops after CRASH_LIMIT;
- * - the backup happens only after the quiesce; a failure after the shutdown leaves the
- *   state "failed" and nothing restarts;
- * - the build environment holds no .env values, credential paths or data folder;
- * - an unresolved Calendar write recorded at a shutdown keeps blocking deploys across a
- *   restart, after --resume and on --retry, and is never deleted;
- * - check-writes blocks every unknown provider outcome, whatever the owner was told and
- *   however old; a shutdown report that is not clean is refused even with nothing in flight;
+ * release check, a fake npm (records its environment, builds dist/) and a local repo.git:
+ * - a second deploy is refused while the lock is held;
+ * - a deploy killed mid-way leaves nothing held: the release Aadi ran starts again,
+ *   --status names where it stopped, and the same command goes on from there;
+ * - the supervisor refuses a second instance, starts nothing while a deploy holds
+ *   stop.lock, does not count a deploy restart as a crash, and stops after CRASH_LIMIT;
+ * - stop, backup, release check, switch, in that order; the build and the release check
+ *   see no .env values, credential paths or data folder; the check opens a copy;
+ * - before the switch a failure (a write in flight at exit, a release that would repeat
+ *   an unresolved write, too little disk) changes nothing and Aadi runs on or starts again;
+ * - after the switch a failure holds, never rolls back; the next deploy goes on, previous
+ *   stays the last stable release, and rollback runs only with --yes;
+ * - an unresolved Calendar write recorded at a shutdown is kept, reported, never deleted,
+ *   and blocks no deploy;
+ * - a deploy starts the supervisor when none runs, and none of its locks reach it;
+ * - the shutdown report blocks only a write in flight at exit, a missing report or
+ *   another process's report;
  * - rollback is refused when the previous release does not support the schema;
  * - pruning keeps the active, previous and in-progress releases;
- * - the migration refuses on a token-file mismatch;
- * - the migration never stops old code that cannot show its writes finished (7bc7704),
- *   never takes elapsed time as proof, never kills, closes the old tmux session only
- *   after a clean stop, and requires STABLE_WINDOW_S of stability like a deploy;
- * - the Mac deploy refuses a commit that is not on origin/main;
- * - the Mac deploy launches and follows the same absolute log on the phone, follows a
- *   running deploy's recorded log after a dropped session, and refuses a phone home it
- *   cannot pass literally.
+ * - the migration from 7bc7704 never stops or signals the old Aadi: it refuses, touching
+ *   nothing, until the owner's one-time pause; then it installs the boot script, copies
+ *   every runtime file (refusing a checksum mismatch), moves the database (an older copy
+ *   is set aside, never deleted), checks it with the release and requires stability; a
+ *   failed start is held, and running it again finishes it;
+ * - the Mac deploy refuses a commit that is not on origin/main, launches and follows the
+ *   same absolute log on the phone (deploy and --migrate), follows a running deploy's
+ *   recorded log after a dropped session, and refuses a phone home it cannot pass
+ *   literally.
  * Linux only (flock, /proc, GNU mv -T), as on CI and the phone.
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import {
   chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync,
-  rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
+  realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -145,6 +151,26 @@ process.on("SIGTERM", () => {
 });
 `;
 
+// The release's dist/release_check.js for the fake app. It lists uncertain_external_writes;
+// a fake_unprotected table stands for a write the release would repeat (exit 3), and a
+// fake_slow_check table makes it take 8s. It records its environment in the release.
+const FAKE_RELEASE_CHECK = `
+const fs = require("fs");
+const path = require("path");
+fs.writeFileSync(path.join(__dirname, "..", ".release-check-env.txt"), Object.entries(process.env).map(([key, value]) => key + "=" + value).join("\\n"));
+const Database = require("better-sqlite3");
+const db = new Database(process.env.AADI_DB_PATH, { fileMustExist: true });
+const has = (name) => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
+if (has("fake_slow_check")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 8000);
+const writes = has("uncertain_external_writes")
+  ? db.prepare("SELECT id FROM uncertain_external_writes").all().map((row) => ({ table: "uncertain_external_writes", ref: row.id, refusedBy: "kept as a record" }))
+  : [];
+const unprotected = has("fake_unprotected") ? [{ table: "scheduled_sends", ref: "scheduled send 9 (failed)", refusedBy: "" }] : [];
+db.close();
+console.log(JSON.stringify({ unresolved: writes.length + unprotected.length, byTable: {}, unprotected, writes: [...writes, ...unprotected] }));
+process.exit(unprotected.length > 0 ? 3 : 0);
+`;
+
 interface Lab {
   dir: string;
   home: string;
@@ -174,11 +200,17 @@ function makeLab(): Lab {
   writeExecutable(join(bin, "npm"), `#!/bin/sh
 case "$1" in
   ci) env > .npm-env-ci.txt; ln -s "${join(ROOT, "node_modules")}" node_modules ;;
-  run) env > .npm-env-build.txt; mkdir -p dist && cp fake-app.js dist/index.js ;;
+  run) env > .npm-env-build.txt; mkdir -p dist && cp fake-app.js dist/index.js && cp fake-release-check.js dist/release_check.js ;;
 esac
 exit 0
 `);
   writeFileSync(join(work, "fake-app.js"), FAKE_APP);
+  writeFileSync(join(work, "fake-release-check.js"), FAKE_RELEASE_CHECK);
+  // A release carries the phone scripts, as a real one does.
+  mkdirSync(join(work, "scripts/phone"));
+  for (const name of readdirSync(PHONE)) {
+    copyFileSync(join(PHONE, name), join(work, "scripts/phone", name));
+  }
   writeFileSync(join(work, "package-lock.json"), "{\"lockfileVersion\":3}\n");
   writeFileSync(join(work, "package.json"), `${JSON.stringify({ name: "fake-aadi", private: true, aadiRelease: { schemaVersion: 1, supportsSchemaVersions: [0, 1] } })}\n`);
   copyFileSync(join(ROOT, "scripts/write-version.sh"), join(work, "scripts/write-version.sh"));
@@ -209,6 +241,7 @@ exit 0
     CRASH_LIMIT: "3",
     CRASH_WINDOW_S: "60",
     KEEP_RELEASES: "3",
+    MIN_FREE_MB: "1",
     RESTART_DELAY_S: "1",
     POLL_S: "1",
     // These must never reach npm in the build.
@@ -290,8 +323,9 @@ function pointsTo(link: string): string {
 }
 
 /** Build releases/<sha> through the real deploy.sh, point current at it, start the supervisor. */
-async function runningLab(): Promise<{ lab: Lab; supervisor: ChildProcess }> {
+async function runningLab(extraEnv: NodeJS.ProcessEnv = {}): Promise<{ lab: Lab; supervisor: ChildProcess }> {
   const lab = makeLab();
+  Object.assign(lab.env, extraEnv);
   const built = deploy(lab, "--build-only", lab.shas[0]!);
   check(built.status === 0, `--build-only builds the first release (${built.out.trim().split("\n").pop() ?? ""})`);
   symlinkSync(`releases/${lab.shas[0]}`, join(lab.home, "current"));
@@ -313,6 +347,88 @@ function inOrder(text: string, parts: string[]): boolean {
   return true;
 }
 
+function dbExec(lab: Lab, sql: string): void {
+  const handle = new Database(join(lab.data, "aadi.db"));
+  try {
+    handle.exec(sql);
+  } finally {
+    handle.close();
+  }
+}
+
+function backupFiles(lab: Lab): string[] {
+  const dir = join(lab.data, "backups");
+  return existsSync(dir) ? readdirSync(dir) : [];
+}
+
+function lockFree(path: string): boolean {
+  return spawnSync("flock", ["-n", path, "true"]).status === 0;
+}
+
+/** The files a process has open. */
+function openFiles(pid: number | undefined): string[] {
+  if (!pid) {
+    return [];
+  }
+  try {
+    return readdirSync(`/proc/${pid}/fd`).map((fd) => {
+      try {
+        return readlinkSync(`/proc/${pid}/fd/${fd}`);
+      } catch {
+        return "";
+      }
+    });
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * A fake tmux in <dir>/tmux-bin, its state in <dir>/tmux. has-session answers for the
+ * pane process; new-session really starts the command, detached from the caller's output,
+ * as tmux would; kill-session hangs up the pane. A supervisor it starts is stopped at the
+ * end of the run.
+ */
+function fakeTmux(dir: string, data: string): string {
+  const bin = join(dir, "tmux-bin");
+  const state = join(dir, "tmux");
+  mkdirSync(bin, { recursive: true });
+  mkdirSync(state, { recursive: true });
+  writeExecutable(join(bin, "tmux"), `#!/bin/sh
+dir="${state}"
+echo "$*" >> "$dir/calls.log"
+case "$1" in
+  has-session) [ -f "$dir/pane" ] && kill -0 "$(cat "$dir/pane")" 2>/dev/null ;;
+  kill-session) [ -f "$dir/pane" ] && kill -HUP "$(cat "$dir/pane")" 2>/dev/null; rm -f "$dir/pane"; exit 0 ;;
+  new-session) for last; do :; done; sh -c "$last" > "$dir/session.log" 2>&1 < /dev/null & echo $! > "$dir/pane"; echo $! > "$dir/new-session.pid"; exit 0 ;;
+  *) exit 0 ;;
+esac
+`);
+  cleanups.unshift(() => {
+    const supervisor = Number(read(join(data, "supervisor/supervisor.pid")).trim());
+    if (supervisor && read(join(state, "new-session.pid"))) {
+      try {
+        process.kill(supervisor, "SIGTERM");
+      } catch {
+        // gone
+      }
+    }
+  });
+  return bin;
+}
+
+/** Stops a supervisor started through the fake tmux, and its Aadi, gracefully. */
+async function stopStarted(lab: Lab): Promise<void> {
+  const supervisor = Number(read(join(lab.data, "supervisor/supervisor.pid")).trim());
+  const app = appPid(lab);
+  try {
+    process.kill(supervisor, "SIGTERM");
+  } catch {
+    // gone
+  }
+  await waitFor("the started supervisor and its Aadi gone", () => gone(supervisor) && gone(app));
+}
+
 // ---------------------------------------------------------------------------
 
 await section("a second deploy is refused while the lock is held", async () => {
@@ -326,29 +442,37 @@ await section("a second deploy is refused while the lock is held", async () => {
   holder.kill("SIGTERM");
 });
 
-await section("--status reports an interrupted deploy, and a new deploy will not start over it", async () => {
-  const lab = makeLab();
-  mkdirSync(join(lab.releases, lab.shas[0]!), { recursive: true });
-  symlinkSync(`releases/${lab.shas[0]}`, join(lab.home, "current"));
-  const sleeper = spawn("sleep", ["60"], { stdio: "ignore" });
-  cleanups.unshift(() => sleeper.kill("SIGTERM"));
-  mkdirSync(join(lab.data, "supervisor"), { recursive: true });
-  writeFileSync(join(lab.data, "supervisor/supervisor.pid"), `${sleeper.pid}\n`);
-  const interrupted = {
-    kind: "deploy", sha: lab.shas[1], state: "quiesced", previous: lab.shas[0],
-    stages: { started: "2026-12-03T05:00:00.000Z", built: "2026-12-03T05:01:00.000Z", quiesced: "2026-12-03T05:02:00.000Z" },
-    updated_at: "2026-12-03T05:02:00.000Z",
-  };
-  writeFileSync(join(lab.home, "deploy-state.json"), JSON.stringify(interrupted));
+await section("a deploy killed mid-way leaves nothing held; --status says where it stopped; the same command goes on", async () => {
+  const { lab, supervisor } = await runningLab();
+  const firstPid = appPid(lab);
+  dbExec(lab, "CREATE TABLE fake_slow_check (id INTEGER)");
+  // The phone kills every process of the deploy after the backup, during the release
+  // check, while it holds the deploy lock and the stop lock.
+  const interrupted = spawn("sh", [join(PHONE, "deploy.sh"), lab.shas[1]!], { env: lab.env, detached: true, stdio: "ignore" });
+  cleanups.unshift(() => {
+    try {
+      process.kill(-interrupted.pid!, "SIGKILL");
+    } catch {
+      // gone
+    }
+  });
+  const reached = await waitFor("the deploy backed up", () => state(lab).state === "backed-up", 60_000);
+  check(reached && !alive(firstPid), "the deploy stopped Aadi and took the backup");
+  process.kill(-interrupted.pid!, "SIGKILL");
+  const restarted = await waitFor("the running release started again", () => alive(appPid(lab)) && appPid(lab) !== firstPid && heartbeat(lab).pid === appPid(lab));
+  check(restarted && heartbeat(lab).sha === lab.shas[0], "with the deploy gone, the supervisor starts the release Aadi ran, unchanged");
+  check(pointsTo(join(lab.home, "current")) === `releases/${lab.shas[0]}` && !existsSync(join(lab.data, "supervisor/hold")), "nothing was switched or held");
+  check(lockFree(join(lab.home, "deploy.lock")) && lockFree(join(lab.data, "supervisor/stop.lock")), "both locks went with the deploy's processes");
   const status = deploy(lab, "--status");
-  check(status.status === 0, "--status succeeds");
-  check(status.out.includes("state:    quiesced") && status.out.includes(`sha:      ${lab.shas[1]}`), `--status names the stage and sha: ${status.out}`);
-  check(status.out.includes("quiesced   2026-12-03T05:02:00.000Z") && status.out.includes("Deploy lock: free"), "--status shows the stage times and that no deploy is running");
-  const before = read(join(lab.home, "deploy-state.json"));
-  const refused = deploy(lab, lab.shas[2]!);
-  check(refused.status === 4 && refused.out.includes("the last deploy is not finished (state: quiesced)"), `a new deploy refuses to start over it: ${refused.out}`);
-  check(read(join(lab.home, "deploy-state.json")) === before, "the interrupted state is left exactly as it was");
-  sleeper.kill("SIGTERM");
+  check(status.status === 0 && status.out.includes("state:    backed-up") && status.out.includes(`sha:      ${lab.shas[1]}`) && status.out.includes("Deploy lock: free"),
+    `--status names the stage, the sha and that no deploy runs: ${status.out}`);
+  dbExec(lab, "DROP TABLE fake_slow_check");
+  const again = deploy(lab, lab.shas[1]!);
+  check(again.status === 0 && again.out.includes("The last deploy did not finish (state: backed-up); going on from what is on disk") &&
+    again.out.includes(`Release ${lab.shas[1]} is already built; reusing it unchanged.`), `the same command goes on: ${again.out.split("\n").slice(-4).join(" | ")}`);
+  check(state(lab).state === "stable" && heartbeat(lab).sha === lab.shas[1], "and ends stable on the new release");
+  check(!backupFiles(lab).some((name) => name.startsWith(".release-check-")), "the interrupted check's copy was removed");
+  await stopSupervisor(supervisor);
 });
 
 await section("the supervisor refuses a second instance and never starts a second app", async () => {
@@ -361,7 +485,7 @@ await section("the supervisor refuses a second instance and never starts a secon
   check(!alive(appPid(lab)) && !existsSync(join(lab.data, "supervisor/app.pid")), "stopping the supervisor stops Aadi gracefully");
 });
 
-await section("a deploy: held through quiesce, backup and switch; the restart is no crash; build env is clean", async () => {
+await section("a deploy: stop, backup, release check, switch; the restart is no crash; build and check see no secrets", async () => {
   const { lab, supervisor } = await runningLab();
   const firstPid = appPid(lab);
   const result = deploy(lab, lab.shas[1]!);
@@ -373,39 +497,51 @@ await section("a deploy: held through quiesce, backup and switch; the restart is
   const after = state(lab);
   check(after.state === "stable" && after.sha === target, `deploy-state.json ends stable for the sha (${String(after.state)})`);
   const stages = after.stages as Record<string, string> | undefined;
-  check(["started", "built", "quiesced", "backed-up", "switched", "starting", "ready", "stable"].every((name) => stages?.[name]), "every stage was recorded");
+  check(["started", "built", "quiesced", "backed-up", "switched", "ready", "stable"].every((name) => stages?.[name]), "every stage was recorded");
   check(typeof after.backup === "string" && existsSync(after.backup) && (after.backup as string).startsWith(join(lab.data, "backups")), "the backup path is recorded and the file is in shared/backups");
   check(pointsTo(join(lab.home, "current")) === `releases/${target}` && pointsTo(join(lab.home, "previous")) === `releases/${lab.shas[0]}`, "current and previous are switched");
   check(heartbeat(lab).sha === target && alive(appPid(lab)) && appPid(lab) !== firstPid, "the new release runs");
   check(inOrder(result.out, [
-    "Supervisor held",
     `Aadi pid ${firstPid} exited`,
-    "No external write in flight or unresolved",
+    `Stopped safely: {"pid":${firstPid},"writesInFlightAtExit":0`,
     "Backup verified (integrity ok)",
-    `current -> releases/${target}`,
-    "Hold released",
+    "Release check: no unresolved external write",
+    `current -> releases/${target} (previous -> ${lab.shas[0]})`,
+    "Stop lock released",
     `Ready: pid ${appPid(lab)} runs ${target}`,
     "Stable:",
-  ]), "the backup happens only after the quiesce; the switch only after the backup");
+  ]), "the backup only after the stop, the release check after the backup, the switch after both");
   const supLog = read(join(lab.data, "logs/supervisor.log"));
-  const heldAt = supLog.indexOf("held: deploy");
-  const releasedAt = supLog.indexOf("hold released", heldAt);
-  check(heldAt > 0 && releasedAt > heldAt && !supLog.slice(heldAt, releasedAt).includes("started Aadi"), "the supervisor started nothing while held");
-  check(supLog.includes(`intentional: deploy ${target}`) && !supLog.includes(": crash "), "the deploy restart is intentional, not a crash");
+  const stoppedAt = supLog.indexOf("(intentional: a deploy stopped it)");
+  const waitingAt = supLog.indexOf("a deploy holds stop.lock", stoppedAt);
+  const nextStart = /started Aadi pid \d+ from (\S+)/.exec(supLog.slice(Math.max(waitingAt, 0)))?.[1];
+  check(stoppedAt > 0 && waitingAt > stoppedAt && nextStart === realpathSync(join(lab.releases, target)),
+    `the supervisor started nothing until the switch, then the new release (${nextStart ?? "none"})`);
+  check(!supLog.includes(": crash "), "the deploy restart is intentional, not a crash");
   check(starts(lab).length === 2, `two starts in all, one per release (${starts(lab).length})`);
   const backup = new Database(after.backup as string, { readonly: true });
   check((backup.prepare("SELECT text FROM notes").get() as { text: string }).text === "kept", "the backup holds the data");
   backup.close();
+  check(backupFiles(lab).some((name) => name.startsWith(`shutdown-report-${firstPid}-`)), "the shutdown report is kept with the backups");
+  check(!backupFiles(lab).some((name) => name.startsWith(".release-check-")), "the release check's copy is removed");
   check(read(join(lab.releases, target, "VERSION")).includes(`hash=${target.slice(0, 7)}`), "VERSION is written into the release");
   // The build environment: the first release ran npm ci, the second reused its
   // dependencies (same lock, Node and platform) by copying.
   check(result.out.includes("copying node_modules"), "matching dependencies are copied, not reinstalled");
+  const secrets = ["TELEGRAM_BOT_TOKEN", "leak-token-from-shell", "secret-from-env-file", "AADI_DATA_DIR", "GOOGLE_TOKEN_PATH"];
   for (const file of [join(lab.releases, lab.shas[0]!, ".npm-env-ci.txt"), join(lab.releases, lab.shas[0]!, ".npm-env-build.txt"), join(lab.releases, target, ".npm-env-build.txt")]) {
     const env = read(file);
     check(env.length > 0, `npm ran and recorded its environment (${file})`);
-    for (const secret of ["TELEGRAM_BOT_TOKEN", "leak-token-from-shell", "secret-from-env-file", "AADI_DATA_DIR", "GOOGLE_TOKEN_PATH", lab.data]) {
+    for (const secret of [...secrets, lab.data]) {
       check(!env.includes(secret), `the build environment holds no ${secret}`);
     }
+  }
+  // The release check: a copy of the database, nothing else from the data folder.
+  const checkEnv = read(join(lab.releases, target, ".release-check-env.txt"));
+  check(checkEnv.includes(`AADI_DB_PATH=${join(lab.data, "backups", ".release-check-")}`) && !checkEnv.includes(`=${join(lab.data, "aadi.db")}`),
+    "the release check opened a copy in shared/backups, never the live database");
+  for (const secret of secrets) {
+    check(!checkEnv.includes(secret), `the release check's environment holds no ${secret}`);
   }
   for (const name of readdirSync(join(lab.releases, target))) {
     const path = join(lab.releases, target, name);
@@ -415,135 +551,155 @@ await section("a deploy: held through quiesce, backup and switch; the restart is
   }
   check(!existsSync(join(lab.releases, target, ".env")) && !existsSync(join(lab.releases, target, "aadi.db")), "no runtime file is inside the release");
 
-  // A failure after the shutdown: the next deploy finds an unclean shutdown.
+  // A stop not shown safe (a write still in flight at exit): nothing is switched, nothing
+  // is held, and the release Aadi ran starts again.
   writeFileSync(join(lab.data, "fake-unclean"), "1");
   const runningPid = appPid(lab);
   const failed = deploy(lab, lab.shas[2]!);
-  check(failed.status === 1 && failed.out.includes("FAILED: the shutdown was not clean"), `the deploy stops on an unclean shutdown: ${failed.out.split("\n").slice(-8).join(" | ")}`);
-  check(failed.out.includes("Recovery:") && failed.out.includes("--resume") && failed.out.includes(`${lab.shas[2]} --retry`), "it prints how to start the previous release and how to retry");
+  rmSync(join(lab.data, "fake-unclean"));
+  check(failed.status === 1 && failed.out.includes(`FAILED: Aadi pid ${runningPid} was not shown to have stopped safely`) && failed.out.includes('"writesInFlightAtExit":1'),
+    `the deploy stops on a write in flight at exit: ${failed.out.split("\n").slice(-8).join(" | ")}`);
+  check(failed.out.includes("Nothing was switched.") && failed.out.includes(`Retry: npm run deploy -- ${lab.shas[2]}`), "it says nothing was switched, and the retry is the same command");
   const failedState = state(lab);
-  check(failedState.state === "failed" && String(failedState.reason).includes("not clean"), "deploy-state.json says failed with the reason");
-  check(read(join(lab.data, "supervisor/hold")).includes(`deploy ${lab.shas[2]} failed`), "the supervisor stays held");
-  check(pointsTo(join(lab.home, "current")) === `releases/${target}`, "current was not switched");
-  const startsAfterStop = starts(lab).length;
-  await sleep(4_000);
-  check(!alive(runningPid) && appPid(lab) === undefined && starts(lab).length === startsAfterStop, "nothing restarted after the failure");
-  check(!existsSync(join(lab.data, "backups")) || readdirSync(join(lab.data, "backups")).length === 1, "no backup was taken after an unclean shutdown");
+  check(failedState.state === "failed" && String(failedState.reason).includes("stopped safely"), "deploy-state.json says failed with the reason");
+  check(!existsSync(join(lab.data, "supervisor/hold")) && pointsTo(join(lab.home, "current")) === `releases/${target}`, "nothing was held or switched");
+  const back = await waitFor("the running release started again", () => alive(appPid(lab)) && appPid(lab) !== runningPid && heartbeat(lab).pid === appPid(lab));
+  check(back && heartbeat(lab).sha === target, "the supervisor starts the release Aadi ran again, unchanged");
+  check(backupFiles(lab).filter((name) => name.endsWith(".db")).length === 1, "no backup was taken after a stop that was not shown safe");
   const status = deploy(lab, "--status");
-  check(status.out.includes("state:    failed") && status.out.includes("Supervisor: held") && status.out.includes("Aadi: not running"), "--status reports the failure and the hold");
+  check(status.out.includes("state:    failed") && status.out.includes("Supervisor: running, not held") && status.out.includes("Aadi: running"), "--status reports the failure; Aadi runs");
   await stopSupervisor(supervisor);
 });
 
-await section("an unresolved Calendar write keeps blocking deploys across a restart, --resume and --retry", async () => {
+await section("a release that does not stay up is held, never rolled back; the next deploy goes on; rollback is the owner's", async () => {
+  const { lab, supervisor } = await runningLab({ CRASH_LIMIT: "20" });
+  const [first, failing, fixed] = lab.shas as [string, string, string];
+  writeFileSync(join(lab.data, "fake-exit-after-ms"), "3000");
+  const failed = run(lab, join(PHONE, "deploy.sh"), [failing], { STABLE_WINDOW_S: "5" });
+  check(failed.status === 1 && failed.out.includes("did not stay up for 5s"), `the deploy fails on stability: ${failed.out.split("\n").slice(-6).join(" | ")}`);
+  check(failed.out.includes("npm run deploy -- --resume") && failed.out.includes("npm run deploy -- --rollback --yes") && failed.out.includes(`Retry: npm run deploy -- ${failing}`),
+    "it says how to keep it, go back or retry");
+  check(read(join(lab.data, "supervisor/hold")).includes(`deploy ${failing} failed`), "the supervisor is held");
+  check(pointsTo(join(lab.home, "current")) === `releases/${failing}` && pointsTo(join(lab.home, "previous")) === `releases/${first}`, "nothing rolled back: current stays");
+  const quiet = await waitFor("nothing running while held", () => !alive(appPid(lab)), 30_000);
+  check(quiet && state(lab).state === "failed", "nothing restarts while held; the state says failed");
+  rmSync(join(lab.data, "fake-exit-after-ms"));
+
+  const next = deploy(lab, fixed);
+  check(next.status === 0 && next.out.includes("The last deploy did not finish (state: failed)"), `the next deploy goes on from the failure: ${next.out.split("\n").slice(-4).join(" | ")}`);
+  check(pointsTo(join(lab.home, "current")) === `releases/${fixed}` && pointsTo(join(lab.home, "previous")) === `releases/${first}`,
+    `previous stays the last stable release, not the one that failed (${pointsTo(join(lab.home, "previous"))})`);
+  check(!existsSync(join(lab.data, "supervisor/hold")) && heartbeat(lab).sha === fixed, "the hold is gone and the new release runs");
+
+  const plan = deploy(lab, "--rollback");
+  check(plan.status === 0 && plan.out.includes("Rollback plan (owner-authorized only)") && plan.out.includes("Nothing was done. To proceed: npm run deploy -- --rollback --yes"),
+    `without --yes a rollback only prints its plan: ${plan.out}`);
+  check(pointsTo(join(lab.home, "current")) === `releases/${fixed}` && heartbeat(lab).sha === fixed, "and changes nothing");
+  const rolled = deploy(lab, "--rollback", "--yes");
+  check(rolled.status === 0 && rolled.out.includes(`Rolled back: ${first} is running`), `with --yes it rolls back: ${rolled.out.split("\n").slice(-3).join(" | ")}`);
+  check(pointsTo(join(lab.home, "current")) === `releases/${first}` && pointsTo(join(lab.home, "previous")) === `releases/${fixed}` && heartbeat(lab).sha === first,
+    "the previous release runs; the one it left is now previous");
+  check(state(lab).kind === "rollback" && state(lab).state === "stable", "the rollback ends stable");
+  await stopSupervisor(supervisor);
+});
+
+await section("an unresolved Calendar write recorded at a shutdown is kept, reported, never deleted, and blocks no deploy", async () => {
   const { lab, supervisor } = await runningLab();
-  const target = lab.shas[1]!;
   const dbPath = join(lab.data, "aadi.db");
-  // 1. The shutdown for a deploy leaves a Calendar insert unresolved and records it.
-  writeFileSync(join(lab.data, "fake-uncertain-calendar"), "1");
-  const first = deploy(lab, target);
-  check(first.status === 1 && first.out.includes("FAILED: the shutdown was not clean"), `the deploy stops on the uncertain write: ${first.out.split("\n").slice(-6).join(" | ")}`);
-  rmSync(join(lab.data, "fake-uncertain-calendar"));
-  const recorded = (() => {
+  const records = () => {
     const handle = new Database(dbPath, { readonly: true });
     try {
-      return handle.prepare("SELECT id, recorded_at FROM uncertain_external_writes").all() as Array<{ id: string; recorded_at: string }>;
+      return handle.prepare("SELECT id FROM uncertain_external_writes").all() as Array<{ id: string }>;
     } finally {
       handle.close();
     }
-  })();
-  check(recorded.length === 1, "the uncertain Calendar write is in the database");
-  // 2. The documented recovery: --resume starts a new process on the old release.
-  const resumed = deploy(lab, "--resume");
-  check(resumed.status === 0, "--resume releases the hold");
-  await waitFor("a new process", () => alive(appPid(lab)) && heartbeat(lab).pid === appPid(lab) && heartbeat(lab).sha === lab.shas[0]);
-  const restartedPid = appPid(lab);
-  const beat = JSON.parse(read(join(lab.data, ".aadi-heartbeat"))) as { startedAt: string };
-  check(Date.parse(beat.startedAt) > Date.parse(recorded[0]?.recorded_at ?? ""), "the new process started after the record was written");
-  // 3. A retry refuses before stopping anything.
-  const retry = deploy(lab, target, "--retry");
-  check(retry.status === 1 && retry.out.includes("FAILED (Aadi untouched): external writes are unresolved") && retry.out.includes("uncertain_external_writes") && retry.out.includes("calendar"),
-    `--retry is refused while the record remains: ${retry.out.split("\n").slice(-4).join(" | ")}`);
-  check(appPid(lab) === restartedPid && alive(restartedPid) && !existsSync(join(lab.data, "supervisor/hold")), "Aadi was not stopped or held");
-  check(pointsTo(join(lab.home, "current")) === `releases/${lab.shas[0]}` && state(lab).state === "failed", "nothing was switched; the state says failed");
-  // 4. The check itself, after the stop, ignores when any process started.
-  const direct = spawnSync(process.execPath, [join(PHONE, "deploy-tool.cjs"), "check-writes", join(lab.releases, lab.shas[0]!), dbPath, "all"], { encoding: "utf8" });
-  check(direct.status === 1 && direct.stdout.includes(recorded[0]?.id ?? "missing"), "check-writes all names the record");
-  const again = new Database(dbPath, { readonly: true });
-  check((again.prepare("SELECT COUNT(*) AS n FROM uncertain_external_writes").get() as { n: number }).n === 1, "the record was never deleted");
-  again.close();
+  };
+  // The shutdown for this deploy leaves a Calendar insert unresolved and records it.
+  writeFileSync(join(lab.data, "fake-uncertain-calendar"), "1");
+  const firstPid = appPid(lab);
+  const first = deploy(lab, lab.shas[1]!);
+  rmSync(join(lab.data, "fake-uncertain-calendar"));
+  check(first.status === 0, `the deploy succeeds: ${first.out.split("\n").slice(-4).join(" | ")}`);
+  check(first.out.includes(`Stopped safely: {"pid":${firstPid},"writesInFlightAtExit":0,"uncertainRecorded":1`), "the stop was safe: nothing in flight; one outcome recorded as unknown");
+  check(first.out.includes("Release check: 1 unresolved external write(s), kept in the database and refused by this release (never retried)") && first.out.includes(`write:calendar-${firstPid}`),
+    "the release check reports it by name");
+  check(String(state(lab).unresolved_writes) === "1", "deploy-state.json records how many");
+  check(records().length === 1, "the record is in the database");
+  const archived = backupFiles(lab).find((name) => name.startsWith(`shutdown-report-${firstPid}-`));
+  check(archived !== undefined && read(join(lab.data, "backups", archived)).includes(`write:calendar-${firstPid}`), "the shutdown report naming it is kept with the backups");
+  // Later deploys go on with the record still there; nothing deletes it.
+  const second = deploy(lab, lab.shas[2]!);
+  check(second.status === 0 && second.out.includes("Release check: 1 unresolved external write(s)"), "the next deploy reports it again and goes on");
+  check(records().length === 1 && records()[0]?.id === `write:calendar-${firstPid}`, "the record was never deleted");
   await stopSupervisor(supervisor);
 });
 
-await section("check-writes blocks every unknown provider outcome, however old and whatever the owner was told", () => {
-  const dir = mkdtempSync(join(tmpdir(), "aadi-writes-"));
-  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-  const dbPath = join(dir, "aadi.db");
-  const handle = new Database(dbPath);
-  handle.exec(`
-    CREATE TABLE scheduled_sends (id INTEGER PRIMARY KEY, status TEXT, claimed_at TEXT);
-    CREATE TABLE sales_sequences (id INTEGER PRIMARY KEY, status TEXT, stop_reason TEXT);
-    CREATE TABLE sales_sequence_steps (sequence_id INTEGER, step_no INTEGER, status TEXT, claimed_at TEXT);
-    CREATE TABLE command_sends (idem_key TEXT, status TEXT, created_at TEXT);
-    CREATE TABLE pending_actions (draft_id TEXT, google_account TEXT, status TEXT, sent_message_id TEXT);
-    CREATE TABLE unconfirmed_draft_deliveries (account TEXT, draft_id TEXT, attempted_at TEXT);
-    -- Outcome unknown: a live claim, a stale claim the owner was told about ('failed' with a claim).
-    -- Outcome recorded: sent, never claimed, or released.
-    INSERT INTO scheduled_sends VALUES (1, 'sending', '2020-01-01T00:00:00.000Z'), (2, 'failed', '2020-01-01T00:00:00.000Z'),
-      (3, 'failed', NULL), (4, 'sent', '2020-01-01T00:00:00.000Z'), (5, 'cancelled', NULL);
-    INSERT INTO sales_sequences VALUES (1, 'stopped', 'send_unconfirmed'), (2, 'active', NULL);
-    INSERT INTO sales_sequence_steps VALUES (1, 2, 'sending', '2020-01-01T00:00:00.000Z'), (2, 1, 'sending', '2030-01-01T00:00:00.000Z'),
-      (2, 2, 'planned', NULL), (1, 1, 'sent', '2020-01-01T00:00:00.000Z');
-    INSERT INTO command_sends VALUES ('old-unconfirmed', 'unconfirmed', '2020-01-01 00:00:00'), ('old-sending', 'sending', '2020-01-01 00:00:00'),
-      ('running-process', 'sending', '2030-01-01 00:00:00'), ('done', 'sent', '2020-01-01 00:00:00');
-    INSERT INTO pending_actions VALUES ('d-sent', 'personal', 'sent', 'gmail-id-1');
-    INSERT INTO unconfirmed_draft_deliveries VALUES ('personal', 'd-sent', '2020-01-01 00:00:00'), ('work', 'd-unknown', '2020-01-01 00:00:00');
-  `);
-  handle.close();
-  const tool = (...args: string[]) => spawnSync(process.execPath, [join(PHONE, "deploy-tool.cjs"), ...args], { encoding: "utf8" });
-  type Found = Record<string, { count: number; rows: Array<{ ref: string }> }>;
-  const refs = (found: Found, table: string) => (found[table]?.rows ?? []).map((row) => row.ref).sort();
-  const all = tool("check-writes", ROOT, dbPath, "all");
-  const found = JSON.parse(all.stdout || "{}") as Found;
-  check(all.status === 1, "unknown outcomes block");
-  check(JSON.stringify(refs(found, "scheduled_sends")) === JSON.stringify(["scheduled send 1 (sending)", "scheduled send 2 (failed)"]),
-    `a claimed scheduled send blocks while 'sending' and after a stale claim is moved to 'failed'; never-claimed, sent and cancelled ones pass (${refs(found, "scheduled_sends").join(", ")})`);
-  check(JSON.stringify(refs(found, "sales_sequence_steps")) === JSON.stringify(["sequence 1 step 2", "sequence 2 step 1"]),
-    "a 'sending' step blocks even though its sequence was stopped as send_unconfirmed and the owner told");
-  check(JSON.stringify(refs(found, "command_sends")) === JSON.stringify(["command send old-sending (sending)", "command send old-unconfirmed (unconfirmed)", "command send running-process (sending)"]),
-    "'sending' and 'unconfirmed' command sends block (being told and never retried settles nothing); 'sent' passes");
-  check(JSON.stringify(refs(found, "unconfirmed_draft_deliveries")) === JSON.stringify(["draft personal:d-sent", "draft work:d-unknown"]),
-    "every leftover draft delivery attempt blocks, even beside a card recorded as sent");
-  const before = tool("check-writes", ROOT, dbPath, "before-stop", "2026-12-03T00:00:00.000Z");
-  const early = JSON.parse(before.stdout || "{}") as Found;
-  check(before.status === 1 && JSON.stringify(refs(early, "command_sends")) === JSON.stringify(["command send old-sending (sending)", "command send old-unconfirmed (unconfirmed)"]),
-    "before the stop only the running process's own live claims wait; old claims and settled unknowns already block");
-  check(refs(early, "sales_sequence_steps").join() === "sequence 1 step 2" && refs(early, "scheduled_sends").length === 2, "the same holds for steps and scheduled sends");
-  const unknownStart = JSON.parse(tool("check-writes", ROOT, dbPath, "before-stop", "-").stdout || "{}") as Found;
-  check(refs(unknownStart, "command_sends").join() === "command send old-unconfirmed (unconfirmed)" && refs(unknownStart, "scheduled_sends").join() === "scheduled send 2 (failed)",
-    "with the running process's start unknown, settled unknowns still block before the stop");
-  const clean = new Database(dbPath);
-  clean.exec(`DELETE FROM scheduled_sends WHERE id IN (1, 2); DELETE FROM sales_sequence_steps WHERE status = 'sending';
-    DELETE FROM command_sends WHERE status != 'sent'; DELETE FROM unconfirmed_draft_deliveries;`);
-  clean.close();
-  check(tool("check-writes", ROOT, dbPath, "all").status === 0, "only recorded outcomes left: nothing blocks");
+await section("a release that would repeat an unresolved write is refused before the switch; the release Aadi ran starts again", async () => {
+  const { lab, supervisor } = await runningLab();
+  const firstPid = appPid(lab);
+  dbExec(lab, "CREATE TABLE fake_unprotected (id INTEGER)");
+  const refused = deploy(lab, lab.shas[1]!);
+  check(refused.status === 1 && refused.out.includes(`release ${lab.shas[1]} would run an unresolved external write again`) && refused.out.includes("scheduled send 9 (failed)"),
+    `refused, naming the write: ${refused.out.split("\n").slice(-6).join(" | ")}`);
+  check(refused.out.includes("Nothing was switched.") && pointsTo(join(lab.home, "current")) === `releases/${lab.shas[0]}` && !existsSync(join(lab.data, "supervisor/hold")),
+    "nothing was switched or held");
+  const back = await waitFor("the running release started again", () => alive(appPid(lab)) && appPid(lab) !== firstPid && heartbeat(lab).pid === appPid(lab));
+  check(back && heartbeat(lab).sha === lab.shas[0], "the release Aadi ran starts again, unchanged");
+  check(state(lab).state === "failed" && String(state(lab).reason).includes("would run an unresolved external write again"), "the state says why");
+  await stopSupervisor(supervisor);
 });
 
-await section("a shutdown report that is not clean is refused even with nothing in flight", () => {
+await section("a deploy refuses without enough free space, before building or stopping anything", async () => {
+  const { lab, supervisor } = await runningLab();
+  const firstPid = appPid(lab);
+  const refused = run(lab, join(PHONE, "deploy.sh"), [lab.shas[1]!], { MIN_FREE_MB: "1000000000" });
+  check(refused.status === 1 && refused.out.includes("not enough free space") && refused.out.includes("Aadi was not stopped and still runs"),
+    `refused: ${refused.out.split("\n").slice(-4).join(" | ")}`);
+  check(!existsSync(join(lab.releases, lab.shas[1]!)) && appPid(lab) === firstPid && alive(firstPid), "nothing was built or stopped");
+  await stopSupervisor(supervisor);
+});
+
+await section("a deploy starts the supervisor when none runs, and none of its locks reach it", async () => {
+  const lab = makeLab();
+  const built = deploy(lab, "--build-only", lab.shas[0]!);
+  check(built.status === 0, "release built");
+  symlinkSync(`releases/${lab.shas[0]}`, join(lab.home, "current"));
+  const bin = fakeTmux(lab.dir, lab.data);
+  // As after npm run phone:pause: no supervisor and no tmux session.
+  const result = run(lab, join(PHONE, "deploy.sh"), [lab.shas[1]!], { PATH: `${bin}:${lab.env.PATH ?? ""}` });
+  check(result.status === 0 && result.out.includes("The supervisor is not running; starting it in tmux session aadi"), `the deploy starts it: ${result.out.split("\n").slice(-4).join(" | ")}`);
+  check(starts(lab).length === 1 && starts(lab)[0]?.endsWith(lab.shas[1]!), `only the new release was started (${starts(lab).join(", ")})`);
+  const supervisorPid = Number(read(join(lab.data, "supervisor/supervisor.pid")).trim());
+  const tmuxPid = Number(read(join(lab.dir, "tmux/new-session.pid")).trim());
+  const locks = [join(lab.home, "deploy.lock"), join(lab.data, "supervisor/stop.lock")];
+  for (const [who, pid] of [["the supervisor", supervisorPid], ["its tmux command", tmuxPid], ["Aadi", appPid(lab)]] as const) {
+    check(!openFiles(pid).some((file) => locks.includes(file)), `${who} holds neither the deploy lock nor the stop lock`);
+  }
+  check(lockFree(join(lab.home, "deploy.lock")) && lockFree(join(lab.data, "supervisor/stop.lock")), "both locks are free once the deploy ends");
+  await stopStarted(lab);
+});
+
+await section("the shutdown report blocks only a write in flight at exit, a missing report or another process's report", () => {
   const dir = mkdtempSync(join(tmpdir(), "aadi-report-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, "shutdown-report.json");
-  const verdict = (report: Record<string, unknown>) => {
-    writeFileSync(file, JSON.stringify(report));
-    return spawnSync(process.execPath, [join(PHONE, "deploy-tool.cjs"), "shutdown-report", file, "4242"], { encoding: "utf8" }).status;
+  const verdict = (report?: Record<string, unknown>) => {
+    rmSync(file, { force: true });
+    if (report) {
+      writeFileSync(file, JSON.stringify(report));
+    }
+    return spawnSync(process.execPath, [join(PHONE, "deploy-tool.cjs"), "shutdown-report", file, "4242"], { encoding: "utf8" });
   };
   const base = { pid: 4242, writesInFlightAtExit: 0, uncertainPersisted: [], uncertainNotPersisted: [], persistenceFailures: [] };
-  check(verdict({ ...base, clean: true }) === 0, "a clean report passes");
+  check(verdict({ ...base, clean: true }).status === 0, "a clean report passes");
   const lost = { id: "write:x", kind: "google POST", target: "calendar", startedAt: "2026-12-03T00:00:00.000Z" };
-  check(verdict({ ...base, uncertainNotPersisted: [lost], persistenceFailures: [{ ...lost, operation: "record" }], clean: false }) === 1,
-    "an uncertain write that could not be recorded is refused");
-  check(verdict({ ...base, persistenceFailures: [{ ...lost, operation: "clear" }], clean: false }) === 1, "a record that could not be cleared is refused");
-  check(verdict({ ...base }) === 1, "a report that does not say clean is refused");
-  check(verdict({ ...base, pid: 1, clean: true }) === 1, "another process's report is refused");
+  const history = verdict({ ...base, uncertainPersisted: [lost], uncertainNotPersisted: [lost], persistenceFailures: [{ ...lost, operation: "record" }], clean: false });
+  check(history.status === 0 && history.stdout.includes('"uncertainRecorded":1,"uncertainNotRecorded":1,"recordFailures":1,"clean":false'),
+    `unknown outcomes are reported, not blocking, when nothing was in flight at exit: ${history.stdout}`);
+  check(verdict({ ...base, writesInFlightAtExit: 1, clean: false }).status === 1, "a write still in flight at exit is refused");
+  check(verdict({ pid: 4242, clean: true }).status === 1, "a report that does not say what was in flight is refused");
+  check(verdict({ ...base, pid: 1, clean: true }).status === 1, "another process's report is refused");
+  check(verdict().status === 1, "no report is refused");
 });
 
 await section("the supervisor stops after CRASH_LIMIT crashes and says why", async () => {
@@ -565,6 +721,7 @@ function fakeRelease(lab: Lab, sha: string, supports: number[], mtime: Date): vo
   mkdirSync(join(dir, "dist"), { recursive: true });
   writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "fake-aadi", aadiRelease: { schemaVersion: Math.max(...supports), supportsSchemaVersions: supports } }));
   writeFileSync(join(dir, "dist/index.js"), FAKE_APP);
+  writeFileSync(join(dir, "dist/release_check.js"), FAKE_RELEASE_CHECK);
   writeFileSync(join(dir, "RELEASE_SHA"), `${sha}\n`);
   writeFileSync(join(dir, ".aadi-release-built"), "");
   symlinkSync(join(ROOT, "node_modules"), join(dir, "node_modules"));
@@ -597,6 +754,8 @@ await section("pruning keeps the active, previous and in-progress releases", () 
   const abandoned = join(lab.releases, `.build-${"8".repeat(40)}-999999`);
   mkdirSync(inProgress);
   mkdirSync(abandoned);
+  mkdirSync(join(lab.data, "backups"), { recursive: true });
+  writeFileSync(join(lab.data, "backups/.release-check-999999.db"), "left by an interrupted check");
   const pruned = deploy(lab, "--prune");
   check(pruned.status === 0, "--prune succeeds");
   const left = readdirSync(lab.releases).sort();
@@ -604,6 +763,7 @@ await section("pruning keeps the active, previous and in-progress releases", () 
   check(left.includes(`.build-${"7".repeat(40)}-${builder.pid}`), "a release still being built is kept");
   check(left.includes(names[5]!) && !left.includes(names[2]!) && !left.includes(names[3]!) && !left.includes(names[4]!), `the newest other fills KEEP_RELEASES=3 and older ones go (${left.join(" ")})`);
   check(!existsSync(abandoned), "an abandoned build folder is removed");
+  check(!existsSync(join(lab.data, "backups/.release-check-999999.db")), "a release-check copy left by an interrupted deploy is removed");
   builder.kill("SIGTERM");
 });
 
@@ -635,12 +795,12 @@ case "$last" in
 esac
 `);
   const before = ["aadi.db", ".env", "google-token.json"].map((name) => read(join(old, name)));
-  const result = run(lab, join(PHONE, "migrate-to-releases.sh"), ["cutover", sha], {
+  const result = run(lab, join(PHONE, "migrate-to-releases.sh"), [sha], {
     PATH: `${migrateBin}:${lab.env.PATH ?? ""}`,
     AADI_OLD_DIR: old,
     AADI_BOOT_SCRIPT: boot,
   });
-  check(result.status === 1 && result.out.includes("REFUSED: google-token.json differs"), `the cutover is refused: ${result.out}`);
+  check(result.status === 1 && result.out.includes("REFUSED: google-token.json differs"), `the migration is refused: ${result.out}`);
   check(result.out.includes("checksum mismatch for google-token.json"), "it names the checksum mismatch");
   check(!existsSync(join(lab.data, "aadi.db")) && !existsSync(join(lab.home, "current")), "no database was moved and nothing was started");
   check(["aadi.db", ".env", "google-token.json"].every((name, index) => read(join(old, name)) === before[index]), "the old folder is unchanged");
@@ -648,6 +808,7 @@ esac
 
 // The old layout's Aadi, run by the test as `cd ~/aadi-agent && while true; ...` would be.
 // 7bc7704: a bare ISO heartbeat; SIGTERM stops its polling but nothing ends the process.
+// A hang-up (npm run phone:pause closes tmux session aadi) ends it at once.
 const OLD_LEGACY_APP = `
 const fs = require("fs");
 fs.appendFileSync("old-starts.log", process.pid + "\\n");
@@ -661,48 +822,12 @@ process.once("SIGTERM", () => {
 });
 `;
 
-// Newer code in the old folder: says in its heartbeat that it drains and reports, and on
-// SIGTERM drains (old-drain-ms), writes shutdown-report.json and exits; old-unclean makes
-// the report not clean; old-never-exits keeps it draining.
-const OLD_CAPABLE_APP = `
-const fs = require("fs");
-const flag = (name) => fs.existsSync(name);
-fs.appendFileSync("old-starts.log", process.pid + "\\n");
-const startedAt = new Date().toISOString();
-let count = 0;
-const beat = () => {
-  count += 1;
-  fs.writeFileSync(".aadi-heartbeat.tmp", JSON.stringify({ at: new Date().toISOString(), sha: "", pid: process.pid, startedAt, getUpdatesCompleted: count, shutdownReport: true }));
-  fs.renameSync(".aadi-heartbeat.tmp", ".aadi-heartbeat");
-};
-beat();
-const timer = setInterval(beat, 300);
-process.on("SIGTERM", () => {
-  clearInterval(timer);
-  fs.appendFileSync("old-sigterm.log", process.pid + "\\n");
-  const draining = setInterval(() => {}, 1000);
-  if (flag("old-never-exits")) return;
-  const drainMs = flag("old-drain-ms") ? Number(fs.readFileSync("old-drain-ms", "utf8")) : 0;
-  setTimeout(() => {
-    const unclean = flag("old-unclean");
-    const lost = { id: "write:old", kind: "google POST", target: "calendar", startedAt };
-    fs.writeFileSync("shutdown-report.json", JSON.stringify({
-      pid: process.pid, writesInFlightAtExit: 0, uncertainPersisted: [],
-      uncertainNotPersisted: unclean ? [lost] : [], persistenceFailures: unclean ? [{ ...lost, operation: "record" }] : [],
-      clean: !unclean,
-    }));
-    fs.appendFileSync("old-exits.log", process.pid + " " + Date.now() + "\\n");
-    clearInterval(draining);
-    process.exit(0);
-  }, drainMs);
-});
-`;
-
 interface MigrationLab {
   lab: Lab;
   old: string;
   sha: string;
   tmux: string;
+  boot: string;
   env: NodeJS.ProcessEnv;
   loopPid?: number;
 }
@@ -725,8 +850,11 @@ function oldStarts(m: MigrationLab): number[] {
   return read(join(m.old, "old-starts.log")).split("\n").filter(Boolean).map(Number);
 }
 
-/** A phone still on ~/aadi-agent, with releases/<sha> prepared and a fake tmux. */
-function migrationLab(app?: "legacy" | "capable", extraEnv: NodeJS.ProcessEnv = {}): MigrationLab {
+// The boot script 7bc7704 uses: the old loop.
+const OLD_BOOT = "cd ~/aadi-agent && while true; do npm start; sleep 5; done\n";
+
+/** A phone still on ~/aadi-agent, releases/<sha> built, a fake tmux; the old Aadi running in its loop if asked. */
+function migrationLab(oldRunning: boolean, extraEnv: NodeJS.ProcessEnv = {}): MigrationLab {
   const lab = makeLab();
   const old = join(lab.dir, "aadi-agent");
   mkdirSync(old);
@@ -739,48 +867,24 @@ function migrationLab(app?: "legacy" | "capable", extraEnv: NodeJS.ProcessEnv = 
   rmSync(join(lab.data, "aadi.db"));
   const sha = "d".repeat(40);
   fakeRelease(lab, sha, [0, 1], new Date());
-  // A built release carries the phone scripts.
+  // A built release carries the phone scripts and the boot script.
   mkdirSync(join(lab.releases, sha, "scripts"));
   symlinkSync(PHONE, join(lab.releases, sha, "scripts/phone"));
   copyFileSync(join(ROOT, "scripts/write-version.sh"), join(lab.releases, sha, "scripts/write-version.sh"));
-  const boot = join(lab.dir, "start-aadi.sh");
-  writeFileSync(boot, "sh $HOME/aadi/current/scripts/phone/supervise.sh\n");
-  const tmux = join(lab.dir, "tmux");
-  const fakeBin = join(lab.dir, "migrate-bin");
-  mkdirSync(tmux);
-  mkdirSync(fakeBin);
-  // tmux: the pane file holds session aadi's pane process. new-session really starts the
-  // command, detached from the caller's output, as tmux would.
-  writeExecutable(join(fakeBin, "tmux"), `#!/bin/sh
-dir="${tmux}"
-echo "$*" >> "$dir/calls.log"
-case "$1" in
-  has-session) [ -f "$dir/pane" ] && kill -0 "$(cat "$dir/pane")" 2>/dev/null ;;
-  list-panes) cat "$dir/pane" 2>/dev/null ;;
-  kill-session) [ -f "$dir/pane" ] && kill -HUP "$(cat "$dir/pane")" 2>/dev/null; rm -f "$dir/pane"; exit 0 ;;
-  new-session) for last; do :; done; sh -c "$last" > "$dir/session.log" 2>&1 < /dev/null & echo $! > "$dir/pane"; echo $! > "$dir/new-session.pid"; exit 0 ;;
-  *) exit 0 ;;
-esac
-`);
-  cleanups.unshift(() => {
-    const supervisor = Number(read(join(tmux, "new-session.pid")).trim());
-    if (supervisor) {
-      try {
-        process.kill(supervisor, "SIGTERM");
-      } catch {
-        // gone
-      }
-    }
-  });
+  copyFileSync(join(ROOT, "scripts/phone-boot.sh"), join(lab.releases, sha, "scripts/phone-boot.sh"));
+  const boot = join(lab.dir, "boot/start-aadi.sh");
+  mkdirSync(join(lab.dir, "boot"));
+  writeFileSync(boot, OLD_BOOT);
+  const bin = fakeTmux(lab.dir, lab.data);
   const m: MigrationLab = {
-    lab, old, sha, tmux,
-    env: { PATH: `${fakeBin}:${lab.env.PATH ?? ""}`, AADI_OLD_DIR: old, AADI_BOOT_SCRIPT: boot, EXIT_GRACE_S: "4", ...extraEnv },
+    lab, old, sha, tmux: join(lab.dir, "tmux"), boot,
+    env: { PATH: `${bin}:${lab.env.PATH ?? ""}`, AADI_OLD_DIR: old, AADI_BOOT_SCRIPT: boot, ...extraEnv },
   };
-  if (app) {
-    writeFileSync(join(old, "old-app.js"), app === "legacy" ? OLD_LEGACY_APP : OLD_CAPABLE_APP);
+  if (oldRunning) {
+    writeFileSync(join(old, "old-app.js"), OLD_LEGACY_APP);
     const loop = spawn("sh", ["-c", "while true; do node old-app.js; sleep 1; done"], { cwd: old, detached: true, stdio: "ignore" });
     m.loopPid = loop.pid;
-    writeFileSync(join(tmux, "pane"), `${loop.pid}\n`);
+    writeFileSync(join(m.tmux, "pane"), `${loop.pid}\n`);
     cleanups.unshift(() => {
       for (const signal of ["SIGCONT", "SIGKILL"] as const) {
         try {
@@ -795,83 +899,90 @@ esac
 }
 
 function migrate(m: MigrationLab): { status: number | null; out: string } {
-  return run(m.lab, join(PHONE, "migrate-to-releases.sh"), ["cutover", m.sha], m.env, 180_000);
+  return run(m.lab, join(PHONE, "migrate-to-releases.sh"), [m.sha], m.env, 180_000);
 }
 
 function nothingMoved(m: MigrationLab): boolean {
   return !existsSync(join(m.lab.data, "aadi.db")) && !existsSync(join(m.lab.home, "current")) && !existsSync(join(m.old, "MOVED-TO-RELEASE-LAYOUT.txt"));
 }
 
-await section("the migration never stops old code that cannot show its writes finished (7bc7704), and touches nothing", async () => {
-  const m = migrationLab("legacy");
+/** The owner's one-time step: npm run phone:pause closes tmux session aadi, which hangs up the old loop and its Aadi. */
+async function ownerPause(m: MigrationLab): Promise<void> {
+  const oldApp = oldStarts(m)[0];
+  process.kill(-m.loopPid!, "SIGHUP");
+  rmSync(join(m.tmux, "pane"), { force: true });
+  await waitFor("the old Aadi gone", () => gone(oldApp) && gone(m.loopPid));
+}
+
+await section("the migration never stops or signals the old Aadi (7bc7704): it refuses, touching nothing, and names the owner's one step", async () => {
+  const m = migrationLab(true);
   await waitFor("the old Aadi running", () => oldStarts(m).length === 1 && read(join(m.old, ".aadi-heartbeat")) !== "");
   const oldApp = oldStarts(m)[0];
   const result = migrate(m);
-  check(result.status === 1 && result.out.includes("REFUSED: the old Aadi") && result.out.includes("cannot show that its external writes have finished") && result.out.includes("7bc7704"),
-    `the cutover refuses and names the blocker: ${result.out.split("\n").slice(-3).join(" | ")}`);
-  check(result.out.includes("The old Aadi was not touched and runs as before. Nothing was moved."), "it says nothing was touched");
-  check(!existsSync(join(m.old, "old-sigterm.log")) && alive(oldApp), "no SIGTERM was sent; the old Aadi still runs");
+  check(result.status === 1 && result.out.includes("REFUSED: the old Aadi is still running") && result.out.includes("npm run phone:pause") && result.out.includes("7bc7704"),
+    `the migration refuses and names the one owner step: ${result.out.split("\n").slice(-3).join(" | ")}`);
+  check(result.out.includes("The old Aadi was not touched"), "it says the old Aadi was not touched");
+  check(!existsSync(join(m.old, "old-sigterm.log")) && alive(oldApp), "no signal was sent; the old Aadi still runs");
   check(alive(m.loopPid) && procState(m.loopPid) !== "T", "its restart loop runs and was not paused");
-  check(!read(join(m.tmux, "calls.log")).includes("kill-session") && !existsSync(join(m.lab.data, "supervisor/old-aadi-stop")), "the old tmux session was not closed; no stop was recorded");
-  check(nothingMoved(m), "nothing was moved or started");
+  check(!read(join(m.tmux, "calls.log")).includes("kill-session") && !read(join(m.tmux, "calls.log")).includes("new-session"), "the old tmux session was not closed and nothing was started");
+  check(nothingMoved(m) && read(m.boot) === OLD_BOOT, "nothing was moved, and the boot script is unchanged");
+  check(state(m.lab).kind === "migration" && state(m.lab).state === "failed" && String(state(m.lab).reason).includes("phone:pause"), "--status shows why it stopped");
 });
 
-await section("the migration waits for the old Aadi's own exit and clean report, then requires stability", async () => {
-  const m = migrationLab("capable", { STABLE_WINDOW_S: "3" });
-  writeFileSync(join(m.old, "old-drain-ms"), "3000");
-  await waitFor("the old Aadi running", () => oldStarts(m).length === 1 && read(join(m.old, ".aadi-heartbeat")).includes("shutdownReport"));
-  const oldApp = oldStarts(m)[0];
+await section("after the owner's pause the migration moves everything, starts the release and requires stability", async () => {
+  const m = migrationLab(true, { STABLE_WINDOW_S: "3" });
+  await waitFor("the old Aadi running", () => oldStarts(m).length === 1 && read(join(m.old, ".aadi-heartbeat")) !== "");
+  await ownerPause(m);
+  // A copy from an earlier attempt, of an older state of the old database.
+  const stale = new Database(join(m.lab.data, "aadi.db"));
+  stale.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, text TEXT); INSERT INTO notes (text) VALUES ('stale');");
+  stale.close();
+  const oldFiles = ["aadi.db", ".env", "google-token.json"].map((name) => readFileSync(join(m.old, name)));
   const result = migrate(m);
-  check(result.status === 0 && result.out.includes("Migrated:"), `the cutover completes: ${result.out.split("\n").slice(-4).join(" | ")}`);
+  check(result.status === 0 && result.out.includes("Migrated:"), `the migration completes: ${result.out.split("\n").slice(-4).join(" | ")}`);
   check(inOrder(result.out, [
-    "Paused the old restart loop", `Graceful stop of the old Aadi (pid ${oldApp})`, `The old Aadi (pid ${oldApp}) exited on its own`,
-    `Clean shutdown report for pid ${oldApp}`, "No external write in flight or unresolved in the old database", "The old Aadi is stopped",
-    "Moving the database with the SQLite backup API", "Ready: pid", "Waiting 3s for stability", "Migrated:",
-  ]), "pause, signal, own exit, clean report, write check, close, move, ready, stable: in that order");
-  const exitedAt = Number(read(join(m.old, "old-exits.log")).trim().split(" ")[1]);
-  check(exitedAt > 0 && statSync(join(m.old, "MOVED-TO-RELEASE-LAYOUT.txt")).mtimeMs >= exitedAt, "the database moved only after the old Aadi had exited");
-  check(oldStarts(m).length === 1 && gone(m.loopPid), "the paused loop never restarted it, and ended only afterwards");
-  const calls = read(join(m.tmux, "calls.log"));
-  check(calls.indexOf("kill-session") > 0 && calls.indexOf("kill-session") < calls.indexOf("new-session"), "the old tmux session closed only after the clean stop, before the new one started");
-  check(read(join(m.lab.data, "supervisor/old-aadi-stop")).includes(`pid=${oldApp}`), "the stop was recorded before the signal");
+    "No old Aadi process runs", "Installed the release-aware boot script", "copied .env", "copied google-token.json",
+    "Moving the database with the SQLite backup API", "Release check: no unresolved external write",
+    "The supervisor is not running; starting it in tmux session aadi", "Ready: pid", "Stable:", "Migrated:",
+  ]), "boot script, files, database, release check, start, ready, stable: in that order");
+  const moved = new Database(join(m.lab.data, "aadi.db"), { readonly: true });
+  check((moved.prepare("SELECT text FROM notes").get() as { text: string }).text === "old", "the live database is the old one's data");
+  moved.close();
+  const aside = readdirSync(m.lab.data).find((name) => name.startsWith("aadi.db.unused-"));
+  const asideDb = aside ? new Database(join(m.lab.data, aside), { readonly: true }) : undefined;
+  check(asideDb !== undefined && (asideDb.prepare("SELECT text FROM notes").get() as { text: string }).text === "stale", "the earlier copy was set aside, not deleted");
+  asideDb?.close();
+  check(["aadi.db", ".env", "google-token.json"].every((name, index) => readFileSync(join(m.old, name)).equals(oldFiles[index]!)), "the old folder's files are unchanged");
+  check(read(join(m.lab.data, ".env")) === read(join(m.old, ".env")) && read(join(m.lab.data, "google-token.json")) === read(join(m.old, "google-token.json")), "credentials were copied exactly");
+  check(read(m.boot) === read(join(ROOT, "scripts/phone-boot.sh")) && readdirSync(join(m.lab.dir, "boot")).some((name) => name.startsWith("start-aadi.sh.bak.")),
+    "the release-aware boot script is installed; the old one is kept");
+  check(existsSync(join(m.old, "MOVED-TO-RELEASE-LAYOUT.txt")) && !existsSync(join(m.old, "old-sigterm.log")) && oldStarts(m).length === 1,
+    "the old folder says where Aadi went; the old Aadi was never signalled or started again");
+  check(!read(join(m.lab.releases, m.sha, ".release-check-env.txt")).includes("TELEGRAM_BOT_TOKEN"), "the release check saw no credentials");
   const stages = (state(m.lab).stages ?? {}) as Record<string, string>;
-  check(state(m.lab).state === "stable" && Date.parse(stages.stable ?? "") - Date.parse(stages.ready ?? "") >= 2_000,
+  check(state(m.lab).kind === "migration" && state(m.lab).state === "stable" && Date.parse(stages.stable ?? "") - Date.parse(stages.ready ?? "") >= 2_000,
     `stable only after the stability window (${stages.ready} -> ${stages.stable})`);
+  check(heartbeat(m.lab).sha === m.sha && alive(appPid(m.lab)), "the release runs");
+  const again = migrate(m);
+  check(again.status === 0 && again.out.includes("Already migrated"), "running it again changes nothing");
+  await stopStarted(m.lab);
 });
 
-await section("the migration refuses an unclean old shutdown, keeps the old loop paused and says how to resume it", async () => {
-  const m = migrationLab("capable");
-  writeFileSync(join(m.old, "old-unclean"), "1");
-  await waitFor("the old Aadi running", () => oldStarts(m).length === 1 && read(join(m.old, ".aadi-heartbeat")).includes("shutdownReport"));
-  const result = migrate(m);
-  check(result.status === 1 && result.out.includes("REFUSED: the old Aadi's shutdown was not shown clean"), `refused: ${result.out.split("\n").slice(-5).join(" | ")}`);
-  check(result.out.includes(`kill -CONT ${m.loopPid}`) && procState(m.loopPid) === "T", "the loop stays paused and the output says how to resume it");
-  check(!read(join(m.tmux, "calls.log")).includes("kill-session") && nothingMoved(m), "the old session was not closed and nothing was moved");
-  process.kill(m.loopPid!, "SIGCONT");
-  await waitFor("the old Aadi started again", () => oldStarts(m).length === 2);
-  check(oldStarts(m).length === 2, "resuming the loop starts the old Aadi again unchanged");
-});
-
-await section("the migration never takes elapsed time as proof: an old Aadi still draining is never killed and nothing moves", async () => {
-  const m = migrationLab("capable", { SHUTDOWN_TIMEOUT_S: "2", EXIT_GRACE_S: "4" });
-  writeFileSync(join(m.old, "old-never-exits"), "1");
-  await waitFor("the old Aadi running", () => oldStarts(m).length === 1 && read(join(m.old, ".aadi-heartbeat")).includes("shutdownReport"));
-  const oldApp = oldStarts(m)[0];
-  const result = migrate(m);
-  check(result.status === 1 && result.out.includes(`the old Aadi (pid ${oldApp}) has not exited after 6s`), `refused: ${result.out.split("\n").slice(-5).join(" | ")}`);
-  check(existsSync(join(m.old, "old-sigterm.log")) && alive(oldApp), "it was asked to stop and is still draining: never killed");
-  check(procState(m.loopPid) === "T" && !read(join(m.tmux, "calls.log")).includes("kill-session"), "the loop is paused, not ended; the session is open");
-  check(nothingMoved(m), "nothing was moved or started");
-});
-
-await section("the migration fails, held and without rollback, when the new Aadi does not stay up for the stability window", async () => {
-  const m = migrationLab(undefined, { STABLE_WINDOW_S: "6" });
+await section("the migration fails, held and without rollback, when the new Aadi does not stay up; run again, it finishes", async () => {
+  const m = migrationLab(false, { STABLE_WINDOW_S: "6", CRASH_LIMIT: "20" });
   writeFileSync(join(m.lab.data, "fake-exit-after-ms"), "4000");
   const result = migrate(m);
-  check(result.status === 1 && result.out.includes("The old Aadi is not running; nothing to stop") && result.out.includes("did not stay up for 6s"),
-    `the cutover fails on stability: ${result.out.split("\n").slice(-4).join(" | ")}`);
+  check(result.status === 1 && result.out.includes("No old Aadi process runs") && result.out.includes("did not stay up for 6s"),
+    `the migration fails on stability: ${result.out.split("\n").slice(-4).join(" | ")}`);
   check(state(m.lab).state === "failed" && existsSync(join(m.lab.data, "supervisor/hold")), "the state is failed and the supervisor is held");
   check(pointsTo(join(m.lab.home, "current")) === `releases/${m.sha}` && !existsSync(join(m.old, "old-starts.log")), "nothing rolled back: current stays, the old Aadi was not started");
+  rmSync(join(m.lab.data, "fake-exit-after-ms"));
+  await waitFor("nothing running while held", () => !alive(appPid(m.lab)), 30_000);
+  const again = migrate(m);
+  check(again.status === 0 && again.out.includes("was switched but not proven ready; starting and checking it again") && again.out.includes("Migrated:"),
+    `run again, it finishes: ${again.out.split("\n").slice(-4).join(" | ")}`);
+  check(!again.out.includes("Moving the database") && state(m.lab).state === "stable" && !existsSync(join(m.lab.data, "supervisor/hold")), "without moving the database again; stable, not held");
+  await stopStarted(m.lab);
 });
 
 await section("the Mac deploy refuses a commit that is not on origin/main", () => {
@@ -970,6 +1081,18 @@ await section("the Mac deploy launches and follows the same absolute log on the 
   check(result.out.includes("Refused: this phone is not on the release layout yet") && !result.out.includes("wrote nothing"),
     `the follow printed the deploy's own output: ${result.out.split("\n").slice(-6).join(" | ")}`);
   check(result.status === 1, "the Mac command reports the deploy's failure");
+});
+
+await section("the Mac migration launches the commit's own migration script and follows its log", () => {
+  const m = macLab();
+  const result = macDeploy(m, "--migrate", m.sha);
+  const calls = read(m.calls);
+  const launch = calls.split("\n").find((line) => line.includes(" nohup ")) ?? "";
+  const launched = /DEPLOY_LOG='([^']+)'/.exec(launch)?.[1] ?? "";
+  check(launch.includes(`/scripts/phone/migrate-to-releases.sh' ${m.sha}`), `the launch runs migrate-to-releases.sh for the sha (${launch})`);
+  // This phone has no old folder, so its migration refuses; the Mac shows that output.
+  check(read(launched).includes("REFUSED:") && result.out.includes("REFUSED:"), `the migration's own output was followed: ${result.out.split("\n").slice(-6).join(" | ")}`);
+  check(result.status === 1, "the Mac command reports that nothing was migrated");
 });
 
 await section("after a dropped SSH session the Mac deploy follows the running deploy's recorded log", async () => {

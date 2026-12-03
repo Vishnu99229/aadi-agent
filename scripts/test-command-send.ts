@@ -22,10 +22,11 @@ import {
 import { commandIntents } from "../src/command_intent.ts";
 import { rememberContactChoice } from "../src/contacts.ts";
 import { commandWriterInput, COMMAND_WRITER_SYSTEM } from "../src/command_writer.ts";
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { checkUnresolvedWrites } from "../src/release_check.ts";
 import { bot } from "../src/bot.ts";
 import { buildMorningBrief } from "../src/brief.ts";
 import { formatHealthReport, HEALTH_JOBS } from "../src/scheduler.ts";
@@ -1197,22 +1198,19 @@ const AFTER = atIst(SOON, "10:01");
 function openCommandClaims(): number {
   return (db.prepare("SELECT COUNT(*) AS n FROM command_sends WHERE status IN ('sending', 'unconfirmed')").get() as { n: number }).n;
 }
-/** The deploy's write check (deploy-tool.cjs check-writes, as the phone runs it with Aadi
- *  stopped) on a copy of this database. */
-function deployWriteCheck(): { status: number | null; out: string; count: (table: string) => number } {
-  const root = join(import.meta.dirname, "..");
-  const dir = mkdtempSync(join(tmpdir(), "aadi-writes-"));
-  try {
-    const file = join(dir, "aadi.db");
-    writeFileSync(file, db.serialize());
-    const result = spawnSync(process.execPath, [join(root, "scripts/phone/deploy-tool.cjs"), "check-writes", root, file, "all"], { encoding: "utf8" });
-    const out = result.stdout.trim();
-    const found = JSON.parse(out || "{}") as Record<string, { count: number }>;
-    return { status: result.status, out, count: (table) => found[table]?.count ?? 0 };
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+/** What every deploy's release check (src/release_check.ts, run by the next release on a
+ *  copy of this database) finds: status 1 when anything is unresolved, out lists it, and
+ *  unprotected counts what that release would repeat (any one stops the deploy). */
+function deployWriteCheck(): { status: number; out: string; count: (table: string) => number; unprotected: number } {
+  const { unresolved, unprotected } = checkUnresolvedWrites();
+  return {
+    status: unresolved.length > 0 ? 1 : 0,
+    out: JSON.stringify(unresolved.map((write) => write.ref).sort()),
+    count: (table) => unresolved.filter((write) => write.table === table).length,
+    unprotected: unprotected.length,
+  };
 }
+
 let personCounter = 0;
 function person(first: string): string {
   personCounter += 1;
@@ -1617,7 +1615,7 @@ await expectCancelled("delete_task", async (row) => {
 {
   // Codex P2: shutdown begins while a due scheduled email is being written. The gate
   // refuses the send before Gmail, which is a postponement, not a failure: every claim is
-  // released, its schedule is kept, he hears nothing, the deploy's write check finds
+  // released, its schedule is kept, he hears nothing, the release check finds
   // nothing new, and the next process sends it exactly once.
   const name = person("Omar");
   await schedule(name);
@@ -1646,7 +1644,7 @@ await expectCancelled("delete_task", async (row) => {
     logged.some((line) => line.includes("status=postponed reason=shutdown")) &&
     !logged.some((line) => line.includes("status=rejected code=423")), "logged as postponed, not as Gmail refusing it");
   const checkAfter = deployWriteCheck();
-  assert(checkAfter.status === checkBefore.status && checkAfter.out === checkBefore.out, `the deploy's write check finds nothing new: ${checkAfter.out}`);
+  assert(checkAfter.status === checkBefore.status && checkAfter.out === checkBefore.out, `the release check finds nothing new: ${checkAfter.out}`);
 
   // The next process.
   setLifecyclePhaseForTests("running");
@@ -1661,7 +1659,7 @@ await expectCancelled("delete_task", async (row) => {
 }
 {
   // The contrast: Gmail took the send and never answered. The outcome is unknown, so
-  // nothing is released or retried, and the deploy's write check refuses on it.
+  // nothing is released or retried, and the release check lists it, refused, without blocking a deploy.
   const name = person("Omar");
   await schedule(name);
   const row = newestRow();
@@ -1676,7 +1674,8 @@ await expectCancelled("delete_task", async (row) => {
   assert(openCommandClaims() === claims + 1, "and its command claim, as unconfirmed");
   const checkAfter = deployWriteCheck();
   assert(checkAfter.status === 1 && checkAfter.count("scheduled_sends") === checkBefore.count("scheduled_sends") + 1 &&
-    checkAfter.count("command_sends") === checkBefore.count("command_sends") + 1, `the deploy's write check refuses on it: ${checkAfter.out}`);
+    checkAfter.count("command_sends") === checkBefore.count("command_sends") + 1 && checkAfter.unprotected === checkBefore.unprotected,
+    `the release check lists it as unresolved, and the next release refuses to repeat it: ${checkAfter.out}`);
   await runScheduledSendTick(new Date(AFTER.getTime() + 60_000));
   assert(sends.length === count && getScheduledSend(row.id)!.status === "failed", "it is never retried");
 }

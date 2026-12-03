@@ -210,7 +210,7 @@ function settle(entry: InFlightWrite, outcome: WriteOutcome): void {
       uncertainStore.clear(entry.id);
       entry.recordedUncertain = false;
     } catch (error) {
-      // The record stays (the deploy refuses on it) and the report says why.
+      // The record stays (every release check lists it; nothing retries it) and the report says why.
       const errorType = error instanceof Error ? error.name : "UnknownError";
       console.error(`Shutdown: ${entry.id} resolved but its uncertain record could not be cleared (${errorType}).`);
       notePersistenceFailure(entry, "clear");

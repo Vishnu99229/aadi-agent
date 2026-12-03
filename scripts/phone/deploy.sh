@@ -1,18 +1,20 @@
 #!/bin/sh
 # Aadi phone deploy (docs/DEPLOY.md). Usage:
-#   deploy.sh <sha> [--retry]   deploy one exact commit already pushed to ~/aadi/repo.git
-#   deploy.sh --status          the last deploy's state, the supervisor and the heartbeat
-#   deploy.sh --resume          release the supervisor hold (start whatever current is)
-#   deploy.sh --rollback [--yes] owner-authorized: start the previous release
-#   deploy.sh --prune           remove old releases (keeps current, previous, in-progress)
-#   deploy.sh --build-only <sha> build releases/<sha> only (the migration uses this)
+#   deploy.sh <sha>               deploy one exact commit already pushed to ~/aadi/repo.git;
+#                                 after any failure or interruption, run it again
+#   deploy.sh --status            the last deploy's state, the supervisor and the heartbeat
+#   deploy.sh --resume            release the hold a failed start left (starts current)
+#   deploy.sh --rollback [--yes]  owner-authorized: start the previous release
+#   deploy.sh --prune             remove old releases (keeps current, previous, in-progress)
+#   deploy.sh --build-only <sha>  build releases/<sha> only (the migration uses this)
 #   deploy.sh --follow <log> [sha] print a running deploy's log until it finishes
 #
 # Order: lock -> release from repo.git -> dependencies -> build (no runtime data, no .env)
-# -> schema check -> hold + graceful stop -> backup -> switch -> start -> ready -> stable
-# -> prune -> VERSION -> unlock. Each stage is written durably to deploy-state.json.
-# A failure after the stop leaves the supervisor held and prints exact recovery steps.
-# Nothing here rolls back or restarts on its own, and nothing ever sends SIGKILL.
+# -> schema and disk checks -> graceful stop -> backup -> release check -> switch -> start
+# -> ready -> stable -> prune -> VERSION. Each stage is written durably to deploy-state.json.
+# Until the switch a failure changes nothing: Aadi keeps, or starts again, the release it
+# ran. After the switch a failure holds the supervisor and says how to recover. Nothing
+# rolls back on its own, and nothing ever kills Aadi.
 set -u
 HERE="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
 . "$HERE/settings.sh"
@@ -33,6 +35,11 @@ lock_is_free() {
 
 take_lock() {
   mkdir -p "$AADI_HOME"
+  # The migration holds the lock for its whole run and builds through this script: its
+  # direct child may go on under that lock, and only while the lock is really held.
+  if [ "${AADI_LOCK_OWNER:-}" = "$PPID" ] && ! lock_is_free; then
+    return 0
+  fi
   exec 8>>"$AADI_DEPLOY_LOCK"
   if ! flock -n 8; then
     say "Refused: another deploy holds $AADI_DEPLOY_LOCK. Nothing was changed."
@@ -40,6 +47,19 @@ take_lock() {
     tool state-print "$STATE"
     exit 3
   fi
+}
+
+# While this deploy holds supervisor/stop.lock the supervisor starts nothing. It is
+# released after the switch, or when this deploy exits for any reason, so an
+# interrupted deploy never leaves Aadi held.
+hold_starts() {
+  exec 6>>"$AADI_SUP/stop.lock"
+  flock -w 30 6 || fail "could not take $AADI_SUP/stop.lock within 30s"
+}
+
+release_starts() {
+  flock -u 6
+  exec 6>&-
 }
 
 link_sha() {
@@ -56,16 +76,6 @@ valid_sha() {
   [ "${#1}" -eq 40 ]
 }
 
-# A minimal environment for npm: no .env values, no AADI_DATA_DIR, no credential
-# paths. Only what npm and Termux need to run at all.
-clean_env() {
-  env -i \
-    HOME="$HOME" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" LANG="${LANG:-C.UTF-8}" \
-    ${PREFIX:+PREFIX="$PREFIX"} ${LD_PRELOAD:+LD_PRELOAD="$LD_PRELOAD"} \
-    ${ANDROID_ROOT:+ANDROID_ROOT="$ANDROID_ROOT"} ${ANDROID_DATA:+ANDROID_DATA="$ANDROID_DATA"} \
-    "$@"
-}
-
 print_status() {
   echo "Deploy state ($STATE):"
   tool state-print "$STATE" | sed 's/^/  /'
@@ -77,10 +87,12 @@ print_status() {
   echo "Releases: current=$(link_sha "$AADI_CURRENT" || echo none) previous=$(link_sha "$AADI_PREVIOUS" || echo none)"
   if [ -f "$AADI_SUP/stopped" ]; then
     echo "Supervisor: STOPPED: $(cat "$AADI_SUP/stopped")"
+  elif ! supervisor_alive; then
+    echo "Supervisor: not running (the next deploy, --resume or --rollback starts it)"
   elif [ -f "$AADI_SUP/hold" ]; then
     echo "Supervisor: held: $(head -n 1 "$AADI_SUP/hold")"
   else
-    echo "Supervisor: not held"
+    echo "Supervisor: running, not held"
   fi
   if pid="$(aadi_running_pid)"; then
     echo "Aadi: running, pid $pid"
@@ -95,31 +107,30 @@ print_status() {
   fi
 }
 
-recovery_text() {
-  # $1: before-switch | after-switch ; $2: sha ; $3: previous sha
-  if [ "$1" = before-switch ]; then
-    printf '%s' "Aadi was asked to stop (SIGTERM, never killed) and the supervisor is held; current still points to ${3:-the previous release}.\\nStart the previous release unchanged: npm run deploy -- --resume   (phone: sh ~/aadi/current/scripts/phone/deploy.sh --resume)\\nRetry this deploy: npm run deploy -- $2 --retry"
-  else
-    printf '%s' "current points to the new release $2 and the supervisor is held (no restart will happen).\\nStart the previous release unchanged: npm run deploy -- --rollback --yes   (stops $2 gracefully, re-points current to ${3:-previous}, starts it)\\nKeep $2: npm run deploy -- --resume   (releases the hold)\\nRetry: npm run deploy -- $2 --retry"
-  fi
-}
-
-# Before the stop: Aadi keeps running unchanged.
-fail_before_stop() {
+# Before the switch nothing has changed: the supervisor runs current as it was. After
+# it, current is a release that did not prove itself: held, and the owner decides.
+PHASE=running
+fail() {
   if [ "$BUILD_ONLY" = 1 ]; then
     say "FAILED (build only, nothing else touched): $1"
     exit 1
   fi
-  tool state-set "$STATE" failed reason="$1" recovery="Aadi was not stopped and still runs ${CURRENT_SHA:-the current release} unchanged.\\nRetry: npm run deploy -- $SHA --retry"
-  say "FAILED (Aadi untouched): $1"
-  say "Aadi was not stopped and still runs ${CURRENT_SHA:-the current release} unchanged. Retry: npm run deploy -- $SHA --retry"
-  exit 1
-}
-
-# After the stop: keep the supervisor held, record why, say exactly how to recover.
-fail_after_stop() {
-  printf 'deploy %s failed at %s: %s\n' "$SHA" "$(now_iso)" "$1" > "$AADI_SUP/hold"
-  text="$(recovery_text "$PHASE" "$SHA" "$PREV_SHA")"
+  case "$PHASE" in
+    running)
+      text="Aadi was not stopped and still runs ${CURRENT_SHA:-the current release} unchanged.\\nRetry: $RETRY_CMD"
+      ;;
+    stopped)
+      if [ -f "$AADI_SUP/hold" ]; then
+        text="Nothing was switched. The supervisor stays held from before ($(head -n 1 "$AADI_SUP/hold")).\\nRetry: $RETRY_CMD"
+      else
+        text="Nothing was switched. The supervisor starts ${CURRENT_SHA:-the current release} again, unchanged, as soon as its last process has exited (it is never killed).\\nRetry: $RETRY_CMD"
+      fi
+      ;;
+    *)
+      printf '%s %s failed at %s: %s\n' "$KIND" "$SHA" "$(now_iso)" "$1" > "$AADI_SUP/hold"
+      text="current points to $SHA and the supervisor is held, so nothing restarts it.\\nKeep $SHA: npm run deploy -- --resume\\nGo back (owner-authorized): npm run deploy -- --rollback --yes\\nRetry: $RETRY_CMD"
+      ;;
+  esac
   tool state-set "$STATE" failed reason="$1" recovery="$text"
   say "FAILED: $1"
   say "Recovery:"
@@ -127,9 +138,9 @@ fail_after_stop() {
   exit 1
 }
 
-# ---------------------------------------------------------------- build (b-d)
+# ---------------------------------------------------------------- build
 build_release() {
-  # $1 sha. Leaves releases/<sha> built, or exits through fail_before_stop.
+  # $1 sha. Leaves releases/<sha> built, or fails.
   _sha="$1"
   _rel="$(release_dir "$_sha")"
   if [ -f "$_rel/.aadi-release-built" ]; then
@@ -137,49 +148,46 @@ build_release() {
     return 0
   fi
   if ! git --git-dir="$AADI_REPO" cat-file -e "$_sha^{commit}" 2>/dev/null; then
-    fail_before_stop "commit $_sha is not in $AADI_REPO (push it from the Mac first)"
+    fail "commit $_sha is not in $AADI_REPO (push it from the Mac first)"
   fi
   _build="$AADI_RELEASES/.build-$_sha-$$"
   mkdir -p "$_build"
-  if [ "$BUILD_ONLY" != 1 ]; then
-    tool state-merge "$STATE" building="$_build" >/dev/null 2>&1 || true
-  fi
   say "Creating $_build from repo.git (git archive)"
   if ! git --git-dir="$AADI_REPO" archive --format=tar -o "$_build.tar" "$_sha"; then
     rm -rf "$_build" "$_build.tar"
-    fail_before_stop "git archive of $_sha failed"
+    fail "git archive of $_sha failed"
   fi
   if ! tar -xf "$_build.tar" -C "$_build"; then
     rm -rf "$_build" "$_build.tar"
-    fail_before_stop "unpacking $_sha failed"
+    fail "unpacking $_sha failed"
   fi
   rm -f "$_build.tar"
   printf '%s\n' "$_sha" > "$_build/RELEASE_SHA"
 
-  # c. Dependencies: reuse only on an exact match, by copying; never touch the running release.
+  # Dependencies: reuse only on an exact match, by copying; never touch the running release.
   _lock="$(sha256sum "$_build/package-lock.json" | cut -d' ' -f1)"
   _want="lock=$_lock node=$(node -v) platform=$(node -p 'process.platform + "-" + process.arch')"
   _cur="$(cd "$AADI_CURRENT" 2>/dev/null && pwd -P || true)"
   if [ -n "$_cur" ] && [ -d "$_cur/node_modules" ] && [ -f "$_cur/.aadi-deps" ] && [ "$(cat "$_cur/.aadi-deps")" = "$_want" ]; then
     say "Dependencies match the current release ($_want); copying node_modules"
     if ! cp -a "$_cur/node_modules" "$_build/node_modules"; then
-      fail_before_stop "copying node_modules from the current release failed"
+      fail "copying node_modules from the current release failed"
     fi
   else
     say "Dependencies differ from the current release; npm ci in the new release (no .env, no data folder)"
     if ! (cd "$_build" && clean_env npm ci --no-audit --no-fund); then
-      fail_before_stop "npm ci failed in $_build"
+      fail "npm ci failed in $_build"
     fi
   fi
   printf '%s\n' "$_want" > "$_build/.aadi-deps"
 
-  # d. Build, still with no runtime data in reach.
+  # Build, still with no runtime data in reach.
   say "npm run build"
   if ! (cd "$_build" && clean_env npm run build); then
-    fail_before_stop "npm run build failed in $_build"
+    fail "npm run build failed in $_build"
   fi
   if [ ! -f "$_build/dist/index.js" ]; then
-    fail_before_stop "the build produced no dist/index.js"
+    fail "the build produced no dist/index.js"
   fi
   : > "$_build/.aadi-release-built"
   if [ -e "$_rel" ]; then
@@ -189,143 +197,110 @@ build_release() {
   say "Built $_rel"
 }
 
-# ---------------------------------------------------------------- quiesce (f)
-quiesce() {
-  # $1 label for the hold/intent. Sets STOPPED_PID.
-  label="$1"
-  printf '%s at %s\n' "$label" "$(now_iso)" > "$AADI_SUP/hold"
-  say "Supervisor held ($label)"
+schema_supported() {
+  # $1 release dir, $2 db version. Sets SUPPORTS.
+  set -- "$1" "$2" $(tool release-schema "$1" 2>/dev/null || echo "- -")
+  SUPPORTS="$4"
+  case ",$4," in
+    *",$2,"*) return 0 ;;
+  esac
+  return 1
+}
+
+# ---------------------------------------------------------------- stop
+# Graceful stop: no new turn or write, ordinary work capped at SHUTDOWN_TIMEOUT_S, every
+# write in flight waited for. Never killed: past the cap plus EXIT_GRACE_S with no write
+# in flight the deploy gives up, and Aadi goes on draining until it exits by itself.
+stop_aadi() {
   STOPPED_PID=""
-  if pid="$(aadi_running_pid)"; then
-    STOPPED_PID="$pid"
-    printf 'pid=%s\nreason=%s\n' "$pid" "$label" > "$AADI_SUP/intent"
-    say "Graceful stop: SIGTERM to Aadi pid $pid (ordinary work capped at ${SHUTDOWN_TIMEOUT_S}s; writes in flight are waited for)"
-    kill -TERM "$pid" 2>/dev/null || true
-    started="$(now_epoch)"
-    last_note=0
-    while aadi_app_alive "$pid"; do
-      elapsed=$(( $(now_epoch) - started ))
-      if [ "$elapsed" -ge $((SHUTDOWN_TIMEOUT_S + EXIT_GRACE_S)) ]; then
-        inflight="$(tool heartbeat "$AADI_DATA/shutdown-state.json" inFlightWrites 2>/dev/null)"
-        statepid="$(tool heartbeat "$AADI_DATA/shutdown-state.json" pid 2>/dev/null)"
-        if [ "$statepid" = "$pid" ] && [ -n "$inflight" ] && [ "$inflight" -gt 0 ] 2>/dev/null; then
-          if [ $((elapsed - last_note)) -ge 30 ]; then
-            say "Aadi pid $pid still has $inflight external write(s) in flight; waiting (it is never killed mid-write)"
-            last_note="$elapsed"
-          fi
-        else
-          fail_after_stop "Aadi pid $pid did not exit within $((SHUTDOWN_TIMEOUT_S + EXIT_GRACE_S))s of SIGTERM and reports no write in flight; it was not killed"
-        fi
-      fi
-      sleep 1
-    done
-    say "Aadi pid $pid exited"
-    if ! report="$(tool shutdown-report "$AADI_DATA/shutdown-report.json" "$pid" 2>&1)"; then
-      fail_after_stop "the shutdown was not clean: $report"
-    fi
-  else
+  if ! pid="$(aadi_running_pid)"; then
     say "Aadi is not running; nothing to stop"
+    return 0
   fi
+  STOPPED_PID="$pid"
+  say "Graceful stop: SIGTERM to Aadi pid $pid (ordinary work capped at ${SHUTDOWN_TIMEOUT_S}s; writes in flight are waited for)"
+  kill -TERM "$pid" 2>/dev/null || true
+  started="$(now_epoch)"
+  last_note=0
+  while aadi_app_alive "$pid"; do
+    elapsed=$(( $(now_epoch) - started ))
+    if [ "$elapsed" -ge $((SHUTDOWN_TIMEOUT_S + EXIT_GRACE_S)) ]; then
+      inflight="$(tool heartbeat "$AADI_DATA/shutdown-state.json" inFlightWrites 2>/dev/null)"
+      statepid="$(tool heartbeat "$AADI_DATA/shutdown-state.json" pid 2>/dev/null)"
+      if [ "$statepid" = "$pid" ] && [ -n "$inflight" ] && [ "$inflight" -gt 0 ] 2>/dev/null; then
+        if [ $((elapsed - last_note)) -ge 30 ]; then
+          say "Aadi pid $pid still has $inflight external write(s) in flight; waiting (it is never killed mid-write)"
+          last_note="$elapsed"
+        fi
+      else
+        fail "Aadi pid $pid did not exit within $((SHUTDOWN_TIMEOUT_S + EXIT_GRACE_S))s of SIGTERM and reports no write in flight; it was not killed"
+      fi
+    fi
+    sleep 1
+  done
+  say "Aadi pid $pid exited"
+  # Essential: it drained and nothing was in flight at exit. Uncertain outcomes it left
+  # are history: kept in the database, reported by the release check, never retried.
+  if ! report="$(tool shutdown-report "$AADI_DATA/shutdown-report.json" "$pid" 2>&1)"; then
+    fail "Aadi pid $pid was not shown to have stopped safely: $report"
+  fi
+  mkdir -p "$AADI_BACKUPS"
+  cp "$AADI_DATA/shutdown-report.json" "$AADI_BACKUPS/shutdown-report-$pid-$(date -u +%Y%m%dT%H%M%SZ).json" 2>/dev/null || true
+  say "Stopped safely: $report"
 }
 
-# Unresolved external writes (deploy-tool.cjs WRITE_CHECKS). Never filtered by when a
-# process started, so restarting, --resume or --retry cannot hide one; nothing here
-# deletes, changes or retries a record.
-unresolved_writes_text() {
-  printf '%s. Check each one (Gmail Sent, the calendar) and resolve it by hand as docs/DEPLOY.md says; nothing resolves it automatically' "$1"
-}
-
-# Before anything is stopped: every unresolved row except a live claim the running
-# process may hold for a write in flight now (claimed since it started). With no Aadi
-# running nothing is in flight, so every row counts. Aadi is untouched if this refuses.
-precheck_writes() {
-  # $1 release dir with node_modules
-  if ! _pid="$(aadi_running_pid)"; then
-    PRECHECK_FOUND="$(tool check-writes "$1" "$AADI_DATA/aadi.db" all 2>&1)"
-    return $?
-  fi
-  _since="-"
-  set -- "$1" $(tool heartbeat-line "$AADI_DATA/.aadi-heartbeat" 2>/dev/null || echo "- - - - -")
-  if [ "$3" = "$_pid" ] && [ "$6" != "-" ]; then
-    _since="$6"
-  fi
-  PRECHECK_FOUND="$(tool check-writes "$1" "$AADI_DATA/aadi.db" before-stop "$_since" 2>&1)"
-}
-
-# After the stop: every unresolved write, whatever its age.
-check_writes() {
-  # $1 release dir with node_modules
-  if ! found="$(tool check-writes "$1" "$AADI_DATA/aadi.db" all 2>&1)"; then
-    fail_after_stop "external writes are unresolved: $(unresolved_writes_text "$found")"
-  fi
-  say "No external write in flight or unresolved"
-}
-
-# ---------------------------------------------------------------- backup (g)
+# ---------------------------------------------------------------- backup
 backup_db() {
   # $1 release dir with node_modules, $2 label
   dest="$AADI_BACKUPS/aadi-$2-$(date -u +%Y%m%dT%H%M%SZ).db"
   if ! out="$(tool backup "$1" "$AADI_DATA/aadi.db" "$dest" 2>&1)"; then
-    fail_after_stop "database backup failed: $out"
+    fail "database backup failed: $out"
   fi
   BACKUP="$dest"
   say "Backup verified (integrity ok): $out"
 }
 
-# ---------------------------------------------------------------- switch (h)
+# ---------------------------------------------------------------- switch
 switch_to() {
-  # $1 sha to make current
-  _old="$(readlink "$AADI_CURRENT" 2>/dev/null || true)"
-  if [ -n "$_old" ] && [ "$_old" != "releases/$1" ]; then
-    ln -sfn "$_old" "$AADI_HOME/.previous.tmp" && mv -T "$AADI_HOME/.previous.tmp" "$AADI_PREVIOUS"
+  # $1 sha to make current. previous becomes the last release that reached stable.
+  _keep="$(tool state-get "$STATE" last_stable)"
+  if [ -z "$_keep" ] || [ ! -d "$AADI_RELEASES/$_keep" ]; then
+    _keep="$(link_sha "$AADI_CURRENT" || true)"
+  fi
+  if [ -n "$_keep" ] && [ "$_keep" != "$1" ]; then
+    ln -sfn "releases/$_keep" "$AADI_HOME/.previous.tmp" && mv -T "$AADI_HOME/.previous.tmp" "$AADI_PREVIOUS"
   fi
   ln -sfn "releases/$1" "$AADI_HOME/.current.tmp" && mv -T "$AADI_HOME/.current.tmp" "$AADI_CURRENT"
-  say "current -> releases/$1 (previous -> ${_old:-none})"
+  say "current -> releases/$1 (previous -> $(link_sha "$AADI_PREVIOUS" || echo none))"
 }
 
-# ---------------------------------------------------------------- readiness (i)
-await_ready() {
-  # $1 sha. Sets READY_PID.
-  t0="$(now_epoch)"
-  first_at=""
-  first_pid=""
-  READY_PID=""
-  last=""
-  while [ $(( $(now_epoch) - t0 )) -lt "$READY_TIMEOUT_S" ]; do
-    if [ -f "$AADI_SUP/stopped" ]; then
-      fail_after_stop "the supervisor stopped: $(cat "$AADI_SUP/stopped")"
-    fi
-    pid="$(aadi_running_pid || true)"
-    set -- $(tool heartbeat-line "$AADI_DATA/.aadi-heartbeat" 2>/dev/null || echo "- - - - -")
-    last="pid=${pid:-none} heartbeat sha=$1 pid=$2 getUpdates=$3 at=$4"
-    if [ -n "$pid" ] && [ "$2" = "$pid" ] && [ "$1" = "$SHA_TARGET" ] && [ "$3" != "-" ] && [ "$3" -ge 1 ] 2>/dev/null; then
-      if [ -z "$first_at" ] || [ "$first_pid" != "$pid" ]; then
-        first_at="$4"
-        first_pid="$pid"
-      elif [ "$4" != "$first_at" ]; then
-        READY_PID="$pid"
-        say "Ready: pid $pid runs $1, getUpdates completed $3, heartbeat advancing ($first_at -> $4)"
-        return 0
-      fi
-    fi
-    sleep "$POLL_S"
-  done
-  fail_after_stop "not ready within ${READY_TIMEOUT_S}s (last seen: $last)"
+# One path for a deploy and a rollback: stop -> backup -> release check -> switch -> start
+# -> ready -> stable.
+cut_over() {
+  # $1 sha, $2 release dir
+  hold_starts
+  # A supervisor started here runs the current release's script, the one known to work.
+  start_supervisor "$(cd "$AADI_CURRENT" && pwd -P)" || fail "$WHY"
+  PHASE=stopped
+  stop_aadi
+  tool state-set "$STATE" quiesced stopped_pid="${STOPPED_PID:-none}"
+  backup_db "$2" "pre-$KIND-$(printf '%s' "$1" | cut -c1-7)"
+  tool state-set "$STATE" backed-up backup="$BACKUP"
+  check_release "$2" "$BACKUP"
+  tool state-merge "$STATE" unresolved_writes="${UNRESOLVED:-0}"
+  switch_to "$1"
+  PHASE=switched
+  rm -f "$AADI_SUP/hold"
+  tool state-set "$STATE" switched
+  release_starts
+  say "Stop lock released; the supervisor starts $1"
+  await_ready "$1"
+  tool state-set "$STATE" ready pid="$READY_PID"
+  await_stable
+  tool state-set "$STATE" stable
 }
 
-await_stable() {
-  t0="$(now_epoch)"
-  while [ $(( $(now_epoch) - t0 )) -lt "$STABLE_WINDOW_S" ]; do
-    pid="$(aadi_running_pid || true)"
-    if [ "$pid" != "$READY_PID" ]; then
-      fail_after_stop "pid $READY_PID did not stay up for ${STABLE_WINDOW_S}s (now: ${pid:-not running})"
-    fi
-    sleep "$POLL_S"
-  done
-  say "Stable: pid $READY_PID stayed up for ${STABLE_WINDOW_S}s"
-}
-
-# ---------------------------------------------------------------- prune (j)
+# ---------------------------------------------------------------- prune
 prune_releases() {
   # current and previous are always kept and count toward KEEP_RELEASES; the newest
   # others fill what is left. Folders still being built (.build-*) are never in this list.
@@ -351,7 +326,7 @@ prune_releases() {
     rm -rf "${AADI_RELEASES:?}/$d"
     say "Pruned release $d"
   done
-  for d in "$AADI_RELEASES"/.build-* "$AADI_RELEASES"/.stale-*; do
+  for d in "$AADI_RELEASES"/.build-* "$AADI_RELEASES"/.stale-* "$AADI_BACKUPS"/.release-check-*; do
     [ -e "$d" ] || continue
     case "$d" in
       "$AADI_RELEASES"/.build-*)
@@ -367,48 +342,18 @@ prune_releases() {
   done
 }
 
-supervisor_alive() {
-  [ -f "$AADI_SUP/supervisor.pid" ] || return 1
-  [ ! -f "$AADI_SUP/stopped" ] || return 1
-  kill -0 "$(cat "$AADI_SUP/supervisor.pid")" 2>/dev/null
-}
-
-schema_supported() {
-  # $1 release dir, $2 db version
-  set -- "$1" "$2" $(tool release-schema "$1" 2>/dev/null || echo "- -")
-  SUPPORTS="$4"
-  case ",$4," in
-    *",$2,"*) return 0 ;;
-  esac
-  return 1
-}
-
-current_state_blocks() {
-  # Refuse when the last deploy is unfinished or failed, unless --retry.
-  st="$(tool state-get "$STATE" state)"
-  if [ -n "$st" ] && [ "$st" != stable ] && [ "$RETRY" != 1 ]; then
-    say "Refused: the last deploy is not finished (state: $st). Nothing was changed."
-    tool state-print "$STATE" | sed 's/^/  /'
-    say "Recover as the state says, or retry explicitly: npm run deploy -- <sha> --retry"
-    exit 4
-  fi
-}
-
 # ================================================================ modes
 mkdir -p "$AADI_SUP" "$AADI_LOGS" "$AADI_BACKUPS" "$AADI_RELEASES"
 MODE="${1:-}"
-RETRY=0
 YES=0
 for arg in "$@"; do
-  case "$arg" in
-    --retry) RETRY=1 ;;
-    --yes) YES=1 ;;
-  esac
+  [ "$arg" = --yes ] && YES=1
 done
-PHASE=before-switch
 BUILD_ONLY=0
-PREV_SHA=""
+KIND=deploy
+SHA=""
 CURRENT_SHA="$(link_sha "$AADI_CURRENT" || true)"
+RETRY_CMD="npm run deploy -- ${MODE:-<sha>}"
 
 case "$MODE" in
   ""|-h|--help)
@@ -454,8 +399,16 @@ case "$MODE" in
     ;;
   --resume)
     take_lock
+    if [ ! -f "$AADI_CURRENT/dist/index.js" ]; then
+      say "Refused: there is no current release to start ($AADI_CURRENT). Nothing was changed."
+      exit 5
+    fi
     say "Releasing the supervisor hold; it starts current ($(link_sha "$AADI_CURRENT" || echo none))."
     rm -f "$AADI_SUP/hold"
+    if ! start_supervisor "$(cd "$AADI_CURRENT" && pwd -P)"; then
+      say "FAILED: $WHY"
+      exit 1
+    fi
     tool state-merge "$STATE" resumed_at="$(now_iso)"
     exit 0
     ;;
@@ -474,9 +427,8 @@ case "$MODE" in
     ;;
   --rollback)
     take_lock
-    cur="$(link_sha "$AADI_CURRENT" || true)"
     prev="$(link_sha "$AADI_PREVIOUS" || true)"
-    if [ -z "$prev" ] || [ "$prev" = "$cur" ]; then
+    if [ -z "$prev" ] || [ "$prev" = "$CURRENT_SHA" ]; then
       say "Refused: there is no previous release to roll back to. Nothing was changed."
       exit 5
     fi
@@ -493,44 +445,25 @@ case "$MODE" in
       say "Refused: the database is at schema version $dbv and the previous release $prev supports only [${SUPPORTS:-none declared}]. Nothing was changed."
       exit 6
     fi
-    if ! supervisor_alive; then
-      say "Refused: the supervisor is not running, so nothing could start $prev. Nothing was changed."
-      exit 5
-    fi
-    if ! precheck_writes "$PREV_REL"; then
-      say "Refused: external writes are unresolved: $(unresolved_writes_text "$PRECHECK_FOUND"). Nothing was changed."
-      exit 8
-    fi
     pid="$(aadi_running_pid || echo none)"
     echo "Rollback plan (owner-authorized only):"
-    echo "  1. hold the supervisor, then stop Aadi $cur (pid $pid) gracefully: no new turns or writes,"
-    echo "     ordinary work capped at ${SHUTDOWN_TIMEOUT_S}s, writes in flight waited for"
+    echo "  1. stop Aadi $CURRENT_SHA (pid $pid) gracefully: no new turns or writes, ordinary work"
+    echo "     capped at ${SHUTDOWN_TIMEOUT_S}s, writes in flight waited for; it is never killed"
     echo "  2. back up the database into $AADI_BACKUPS (backup API, integrity-checked)"
-    echo "  3. point current at releases/$prev (previous becomes $cur) and start it"
-    echo "  4. wait for readiness (${READY_TIMEOUT_S}s) and stability (${STABLE_WINDOW_S}s)"
+    echo "  3. $prev checks a copy that it keeps every unresolved external write and repeats none"
+    echo "  4. point current at releases/$prev and start it"
+    echo "  5. wait for readiness (${READY_TIMEOUT_S}s) and stability (${STABLE_WINDOW_S}s)"
     echo "  The database (schema version $dbv) is supported by $prev [$SUPPORTS]; nothing in it is changed."
     if [ "$YES" != 1 ]; then
       echo "Nothing was done. To proceed: npm run deploy -- --rollback --yes"
       exit 0
     fi
+    KIND=rollback
     SHA="$prev"
-    SHA_TARGET="$prev"
-    PREV_SHA="$cur"
-    tool state-new "$STATE" rollback "$prev" previous="$cur" log="${DEPLOY_LOG:-}"
-    quiesce "rollback to $prev"
-    check_writes "$PREV_REL"
-    tool state-set "$STATE" quiesced stopped_pid="${STOPPED_PID:-none}"
-    backup_db "$PREV_REL" "pre-rollback-$(printf '%s' "$prev" | cut -c1-7)"
-    tool state-set "$STATE" backed-up backup="$BACKUP"
-    switch_to "$prev"
-    PHASE=after-switch
-    tool state-set "$STATE" switched
-    rm -f "$AADI_SUP/hold"
-    tool state-set "$STATE" starting
-    await_ready "$prev"
-    tool state-set "$STATE" ready pid="$READY_PID"
-    await_stable
-    tool state-set "$STATE" stable
+    RETRY_CMD="npm run deploy -- --rollback --yes"
+    tool state-new "$STATE" rollback "$prev" previous="$CURRENT_SHA" log="${DEPLOY_LOG:-}"
+    ensure_space "$AADI_DATA/aadi.db"
+    cut_over "$prev" "$PREV_REL"
     say "Rolled back: $prev is running (pid $READY_PID)."
     exit 0
     ;;
@@ -541,7 +474,6 @@ esac
 
 # ---------------------------------------------------------------- deploy <sha>
 SHA="$MODE"
-SHA_TARGET="$SHA"
 if ! valid_sha "$SHA"; then
   say "Refused: deploy needs a full 40-character commit sha, got '$SHA'."
   exit 64
@@ -551,74 +483,41 @@ if [ ! -L "$AADI_CURRENT" ] || [ ! -f "$AADI_DATA/aadi.db" ]; then
   say "Refused: this phone is not on the release layout yet (no $AADI_CURRENT or no $AADI_DATA/aadi.db). See docs/DEPLOY.md, Migration. Nothing was changed."
   exit 7
 fi
-if ! supervisor_alive; then
-  say "Refused: the supervisor is not running, so nothing could start a new release. Start it in tmux (docs/DEPLOY.md). Nothing was changed."
-  exit 7
+# The last attempt, as recorded. One that did not finish is reported, and this run goes on
+# from what is on disk: every step below is safe to repeat.
+last_state="$(tool state-get "$STATE" state)"
+if [ -n "$last_state" ] && [ "$last_state" != stable ]; then
+  say "The last deploy did not finish (state: $last_state); going on from what is on disk:"
+  tool state-print "$STATE" | sed 's/^/  /'
 fi
-current_state_blocks
+if [ "$CURRENT_SHA" = "$SHA" ] && [ "$last_state" = stable ] && pid="$(aadi_running_pid)" &&
+  [ "$(tool heartbeat "$AADI_DATA/.aadi-heartbeat" sha 2>/dev/null)" = "$SHA" ]; then
+  say "Nothing to do: $SHA is the current, stable release and runs as pid $pid."
+  exit 0
+fi
 REL="$(release_dir "$SHA")"
-PREV_SHA="$CURRENT_SHA"
-if [ "$CURRENT_SHA" = "$SHA" ]; then
-  # A retry after a failure past the switch: current already points here.
-  PREV_SHA="$(link_sha "$AADI_PREVIOUS" || true)"
-  if [ "$(tool state-get "$STATE" state)" = stable ]; then
-    say "Nothing to do: $SHA is already the current, stable release."
-    exit 0
-  fi
-fi
 
-# a. recorded as started
-tool state-new "$STATE" deploy "$SHA" previous="${PREV_SHA:-}" log="${DEPLOY_LOG:-}"
+tool state-new "$STATE" deploy "$SHA" previous="${CURRENT_SHA:-}" log="${DEPLOY_LOG:-}"
 say "Deploying $SHA (current: ${CURRENT_SHA:-none})"
 
-# b-d. build into its own release folder while the old Aadi keeps running
+# Build into its own release folder while the old Aadi keeps running.
+ensure_space "$AADI_DATA/aadi.db"
 build_release "$SHA"
 tool state-set "$STATE" built release="$REL"
 
-# e. schema: record it, and refuse a release that does not support this database
+# Schema: refuse a release that does not support this database, before stopping anything.
 if ! DB_SCHEMA="$(tool db-version "$REL" "$AADI_DATA/aadi.db" 2>&1)"; then
-  fail_before_stop "could not read the database schema version: $DB_SCHEMA"
+  fail "could not read the database schema version: $DB_SCHEMA"
 fi
 if ! schema_supported "$REL" "$DB_SCHEMA"; then
-  fail_before_stop "release $SHA supports database schema versions [${SUPPORTS:-none declared}], not $DB_SCHEMA"
+  fail "release $SHA supports database schema versions [${SUPPORTS:-none declared}], not $DB_SCHEMA"
 fi
 tool state-merge "$STATE" db_schema="$DB_SCHEMA" release_supports="$SUPPORTS"
 say "Database schema version $DB_SCHEMA; release supports [$SUPPORTS]"
+ensure_space "$AADI_DATA/aadi.db"
 
-# f. refuse before stopping anything while a write is unresolved; then hold, graceful
-# stop, and confirm again that no write is in flight or unresolved
-if ! precheck_writes "$REL"; then
-  fail_before_stop "external writes are unresolved: $(unresolved_writes_text "$PRECHECK_FOUND")"
-fi
-if ! supervisor_alive; then
-  fail_before_stop "the supervisor is not running (start it in tmux: scripts/phone/supervise.sh), so nothing could start the new release"
-fi
-quiesce "deploy $SHA"
-check_writes "$REL"
-tool state-set "$STATE" quiesced stopped_pid="${STOPPED_PID:-none}"
-
-# g. backup (STOP on failure)
-backup_db "$REL" "pre-$(printf '%s' "$SHA" | cut -c1-7)"
-tool state-set "$STATE" backed-up backup="$BACKUP"
-
-# h. switch, release the hold: the supervisor starts the new release
-switch_to "$SHA"
-PHASE=after-switch
-tool state-set "$STATE" switched
-rm -f "$AADI_SUP/hold"
-say "Hold released; the supervisor starts $SHA"
-tool state-set "$STATE" starting
-
-# i. readiness, then stability
-await_ready "$SHA"
-tool state-set "$STATE" ready pid="$READY_PID"
-await_stable
-tool state-set "$STATE" stable
-
-# j. prune
+cut_over "$SHA" "$REL"
 prune_releases
-
-# k. VERSION, then the lock is released on exit
 sh "$REL/scripts/write-version.sh" "$REL" "$SHA" || say "Warning: could not write VERSION into $REL"
 say "Deployed $SHA (pid $READY_PID)."
 exit 0

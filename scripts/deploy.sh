@@ -1,15 +1,16 @@
 #!/bin/sh
 # Mac side of the Aadi deploy (docs/DEPLOY.md). Replaces the old rsync deploy.
-#   npm run deploy -- <sha> [--retry]   deploy one exact commit that is on origin/main
+#   npm run deploy -- <sha>             deploy one exact commit that is on origin/main;
+#                                       after any failure or interruption, run it again
 #   npm run deploy -- --status          the phone's deploy state
-#   npm run deploy -- --resume          release the phone supervisor's hold
+#   npm run deploy -- --resume          release the hold a failed start left
 #   npm run deploy -- --rollback [--yes] owner-authorized rollback to the previous release
-#   npm run deploy -- --push-only <sha> push the commit only (first-time migration)
+#   npm run deploy -- --migrate <sha>   one time: move the phone to the release layout
 #
 # It pushes git objects only (the commit, over the existing SSH config; no GitHub
-# credentials reach the phone) and never sends a file outside git. The phone deploy
-# runs detached, so a dropped SSH session does not stop it: run this again and it
-# reports the phone's deploy-state.json first, then follows the deploy if it is running.
+# credentials reach the phone) and never sends a file outside git. The phone side runs
+# detached, so a dropped SSH session does not stop it: run this again and it reports the
+# phone's deploy-state.json first, then follows the deploy if it is running.
 set -eu
 ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/phone-host.sh"
@@ -56,7 +57,7 @@ resolve_remote_home() {
 }
 
 usage() {
-  sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
   exit 64
 }
 
@@ -82,7 +83,8 @@ follow_running() {
       exit 1
     fi
     echo "A deploy is running on the phone; following $log"
-    phone "sh $CURRENT_DEPLOY --follow $(quote "$log") $sha"
+    # Before the migration's switch there is no current release: use the launched copy.
+    phone "d=$CURRENT_DEPLOY; [ -f \$d ] || d=\$(ls $REMOTE_HOME/deploy-tools/*/scripts/phone/deploy.sh 2>/dev/null | head -n 1); sh \$d --follow $(quote "$log") $sha"
   else
     echo "A deploy is running on the phone (no log recorded). Check again with: npm run deploy -- --status"
     exit 1
@@ -133,14 +135,16 @@ case "$MODE" in
     phone "sh $CURRENT_DEPLOY --rollback $*"
     exit $?
     ;;
-  --push-only)
-    ensure_on_main "${2:-}"
-    push_commit
-    echo "Pushed $SHA. Nothing was deployed."
-    exit 0
+  --migrate)
+    SCRIPT=migrate-to-releases.sh
+    TARGET="${2:-}"
     ;;
   -*)
     usage
+    ;;
+  *)
+    SCRIPT=deploy.sh
+    TARGET="$MODE"
     ;;
 esac
 
@@ -152,15 +156,11 @@ if deploy_running; then
   exit $?
 fi
 
-ensure_on_main "$MODE"
-RETRY=""
-for arg in "$@"; do
-  [ "$arg" = "--retry" ] && RETRY="--retry"
-done
+ensure_on_main "$TARGET"
 resolve_remote_home
 push_commit
 
-# Run the target commit's own deploy script, extracted from repo.git (git content only),
+# Run the target commit's own phone script, extracted from repo.git (git content only),
 # detached from this SSH session, with its log in the data folder. Every path is the
 # phone's absolute path, quoted, so the launch, the recorded log (DEPLOY_LOG) and the
 # follow below all name the same file.
@@ -168,7 +168,8 @@ STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 TOOLS="$ABS_HOME/deploy-tools/$SHA"
 LOG="$ABS_HOME/shared/logs/deploy-$(printf '%s' "$SHA" | cut -c1-7)-$STAMP.log"
 PHONE_DEPLOY="$TOOLS/scripts/phone/deploy.sh"
-phone "set -e; rm -rf $(quote "$ABS_HOME/deploy-tools"); mkdir -p $(quote "$TOOLS") $(quote "$ABS_HOME/shared/logs"); git --git-dir=$(quote "$ABS_HOME/repo.git") archive $SHA scripts/phone | tar -x -C $(quote "$TOOLS"); DEPLOY_LOG=$(quote "$LOG") nohup sh $(quote "$PHONE_DEPLOY") $SHA $RETRY > $(quote "$LOG") 2>&1 < /dev/null & echo started"
+PHONE_SCRIPT="$TOOLS/scripts/phone/$SCRIPT"
+phone "set -e; rm -rf $(quote "$ABS_HOME/deploy-tools"); mkdir -p $(quote "$TOOLS") $(quote "$ABS_HOME/shared/logs"); git --git-dir=$(quote "$ABS_HOME/repo.git") archive $SHA scripts/phone | tar -x -C $(quote "$TOOLS"); DEPLOY_LOG=$(quote "$LOG") nohup sh $(quote "$PHONE_SCRIPT") $SHA > $(quote "$LOG") 2>&1 < /dev/null & echo started"
 echo "Deploy log on the phone: $LOG"
 sleep 2
 set +e

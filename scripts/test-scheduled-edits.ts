@@ -1,15 +1,12 @@
 // Scheduled emails follow every approved edit, and the worker never sends a stale copy.
 // Fake Gmail, fake Telegram, stub models, an in-memory database. Nothing real is sent.
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import type { Api, Context } from "grammy";
 import type { gmail_v1 } from "googleapis";
 import { applyOwnerContextTurn, focusSelectedDraft, getPendingAction } from "../src/action_context.ts";
 import { handleApprovalCallback, queueDraftApproval, setApprovalsTestHooks } from "../src/approvals.ts";
 import { sendEmailFromTool, setCommandEmailTestHooks } from "../src/command_email.ts";
 import { config } from "../src/config.ts";
+import { checkUnresolvedWrites } from "../src/release_check.ts";
 import { publishReadyDraft, reviseLinkedDraft } from "../src/context_draft.ts";
 import {
   createScheduledSend,
@@ -1105,22 +1102,19 @@ const newestOpen = () => listOpenScheduledSends().sort((left, right) => right.id
 // claim goes through claimDraftDelivery; the gate refuses the send before Gmail. The
 // schedule is put back as it was (no failure, no unconfirmed draft delivery, nothing to
 // tell him) and the next process sends it exactly once.
-/** The deploy's write check (deploy-tool.cjs check-writes, as the phone runs it with Aadi
- *  stopped) on a copy of this database. */
-function deployWriteCheck(): { status: number | null; out: string; count: (table: string) => number } {
-  const root = join(import.meta.dirname, "..");
-  const dir = mkdtempSync(join(tmpdir(), "aadi-writes-"));
-  try {
-    const file = join(dir, "aadi.db");
-    writeFileSync(file, db.serialize());
-    const result = spawnSync(process.execPath, [join(root, "scripts/phone/deploy-tool.cjs"), "check-writes", root, file, "all"], { encoding: "utf8" });
-    const out = result.stdout.trim();
-    const found = JSON.parse(out || "{}") as Record<string, { count: number }>;
-    return { status: result.status, out, count: (table) => found[table]?.count ?? 0 };
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+/** What every deploy's release check (src/release_check.ts, run by the next release on a
+ *  copy of this database) finds: status 1 when anything is unresolved, out lists it, and
+ *  unprotected counts what that release would repeat (any one stops the deploy). */
+function deployWriteCheck(): { status: number; out: string; count: (table: string) => number; unprotected: number } {
+  const { unresolved, unprotected } = checkUnresolvedWrites();
+  return {
+    status: unresolved.length > 0 ? 1 : 0,
+    out: JSON.stringify(unresolved.map((write) => write.ref).sort()),
+    count: (table) => unresolved.filter((write) => write.table === table).length,
+    unprotected: unprotected.length,
+  };
 }
+
 {
   const chat = 160;
   const address = "postponed.draft@example.com";
@@ -1140,7 +1134,7 @@ function deployWriteCheck(): { status: number | null; out: string; count: (table
   assert(!unconfirmedDraftDelivery(draftId, "work") && drafts.has(draftId), "no draft delivery is left unconfirmed, and the draft is kept");
   assert(getTask(row.task_id)!.status === "open" && told.length === toldBefore, "its task stays open and he isn't told it failed");
   const checkAfter = deployWriteCheck();
-  assert(checkAfter.status === checkBefore.status && checkAfter.out === checkBefore.out, `the deploy's write check finds nothing new: ${checkAfter.out}`);
+  assert(checkAfter.status === checkBefore.status && checkAfter.out === checkBefore.out, `the release check finds nothing new: ${checkAfter.out}`);
 
   // The next process.
   setLifecyclePhaseForTests("running");
@@ -1204,7 +1198,7 @@ async function tappableSchedule(chat: number, address: string, subject: string) 
     `the schedule the tap claimed is back as it was, got ${kept.status} ${kept.claimed_at}`);
   assert(!unconfirmedDraftDelivery(draftId, "work") && getApprovalActionById(actionId)!.status === "pending", "no unconfirmed delivery, and the card is still pending");
   assert(answers.some((text) => text.includes("Aadi is restarting")), `he is told nothing went out: ${answers.join(" | ")}`);
-  assert(deployWriteCheck().out === checkBefore.out, "the deploy's write check finds nothing new");
+  assert(deployWriteCheck().out === checkBefore.out, "the release check finds nothing new");
   const mailBefore = sends.length;
   await runScheduledSendTick(new Date(FIRE.getTime() + 60_000));
   assert(sends.length === mailBefore + 1 && getScheduledSend(row.id)!.status === "sent", "the next process's schedule sends it");
@@ -1230,7 +1224,7 @@ async function tappableSchedule(chat: number, address: string, subject: string) 
   assert(answers.some((text) => text.includes("Gmail rejected the send") && text.includes("scheduled send is stopped")),
     `he is told, including that the schedule stopped: ${answers.join(" | ")}`);
   const checkAfter = deployWriteCheck();
-  assert(checkAfter.status === checkBefore.status && checkAfter.out === checkBefore.out, `the deploy's write check does not block on it: ${checkAfter.out}`);
+  assert(checkAfter.status === checkBefore.status && checkAfter.out === checkBefore.out, `the release check does not list it as unresolved: ${checkAfter.out}`);
   const mailBefore = sends.length;
   await runScheduledSendTick(new Date(FIRE.getTime() + 60_000));
   assert(sends.length === mailBefore && getScheduledSend(row.id)!.status === "failed", "the schedule is not retried by itself");
@@ -1262,7 +1256,7 @@ async function tappableSchedule(chat: number, address: string, subject: string) 
   assert(sends.length === mailBefore, "nothing was sent");
   assert(settled.status === "failed" && settled.claimed_at === null, `Gmail's refusal settles the schedule, got ${settled.status} ${settled.claimed_at}`);
   assert(told.slice(toldBefore).some((text) => text.includes("Gmail refused the email (403)")), "he is told");
-  assert(deployWriteCheck().out === checkBefore.out, "the deploy's write check does not block on it");
+  assert(deployWriteCheck().out === checkBefore.out, "the release check does not list it as unresolved");
   await runScheduledSendTick(new Date(FIRE.getTime() + 60_000));
   assert(sends.length === mailBefore, "it is not retried by itself");
   draftSend.mode = "ok";
@@ -1273,7 +1267,7 @@ async function tappableSchedule(chat: number, address: string, subject: string) 
 }
 
 // The outcome is unknown (Gmail took the request and never answered): every claim stays,
-// nothing retries, and the deploy's write check keeps refusing.
+// nothing retries, and every release check keeps listing it, refused, without blocking a deploy.
 {
   const { draftId, row, actionId } = await tappableSchedule(174, "tap.unknown@example.com", "Tap unknown");
   const checkBefore = deployWriteCheck();
@@ -1286,8 +1280,9 @@ async function tappableSchedule(chat: number, address: string, subject: string) 
   const checkAfter = deployWriteCheck();
   assert(checkAfter.status === 1 &&
     checkAfter.count("scheduled_sends") === checkBefore.count("scheduled_sends") + 1 &&
-    checkAfter.count("unconfirmed_draft_deliveries") === checkBefore.count("unconfirmed_draft_deliveries") + 1,
-    `the deploy's write check refuses on it: ${checkAfter.out}`);
+    checkAfter.count("unconfirmed_draft_deliveries") === checkBefore.count("unconfirmed_draft_deliveries") + 1 &&
+    checkAfter.unprotected === checkBefore.unprotected,
+    `the release check lists it as unresolved, and the next release refuses to repeat it: ${checkAfter.out}`);
   const mailBefore = sends.length;
   draftSend.mode = "ok";
   await tapSend(actionId);
@@ -1296,7 +1291,10 @@ async function tappableSchedule(chat: number, address: string, subject: string) 
   assert(deliveriesOf(draftId) === 0 && sends.length === mailBefore, "neither another tap nor the schedule sends it again");
   const later = getScheduledSend(row.id)!;
   assert(later.claimed_at !== null && (later.status === "sending" || later.status === "failed"), "its claim is never cleared");
-  assert(deployWriteCheck().status === 1, "and the deploy keeps refusing");
+  const checkLater = deployWriteCheck();
+  assert(checkLater.count("scheduled_sends") === checkAfter.count("scheduled_sends") &&
+    checkLater.count("unconfirmed_draft_deliveries") === checkAfter.count("unconfirmed_draft_deliveries") &&
+    checkLater.unprotected === checkBefore.unprotected, `it stays listed, and still refused: nothing clears it (${checkLater.out})`);
 }
 
 console.log = log;

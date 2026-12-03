@@ -65,10 +65,6 @@ function sha256File(file) {
   return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 }
 
-function tableExists(db, name) {
-  return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
-}
-
 function tableCounts(db) {
   const counts = {};
   for (const row of db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()) {
@@ -76,60 +72,6 @@ function tableCounts(db) {
   }
   return counts;
 }
-
-/**
- * Unresolved external writes: every row whose provider outcome (sent, created, or
- * rejected) is unknown. Telling the owner and refusing to retry does not settle an
- * outcome, so no row is excluded for that. A row passes only in a state that records
- * the outcome itself: sent with Gmail's id, released after a definite rejection, or
- * never claimed. No check depends on when a process started, so a restart, --resume or
- * --retry never hides a row. Nothing here deletes, changes or retries anything.
- *
- * Each query also says whether the row could be a claim the running process holds for
- * a write in flight right now (live = 1): only those wait for the check after the stop.
- */
-const WRITE_CHECKS = [
-  {
-    // Written only for a write still unresolved during a graceful shutdown (lifecycle.ts).
-    // Nothing in Aadi reads it back or reconciles it.
-    table: "uncertain_external_writes",
-    sql: "SELECT id AS ref, kind || ' ' || target AS what, recorded_at AS at, 0 AS live FROM uncertain_external_writes",
-  },
-  {
-    // 'sending': claimed, outcome unknown. 'failed' with a claim: a stale claim moved
-    // there with "I can't confirm this went out", a failure whose outcome is unknown, or
-    // a row from before definite rejections were settled; Aadi itself treats all of them
-    // as unconfirmed (db.ts emailDeliveryUnsettled, claimDraftDelivery). 'failed' without
-    // a claim delivered nothing: it never reached Gmail, or Gmail answered and refused it
-    // (db.ts settleRejectedScheduledSend clears the claim in the same statement).
-    table: "scheduled_sends",
-    sql: `SELECT 'scheduled send ' || id || ' (' || status || ')' AS ref, 'gmail send' AS what, claimed_at AS at,
-            status = 'sending' AS live
-          FROM scheduled_sends
-          WHERE status = 'sending' OR (status = 'failed' AND claimed_at IS NOT NULL)`,
-  },
-  {
-    // A definite rejection releases the claim back to 'planned'; Gmail evidence moves it
-    // to 'sent' with the message id (recoverSalesStepSent). Stopping the sequence as
-    // send_unconfirmed leaves the step 'sending': its outcome is still unknown.
-    table: "sales_sequence_steps",
-    sql: "SELECT 'sequence ' || sequence_id || ' step ' || step_no AS ref, 'gmail send' AS what, claimed_at AS at, 1 AS live FROM sales_sequence_steps WHERE status = 'sending'",
-  },
-  {
-    // 'unconfirmed' is set when Gmail or Calendar did not answer (markCommandSendUnconfirmed):
-    // the owner is told and the key blocks a retry, but the outcome is unknown. A definite
-    // rejection deletes the claim; success records 'sent'.
-    table: "command_sends",
-    sql: "SELECT 'command send ' || idem_key || ' (' || status || ')' AS ref, 'gmail or calendar write' AS what, created_at AS at, status = 'sending' AS live FROM command_sends WHERE status IN ('sending', 'unconfirmed')",
-  },
-  {
-    // Written before a draft send; cleared on a definite rejection (approvals.ts
-    // deliverGmailDraft) or in the same transaction that records the delivery
-    // (db.ts settleDraftDelivery). A row still here is an attempt with no recorded outcome.
-    table: "unconfirmed_draft_deliveries",
-    sql: "SELECT 'draft ' || account || ':' || draft_id AS ref, 'gmail draft send' AS what, attempted_at AS at, 1 AS live FROM unconfirmed_draft_deliveries",
-  },
-];
 
 /** Every live process this user can see, from /proc: pid, parent, state, arguments, folder. */
 function listProcesses() {
@@ -179,13 +121,16 @@ function descendants(all, root) {
   return found;
 }
 
-const STATES = ["started", "built", "quiesced", "backed-up", "switched", "starting", "ready", "stable", "failed"];
+const STATES = ["started", "built", "quiesced", "backed-up", "switched", "ready", "stable", "failed"];
 
 const commands = {
   // state-new <file> <kind> <sha> [key=value...]: a new deploy record (state "started").
+  // It carries last_stable, the last release that reached stable, across attempts.
   "state-new"(file, kind, sha, ...rest) {
     const at = new Date().toISOString();
-    const record = { kind, sha, state: "started", stages: { started: at }, ...pairs(rest), updated_at: at };
+    const before = readJson(file) || {};
+    const lastStable = before.state === "stable" ? before.sha : before.last_stable;
+    const record = { kind, sha, state: "started", stages: { started: at }, ...(lastStable ? { last_stable: lastStable } : {}), ...pairs(rest), updated_at: at };
     writeDurable(file, `${JSON.stringify(record, null, 2)}\n`);
   },
   // state-set <file> <state> [key=value...]
@@ -227,7 +172,7 @@ const commands = {
       `state:    ${record.state || "?"}`,
       `updated:  ${record.updated_at || "?"}`,
     ];
-    for (const key of ["previous", "backup", "reason", "log", "release"]) {
+    for (const key of ["previous", "last_stable", "backup", "unresolved_writes", "reason", "log", "release"]) {
       if (record[key]) {
         lines.push(`${(key + ":").padEnd(10)}${record[key]}`);
       }
@@ -251,14 +196,14 @@ const commands = {
     const value = record && typeof record === "object" ? record[field] : undefined;
     process.stdout.write(value === undefined || value === null ? "\n" : `${typeof value === "object" ? JSON.stringify(value) : value}\n`);
   },
-  // heartbeat-line <file>: "<sha> <pid> <getUpdatesCompleted> <at> <startedAt> <shutdownReport>" ("-" when unknown).
+  // heartbeat-line <file>: "<sha> <pid> <getUpdatesCompleted> <at>" ("-" when unknown).
   "heartbeat-line"(file) {
     const record = readJson(file);
     const field = (name) => {
       const value = record && typeof record === "object" ? record[name] : undefined;
       return value === undefined || value === null || value === "" ? "-" : String(value);
     };
-    process.stdout.write(`${["sha", "pid", "getUpdatesCompleted", "at", "startedAt", "shutdownReport"].map(field).join(" ")}\n`);
+    process.stdout.write(`${["sha", "pid", "getUpdatesCompleted", "at"].map(field).join(" ")}\n`);
   },
   // release-schema <releaseDir>: "<schemaVersion> <supported,...>" from package.json.
   "release-schema"(releaseDir) {
@@ -315,51 +260,10 @@ const commands = {
     fs.chmodSync(dest, 0o600);
     process.stdout.write(`${dest} ${fs.statSync(dest).size} ${sha256File(dest)}\n`);
   },
-  // check-writes <releaseDir> <db> all
-  //   When no Aadi process runs: every unresolved external write (WRITE_CHECKS). Exit 1 if any.
-  // check-writes <releaseDir> <db> before-stop <runningProcessStartIso|->
-  //   While Aadi still runs, so a deploy refuses before stopping it: every unresolved row
-  //   except a live claim the running process may hold for a write in flight (a live row
-  //   claimed since it started; every live row when its start is unknown, "-").
-  //   The full check runs again after the stop.
-  "check-writes"(releaseDir, dbFile, mode = "all", runningSince = "-") {
-    if (mode !== "all" && mode !== "before-stop") {
-      fail(`check-writes: unknown mode ${mode}`, 64);
-    }
-    const Database = sqlite(releaseDir);
-    const db = new Database(dbFile, { readonly: true, fileMustExist: true, timeout: 5000 });
-    const found = {};
-    try {
-      for (const check of WRITE_CHECKS) {
-        if (!tableExists(db, check.table)) {
-          continue;
-        }
-        const base = check.sql;
-        let rows;
-        if (mode === "all") {
-          rows = db.prepare(base).all();
-        } else if (runningSince && runningSince !== "-") {
-          rows = db.prepare(`SELECT * FROM (${base}) WHERE live = 0 OR at IS NULL OR julianday(at) < julianday(?)`).all(runningSince);
-        } else {
-          rows = db.prepare(`SELECT * FROM (${base}) WHERE live = 0`).all();
-        }
-        if (rows.length > 0) {
-          found[check.table] = { count: rows.length, rows: rows.slice(0, 10) };
-        }
-      }
-    } finally {
-      db.close();
-    }
-    process.stdout.write(`${JSON.stringify(found)}\n`);
-    process.exit(Object.keys(found).length > 0 ? 1 : 0);
-  },
-  // old-aadi <oldDir> <selfPid> <loopPid|->: the old layout's processes (the migration).
-  //   loop <pid|->      the tmux pane process, if it is alive and runs from oldDir
-  //   family <pid...>   every live process under that loop except an idle sleep
-  //   outside <pid...>  node/npm/tsx processes running from oldDir that are not under it
-  //   text <...>        the same, readable
-  // The calling script's own process tree is never counted. Zombies are not processes.
-  "old-aadi"(oldDir, selfPid, loopPid = "-") {
+  // old-aadi <oldDir> <selfPid>: every live process of the old layout (cwd or arguments in
+  // oldDir, or its tmux restart loop), one "<pid> (<state>) <args>" per line. The calling
+  // script's own process tree is never counted. Zombies are not processes.
+  "old-aadi"(oldDir, selfPid) {
     let old;
     try {
       old = fs.realpathSync(oldDir);
@@ -376,28 +280,15 @@ const commands = {
     for (let pid = Number(selfPid); pid > 1 && all.has(pid) && !self.has(pid); pid = all.get(pid).ppid) {
       self.add(pid);
     }
+    // The restart loop's shell runs in oldDir once it has changed into it, as npm and node do.
     const inOld = (proc) => proc.cwd === old || proc.cwd.startsWith(`${old}/`) || proc.args.includes(`${old}/`);
-    const looksLikeAadi = (proc) => {
-      const first = path.basename(proc.args.split(" ")[0] || "");
-      return ["node", "npm", "npx", "tsx"].includes(first) || /\bnpm start\b|\bindex\.(ts|js)\b/.test(proc.args);
-    };
-    const loop = loopPid !== "-" && all.has(Number(loopPid)) ? all.get(Number(loopPid)) : undefined;
-    const loopOk = loop && inOld(loop) ? loop : undefined;
-    const under = loopOk ? descendants(all, loopOk.pid) : new Set();
-    const family = [...under].map((pid) => all.get(pid))
-      .filter((proc) => proc && !self.has(proc.pid) && path.basename(proc.args.split(" ")[0] || "") !== "sleep");
-    const outside = [...all.values()]
-      .filter((proc) => !self.has(proc.pid) && !under.has(proc.pid) && proc !== loopOk && inOld(proc) && looksLikeAadi(proc));
-    const describe = (proc) => `${proc.pid} (${proc.state}) ${proc.args.slice(0, 120) || "?"}`;
-    process.stdout.write([
-      `loop ${loopOk ? loopOk.pid : loop ? "elsewhere" : "-"}`,
-      `family ${family.map((proc) => proc.pid).join(" ")}`,
-      `outside ${outside.map((proc) => proc.pid).join(" ")}`,
-      `text ${[...family.map(describe), ...outside.map((proc) => `${describe(proc)} [outside tmux aadi]`)].join("; ") || "none"}`,
-    ].join("\n") + "\n");
+    const found = [...all.values()].filter((proc) => !self.has(proc.pid) && inOld(proc));
+    process.stdout.write(found.map((proc) => `${proc.pid} (${proc.state}) ${proc.args.slice(0, 120) || "?"}\n`).join(""));
   },
-  // shutdown-report <file> <pid>: exit 0 only for this PID's report saying clean, with
-  // nothing in flight, nothing uncertain and no record that failed to be written.
+  // shutdown-report <file> <pid>: exit 0 when this PID's report shows it drained and had
+  // no external write in flight at exit: the only thing a stop must prove. Writes whose
+  // outcome stayed unknown are history, not a reason to refuse: they are counted here,
+  // the full report is kept with the backups, and the release check reports them.
   "shutdown-report"(file, pid) {
     const report = readJson(file);
     if (!report) {
@@ -406,24 +297,38 @@ const commands = {
     if (String(report.pid) !== String(pid)) {
       fail(`The shutdown report is for pid ${report.pid}, not ${pid}.`);
     }
-    process.stdout.write(`${JSON.stringify(report)}\n`);
-    if (
-      report.clean !== true ||
-      report.writesInFlightAtExit !== 0 ||
-      (report.uncertainPersisted || []).length > 0 ||
-      (report.uncertainNotPersisted || []).length > 0 ||
-      (report.persistenceFailures || []).length > 0
-    ) {
+    const count = (list) => (Array.isArray(list) ? list.length : 0);
+    const summary = {
+      pid: report.pid,
+      writesInFlightAtExit: report.writesInFlightAtExit,
+      uncertainRecorded: count(report.uncertainPersisted),
+      uncertainNotRecorded: count(report.uncertainNotPersisted),
+      recordFailures: count(report.persistenceFailures),
+      clean: report.clean === true,
+    };
+    process.stdout.write(`${JSON.stringify(summary)}\n`);
+    if (report.writesInFlightAtExit !== 0) {
       process.exit(1);
     }
   },
   // copy-db <releaseDir> <src> <dest>: the migration's DB move. Backup API copy,
-  // integrity_check, and the same row count in every table, or exit 1.
+  // integrity_check, and the same row count in every table, or exit 1. A process that
+  // stopped mid-transaction (the old Aadi cannot drain) can leave a hot journal: SQLite's
+  // own recovery runs first, as the old Aadi's next start would, restoring the last
+  // committed state.
   async "copy-db"(releaseDir, src, dest) {
     if (fs.existsSync(dest)) {
       fail(`Refusing to overwrite ${dest}.`);
     }
     const Database = sqlite(releaseDir);
+    if (fs.existsSync(`${src}-journal`)) {
+      const recover = new Database(src, { fileMustExist: true, timeout: 10000 });
+      try {
+        recover.prepare("SELECT COUNT(*) AS n FROM sqlite_master").get();
+      } finally {
+        recover.close();
+      }
+    }
     const source = new Database(src, { readonly: true, fileMustExist: true, timeout: 10000 });
     let before;
     try {
@@ -447,10 +352,6 @@ const commands = {
       process.exit(1);
     }
     fs.chmodSync(dest, 0o600);
-  },
-  // sha256 <file>
-  sha256(file) {
-    process.stdout.write(`${sha256File(file)}\n`);
   },
 };
 

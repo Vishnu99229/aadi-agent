@@ -11,6 +11,11 @@
  *   read sent as POST) is never refused, tracked or recorded as uncertain, while a
  *   Calendar insert through the same gate still is;
  * - during shutdown a due scheduled send does not start;
+ * - the release check: every unresolved external write (a scheduled send, a sequence
+ *   step, a command send, a tapped draft, a recorded Calendar write) is listed and
+ *   refused by the next release's own claims, the check changes nothing, and a write the
+ *   release could still repeat is named; built, dist/release_check.js exits 0 and 3 on
+ *   copies of those databases;
  * - the app starts from dist/ with AADI_DATA_DIR, logs startup phase timings, and its
  *   heartbeat carries the running sha and says it reports at shutdown;
  * - the data folder is never inside a release;
@@ -18,7 +23,7 @@
  * Run with AADI_DB_PATH=:memory: (package.json test:deploy-runtime).
  */
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -418,6 +423,90 @@ await section("during shutdown a due scheduled send does not start", async () =>
   check(logs.some((line) => line.includes(`Scheduled send ${created?.id}: not started, Aadi is restarting`)), "the skip is logged");
 });
 
+// Copies of the database for the built dist/release_check.js below.
+let keptDatabase: Buffer | undefined;
+let repeatableDatabase: Buffer | undefined;
+
+await section("the release check: every unresolved write is kept and refused, and the check changes nothing", async () => {
+  const { checkUnresolvedWrites } = await import("../src/release_check.ts");
+  const handle = db.db;
+  const at = "2026-12-03T10:00:00.000Z";
+  const schedule = (key: string, request: string) => db.createScheduledSend({
+    key,
+    sendAt: "2026-12-03T09:00:00.000Z",
+    itemText: `Send email to Test — ${key}`,
+    tag: "work",
+    request,
+    confirmChat: 1,
+    confirmMessage: 1,
+  })!;
+  // A draft-bound scheduled send claimed with no outcome (Aadi stopped mid-send).
+  const draftRequest = JSON.stringify({ draftId: "draft-release-check", account: "work" });
+  const sending = schedule("release-check-sending", draftRequest);
+  check(db.claimScheduledSend(sending.id, at, draftRequest), "a draft-bound scheduled send is claimed");
+  // One whose outcome stayed unknown: failed, its claim kept.
+  const plainRequest = JSON.stringify({ to: [], cc: [], instruction: "release check" });
+  const failed = schedule("release-check-failed", plainRequest);
+  check(db.claimScheduledSend(failed.id, at, plainRequest), "a second scheduled send is claimed");
+  handle.prepare("UPDATE scheduled_sends SET status = 'failed' WHERE id = ?").run(failed.id);
+  // A sequence step claimed with no outcome.
+  const sequenceId = Number(handle.prepare(
+    `INSERT INTO sales_sequences (thread_id, prospect_email, prospect_domain, prospect_key, original_message_id, original_sent_at, status)
+     VALUES ('thread-release-check', 'p@prospect.example', 'prospect.example', 'p@prospect.example', 'msg-release-check', ?, 'active')`,
+  ).run(at).lastInsertRowid);
+  handle.prepare("INSERT INTO sales_sequence_steps (sequence_id, step_no) VALUES (?, 1)").run(sequenceId);
+  check(db.claimSalesStepSending(sequenceId, 1, at), "a sequence step is claimed");
+  // Command sends: one in flight when Aadi stopped, one Gmail never confirmed.
+  check(db.claimCommandSend({ key: "release-check-command-sending", account: "work", threadId: null }), "a command send is claimed");
+  check(db.claimCommandSend({ key: "release-check-command-unconfirmed", account: "work", threadId: "thread-release-check" }), "another command send is claimed");
+  handle.prepare("UPDATE command_sends SET status = 'unconfirmed' WHERE idem_key = ?").run("release-check-command-unconfirmed");
+  // A tapped draft Gmail never confirmed, and a Calendar insert recorded at the cap.
+  db.recordUnconfirmedDraftDelivery("draft-release-check-tapped", "work");
+  db.recordUncertainExternalWrite({
+    id: "write:release-check-calendar",
+    kind: "google POST",
+    target: "www.googleapis.com/calendar/v3/calendars/primary/events",
+    startedAt: at,
+    releaseSha: "0".repeat(40),
+  }, new Date(at));
+
+  const tables = ["tasks", "scheduled_sends", "sales_sequences", "sales_sequence_steps", "command_sends", "unconfirmed_draft_deliveries", "uncertain_external_writes"];
+  const snapshot = () => JSON.stringify(tables.map((table) => handle.prepare(`SELECT * FROM ${table}`).all()));
+  const before = snapshot();
+  const first = checkUnresolvedWrites(new Date(at));
+  const again = checkUnresolvedWrites(new Date(at));
+  check(snapshot() === before, "the check changes nothing in the database");
+  check(JSON.stringify(first) === JSON.stringify(again), "and gives the same answer every time");
+  for (const ref of [
+    `scheduled send ${sending.id} (sending)`,
+    `scheduled send ${failed.id} (failed)`,
+    `sequence ${sequenceId} step 1`,
+    "command send release-check-command-sending (sending)",
+    "command send release-check-command-unconfirmed (unconfirmed)",
+    "draft work:draft-release-check-tapped",
+    "write:release-check-calendar google POST www.googleapis.com/calendar/v3/calendars/primary/events",
+  ]) {
+    const found = first.unresolved.find((write) => write.ref === ref);
+    check(found !== undefined && found.refusedBy !== "", `${ref}: listed, and refused by the release (${found?.refusedBy ?? "not listed"})`);
+  }
+  check(first.unprotected.length === 0, `no unresolved write could run again: ${JSON.stringify(first.unprotected)}`);
+  keptDatabase = handle.serialize();
+
+  // A write the release could repeat: a draft whose unresolved delivery has a second,
+  // still open schedule. The check names it (the deploy stops), and changes nothing.
+  const twiceRequest = JSON.stringify({ draftId: "draft-release-check-twice", account: "work" });
+  const unresolved = schedule("release-check-twice-first", twiceRequest);
+  check(db.claimScheduledSend(unresolved.id, at, twiceRequest), "a draft-bound scheduled send is claimed");
+  handle.prepare("UPDATE scheduled_sends SET status = 'failed' WHERE id = ?").run(unresolved.id);
+  const open = schedule("release-check-twice-second", twiceRequest);
+  const caught = checkUnresolvedWrites(new Date(at));
+  check(caught.unprotected.length === 1 && caught.unprotected[0]?.ref === `scheduled send ${unresolved.id} (failed)`,
+    `a draft another schedule could still deliver is named: ${JSON.stringify(caught.unprotected)}`);
+  check(db.getScheduledSend(open.id)?.status === "scheduled" && db.getScheduledSend(open.id)?.claimed_at === null, "and that schedule is left as it was");
+  repeatableDatabase = handle.serialize();
+  handle.prepare("UPDATE scheduled_sends SET status = 'cancelled' WHERE id = ?").run(open.id);
+});
+
 await section("the data folder never lives inside a release", () => {
   const release = "/home/u/aadi/releases/0123456789abcdef0123456789abcdef01234567";
   let missing: unknown;
@@ -502,6 +591,28 @@ await section("the app starts from dist/ with AADI_DATA_DIR, logs startup timing
   const built = spawnSync(process.execPath, ["scripts/build.mjs"], { cwd: ROOT, encoding: "utf8" });
   check(built.status === 0, `npm run build succeeds (${built.stderr.trim().split("\n").pop() ?? ""})`);
   check(existsSync(join(ROOT, "dist/index.js")), "dist/index.js exists");
+  // The deploy runs the release's check on a copy of the database, with no .env.
+  for (const [name, image, status, named] of [["kept", keptDatabase, 0, 0], ["repeatable", repeatableDatabase, 3, 1]] as const) {
+    const dir = mkdtempSync(join(tmpdir(), "aadi-release-check-"));
+    try {
+      if (!image) {
+        check(false, `the ${name} database was saved by the release check section`);
+        continue;
+      }
+      const copy = join(dir, "aadi.db");
+      writeFileSync(copy, image);
+      const run = spawnSync(process.execPath, [join(ROOT, "dist/release_check.js")], {
+        cwd: dir,
+        env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? dir, AADI_DB_PATH: copy },
+        encoding: "utf8",
+      });
+      const result = JSON.parse(run.stdout.trim().split("\n")[0] || "{}") as { unresolved?: number; unprotected?: unknown[] };
+      check(run.status === status && (result.unresolved ?? 0) >= 7 && result.unprotected?.length === named,
+        `dist/release_check.js on the ${name} copy exits ${status} (got ${String(run.status)}: ${run.stdout.trim()} ${run.stderr.trim()})`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
   const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).stdout.trim();
   const appData = mkdtempSync(join(tmpdir(), "aadi-dist-"));
   const telegram = await fakeTelegram();

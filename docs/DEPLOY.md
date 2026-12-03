@@ -5,9 +5,10 @@ Aadi runs on the Android phone (Termux). A deploy puts **one exact commit that i
 
 - The Mac pushes that commit over SSH; the phone never needs GitHub credentials.
 - The phone builds the commit into its own release folder while the running Aadi keeps working.
-- The phone then stops Aadi gracefully, backs up the database, switches a link and starts the new release.
+- The phone then stops Aadi gracefully, backs up the database, has the new release check a copy of it, switches a link and starts the new release.
 
-Nothing in the deploy rolls back or restarts on its own, and nothing ever sends `SIGKILL`.
+After any failure or interruption, the same command is the retry. Nothing rolls back on
+its own, and nothing ever sends `SIGKILL`.
 
 ## Layout on the phone
 
@@ -16,11 +17,12 @@ Nothing in the deploy rolls back or restarts on its own, and nothing ever sends 
   shared/                AADI_DATA_DIR: every runtime file (inventory below)
     .env, google-*.json, aadi.db, .aadi-heartbeat, shutdown-*.json
     backups/             pre-deploy database backups (SQLite backup API, integrity-checked)
+                         and the shutdown report of every process a deploy stopped
     logs/                aadi.log, supervisor.log, deploy-<sha>-<time>.log
-    supervisor/          supervisor.lock, supervisor.pid, app.pid, hold, intent, stopped
+    supervisor/          supervisor.lock, supervisor.pid, app.pid, stop.lock, hold, stopped
   releases/<sha>/        one build per commit: git archive + node_modules + dist/
   current  -> releases/<sha>   what the supervisor starts
-  previous -> releases/<sha>   what current pointed to before the last switch
+  previous -> releases/<sha>   the last release that reached stable before current
   repo.git/              bare repository the Mac pushes exact commits to
   deploy.lock            exclusive deploy lock (flock)
   deploy-state.json      the last deploy, stage by stage
@@ -45,6 +47,7 @@ Set these in `~/aadi/settings.env` (shell syntax), or in the environment:
 | `STABLE_WINDOW_S` | 120 | Time the ready process must then stay up. |
 | `CRASH_LIMIT` / `CRASH_WINDOW_S` | 5 / 300 | The supervisor stops after this many crashes inside the window. |
 | `KEEP_RELEASES` | 3 | Releases kept on disk. current, previous and a release being built are always kept. |
+| `MIN_FREE_MB` | 1024 | Free space a deploy needs on `~/aadi` for a build, on top of twice the database (its backup and the release check's copy). Checked before the build and again before the stop. |
 
 The supervisor passes these to Aadi, so Aadi's own shutdown cap is the same
 `SHUTDOWN_TIMEOUT_S`.
@@ -56,6 +59,10 @@ On the Mac, from the repository:
 ```sh
 npm run deploy -- <sha>
 ```
+
+That is the whole procedure, also after a failure or an interruption: run the same
+command again. It goes on from what is on disk (a finished build is reused, every other
+step is safe to repeat), so there is no retry flag and nothing to clean up by hand.
 
 The Mac script:
 
@@ -71,17 +78,23 @@ stage, the backup path and, on failure, the reason and the recovery steps.
 
 | Step | Stage written |
 |---|---|
-| a. Take `deploy.lock` (`flock -n`). It refuses if the lock is held. It also refuses if the last deploy is unfinished or failed, printing that state, unless `--retry` is given. It never starts over blindly. | `started` |
-| b. `git archive <sha>` into `releases/.build-<sha>-<pid>/`, and write `RELEASE_SHA`. | |
+| a. Take `deploy.lock` (`flock -n`); refuse if another deploy holds it. If the last deploy did not finish, print its state and go on. | `started` |
+| b. Refuse without enough free space (`MIN_FREE_MB`). `git archive <sha>` into `releases/.build-<sha>-<pid>/`, and write `RELEASE_SHA`. A release already built is reused unchanged. | |
 | c. Dependencies: copy `node_modules` from the current release only if the `package-lock.json` hash, `node -v` and platform-arch all match. Otherwise run `npm ci` in the new folder. npm never runs in, and nothing modifies, the running release. | |
 | d. `npm run build` (esbuild, `src/` → `dist/`). Steps c and d run under `env -i` with only `HOME`, `PATH`, `TMPDIR`, `LANG` and Termux's own variables: no `.env` value, no data folder, no credential path. The folder is renamed to `releases/<sha>` only after the build succeeds. | `built` |
-| e. Read the database schema version (`PRAGMA user_version`). Refuse if the release's `aadiRelease.supportsSchemaVersions` does not include it. | |
-| f. First, while Aadi still runs, refuse if any write is unresolved (below): every `uncertain_external_writes` record, and any claim older than the running process. Aadi is untouched if this refuses. Then hold the supervisor, write `supervisor/intent` naming the PID, and send `SIGTERM`. Wait for Aadi to exit, and require a `shutdown-report.json` for that PID that says `clean`. Then check every unresolved write again, whatever its age. | `quiesced` |
-| g. Back up `aadi.db` with SQLite's backup API to `shared/backups/aadi-pre-<sha7>-<time>.db`, then run `integrity_check` on the copy. Any failure stops the deploy. | `backed-up` |
-| h. `previous` → the old target, then `current` → `releases/<sha>`, each swapped atomically (`ln -sfn` + `mv -T`). Release the hold; the supervisor starts the new release. | `switched`, `starting` |
-| i. Readiness within `READY_TIMEOUT_S`: the heartbeat names exactly `<sha>` and the supervisor's PID, counts at least one completed `getUpdates`, and is advancing. Then the same PID must stay up for `STABLE_WINDOW_S`. | `ready`, `stable` |
-| j. Prune releases down to `KEEP_RELEASES`. Never deleted: current, previous, or a `.build-*` folder whose builder is alive. | |
-| k. Write `VERSION` into the release, then release the lock. | |
+| e. Read the database schema version (`PRAGMA user_version`). Refuse if the release's `aadiRelease.supportsSchemaVersions` does not include it. Check the free space again. | |
+| f. Take `supervisor/stop.lock`, so the supervisor starts nothing. Start the supervisor if it is not running (after `npm run phone:pause`, a crash stop or a reboot). Send `SIGTERM` and wait for Aadi to exit; a write in flight is waited for, however long. Require `shutdown-report.json` for that PID with no write in flight at exit. The report is kept in `shared/backups/`. | `quiesced` |
+| g. Back up `aadi.db` with SQLite's backup API to `shared/backups/aadi-pre-deploy-<sha7>-<time>.db`, then run `integrity_check` on the copy. Any failure stops the deploy. | `backed-up` |
+| h. The release check: the new release opens a copy of the backup with its own migrations and shows that it keeps every unresolved external write and will run none again (below). It reports them. It refuses only if the release would repeat one, or cannot open the database. | |
+| i. `previous` → the last release that reached `stable`, then `current` → `releases/<sha>`, each swapped atomically (`ln -sfn` + `mv -T`). Release `stop.lock`; the supervisor starts the new release. | `switched` |
+| j. Readiness within `READY_TIMEOUT_S`: the heartbeat names exactly `<sha>` and the supervisor's PID, counts at least one completed `getUpdates`, and is advancing. Then the same PID must stay up for `STABLE_WINDOW_S`. | `ready`, `stable` |
+| k. Prune releases down to `KEEP_RELEASES`, and remove leftovers of interrupted deploys. Never deleted: current, previous, or a `.build-*` folder whose builder is alive. | |
+| l. Write `VERSION` into the release, then release the lock. | |
+
+`stop.lock` and `deploy.lock` belong to the deploy's process. If the deploy dies at any
+point (phone restart, killed shell), both go with it. Before the switch the supervisor
+then starts the unchanged `current` again, and the next run of the same command goes
+on. Neither the supervisor nor Aadi ever inherits either lock.
 
 ## Status
 
@@ -97,51 +110,55 @@ heartbeat (sha, PID, `getUpdates` count, time).
 
 ## When a deploy fails
 
-- **Before the stop** (build, dependencies or schema): Aadi was never touched and keeps running the old release. Fix the cause, then run `npm run deploy -- <sha> --retry`.
-- **At or after the stop**: the deploy stops. It leaves the supervisor **held**, so nothing restarts, writes `failed` with the reason, and prints exact recovery steps:
-  - **Not switched yet** (an unclean shutdown, a write still uncertain, or a backup failure). `current` still points at the old release.
-    - Start it unchanged: `npm run deploy -- --resume`. This releases the hold; the supervisor starts `current`.
-    - Retry the deploy: `npm run deploy -- <sha> --retry`.
-  - **Switched** (not ready, or not stable). `current` points at the new release; the old one is `previous`.
-    - Keep the new one: `npm run deploy -- --resume`.
-    - Go back: `npm run deploy -- --rollback --yes` (below).
-    - Retry: `npm run deploy -- <sha> --retry`.
-- **A write is unresolved**: the deploy names each one (table, reference, time). Neither a restart, `--resume` nor `--retry` clears it; it blocks every deploy and rollback until it is resolved. See "Unresolved external writes" below.
-- **Aadi did not exit** within `SHUTDOWN_TIMEOUT_S + EXIT_GRACE_S` and reports no write in flight: the deploy reports it and stops. Aadi is not killed. Look at `shared/logs/aadi.log`. If it has a write in flight, the deploy keeps waiting.
-- **Supervisor stopped after crashes**: `shared/supervisor/stopped` and `shared/logs/supervisor.log` say why. Fix the cause, then start the supervisor again (below).
+The deploy writes `failed` with the reason and prints the recovery. In every case the
+retry is the same command, `npm run deploy -- <sha>`.
+
+- **Before the switch** (free space, build, dependencies, schema, the stop, the backup or the release check): nothing was switched, so `current` is the release Aadi ran.
+  - If Aadi was not stopped yet, it keeps running.
+  - If it was, the supervisor starts it again as soon as the deploy exits. This is not a rollback: nothing changed.
+- **After the switch** (not ready, or not stable): `current` points at the new release, which did not prove itself. The deploy writes `supervisor/hold`, so nothing restarts, and the owner decides:
+  - keep it: `npm run deploy -- --resume` releases the hold and starts `current`;
+  - go back: `npm run deploy -- --rollback --yes` (below);
+  - deploy again, the same or a fixed commit: `npm run deploy -- <sha>`. `previous` stays the last stable release.
+- **Aadi did not exit** within `SHUTDOWN_TIMEOUT_S + EXIT_GRACE_S` and reports no write in flight: the deploy stops before the switch. Aadi is not killed; it goes on draining, and the supervisor starts it again once it has exited. Look at `shared/logs/aadi.log`. While it reports a write in flight the deploy keeps waiting.
+- **Supervisor stopped after crashes**: `shared/supervisor/stopped` and `shared/logs/supervisor.log` say why. Fix the cause; the next deploy, `--resume` or `--rollback` starts it again.
 
 ## Unresolved external writes
 
 A write is unresolved while its provider outcome (sent, created, or rejected) is unknown.
-Telling the owner "I can't confirm this, I won't retry" does not settle the outcome, so it
-never unblocks a deploy. A row passes only in a state that records the outcome itself.
+Telling the owner "I can't confirm this, I won't retry" does not settle it, and nothing
+in Aadi or the deploy ever deletes, changes or retries one.
 
-The deploy never filters by when a process started, so restarting Aadi, `--resume` and
-`--retry` never hide a row. Nothing in the deploy deletes, changes or retries a record.
+Unresolved writes are history: they do not block a deploy, a rollback or the migration.
+What a deploy needs is proof that the release it is about to start keeps them and will
+not run any of them again. `src/release_check.ts` gives that proof, run by that release
+on a throwaway copy of the database after the stop:
 
-| Table | Blocks (outcome unknown) | Passes (outcome recorded) |
+```sh
+AADI_DB_PATH=<copy> node releases/<sha>/dist/release_check.js
+```
+
+Opening the copy runs the release's own schema check and migrations. The check then
+lists every unresolved write, and asks the release's own claim functions, the ones its
+senders take before Gmail or Calendar, whether each could run again. Every answer is
+rolled back. It prints the count, a count per table, and the first 20 writes; the deploy
+log and `unresolved_writes` in `deploy-state.json` show them. It exits 0 when every one
+is refused, 3 when the release would repeat one (the deploy stops before the switch and
+names it), and anything else when it cannot open the database.
+
+| Table | Unresolved | What refuses it in the next release |
 |---|---|---|
-| `uncertain_external_writes` | every row | none. Nothing in Aadi reads or reconciles this table. |
-| `scheduled_sends` | `sending`; `failed` with a `claimed_at`: a stale claim moved there with "I can't confirm this went out", a failure whose outcome is unknown, or a row from before Gmail rejections were settled. Aadi itself treats all of them as unconfirmed. | `sent`; `failed` with no claim (it never reached Gmail, or Gmail answered and refused it); `scheduled`, `held`, `cancelled`. |
-| `sales_sequence_steps` | `sending`, including in a sequence stopped as `send_unconfirmed` (stopping leaves the step `sending`). | `sent` (with Gmail's id, also when recovered from Sent mail); `planned` (a rejected send is released back); `blocked`, `skipped`. |
-| `command_sends` | `sending`; `unconfirmed` (Gmail or Calendar did not answer; the key only blocks a retry). | `sent`. A rejected write deletes its claim. |
-| `unconfirmed_draft_deliveries` | every row. It is written before the send and cleared on a rejection, or in the same transaction that records the delivery, so a row left behind is an attempt with no recorded outcome. | none |
+| `uncertain_external_writes` | every row: a Gmail or Calendar write still unresolved at a shutdown cap | a record only. Nothing in Aadi reads it to run anything. |
+| `scheduled_sends` | `sending`; `failed` with a `claimed_at` (the outcome stayed unknown) | never due again; the send claim is taken only from `scheduled`; for a draft-bound one, the draft's delivery claim refuses every route to that draft (another schedule, his tap). |
+| `sales_sequence_steps` | `sending`, also in a sequence stopped as `send_unconfirmed` | the step claim is taken only from `planned`. |
+| `command_sends` | `sending`, `unconfirmed` | the command's unique key stays taken. |
+| `unconfirmed_draft_deliveries` | every row | the draft's delivery claim answers `unconfirmed`. |
 
-Before stopping Aadi the deploy already refuses on every blocking row, except a live
-claim (`sending`, or a draft delivery row) made since the running process started: that
-may be a write in flight now, so it is checked again after the stop.
+Telegram updates are protected the same way: a handled update is recorded in
+`processed_messages`, so one redelivered after a restart is not handled twice.
 
-To resolve one, first check Gmail Sent or the calendar yourself. Then:
-
-- **`uncertain_external_writes`**: once you know what happened (and have fixed it by hand if needed), remove the record. List and remove from the phone:
-  ```sh
-  cd ~/aadi/current && node -e 'const D=require("better-sqlite3");const d=new D(process.argv[1]);console.table(d.prepare("SELECT * FROM uncertain_external_writes").all())' ~/aadi/shared/aadi.db
-  cd ~/aadi/current && node -e 'const D=require("better-sqlite3");const d=new D(process.argv[1]);console.log(d.prepare("DELETE FROM uncertain_external_writes WHERE id = ?").run(process.argv[2]).changes)' ~/aadi/shared/aadi.db '<id>'
-  ```
-- **Claim tables**: Aadi has no command that records a checked outcome, and the deploy reads these tables only.
-  - A stale scheduled send moves from `sending` to `failed` on its own; it still blocks, because the outcome is still unknown.
-  - A sequence step moves to `sent` only when its sequence is next scanned and the follow-up is found in Sent mail.
-  - Anything else needs a hand edit once you know the outcome. Make it the state that records what you found: `sent` if it went out. If it did not go out, use the state of a write that never started (`failed` with `claimed_at` cleared, a step back to `planned`, or the `command_sends` or `unconfirmed_draft_deliveries` row deleted). That last kind of edit lets Aadi send it again later, so make it only when you are sure nothing went out.
+To settle one, check Gmail Sent or the calendar yourself; nothing needs settling for a
+deploy. Rows stay as the record of what Aadi could not confirm.
 
 ## Rollback (owner-authorized only)
 
@@ -150,21 +167,13 @@ npm run deploy -- --rollback        # states the plan, does nothing
 npm run deploy -- --rollback --yes  # does it
 ```
 
-It refuses in these cases (and changes nothing):
+It refuses, changing nothing, when there is no complete previous release, or when the
+database's schema version is not in the previous release's `supportsSchemaVersions`.
 
-- there is no complete previous release;
-- the supervisor is not running;
-- an external write is unresolved (exit 8; see below);
-- the database's schema version is not in the previous release's `supportsSchemaVersions`.
-
-Otherwise it runs the same steps as a deploy, with `previous` as the target:
-
-1. hold the supervisor, stop Aadi gracefully and confirm the shutdown;
-2. take a backup;
-3. point `current` at the previous release and start it;
-4. wait for readiness and stability.
-
-It never changes the database.
+Otherwise it runs the same steps as a deploy (f to j), with `previous` as the target:
+stop Aadi gracefully, back up, let the previous release check the copy, point `current`
+at it, wait for readiness and stability. It never changes the database. Nothing else
+ever rolls back.
 
 ## Schema versions
 
@@ -188,8 +197,8 @@ start a release that cannot read the data.
 1. **Polling stops and no new turn starts.** Telegram polling stops. An update that arrives during the drain is not confirmed, so Telegram delivers it again to the next process.
 2. **Background work starts no new external write.** This covers schedulers, background jobs, scheduled sends, sequence steps, meeting and pre-brief jobs, and delegated workflows. Every Gmail and Calendar write goes through one gate in `createGoogleClient`. It decides by operation, not by HTTP method alone: Calendar `freebusy.query` is sent as POST but only reads, so it is never tracked, refused or recorded as uncertain. Any other POST is a write. Once the drain begins, a write outside the running turn is refused before it is sent. Job loops also check before they claim anything.
    - **A refusal is a postponement, not a failure.** Nothing reached Google. Each sender holding a claim checks for the gate's refusal (`ExternalWritesClosedError`) before it reads any status, and puts its claim back exactly as it was. That covers scheduled sends (also when claimed through the draft-delivery claim), command sends, sequence steps and a tapped draft send. The time, request, retry state and failure count are unchanged. A scheduled send or sequence step is not reported as failed: the next process sends it once on its original schedule. A command or a tapped Send in a turn cut off at the deadline answers "Not sent: Aadi is restarting, so nothing went out", and the draft stays pending.
-   - **A confirmed Gmail rejection is settled, not left open.** Gmail answered and refused it, so nothing went out. A schedule's claim becomes `failed` with no claim, in one statement for that attempt only. This holds whether the scheduled worker or his tap on the draft's Send took the claim; a tap also clears its unconfirmed-delivery record in the same transaction. It is never retried by itself: he is told, the task stays open, and his own tap on the draft's card may still send it. A `failed` row with no claim delivered nothing, so the deploy's write check passes it.
-   - **An unknown outcome is never released.** If Gmail took the request and did not answer, the claim stays, nothing is retried, and the deploy's write check refuses on it (see below).
+   - **A confirmed Gmail rejection is settled, not left open.** Gmail answered and refused it, so nothing went out. A schedule's claim becomes `failed` with no claim, in one statement for that attempt only. This holds whether the scheduled worker or his tap on the draft's Send took the claim; a tap also clears its unconfirmed-delivery record in the same transaction. It is never retried by itself: he is told, the task stays open, and his own tap on the draft's card may still send it. A `failed` row with no claim delivered nothing, so it is not unresolved.
+   - **An unknown outcome is never released.** If Gmail took the request and did not answer, the claim stays and nothing is retried. Every release check lists it and shows it refused (see "Unresolved external writes").
    - The refusal also carries HTTP 423, so any code that does not check for it still treats it as never sent, never as unknown.
 3. **The current turn may finish**, including its own sends, until the deadline.
 4. **The cap covers ordinary work only.** `SHUTDOWN_TIMEOUT_S` caps the turn and the job runs.
@@ -200,7 +209,8 @@ start a release that cannot read the data.
    - After the last write settles, shutdown yields so callers can record their outcomes, then checks again. That final check, the report and the exit run with no `await` in between.
 5. **Shutdown files.** `shared/shutdown-state.json` shows the writes in flight while it runs. `shared/shutdown-report.json` is written before exit 0; the deploy reads it.
    - The report lists: writes still in flight at exit; uncertain writes recorded; uncertain writes that could **not** be recorded; every record that failed to be written or cleared; and writes refused after admission closed.
-   - It says `clean` only when the first three are empty and no record failed. The deploy accepts nothing else.
+   - It says `clean` only when the first three are empty and no record failed.
+   - The deploy requires the report for the PID it stopped with no write in flight at exit. That is what a safe stop means. The other lists are history: the deploy prints their counts and keeps the report in `shared/backups/`.
 
 The supervisor and the deploy only ever send `SIGTERM`.
 
@@ -211,53 +221,43 @@ The supervisor and the deploy only ever send `SIGTERM`.
 
 - **One instance.** It holds `supervisor/supervisor.lock`; a second supervisor exits at once.
 - **One app.** Before each start it checks that the recorded PID is gone. It never starts a second Aadi, or one while the old one is still shutting down.
-- **Hold.** While `supervisor/hold` exists it starts nothing.
-- **Intentional restarts.** A deploy writes `supervisor/intent` with the PID it stops, under the deploy lock. That exit is intentional and never counts as a crash.
+- **Deploys.** While a deploy holds `supervisor/stop.lock` it starts nothing, and an exit is intentional, never a crash. It takes the same lock for each start, so a deploy either sees that start or prevents it. The lock goes with the deploy's process, so an interrupted deploy never leaves Aadi stopped.
+- **Hold.** While `supervisor/hold` exists (written only when a switched release failed to prove itself) it starts nothing.
 - **Crash limit.** After `CRASH_LIMIT` crashes within `CRASH_WINDOW_S` it writes `supervisor/stopped` with the reason and exits.
 
-Start it by hand: `tmux new-session -d -s aadi "sh ~/aadi/current/scripts/phone/supervise.sh"`.
-After the migration, the boot script (`scripts/phone-boot.sh`) and `npm run phone:resume`
-start it. `npm run phone:pause` closes the tmux session, and Aadi shuts down gracefully
-on the hangup.
+A deploy, `--resume` and `--rollback` start it when it is not running. The boot script
+(`scripts/phone-boot.sh`) and `npm run phone:resume` start it too. `npm run phone:pause`
+closes the tmux session, and Aadi shuts down gracefully on the hangup; the next deploy
+starts it again.
 
-## Migration (one time, Stage 2: do not run before then)
+## Migration (one time)
 
-`scripts/phone/migrate-to-releases.sh` moves the phone from `~/aadi-agent` (the old
-`while true; npm start` loop) to this layout. Until the cutover, the running Aadi is
-unaffected.
+`scripts/phone/migrate-to-releases.sh` moves the phone from `~/aadi-agent` (7bc7704, run
+by the old `while true; npm start` loop) to this layout. One command, run again after any
+refusal, failure or interruption:
 
-1. On the Mac, push a commit on `origin/main`: `npm run deploy -- --push-only <sha>`. This creates `~/aadi/repo.git` and pushes the commit.
-2. Install the release-aware boot script: `npm run phone:install-boot`. It still starts the old loop until `~/aadi/current` exists.
-3. On the phone, extract the scripts and prepare:
-   ```sh
-   mkdir -p ~/aadi/deploy-tools/<sha> && git --git-dir ~/aadi/repo.git archive <sha> scripts/phone | tar -x -C ~/aadi/deploy-tools/<sha>
-   sh ~/aadi/deploy-tools/<sha>/scripts/phone/migrate-to-releases.sh prepare <sha>
-   ```
-   This creates the layout, copies the non-database runtime files with checksum verification (keeping the originals), and builds `releases/<sha>`.
-4. Cutover, which stops the old Aadi only on evidence:
-   ```sh
-   sh ~/aadi/deploy-tools/<sha>/scripts/phone/migrate-to-releases.sh cutover <sha>
-   ```
-   1. It finds the old Aadi's processes by their folder under tmux session `aadi`.
-      - It refuses, touching nothing, if a process from `~/aadi-agent` runs outside that session, or the session runs something else.
-   2. **If the old Aadi is running**, its own heartbeat must name its running PID and say that it drains external writes and writes `shutdown-report.json` at shutdown (`shutdownReport: true`).
-      - Code from before this PR, including 7bc7704 now on the phone, cannot: on SIGTERM it stops polling but never exits, and it keeps no record of a Gmail or Calendar write in flight. The cutover then refuses before touching anything: no signal is sent and the old Aadi keeps running.
-      - Otherwise it pauses the restart loop (`SIGSTOP`, so nothing restarts the old Aadi) and records the stop in `shared/supervisor/old-aadi-stop`. It then sends `SIGTERM` to that PID only, and waits until the process exits on its own.
-      - It requires that process's clean shutdown report, then waits for the rest of the old process tree to exit.
-      - Time only bounds the wait (`SHUTDOWN_TIMEOUT_S + EXIT_GRACE_S`); past it the cutover refuses. Elapsed time is never proof, and nothing is ever killed.
-   3. **If the old Aadi is not running**, it pauses the loop. If an earlier cutover asked a process to stop, it requires that process's clean report.
-   4. Every unresolved write in the old database blocks, as in a deploy.
-   5. Only then does it end the paused loop and close the old tmux session. On any refusal it says exactly what it touched and how to put it back: `kill -CONT <loop pid>` resumes the old loop unchanged. Nothing is moved.
-   6. It copies every mutable runtime file again: `.env*`, Google credential and token files, heartbeat, and the old deploy result files. The outbox and pending-operation state are database rows, so they move with the database.
-   7. It moves `aadi.db` only through SQLite's backup API, then compares `integrity_check` and the row count of every table.
-   8. On any checksum or row-count mismatch it refuses: nothing is started, and it prints the command that restarts the old Aadi unchanged.
-   9. It starts the supervisor on the new layout and requires the same readiness and stability as a deploy: ready within `READY_TIMEOUT_S`, then the same PID up for `STABLE_WINDOW_S` (120 s). Only then is the state `stable` and `VERSION` written. If either fails, it holds the supervisor and reports. Nothing rolls back.
+```sh
+npm run deploy -- --migrate <sha>
+```
 
-**Blocker today:** the phone runs 7bc7704, which cannot show that its writes are
-finished, so the cutover refuses while it runs. Moving past it is the owner's decision.
+7bc7704 cannot drain its writes or report them: on SIGTERM it stops polling but never
+exits. So the migration never stops it. Waiting for evidence it cannot give would
+require this very code to be on the phone first. The owner stops it once instead, at a
+quiet moment, exactly as every deploy before this layout did:
 
-`~/aadi-agent` is never deleted or modified, except for a `MOVED-TO-RELEASE-LAYOUT.txt`
-note. Once the new Aadi has run, its database is newer than the old folder's.
+1. **One-time owner step:** with no message of yours being handled and no scheduled send or sequence step due in the next minutes, run `npm run phone:pause`. It closes tmux session `aadi`, and the hangup ends the old loop and Aadi.
+2. `npm run deploy -- --migrate <sha>`. While anything of the old Aadi runs, it refuses, touching nothing, and names this step. Otherwise:
+   1. It takes `deploy.lock` for the whole run, and builds `releases/<sha>` (reused if already built).
+   2. It installs the release-aware boot script (the old one is kept as `.bak.<time>`), so no reboot can start the old folder on its older database.
+   3. It copies every runtime file and compares checksums: `.env*`, the Google credential and token files, the heartbeat, and the old deploy result files. The originals are kept.
+   4. It moves `aadi.db` only through SQLite's backup API, then compares `integrity_check` and the row count of every table. A hot journal left by the stop is recovered by SQLite first, as the old Aadi's next start would. A copy from an earlier attempt of an older database is set aside as `aadi.db.unused-<time>`, never deleted.
+   5. The release checks a copy of the database, as in a deploy: unresolved writes are reported, and it refuses only if the release would repeat one.
+   6. It points `current` at the release, starts the supervisor, and requires the same readiness and stability as a deploy. If either fails, it holds the supervisor; run it again to retry the start. Nothing rolls back.
+
+The outbox and pending operations are database rows, so they move with the database;
+Telegram redelivers any update the old process had not confirmed. `~/aadi-agent` is never
+deleted or modified, except for a `MOVED-TO-RELEASE-LAYOUT.txt` note and SQLite's own
+journal recovery. Once the new Aadi has run, its database is newer than the old folder's.
 
 ## /build
 
@@ -285,9 +285,10 @@ folder). None of it ever lives inside a release.
 | `shutdown-state.json`, `shutdown-report.json` | Aadi | Graceful-shutdown progress and result. |
 | `.aadi-deploy-result.json` | old `/build` deploy | Read once at startup. Nothing writes it now. |
 | `.aadi-merge.json`, `.aadi-pr.json` | old `phone-self-deploy.sh` | Obsolete. Copied by the migration only to keep them. |
-| `backups/` | deploy | Pre-deploy database backups. |
+| `.migrated-from` | migration | The sha256 of the old `aadi.db` that `aadi.db` was copied from. |
+| `backups/` | deploy | Pre-deploy database backups and the shutdown report of every stop. |
 | `logs/` | supervisor, deploy | `aadi.log`, `supervisor.log`, deploy logs. Not rotated yet. |
-| `supervisor/` | supervisor, deploy | Lock, PIDs, `hold`, `intent`, `stopped`. |
+| `supervisor/` | supervisor, deploy | `supervisor.lock`, PIDs, `stop.lock`, `hold`, `stopped`. |
 
 **Read-only, from the release folder:** `prompts/system.md`, `prompts/agents/*.md`,
 `docs/sales_facts.md` (added sales facts live in the database), `package.json`

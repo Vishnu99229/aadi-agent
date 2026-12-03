@@ -6,10 +6,14 @@
 # - One supervisor only: an exclusive lock on shared/supervisor/supervisor.lock.
 # - One Aadi only: before every start it checks the recorded PID is gone, so it never
 #   starts a second instance or one while the old one is still shutting down.
-# - Hold mode: while shared/supervisor/hold exists it starts nothing.
-# - A deploy restart is intentional: the deploy writes shared/supervisor/intent (under
-#   the deploy lock) naming the PID it stops, and holds the supervisor while it works.
-#   Such an exit never counts as a crash.
+# - Hold: while shared/supervisor/hold exists (a release that failed to start, until the
+#   owner decides) it starts nothing.
+# - A deploy holds shared/supervisor/stop.lock from before it stops Aadi until after the
+#   switch. Meanwhile nothing starts, and an exit is intentional, never a crash. The
+#   lock goes with the deploy's process, so an interrupted deploy never leaves Aadi held:
+#   current, unchanged unless the switch happened, starts again.
+# - Each start happens while this supervisor itself holds stop.lock, so a deploy that
+#   takes it either sees that start's app.pid or keeps it from happening.
 # - After CRASH_LIMIT crashes within CRASH_WINDOW_S it stops and says why
 #   (shared/supervisor/stopped and logs/supervisor.log).
 # - It never sends SIGKILL. On SIGTERM/SIGHUP/SIGINT it passes SIGTERM to Aadi and waits
@@ -24,6 +28,10 @@ APP_LOG="$AADI_LOGS/aadi.log"
 
 log() {
   echo "$(now_iso) supervisor[$$]: $*" | tee -a "$SUP_LOG"
+}
+
+deploy_holds_stop_lock() {
+  ! ( exec 7>>"$AADI_SUP/stop.lock"; flock -n 7 ) 2>/dev/null
 }
 
 exec 9>>"$AADI_SUP/supervisor.lock"
@@ -47,6 +55,7 @@ trap on_signal HUP INT TERM
 
 crashes=""
 held_logged=0
+deploy_logged=0
 log "started (home $AADI_HOME, crash limit $CRASH_LIMIT in ${CRASH_WINDOW_S}s)"
 
 while [ "$stopping" = 0 ]; do
@@ -72,17 +81,30 @@ while [ "$stopping" = 0 ]; do
     sleep "$POLL_S"
     continue
   fi
+  exec 7>>"$AADI_SUP/stop.lock"
+  if ! flock -n 7; then
+    exec 7>&-
+    if [ "$deploy_logged" = 0 ]; then
+      log "a deploy holds stop.lock; starting nothing until it releases it"
+      deploy_logged=1
+    fi
+    sleep "$POLL_S"
+    continue
+  fi
+  deploy_logged=0
 
   release="$(cd "$AADI_CURRENT" && pwd -P)"
   started="$(now_epoch)"
   (
-    # Aadi must not inherit the supervisor's lock.
-    exec 9>&-
+    # Aadi must not inherit the supervisor's locks.
+    exec 9>&- 7>&-
     cd "$AADI_DATA" || exit 1
     AADI_DATA_DIR="$AADI_DATA" exec node "$release/dist/index.js" >>"$APP_LOG" 2>&1 </dev/null
   ) &
   app_pid=$!
   printf 'pid=%s\nrelease=%s\nstarted=%s\n' "$app_pid" "$release" "$started" > "$AADI_SUP/app.pid"
+  flock -u 7
+  exec 7>&-
   log "started Aadi pid $app_pid from $release"
 
   status=0
@@ -95,9 +117,8 @@ while [ "$stopping" = 0 ]; do
   done
 
   intentional=""
-  if [ -f "$AADI_SUP/intent" ] && grep -q "^pid=$app_pid\$" "$AADI_SUP/intent"; then
-    intentional="$(sed -n 's/^reason=//p' "$AADI_SUP/intent" | head -n 1)"
-    rm -f "$AADI_SUP/intent"
+  if deploy_holds_stop_lock; then
+    intentional="a deploy stopped it"
   elif [ -f "$AADI_SUP/hold" ]; then
     intentional="held"
   elif [ "$stopping" = 1 ]; then
