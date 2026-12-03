@@ -1,5 +1,6 @@
 import { Bot, InlineKeyboard, Keyboard, type Api, type Context } from "grammy";
-import { isShuttingDown, runOwnerTurn } from "./lifecycle.js";
+// Aliased: the orchestrator exports a different runOwnerTurn (the model turn), imported below.
+import { isShuttingDown, runOwnerTurn as runTrackedTurn } from "./lifecycle.js";
 import { inTestRun } from "./test_seam.js";
 import { isDraftCardOnly } from "./draft_confirm.js";
 import { defaultToolNames, runAgent, type RunReport } from "./agent.js";
@@ -225,7 +226,7 @@ bot.use(async (ctx, next) => {
     console.log(`Shutdown: not starting a turn for update ${ctx.update.update_id}; Telegram will deliver it again after the restart.`);
     return;
   }
-  await runOwnerTurn(() => next());
+  await runTrackedTurn(() => next());
 });
 
 bot.use(ownerOnly(config.ownerTelegramId));
