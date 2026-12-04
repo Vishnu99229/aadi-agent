@@ -1,3 +1,4 @@
+import { checkExecution } from "../execution_budget.js";
 import { trace } from "../execution_trace.js";
 import type { ToolCall } from "../llm.js";
 import { isSuccessfulToolResult } from "../receipt.js";
@@ -235,6 +236,7 @@ export async function dispatchTool(
   turn: ToolTurn,
   ctx: TurnContext,
 ): Promise<ToolOutcome> {
+  checkExecution();
   // `fresh` / `retry_of` are dispatcher-only; the tool never sees them.
   const fresh = isRecord(call.input) && call.input.fresh === true;
   const retryOf = retryOfFromInput(call.input);
@@ -392,6 +394,7 @@ async function runCall(
     // The test seam stands in for the handler only: every check above still ran.
     let intercepted: string | undefined;
     // Whatever the caller said, the own-turn mark comes from the turn context.
+    checkExecution();
     const handlerTurn: ToolTurn = { ...turn, ownTurn: isOwnChatTurn(ctx, turn.confirmation) };
     try {
       intercepted = toolInterceptor?.(call, handlerTurn);

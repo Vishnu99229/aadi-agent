@@ -1,3 +1,4 @@
+import { executionBudget } from "./execution_budget.js";
 import { trace } from "./execution_trace.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
@@ -51,6 +52,8 @@ export function isShuttingDown(): boolean {
 
 /** May an external write (Gmail, Calendar) start here and now? */
 export function externalWritesOpen(): boolean {
+  const budget = executionBudget();
+  if (budget && (budget.controller.signal.aborted || Date.now() >= budget.end)) return false;
   if (admission === "open") {
     return true;
   }

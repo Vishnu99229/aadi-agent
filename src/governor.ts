@@ -1,3 +1,4 @@
+import { executionBudget } from "./execution_budget.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { db } from "./db.js";
 import { assertTestSeam } from "./test_seam.js";
@@ -207,22 +208,33 @@ export interface Slot {
 /** Takes a slot from a pool, waiting in priority order if it is full. */
 export async function acquire(name: PoolName, priority: Priority = currentPriority()): Promise<Slot> {
   const pool = poolOf(name);
+  const budget = executionBudget();
+  budget?.check();
+  const signal = budget?.controller.signal;
   const enqueuedAt = Date.now();
   if (!blocked(pool, priority) && pool.queue.length === 0) {
     pool.active += 1;
     pool.activeByPriority[priority] += 1;
   } else {
-    await new Promise<void>((resolve) => {
-      pool.queue.push({
+    await new Promise<void>((resolve, reject) => {
+      const cancel = () => {
+        const index = pool.queue.indexOf(waiter);
+        if (index >= 0) pool.queue.splice(index, 1);
+        reject(signal?.reason);
+      };
+      const waiter: Waiter = {
         priority,
         seq: (seq += 1),
         enqueuedAt,
         grant: () => {
+          signal?.removeEventListener("abort", cancel);
           pool.active += 1;
           pool.activeByPriority[priority] += 1;
           resolve();
         },
-      });
+      };
+      pool.queue.push(waiter);
+      signal?.addEventListener("abort", cancel, { once: true });
       pump(pool);
     });
   }

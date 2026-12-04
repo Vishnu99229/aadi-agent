@@ -1,0 +1,44 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+
+export function milliseconds(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1 || value > 2_147_483_647) throw new Error(`Invalid ${name}`);
+  return value;
+}
+
+export class ExecutionExpired extends Error {
+  constructor() { super("Execution deadline exceeded"); }
+}
+
+const scopes = new AsyncLocalStorage<ExecutionBudget>();
+
+export class ExecutionBudget {
+  readonly controller = new AbortController();
+  readonly end: number;
+  private timer: NodeJS.Timeout;
+  constructor(ms: number) {
+    this.end = Date.now() + ms;
+    this.timer = setTimeout(() => this.expire(), ms);
+    this.timer.unref();
+  }
+  expire(): void { this.controller.abort(new ExecutionExpired()); }
+  check(): void {
+    if (Date.now() >= this.end) this.expire();
+    this.controller.signal.throwIfAborted();
+  }
+  run<T>(fn: () => T): T { return scopes.run(this, fn); }
+  close(): void { clearTimeout(this.timer); }
+}
+
+export function executionBudget(): ExecutionBudget | undefined { return scopes.getStore(); }
+export function checkExecution(): void { executionBudget()?.check(); }
+
+export function providerOptions(timeout?: number) {
+  const budget = executionBudget();
+  if (!budget) return timeout ? { timeout } : undefined;
+  budget.check();
+  return { timeout: Math.max(1, Math.min(timeout ?? Infinity, budget.end - Date.now())),
+    signal: budget.controller.signal, maxRetries: 0 };
+}

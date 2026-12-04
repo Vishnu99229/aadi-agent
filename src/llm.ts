@@ -1,3 +1,4 @@
+import { checkExecution, providerOptions } from "./execution_budget.js";
 import { trace } from "./execution_trace.js";
 import Anthropic from "@anthropic-ai/sdk";
 import type {
@@ -658,7 +659,7 @@ async function completeWithClaude(
         cacheTtl,
         params.jsonSchema,
       ),
-      params.timeoutMs ? { timeout: params.timeoutMs } : undefined,
+      providerOptions(params.timeoutMs),
     );
     lastResponse = response;
 
@@ -945,7 +946,7 @@ async function completeWithOpenAiCompatible(
             ? { reasoning_effort: params.effort ?? ("low" as const) }
             : {}),
     } as OpenAI.Chat.ChatCompletionCreateParamsNonStreaming,
-    params.timeoutMs ? { timeout: params.timeoutMs } : undefined,
+    providerOptions(params.timeoutMs),
   );
   const choice = response.choices[0];
 
@@ -994,7 +995,7 @@ async function completeWithOpenAiResponses(
   const request = buildResponsesRequest(params, spec);
   const response = await client.responses.create(
     request as unknown as OpenAI.Responses.ResponseCreateParamsNonStreaming,
-    params.timeoutMs ? { timeout: params.timeoutMs } : undefined,
+    providerOptions(params.timeoutMs),
   );
   const parsed = parseResponsesOutput(response as unknown as Parameters<typeof parseResponsesOutput>[0]);
   const usage = recordUsage(
@@ -1130,11 +1131,14 @@ async function governedCall(
   trace("provider.queue");
   const slot = await acquire(providerPool(provider));
   // A local model runs on this machine's CPU: it also takes the one CPU slot.
-  const cpu = provider === "local" ? await acquire("cpu") : undefined;
+  let cpu: Awaited<ReturnType<typeof acquire>> | undefined;
   const startedAt = Date.now();
   try {
+    if (provider === "local") cpu = await acquire("cpu");
+    checkExecution();
     trace("provider.start");
     const result = await call();
+    checkExecution();
     const outcome = outcomeOf(result);
     const ms = Date.now() - startedAt;
     recordCall(provider, outcome, ms);
@@ -1220,6 +1224,7 @@ async function completeOnRoute(params: CompleteParams): Promise<CompleteResult> 
   // Every usable model's circuit is open: try the first anyway rather than fail the turn.
   const order = healthy.length > 0 ? healthy : usable.slice(0, 1);
   for (const spec of fitting) {
+    checkExecution();
     if (!order.includes(spec)) {
       const reason = modelUnavailableReason(spec) ?? "circuit open";
       failures.push(`${spec.key}:${reason}`);
@@ -1242,6 +1247,7 @@ async function completeOnRoute(params: CompleteParams): Promise<CompleteResult> 
       }
       return { ...result, servedBy: spec.key, servedModel: spec.modelId };
     } catch (error) {
+      checkExecution();
       trace("provider.failure");
       const reason = shortBackendReason(error);
       console.error(`LLM: agent=${route.agentId} model ${spec.key} failed (${reason}); trying next.`);
@@ -1259,7 +1265,9 @@ export async function complete(
   params: CompleteParams,
 ): Promise<CompleteResult> {
   if (fakeComplete) {
+    checkExecution();
     const result = await fakeComplete(params);
+    checkExecution();
     // A scripted model on a route answers as the route's first model.
     return params.route && result.servedBy === undefined && params.route.models[0]
       ? { ...result, servedBy: params.route.models[0].key, servedModel: params.route.models[0].modelId }
