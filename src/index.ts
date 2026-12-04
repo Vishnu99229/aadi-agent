@@ -1,3 +1,4 @@
+import { startTrace, trace } from "./execution_trace.js";
 import { bot, refreshReplyKeyboardOnce } from "./bot.js";
 import { installOutboundHistory } from "./outbound.js";
 import { setAfterDraftSend } from "./approvals.js";
@@ -9,7 +10,7 @@ import { logGoogleAccounts, pendingTokenSaves } from "./google/auth.js";
 import { registerWeeklyBackup } from "./backup.js";
 import { applyPendingDeployResult } from "./builds.js";
 import { config } from "./config.js";
-import { clearUncertainExternalWrite, reconcileCommandClaims, recordUncertainExternalWrite } from "./db.js";
+import { db, clearUncertainExternalWrite, reconcileCommandClaims, recordUncertainExternalWrite } from "./db.js";
 import { noteGetUpdatesCompleted, writeHeartbeat } from "./heartbeat.js";
 import { gracefulShutdown, isShuttingDown, setUncertainWriteStore, writeShutdownReport } from "./lifecycle.js";
 import { onMeetingDraftSent } from "./meeting_book.js";
@@ -20,6 +21,7 @@ import { logStartup } from "./startup_timing.js";
 import { splitForTelegram } from "./telegram_io.js";
 
 // The database opened (and migrated) while the modules above loaded.
+const stopTrace = startTrace(db);
 logStartup("db");
 logStartup("modules");
 console.log(`Release ${releaseSha() || "unknown"}; data folder ${dataDir()}.`);
@@ -30,8 +32,10 @@ setUncertainWriteStore({ record: recordUncertainExternalWrite, clear: clearUncer
 const HEARTBEAT_MIN_GAP_MS = 5_000;
 let lastPollHeartbeatAt = 0;
 bot.api.config.use(async (prev, method, payload, signal) => {
+  if (method === "getUpdates") trace("poll.start", (payload as { offset?: number }).offset);
   const result = await prev(method, payload, signal);
   if (method === "getUpdates" && result.ok) {
+    trace("poll.complete");
     if (noteGetUpdatesCompleted() === 1) {
       logStartup("first_get_updates");
     }
@@ -98,7 +102,7 @@ function shutdown(signal: NodeJS.Signals): void {
     stopIntake: () => bot.stop(),
     ordinaryWork: () => [polling, ...activeJobWork()],
     report: writeShutdownReport,
-    exit: (code) => process.exit(code),
+    exit: (code) => { stopTrace(); process.exit(code); },
     localWrites: pendingTokenSaves,
   });
 }

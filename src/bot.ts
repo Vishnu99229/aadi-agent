@@ -1,3 +1,4 @@
+import { trace, withCorrelation } from "./execution_trace.js";
 import { Bot, InlineKeyboard, Keyboard, type Api, type Context } from "grammy";
 // Aliased: the orchestrator exports a different runOwnerTurn (the model turn), imported below.
 import { isShuttingDown, runOwnerTurn as runTrackedTurn } from "./lifecycle.js";
@@ -226,7 +227,7 @@ bot.use(async (ctx, next) => {
     console.log(`Shutdown: not starting a turn for update ${ctx.update.update_id}; Telegram will deliver it again after the restart.`);
     return;
   }
-  await runTrackedTurn(() => next());
+  await withCorrelation(`telegram:${ctx.update.update_id}`, () => runTrackedTurn(() => next()));
 });
 
 bot.use(ownerOnly(config.ownerTelegramId));
@@ -347,6 +348,7 @@ async function completeChatReply(
   // A spoken turn keeps the cards its tools make, to put their buttons on the voice note.
   const held = options.voiceReply ? collectVoiceCards() : undefined;
   try {
+    trace("response.generate");
     const execute = () => withEmailTurn(journal, () => held ? held.run(work) : work());
     const settled = await settleChatWork(execute, turnTimeoutMs());
     if (settled.status === "timeout" && journal.inFlight > 0) {
@@ -1428,6 +1430,7 @@ async function handleUserText(
     !forwarded && !options.retried && ctx.chat && ctx.message
       ? { chatId: ctx.chat.id, messageId: ctx.message.message_id }
       : undefined;
+  trace("context.resolve");
   const replied = ctx.message?.reply_to_message;
   if (confirmation && replied) {
     bindRepliedMessageForTurn(confirmation.chatId, confirmation.messageId, replied.message_id);

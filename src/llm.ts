@@ -1,3 +1,4 @@
+import { trace } from "./execution_trace.js";
 import Anthropic from "@anthropic-ai/sdk";
 import type {
   ContentBlockParam,
@@ -1126,11 +1127,13 @@ async function governedCall(
   modelKey: string | undefined,
   call: () => Promise<CompleteResult>,
 ): Promise<CompleteResult> {
+  trace("provider.queue");
   const slot = await acquire(providerPool(provider));
   // A local model runs on this machine's CPU: it also takes the one CPU slot.
   const cpu = provider === "local" ? await acquire("cpu") : undefined;
   const startedAt = Date.now();
   try {
+    trace("provider.start");
     const result = await call();
     const outcome = outcomeOf(result);
     const ms = Date.now() - startedAt;
@@ -1148,6 +1151,7 @@ async function governedCall(
     }
     throw error;
   } finally {
+    trace("provider.settle");
     cpu?.release();
     slot.release();
   }
@@ -1238,6 +1242,7 @@ async function completeOnRoute(params: CompleteParams): Promise<CompleteResult> 
       }
       return { ...result, servedBy: spec.key, servedModel: spec.modelId };
     } catch (error) {
+      trace("provider.failure");
       const reason = shortBackendReason(error);
       console.error(`LLM: agent=${route.agentId} model ${spec.key} failed (${reason}); trying next.`);
       if (isCreditOrAuthError(error)) {

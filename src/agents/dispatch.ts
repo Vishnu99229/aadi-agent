@@ -1,3 +1,4 @@
+import { trace } from "../execution_trace.js";
 import type { ToolCall } from "../llm.js";
 import { isSuccessfulToolResult } from "../receipt.js";
 import {
@@ -376,7 +377,9 @@ async function runCall(
   }
 
   // A slot in the global scheduler; queued, not refused, when tools are busy.
+  trace("tool.queue");
   const slot = await acquire("tools");
+  trace("tool.start");
   const startedAt = Date.now();
   let outcome: ToolOutcome;
   const tracksRecovery = hasEmailRecovery(call.name);
@@ -414,6 +417,7 @@ async function runCall(
     if (error instanceof EmailOperationError && !observation.failure) observation.failure = error;
     outcome = { content: `Tool failed: ${message}`, isError: true };
   } finally {
+    trace("tool.settle");
     slot.release();
   }
   if (observation.writes.length) outcome.emailOutcomes = observation.writes;
