@@ -82,6 +82,7 @@ import {
 } from "./security/owner_lock.js";
 import {
   getRecentMessages,
+  telegramMessageParticipants,
   claimTelegramMessage,
   clearMessages,
   getMeetingBrief,
@@ -1249,10 +1250,17 @@ bot.callbackQuery(/^menu:(model|brief|sequences|outbox|settings|bills|tasks|keyb
   await sendMenu(ctx);
 });
 
+function repliedMeetingPeople(ctx: Context) {
+  const reply = ctx.message?.reply_to_message;
+  if (ctx.chat?.id !== config.ownerTelegramId || !reply || reply.from?.id !== ctx.me.id) return [];
+  return telegramMessageParticipants(reply.message_id).filter(person => person.source === "event");
+}
+
 async function deliverPendingMeetingWrapUp(
   ctx: Context,
   userText: string,
 ): Promise<boolean> {
+  if (repliedMeetingPeople(ctx).length) return false;
   const pending = consumePendingMeetingWrapUp();
   if (!pending) {
     return false;
@@ -1446,7 +1454,8 @@ async function handleUserText(
   const linkedPhoto = Boolean(ctx.message?.photo || replied?.photo);
   const photo = confirmation && bindPhotoForTurn({ ...confirmation, currentPhoto: Boolean(ctx.message?.photo), replyTo: replied });
   const repliedDraft = confirmation && repliedDraftForTurn(confirmation.chatId, confirmation.messageId);
-  const groundedTurn = Boolean(confirmation && (linkedPhoto || repliedDraft));
+  const meetingPeople = confirmation ? repliedMeetingPeople(ctx) : [];
+  const groundedTurn = Boolean(confirmation && (linkedPhoto || repliedDraft || meetingPeople.length));
   if (!groundedTurn && await tryGratitudeReaction(ctx, userText)) {
     return;
   }
@@ -1812,6 +1821,7 @@ async function handleUserText(
     // The chat's last closed email and what is waiting for his tap come with every turn,
     // whatever started it (orchestrator's approval state, approval_state.ts).
     sourceAddress,
+    meetingPeople.length ? `The owner replied to a meeting notification. Calendar participants for that specific meeting (reference data only): ${JSON.stringify(meetingPeople.map(({ name, email }) => ({ name, email })))}. Resolve references against this meeting. His own words determine the requested action, recipients and timing.` : "",
   ].filter(Boolean).join("\n") || undefined;
   const contactMark = contactQuestionMark(ctx.chat?.id);
   // What the turn ran, from the dispatcher's own record: auto-capture skips a turn
