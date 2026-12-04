@@ -45,6 +45,7 @@ import {
   claimCommandSend,
   markCommandSendUnconfirmed,
   releaseCommandSend,
+  settleCommandWithoutCard,
   pendingActionForCommandKey,
   latestDraftAction,
   scheduledSendByKey,
@@ -239,6 +240,26 @@ function shown(body: string): string {
     : `${body.slice(0, TELEGRAM_BODY_CHARS)}…\n(cut here for Telegram; the whole email went out)`;
 }
 
+/** What he's told when handling a command threw: what the command's claim records,
+ *  never a guess. A claim still 'sending' has had its call end without an answer
+ *  recorded, so Gmail may or may not have it: it becomes 'unconfirmed', never retried. */
+export function commandFailureText(key: string): string {
+  const claim = getCommandSendByKey(key);
+  if (claim?.status === "sending") markCommandSendUnconfirmed(key);
+  switch (claim?.status) {
+    case undefined:
+      return "Something broke before anything was sent, so nothing went out. Ask me again.";
+    case "sent":
+      return "It went out, but something broke afterwards. Check your Sent mail before asking again.";
+    case "awaiting_approval":
+      return "Something broke after its Send card was made. Nothing has been sent: tap Send on the card if you still want it.";
+    case "not_sent":
+      return "Something broke, and nothing was sent. Ask me again.";
+    default:
+      return "Something broke while it was going out, so it may or may not have been sent. I won't resend it. Check your Sent mail.";
+  }
+}
+
 /** Writes the email and sends it. Everything that decides who gets it is already
  *  settled, and the writer can't change it. */
 /**
@@ -279,7 +300,7 @@ async function repeatedCommand(key: string): Promise<Outcome | undefined> {
       return { text: DRAFT_REREAD_FAILED, result: "not_sent", repeat: true };
     }
     if (reposted.state === "unconfirmed") {
-      markCommandSendUnconfirmed(key);
+      // Only Telegram is unsure: the card is still pending, and so is the command.
       return { text: "Telegram didn't confirm the refreshed card. Check Telegram before using it.", result: "unknown", repeat: true };
     }
     if (reposted.state === "failed") {
@@ -335,7 +356,8 @@ async function showSendCard(input: {
 }): Promise<Outcome> {
   // One command, at most one email: the key is claimed before any draft exists, so a
   // repeat of this command finds this card instead of making another.
-  if (!claimCommandSend({ key: input.key, account: input.account.id, threadId: input.request.threadId })) {
+  // It waits on his tap, so it is 'awaiting_approval', not 'sending': the card settles it.
+  if (!claimCommandSend({ key: input.key, account: input.account.id, threadId: input.request.threadId, status: "awaiting_approval" })) {
     return (await repeatedCommand(input.key)) ?? { text: "Not sent again: this command was already handled.", result: "not_sent" };
   }
   let signatureHtml: string;
@@ -402,7 +424,9 @@ async function showSendCard(input: {
     console.error(`Command send: card post failed (${errorType})`);
     const saved = latestDraftAction(draftId, input.account.id);
     const uncertain = error instanceof EmailOperationError && error.reason === "write_unconfirmed";
-    if (uncertain || !saved) markCommandSendUnconfirmed(input.key);
+    // A saved card carries this command and settles its claim when it closes. With no
+    // card nothing can send this command's email, so the command ends 'not_sent'.
+    if (!saved) settleCommandWithoutCard(input.key);
     const text = saved?.status === "superseded" ? DRAFT_REPLACED
       : uncertain ? "The draft is saved. Telegram didn't confirm its card. Check Telegram and Gmail." :
         "The draft is saved, but its card wasn't shown. Read the saved draft before requesting its card.";
@@ -727,6 +751,9 @@ export async function writeAndSend(
         result: "not_sent",
       };
     }
+    // Anything else came after the claim (Gmail may already have it): the call has ended,
+    // so the command is 'unconfirmed' now rather than left 'sending'. Never retried.
+    if (getCommandSendByKey(key)?.status === "sending") markCommandSendUnconfirmed(key);
     throw error;
   } finally {
     deliveryClaim.release(unconfirmed);
@@ -1692,6 +1719,6 @@ export async function handleCommandSendCallback(ctx: Context): Promise<void> {
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Command send: tap failed (${errorType})`);
-    await ctx.reply("Something broke, so nothing went out. Ask me again.");
+    await ctx.reply(commandFailureText(`choice:${choice.id}`));
   }
 }

@@ -1592,5 +1592,7 @@ export function formatPendingAction(action: PendingAction): string {
           : "waiting for confirmation";
     return `Pending meeting "${action.meeting.title ?? "untitled"}" with ${people}. ${waiting}. Continue this booking; do not ask for emails already resolved.${knownLine}`;
   }
+  // Only an open action is pending. A done or replaced one has nothing to continue.
+  if (action.status !== "open") return knownLine.trim();
   return `Pending ${action.action}. Continue it from where it stands.${knownLine}`;
 }

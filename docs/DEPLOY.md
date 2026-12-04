@@ -143,7 +143,10 @@ retry is the same command, `npm run deploy -- <sha>`.
 
 A write is unresolved while its provider outcome (sent, created, or rejected) is unknown.
 Telling the owner "I can't confirm this, I won't retry" does not settle it, and nothing
-in Aadi or the deploy ever deletes, changes or retries one.
+in Aadi or the deploy ever deletes or retries one. The only change is from "in flight"
+to "unknown" once nothing can still be running it (a command's `sending` becomes
+`unconfirmed` when Aadi starts; a schedule's `sending` becomes `failed` with its claim),
+and it stays unresolved.
 
 Unresolved writes are history: they do not block a deploy, a rollback or the migration.
 What a deploy needs is proof that the release it is about to start keeps them and will
@@ -167,7 +170,7 @@ names it), and anything else when it cannot open the database.
 | `uncertain_external_writes` | every row: a Gmail or Calendar write still unresolved at a shutdown cap | a record only. Nothing in Aadi reads it to run anything. |
 | `scheduled_sends` | `sending`; `failed` with a `claimed_at` (the outcome stayed unknown) | never due again; the send claim is taken only from `scheduled`; for a draft-bound one, the draft's delivery claim refuses every route to that draft (another schedule, his tap). |
 | `sales_sequence_steps` | `sending`, also in a sequence stopped as `send_unconfirmed` | the step claim is taken only from `planned`. |
-| `command_sends` | `sending`, `unconfirmed` | the command's unique key stays taken. |
+| `command_sends` | `sending`, `unconfirmed` | the command's unique key stays taken. A command waiting on its Send card is `awaiting_approval`, and one whose cards all closed with nothing sent and no delivery attempt unresolved is `not_sent`: neither is an external write, so neither is listed (B06). |
 | `unconfirmed_draft_deliveries` | every row | the draft's delivery claim answers `unconfirmed`. |
 
 Telegram updates are protected the same way: a handled update is recorded in

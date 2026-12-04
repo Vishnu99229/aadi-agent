@@ -9,7 +9,7 @@ import { logGoogleAccounts, pendingTokenSaves } from "./google/auth.js";
 import { registerWeeklyBackup } from "./backup.js";
 import { applyPendingDeployResult } from "./builds.js";
 import { config } from "./config.js";
-import { clearUncertainExternalWrite, recordUncertainExternalWrite } from "./db.js";
+import { clearUncertainExternalWrite, reconcileCommandClaims, recordUncertainExternalWrite } from "./db.js";
 import { noteGetUpdatesCompleted, writeHeartbeat } from "./heartbeat.js";
 import { gracefulShutdown, isShuttingDown, setUncertainWriteStore, writeShutdownReport } from "./lifecycle.js";
 import { onMeetingDraftSent } from "./meeting_book.js";
@@ -50,6 +50,26 @@ bot.api.config.use(async (prev, method, payload, signal) => {
 
 installOutboundHistory(bot.api);
 setAfterDraftSend(onMeetingDraftSent);
+
+// Before any job or turn starts, nothing of this process is in flight, so a command
+// still 'sending' was cut off when the last process stopped: Gmail (or Calendar) may or
+// may not have it. It becomes 'unconfirmed' and he is told; it is never sent again. Card-stage
+// claims are brought in line with their cards (an older release may have moved them).
+for (const claim of reconcileCommandClaims("startup")) {
+  console.log(`Command send: claim ${claim.key.slice(0, 8)} -> ${claim.status} reason=startup`);
+  // Only a call the stop cut off: anything else was reported when its attempt ended.
+  if (!claim.cutOff) continue;
+  const account = claim.account === "personal" ? "personal" : "work";
+  // An email command's claim always records its To header; a calendar command's never does.
+  const notice = claim.to
+    ? `Aadi stopped while sending an email to ${claim.to} from your ${account} mailbox. ` +
+      "I can't confirm it went out, and I won't resend it. Check your Sent mail."
+    : `Aadi stopped while creating an event in your ${account} calendar. ` +
+      "I can't confirm it was created, and I won't try again. Check your calendar.";
+  void bot.api.sendMessage(config.ownerTelegramId, notice).catch((error: unknown) => {
+    console.error(`Command send: interrupted-send notice failed (${error instanceof Error ? error.name : "UnknownError"})`);
+  });
+}
 
 // Each agent starts the scheduled work it owns. Aadi keeps only what belongs to
 // no domain: the backup, the audit and the recovery scan for delegated tasks.

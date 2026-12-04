@@ -9,7 +9,8 @@ import { issueGrant, revokeGrant } from "../src/agents/auth.ts";
 import { dispatchTool, newTurnContext, closeTurnContext } from "../src/agents/dispatch.ts";
 import { startWorkflow } from "../src/agents/engine.ts";
 import { runOwnerTurn } from "../src/agents/orchestrator.ts";
-import { handleCommandSendCallback, sendEmailFromTool, setCommandEmailTestHooks, writeAndSend } from "../src/command_email.ts";
+import { commandFailureText, handleCommandSendCallback, sendEmailFromTool, setCommandEmailTestHooks, writeAndSend } from "../src/command_email.ts";
+import { approvalStateNote } from "../src/approval_state.ts";
 import {
   addressesInMemory,
   mailboxMatches,
@@ -381,6 +382,19 @@ const telegram = {
 setCommandEmailTestHooks({ telegram });
 setSequenceTestHooks({ telegram });
 setApprovalsTestHooks({ telegram, gmailFor: () => gmail });
+// The bot's own Telegram calls (replies, reactions) stay in this process: the bot is
+// given its identity, as bot.init() would, and its API answers locally. Without this,
+// the sections that run real updates through bot.handleUpdate can't start.
+const botSaid: string[] = [];
+bot.api.config.use(async (_prev, method, payload) => {
+  if (method === "sendMessage") {
+    const { chat_id: chatId, text } = payload as { chat_id: number; text: string };
+    botSaid.push(text);
+    return { ok: true, result: { message_id: 800_000 + botSaid.length, date: Math.floor(Date.now() / 1000), chat: { id: Number(chatId), type: "private" }, text } } as never;
+  }
+  return { ok: true, result: true } as never;
+});
+bot.botInfo = { id: 999, is_bot: true, first_name: "Aadi", username: "aadi_test_bot" } as never;
 
 // ---- the writer model ----
 let written = { subject: "Quick note", body: "Hi,\n\nThe note he asked for." };
@@ -2228,7 +2242,8 @@ await expectCancelled("delete_task", async (row) => {
     assert(firstA.startsWith("New address: c.idem@new-co.com. Tap Send to confirm."), `a card: ${firstA}`);
     const draftA = draftsCreated.at(-1)!;
     const actionA = getPendingActionForDraft(draftA)!.id;
-    assert(getCommandSendByKey(keyA)?.status === "sending", `the card claims the command's key: ${getCommandSendByKey(keyA)?.status}`);
+    // B06: waiting on his tap is its own state, not an email being sent.
+    assert(getCommandSendByKey(keyA)?.status === "awaiting_approval", `the card claims the command's key, awaiting approval: ${getCommandSendByKey(keyA)?.status}`);
     assert(commandKeyOn(draftA) === keyA, `and the card carries it: ${commandKeyOn(draftA)}`);
     const beforeRetryA = counts();
     const postsA = cardPosts(actionA);
@@ -2274,6 +2289,117 @@ await expectCancelled("delete_task", async (row) => {
     assert(same(counts(), afterDiscard), "a retry after Discard makes no draft and sends nothing");
     assert(/discarded/i.test(retryC) && /new one\?/i.test(retryC), `he's told it was discarded and asked: ${retryC}`);
 
+    // e2) B06: every way a command's card closes settles its claim, in the same transaction.
+    {
+      const keyC = `msg:1:${turnC.confirmation.messageId}:c.idem3@new-co.com`;
+      assert(getCommandSendByKey(keyC)?.status === "not_sent", `a discarded card's command is not_sent, not left sending: ${getCommandSendByKey(keyC)?.status}`);
+      assert(!deployWriteCheck().out.includes(keyC), "and the release check no longer reports it as an unresolved write");
+      const claimOf = (key: string) => getCommandSendByKey(key)?.status;
+      const commandCard = async (to: string) => {
+        const turnX = own(`email ${to} saying hello`);
+        await sendEmailFromTool({ to: [to], instruction: "say hello" }, turnX);
+        const draft = draftsCreated.at(-1)!;
+        return { turn: turnX, key: `msg:1:${turnX.confirmation.messageId}:${to}`, draft, action: getPendingActionForDraft(draft)!.id };
+      };
+      const openBefore = openCommandClaims();
+
+      // Superseded: a newer command's card for the same person replaces it.
+      const older = await commandCard("c.b06sup@new-co.com");
+      const newer = await commandCard("c.b06sup@new-co.com");
+      assert(approvalAction(older.action)?.status === "superseded", `the older card is replaced: ${approvalAction(older.action)?.status}`);
+      assert(claimOf(older.key) === "not_sent" && claimOf(newer.key) === "awaiting_approval",
+        `the replaced command is not_sent, the new one awaits approval: ${claimOf(older.key)} / ${claimOf(newer.key)}`);
+      await handleApprovalCallback(cardCtx(`approval:discard:${newer.action}`), "discard", newer.action);
+
+      // Expired: a repeat of the command finds its card stale, so the card expires.
+      const stale = await commandCard("c.b06exp@new-co.com");
+      db.prepare("UPDATE pending_actions SET created_at = datetime('now', '-5 hours'), updated_at = datetime('now', '-5 hours') WHERE id = ?").run(stale.action);
+      const repeat = await sendEmailFromTool({ to: ["c.b06exp@new-co.com"], instruction: "say hello" }, stale.turn);
+      assert(/expired/i.test(repeat) && approvalAction(stale.action)?.status === "expired", `the stale card expires: ${repeat}`);
+      assert(claimOf(stale.key) === "not_sent", `an expired card's command is not_sent: ${claimOf(stale.key)}`);
+      assert(openCommandClaims() === openBefore, "no closed card leaves an open claim behind");
+
+      // Gmail refuses his tap: nothing went out and the card is still pending.
+      const refused = await commandCard("c.b06rej@new-co.com");
+      const sendDraft = draftUsers.drafts.send;
+      draftUsers.drafts.send = async () => { throw Object.assign(new Error("refused"), { response: { status: 400 } }); };
+      try {
+        await tapSend(refused.draft);
+      } finally {
+        draftUsers.drafts.send = sendDraft;
+      }
+      assert(claimOf(refused.key) === "awaiting_approval", `a refused tap leaves the command awaiting approval: ${claimOf(refused.key)}`);
+      await tapSend(refused.draft);
+      assert(claimOf(refused.key) === "sent", `the next tap sends it and records it: ${claimOf(refused.key)}`);
+
+      // Gmail doesn't answer his tap: the outcome is unknown, so the command is
+      // unconfirmed; closing the card afterwards never turns that into not_sent.
+      const unknown = await commandCard("c.b06unc@new-co.com");
+      draftUsers.drafts.send = async () => { throw new Error("socket hang up"); };
+      try {
+        await tapSend(unknown.draft);
+      } finally {
+        draftUsers.drafts.send = sendDraft;
+      }
+      assert(claimOf(unknown.key) === "unconfirmed", `an unanswered tap makes the command unconfirmed: ${claimOf(unknown.key)}`);
+      assert(deployWriteCheck().out.includes(unknown.key), "and the release check still reports it");
+      await handleApprovalCallback(cardCtx(`approval:discard:${unknown.action}`), "discard", unknown.action);
+      assert(claimOf(unknown.key) === "unconfirmed", `a later discard keeps it unconfirmed: ${claimOf(unknown.key)}`);
+      db.prepare("DELETE FROM unconfirmed_draft_deliveries WHERE draft_id = ?").run(unknown.draft);
+      db.prepare("DELETE FROM command_sends WHERE idem_key = ?").run(unknown.key);
+
+      // The card's post fails: the saved card carries the command, which still awaits
+      // approval (only Telegram is unsure), and is never released.
+      telegramFails.send = true;
+      telegramFails.edit = true;
+      const unshownTurn = own("email c.b06post@new-co.com saying hello");
+      let unshown = "";
+      try {
+        unshown = await sendEmailFromTool({ to: ["c.b06post@new-co.com"], instruction: "say hello" }, unshownTurn);
+      } finally {
+        telegramFails.send = false;
+        telegramFails.edit = false;
+      }
+      const unshownKey = `msg:1:${unshownTurn.confirmation.messageId}:c.b06post@new-co.com`;
+      const unshownCard = getPendingActionForDraft(draftsCreated.at(-1)!);
+      assert(unshownCard?.command_key === unshownKey && claimOf(unshownKey) === "awaiting_approval",
+        `an unshown card's command still awaits approval (${unshown}): ${claimOf(unshownKey)}`);
+      await handleApprovalCallback(cardCtx(`approval:discard:${unshownCard!.id}`), "discard", unshownCard!.id);
+      assert(claimOf(unshownKey) === "not_sent", `and is not_sent once that card is discarded: ${claimOf(unshownKey)}`);
+    }
+
+    // e3) Aadi's view of approvals comes from records, whatever started the turn.
+    {
+      const waitingCard = (await (async () => {
+        const turnW = own("email c.b06state@new-co.com saying hello");
+        await sendEmailFromTool({ to: ["c.b06state@new-co.com"], instruction: "say hello" }, turnW);
+        return getPendingActionForDraft(draftsCreated.at(-1)!)!;
+      })());
+      const shown = approvalStateNote(1);
+      assert(shown.includes("c.b06state@new-co.com") && shown.includes("Send card"), `a waiting card is listed: ${shown}`);
+      await handleApprovalCallback(cardCtx(`approval:discard:${waitingCard.id}`), "discard", waitingCard.id);
+      const after = approvalStateNote(1);
+      assert(!after.includes("c.b06state@new-co.com") || !/Waiting for his tap:[^\n]*c\.b06state/.test(after),
+        `a discarded card is never listed as waiting: ${after}`);
+      assert(after.includes("They override anything earlier in the chat"), "and the records are said to override earlier messages");
+      // A turn started by a button (no message of his: a contact choice's replay) gets the
+      // same records as his own message, on Aadi's route and on a specialist's.
+      const seen: string[] = [];
+      chatScript = (params) => {
+        seen.push(JSON.stringify(params.system));
+        return modelReply({ text: "Nothing is waiting." });
+      };
+      try {
+        for (const ownerText of ["What's still waiting for me?", "Any drafts waiting for my tap?"]) {
+          await runOwnerTurn(ownerText, { ownerText, guardText: ownerText, chatId: 1, quoted: true, skipHistory: true });
+        }
+      } finally {
+        chatScript = undefined;
+      }
+      assert(seen.length > 0 && seen.every((system) => system.includes("Approvals now, from Aadi's records") && !/Waiting for his tap:[^\\]*c\.b06state/.test(system)),
+        `every model call of the turn has the current approvals, without the discarded card (${seen.length} call(s))`);
+    }
+
     // f) Through the bot: Telegram redelivers within five minutes (ignored), then the
     //    same message is replayed after the window: the same card, never a second draft.
     let step = 0;
@@ -2313,7 +2439,7 @@ await expectCancelled("delete_task", async (row) => {
     await bot.handleUpdate(update(replayId + 2));
     await wait();
     assert(same(counts(), afterFirst), "a replay after the window makes no second draft and sends nothing");
-    assert(getCommandSendByKey(keyR)?.status === "sending", `the replay finds the claimed key: ${getCommandSendByKey(keyR)?.status}`);
+    assert(getCommandSendByKey(keyR)?.status === "awaiting_approval", `the replay finds the claimed key: ${getCommandSendByKey(keyR)?.status}`);
 
     // g) The Retry button: it replays the words without his message, so it can't send
     //    or make a draft at all.
@@ -2378,6 +2504,25 @@ await expectCancelled("delete_task", async (row) => {
     const knownAgain = await sendEmailFromTool({ to: ["c.idemknown@known-co.com"], instruction: "say hello" }, turnK);
     assert(sends.length === beforeKnown + 1 && knownAgain === "Not sent again: this command was already handled.", knownAgain);
   }
+
+// ---- B06: a command whose handling threw is described from its claim, never guessed ----
+{
+  const claimRow = (key: string, status: string) =>
+    db.prepare("INSERT INTO command_sends (idem_key, status, account, thread_id) VALUES (?, ?, 'work', NULL)").run(key, status);
+  assert(/nothing went out/i.test(commandFailureText("choice:b06-none")), "no claim: nothing was attempted, so nothing went out");
+  claimRow("choice:b06-sending", "sending");
+  const uncertain = commandFailureText("choice:b06-sending");
+  assert(/may or may not/i.test(uncertain) && /won't resend/i.test(uncertain) && !/nothing went out/i.test(uncertain),
+    `a claim still sending is reported as uncertain, never as nothing sent: ${uncertain}`);
+  assert(getCommandSendByKey("choice:b06-sending")?.status === "unconfirmed", "and it is unconfirmed now, never retried");
+  claimRow("choice:b06-sent", "sent");
+  assert(/went out/i.test(commandFailureText("choice:b06-sent")) && !/nothing/i.test(commandFailureText("choice:b06-sent")), "a sent claim says it went out");
+  claimRow("choice:b06-card", "awaiting_approval");
+  assert(/Nothing has been sent/i.test(commandFailureText("choice:b06-card")), "a card-stage claim says nothing was sent yet");
+  claimRow("choice:b06-unconfirmed", "unconfirmed");
+  assert(/may or may not/i.test(commandFailureText("choice:b06-unconfirmed")), "an unconfirmed claim stays uncertain");
+  db.prepare("DELETE FROM command_sends WHERE idem_key GLOB 'choice:b06-*'").run();
+}
 
   // 16. A draft changed directly in Gmail: the replacement card re-reads its people
   //     (Codex P2). Refreshed addresses count as shown only once that card is posted.

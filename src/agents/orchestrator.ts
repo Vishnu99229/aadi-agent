@@ -35,6 +35,7 @@ import { localModelOn } from "../models/local_agent_models.js";
 import { toAgentResult } from "./protocol.js";
 import { parseRef } from "./refs.js";
 import { formatPendingAction, getPendingAction } from "../action_context.js";
+import { approvalStateNote } from "../approval_state.js";
 import { isRawPayload } from "../raw_text_guard.js";
 
 /**
@@ -707,12 +708,12 @@ const escalateTool: MetaTool = {
   }),
 };
 
+/** What is waiting for his approval (records, every turn) and the chat's pending action.
+ *  The same text goes to Aadi and to a specialist the turn is routed to. */
 function actionContext(chatId: number | undefined): string {
-  if (chatId === undefined) {
-    return "";
-  }
-  const pending = getPendingAction(chatId);
-  return pending ? formatPendingAction(pending) : "";
+  const approvals = approvalStateNote(chatId);
+  const pending = chatId === undefined ? undefined : getPendingAction(chatId);
+  return [approvals, pending ? formatPendingAction(pending) : ""].filter(Boolean).join("\n\n");
 }
 
 function pausedContext(chatId: number | undefined): string {
