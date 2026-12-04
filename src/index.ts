@@ -51,21 +51,26 @@ bot.api.config.use(async (prev, method, payload, signal) => {
 installOutboundHistory(bot.api);
 setAfterDraftSend(onMeetingDraftSent);
 
-// Before any job or turn starts, nothing of this process is in flight, so a command
-// still 'sending' was cut off when the last process stopped: Gmail (or Calendar) may or
-// may not have it. It becomes 'unconfirmed' and he is told; it is never sent again. Card-stage
-// claims are brought in line with their cards (an older release may have moved them).
+// Before any job or turn starts, nothing of this process is in flight. A command still
+// 'sending', or a card command whose card was never saved, was cut off when the last
+// process stopped: Gmail (or Calendar) may or may not have the email, event or draft. It
+// becomes 'unconfirmed' and he is told; nothing is ever sent or made again. Claims with
+// cards are brought in line with them (an older release may have moved them).
 for (const claim of reconcileCommandClaims("startup")) {
   console.log(`Command send: claim ${claim.key.slice(0, 8)} -> ${claim.status} reason=startup`);
   // Only a call the stop cut off: anything else was reported when its attempt ended.
   if (!claim.cutOff) continue;
   const account = claim.account === "personal" ? "personal" : "work";
-  // An email command's claim always records its To header; a calendar command's never does.
-  const notice = claim.to
-    ? `Aadi stopped while sending an email to ${claim.to} from your ${account} mailbox. ` +
-      "I can't confirm it went out, and I won't resend it. Check your Sent mail."
-    : `Aadi stopped while creating an event in your ${account} calendar. ` +
-      "I can't confirm it was created, and I won't try again. Check your calendar.";
+  // An email command's claim always records its To header; a calendar command's never
+  // does. A card command records none: its card was never made.
+  const notice = claim.cutOff === "draft"
+    ? `Aadi stopped while preparing the draft for a Send card in your ${account} mailbox. ` +
+      "Nothing was sent. Gmail may or may not have the draft, and I won't make another for that request. Check your Drafts."
+    : claim.to
+      ? `Aadi stopped while sending an email to ${claim.to} from your ${account} mailbox. ` +
+        "I can't confirm it went out, and I won't resend it. Check your Sent mail."
+      : `Aadi stopped while creating an event in your ${account} calendar. ` +
+        "I can't confirm it was created, and I won't try again. Check your calendar.";
   void bot.api.sendMessage(config.ownerTelegramId, notice).catch((error: unknown) => {
     console.error(`Command send: interrupted-send notice failed (${error instanceof Error ? error.name : "UnknownError"})`);
   });

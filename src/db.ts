@@ -6494,15 +6494,17 @@ export interface ReconciledCommandClaim {
   createdAt: string;
   from: CommandClaimStatus;
   status: CommandClaimStatus;
-  /** A direct send (no card) whose Gmail call the stop cut off: he hasn't been told. A
-   *  card's unresolved tap was reported to him when the tap ended. */
-  cutOff: boolean;
+  /** What the stop cut off, which he hasn't been told about: a direct send's Gmail (or
+   *  Calendar) call, or the creation of a card command's draft before its card was
+   *  saved. A card's unresolved tap was reported to him when the tap ended. */
+  cutOff?: "send" | "draft";
 }
 
 /**
  * Every claim not yet sent, brought in line with what its records show (migration and
- * startup modes of syncCommandClaim). At startup a direct send still 'sending' was cut
- * off by the restart: Gmail may or may not have it, so it becomes 'unconfirmed', never
+ * startup modes of syncCommandClaim). At startup a direct send still 'sending', or a
+ * card command still awaiting a card that was never saved, was cut off by the restart:
+ * Gmail may or may not have the email or the draft, so it becomes 'unconfirmed', never
  * retried. Returns the claims that changed.
  */
 export function reconcileCommandClaims(mode: "migration" | "startup"): ReconciledCommandClaim[] {
@@ -6515,13 +6517,15 @@ export function reconcileCommandClaims(mode: "migration" | "startup"): Reconcile
     const moved: ReconciledCommandClaim[] = [];
     for (const row of rows) {
       let status: CommandClaimStatus | undefined;
-      let cutOff = false;
+      let cutOff: ReconciledCommandClaim["cutOff"];
       if (row.has_card) {
         status = syncCommandClaim(row.idem_key, mode);
-      } else if (mode === "startup" && row.status === "sending") {
+      } else if (mode === "startup" && (row.status === "sending" || row.status === "awaiting_approval")) {
+        // No card: a 'sending' claim's call, or an awaiting claim's draft creation, was
+        // cut off. Gmail may or may not have it. Never retried.
         markCommandSendUnconfirmed(row.idem_key);
         status = "unconfirmed";
-        cutOff = true;
+        cutOff = row.status === "sending" ? "send" : "draft";
       }
       if (!status) continue;
       // A card-stage claim records no recipient; its latest card does. (Plain SQL: this

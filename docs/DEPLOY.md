@@ -170,7 +170,7 @@ names it), and anything else when it cannot open the database.
 | `uncertain_external_writes` | every row: a Gmail or Calendar write still unresolved at a shutdown cap | a record only. Nothing in Aadi reads it to run anything. |
 | `scheduled_sends` | `sending`; `failed` with a `claimed_at` (the outcome stayed unknown) | never due again; the send claim is taken only from `scheduled`; for a draft-bound one, the draft's delivery claim refuses every route to that draft (another schedule, his tap). |
 | `sales_sequence_steps` | `sending`, also in a sequence stopped as `send_unconfirmed` | the step claim is taken only from `planned`. |
-| `command_sends` | `sending`, `unconfirmed` | the command's unique key stays taken. A command waiting on its Send card is `awaiting_approval`, and one whose cards all closed with nothing sent and no delivery attempt unresolved is `not_sent`: neither is an external write, so neither is listed (B06). |
+| `command_sends` | `sending`, `unconfirmed`; `awaiting_approval` with no card (the stop cut off its draft's creation) | the command's unique key stays taken. A command waiting on its Send card is `awaiting_approval`, and one whose cards all closed with nothing sent and no delivery attempt unresolved is `not_sent`: neither is an external write, so neither is listed (B06). When Aadi starts, a `sending` claim with no card, or an `awaiting_approval` one whose card was never saved, becomes `unconfirmed` and he is told once. |
 | `unconfirmed_draft_deliveries` | every row | the draft's delivery claim answers `unconfirmed`. |
 
 Telegram updates are protected the same way: a handled update is recorded in

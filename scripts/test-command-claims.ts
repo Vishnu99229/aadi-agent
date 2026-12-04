@@ -39,7 +39,7 @@ const dir = mkdtempSync(join(tmpdir(), "aadi-claims-"));
 const file = join(dir, "aadi.db");
 
 /** One release process on the file: migrations on open, then the mode's work. */
-function release(mode: "open" | "startup" | "check"): { moved: Array<{ key: string; from: string; status: string; to: string | null; cutOff: boolean }>; unresolved: string[]; log: string } {
+function release(mode: "open" | "startup" | "check"): { moved: Array<{ key: string; from: string; status: string; to: string | null; cutOff?: "send" | "draft" }>; unresolved: string[]; log: string } {
   const out = execFileSync(process.execPath, ["--import", "tsx", "scripts/fixtures/command-claims-db.ts", mode], {
     env: { ...process.env, AADI_DB_PATH: file, DOTENV_CONFIG_PATH: "scripts/fixtures/test.env" },
     encoding: "utf8",
@@ -136,11 +136,19 @@ try {
   check(!second.log.includes("approval states added"), "the migration does not run twice");
   check(statusOf("msg:1:101:a@x.test") === "not_sent" && statusOf("msg:1:106:f@x.test") === "sending", "and no claim moves");
 
+  // This release's own claim for a card command, cut off while Gmail made its draft.
+  {
+    const db = open();
+    db.prepare("INSERT INTO command_sends (idem_key, status, account, thread_id) VALUES ('msg:1:110:j@x.test', 'awaiting_approval', 'work', NULL)").run();
+    db.close();
+  }
+
   console.log("- the release check");
   const checked = release("check");
   const reported = (key: string) => checked.unresolved.some((ref) => ref.includes(key));
   check(!reported("msg:1:101:") && !reported("msg:1:102:") && !reported("msg:1:103:"), `closed, waiting and sent cards are not unresolved writes: ${JSON.stringify(checked.unresolved)}`);
   check(["msg:1:104:", "msg:1:105:", "msg:1:106:", "msg:1:107:"].every(reported), "every genuinely uncertain one is still reported");
+  check(reported("msg:1:110:"), "and a card command whose draft creation was cut off (no card), since Gmail may have the draft");
 
   console.log("- an older release runs on the migrated table (rollback)");
   const old = open();
@@ -170,9 +178,12 @@ try {
   check(statusOf("msg:1:106:f@x.test") === "unconfirmed", `a direct send cut off by the restart is unconfirmed: ${statusOf("msg:1:106:f@x.test")}`);
   check(statusOf("msg:1:104:d@x.test") === "unconfirmed" && statusOf("msg:1:105:e@x.test") === "unconfirmed",
     "a card whose delivery attempt is unresolved makes its command unconfirmed");
+  check(statusOf("msg:1:110:j@x.test") === "unconfirmed", `a card command whose card was never saved is unconfirmed: ${statusOf("msg:1:110:j@x.test")}`);
   const notices = started.moved.filter((item) => item.cutOff);
-  check(notices.length === 1 && notices[0].key === "msg:1:106:f@x.test" && notices[0].to === "f@x.test" && notices[0].status === "unconfirmed",
-    `only the cut-off direct send is reported for his notice, with its recipient (a card's tap was reported when it ended): ${JSON.stringify(notices)}`);
+  const send = notices.find((item) => item.key === "msg:1:106:f@x.test");
+  const draft = notices.find((item) => item.key === "msg:1:110:j@x.test");
+  check(notices.length === 2 && send?.cutOff === "send" && send.to === "f@x.test" && draft?.cutOff === "draft",
+    `only what the stop cut off is reported for his notice: the direct send with its recipient, and the draft (a card's tap was reported when it ended): ${JSON.stringify(notices)}`);
   check(statusOf("msg:1:107:g@x.test") === "unconfirmed" && statusOf("msg:1:108:h@x.test") === "sent", "settled claims are untouched");
   const again = release("startup");
   check(again.moved.length === 0, `a second start changes nothing and reports nothing: ${JSON.stringify(again.moved)}`);
