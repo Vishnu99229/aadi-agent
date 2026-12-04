@@ -888,7 +888,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS command_sends (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     idem_key TEXT NOT NULL UNIQUE,
-    status TEXT NOT NULL CHECK (status IN ('sending', 'sent', 'unconfirmed')),
+    status TEXT NOT NULL CHECK (status IN ('sending', 'sent', 'unconfirmed', 'awaiting_approval', 'not_sent')),
     account TEXT NOT NULL,
     thread_id TEXT,
     sent_message_id TEXT,
@@ -1672,6 +1672,24 @@ if (!tableHasColumn("card_recent_send_warnings", "delivery_ids")) {
 if (!tableHasColumn("command_sends", "to_header")) {
   db.exec("ALTER TABLE command_sends ADD COLUMN to_header TEXT");
 }
+// A command waiting on its Send card ('awaiting_approval') is not an email Gmail is
+// sending ('sending'), and a command whose cards all closed with nothing sent is
+// 'not_sent'. SQLite can't ALTER a CHECK, so an older table is rebuilt with every row
+// and column kept. In the same transaction, claims an older release left in 'sending'
+// for a card are reclassified from that card's own record, only where it shows the
+// state: a claim whose email may have gone out stays as it is.
+db.transaction(() => {
+  const schema = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'command_sends'").get() as { sql: string };
+  if (schema.sql.includes("'not_sent'")) return;
+  db.exec(`
+    ${schema.sql.replace(/^CREATE TABLE\s+["`]?command_sends["`]?/i, "CREATE TABLE command_sends_replacement").replace("'unconfirmed'", "'unconfirmed', 'awaiting_approval', 'not_sent'")};
+    INSERT INTO command_sends_replacement SELECT * FROM command_sends;
+    DROP TABLE command_sends;
+    ALTER TABLE command_sends_replacement RENAME TO command_sends;
+  `);
+  const moved = reconcileCommandClaims("migration");
+  console.log(`command_sends: approval states added; ${moved.length} claim(s) reclassified from their cards.`);
+}).immediate();
 
 /**
  * Pre-fix NiCE HQ caches stored Asia/Jerusalem on sales_sequences.prospect_timezone,
@@ -2115,7 +2133,10 @@ export function setPendingActionThread(id: number, threadId: string | null): voi
 
 /** A send command became this card: its key lives with the card from now on. */
 export function setPendingActionCommandKey(id: number, key: string): void {
-  db.prepare(`UPDATE pending_actions SET command_key = ? WHERE id = ?`).run(key, id);
+  db.transaction(() => {
+    db.prepare(`UPDATE pending_actions SET command_key = ? WHERE id = ?`).run(key, id);
+    syncCommandClaim(key, "card_change");
+  }).immediate();
 }
 
 /** The card a send command became, whatever has happened to it since. */
@@ -2232,7 +2253,10 @@ export function registerPendingDraft(input: {
           AND json_extract(detail, '$.account') = ?`).run(input.draftId, input.account);
     }
     db.prepare("UPDATE pending_actions SET live_to_header = ? WHERE id = ?").run(input.to, action.id);
-    if (input.commandKey) setPendingActionCommandKey(action.id, input.commandKey);
+    // A new card for the same Gmail draft is the same command's email: it keeps the
+    // command, so the command's claim follows this card from now on.
+    const commandKey = input.commandKey ?? (existing?.status === "expired" ? existing.command_key ?? undefined : undefined);
+    if (commandKey) setPendingActionCommandKey(action.id, commandKey);
     return { action, replaced: supersedeOverlappingDrafts(input.account, input.to, action.id) };
   }).immediate();
 }
@@ -2272,6 +2296,17 @@ export function settleDraftDelivery(input: {
     }
     return supersedeOverlappingDrafts(input.account, input.to, action?.id);
   }).immediate();
+}
+
+/** Every posted card still pending, newest first: email drafts (not one replaced by a
+ *  newer card for the same people) and calendar events. Staleness is the caller's. */
+export function listPendingPostedCards(): PendingAction[] {
+  const replaced = new Set(olderDuplicateDrafts().map((action) => action.id));
+  return (db.prepare(
+    `SELECT ${PENDING_ACTION_COLUMNS} FROM pending_actions
+     WHERE status = 'pending' AND type IN ('send_draft', 'create_event') AND telegram_message_id IS NOT NULL
+     ORDER BY id DESC`,
+  ).all() as PendingAction[]).filter((action) => !replaced.has(action.id));
 }
 
 /** Pending email drafts whose approval card was posted before `messageId`.
@@ -2408,6 +2443,9 @@ export function transitionPendingAction(
       const action = getPendingAction(id);
       if (action?.draft_id) closeEmailContext(emailReferenceForAction(action, to), undefined, delivery?.background);
     }
+    // The command this card stands for is settled with the card, in this transaction.
+    const commandKey = changed ? getPendingAction(id)?.command_key : null;
+    if (commandKey) syncCommandClaim(commandKey, "card_change");
     return changed;
   }).immediate();
 }
@@ -6351,21 +6389,155 @@ export interface CommandChoiceRecord {
   created_at: string;
 }
 
-/** Claimed before the Gmail call. The unique key is what stops a second send. */
+/**
+ * One row per command, under its idempotency key, for the command's whole life. The
+ * key is never taken twice, so one command sends at most one email:
+ * - 'sending': Gmail (or Calendar) is being called for it now, directly;
+ * - 'awaiting_approval': its email waits on a Send card. While his tap sends it, the
+ *   card's draft-delivery record says so (unconfirmed_draft_deliveries);
+ * - 'sent': it went out;
+ * - 'not_sent': every card it had closed (discarded, cancelled, expired, superseded)
+ *   with nothing sent and no delivery attempt unresolved;
+ * - 'unconfirmed': a write for it may or may not have happened. Never retried.
+ * A card-stage claim follows its cards (syncCommandClaim); nothing else moves it.
+ */
+export type CommandClaimStatus = "sending" | "awaiting_approval" | "sent" | "not_sent" | "unconfirmed";
+
+/** Taken before Gmail (or before the draft of a Send card). The unique key is what
+ *  stops a second send. */
 export function claimCommandSend(input: {
   key: string;
   account: string;
   threadId: string | null;
   /** The To header it goes to. Recorded for the recent-send check. */
   to?: string;
+  /** 'awaiting_approval' when the email will wait on a Send card. */
+  status?: "sending" | "awaiting_approval";
 }): boolean {
   const result = db
     .prepare(
       `INSERT OR IGNORE INTO command_sends (idem_key, status, account, thread_id, to_header)
-       VALUES (?, 'sending', ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?)`,
     )
-    .run(input.key, input.account, input.threadId, input.to ?? null);
+    .run(input.key, input.status ?? "sending", input.account, input.threadId, input.to ?? null);
   return result.changes === 1;
+}
+
+/** A delivery attempt for this draft whose outcome isn't settled: his tap or a schedule
+ *  reached Gmail without an answer, or a schedule is sending it. */
+function draftDeliveryUnresolved(draftId: string, account: string): boolean {
+  return Boolean(unconfirmedDraftDelivery(draftId, account)) ||
+    draftDeliveryRows(draftId, account).some((row) => row.status === "sending" || (row.status === "failed" && row.claimed_at));
+}
+
+/** What a command's cards say about its email, from the cards and their delivery
+ *  records. Undefined when it has no card (a direct send). */
+function commandCardOutcome(key: string):
+  | { status: "sent"; sentMessageId: string | null; sentAt: string | null }
+  | { status: "unconfirmed" | "awaiting_approval" | "not_sent" }
+  | undefined {
+  const cards = db.prepare(
+    `SELECT status, draft_id, google_account, sent_message_id, sent_at FROM pending_actions
+     WHERE command_key = ? AND type = 'send_draft' ORDER BY id DESC`,
+  ).all(key) as Array<Pick<PendingAction, "status" | "draft_id" | "google_account" | "sent_message_id" | "sent_at">>;
+  if (cards.length === 0) return undefined;
+  const sent = cards.find((card) => card.status === "sent");
+  if (sent) return { status: "sent", sentMessageId: sent.sent_message_id ?? null, sentAt: sent.sent_at ?? null };
+  if (cards.some((card) => card.draft_id && draftDeliveryUnresolved(card.draft_id, card.google_account))) return { status: "unconfirmed" };
+  if (cards.some((card) => card.status === "pending")) return { status: "awaiting_approval" };
+  return { status: "not_sent" };
+}
+
+/**
+ * Brings a command's claim in line with its cards. A card's delivery always wins:
+ * any claim not yet 'sent' becomes 'sent'. Otherwise:
+ * - card_change: a card-stage claim ('awaiting_approval' or 'not_sent') takes the
+ *   cards' state. 'sending' and 'unconfirmed' are never touched;
+ * - migration: also a claim an older release left in 'sending' (its card stage), but
+ *   only to a state that shows nothing went out ('awaiting_approval' or 'not_sent');
+ * - startup: nothing of this process is in flight yet, so a 'sending' claim takes the
+ *   cards' state, 'unconfirmed' included.
+ * Returns the claim's new status if it changed.
+ */
+function syncCommandClaim(key: string, mode: "card_change" | "migration" | "startup"): CommandClaimStatus | undefined {
+  const claim = db.prepare("SELECT status FROM command_sends WHERE idem_key = ?").get(key) as
+    { status: CommandClaimStatus } | undefined;
+  if (!claim || claim.status === "sent") return undefined;
+  const outcome = commandCardOutcome(key);
+  if (!outcome) return undefined;
+  if (outcome.status === "sent") {
+    db.prepare(
+      `UPDATE command_sends SET status = 'sent', sent_message_id = COALESCE(sent_message_id, ?, 'unknown'),
+         sent_at = COALESCE(sent_at, ?, CURRENT_TIMESTAMP)
+       WHERE idem_key = ? AND status <> 'sent'`,
+    ).run(outcome.sentMessageId, outcome.sentAt, key);
+    return "sent";
+  }
+  const cardStage = claim.status === "awaiting_approval" || claim.status === "not_sent";
+  const movable = cardStage ||
+    (claim.status === "sending" && (mode === "startup" || (mode === "migration" && outcome.status !== "unconfirmed")));
+  if (!movable || claim.status === outcome.status) return undefined;
+  db.prepare("UPDATE command_sends SET status = ? WHERE idem_key = ? AND status = ?").run(outcome.status, key, claim.status);
+  return outcome.status;
+}
+
+/** After his tap's delivery attempt ends: the command takes its card's state (sent; or
+ *  'unconfirmed' while Gmail's answer is unknown; or still awaiting approval). */
+export function syncCommandClaimAfterDelivery(key: string): void {
+  db.transaction(() => { syncCommandClaim(key, "card_change"); }).immediate();
+}
+
+export interface ReconciledCommandClaim {
+  key: string;
+  account: string;
+  to: string | null;
+  createdAt: string;
+  from: CommandClaimStatus;
+  status: CommandClaimStatus;
+  /** What the stop cut off, which he hasn't been told about: a direct send's Gmail (or
+   *  Calendar) call, or the creation of a card command's draft before its card was
+   *  saved. A card's unresolved tap was reported to him when the tap ended. */
+  cutOff?: "send" | "draft";
+}
+
+/**
+ * Every claim not yet sent, brought in line with what its records show (migration and
+ * startup modes of syncCommandClaim). At startup a direct send still 'sending', or a
+ * card command still awaiting a card that was never saved, was cut off by the restart:
+ * Gmail may or may not have the email or the draft, so it becomes 'unconfirmed', never
+ * retried. Returns the claims that changed.
+ */
+export function reconcileCommandClaims(mode: "migration" | "startup"): ReconciledCommandClaim[] {
+  return db.transaction(() => {
+    const rows = db.prepare(
+      `SELECT c.idem_key, c.account, c.to_header, c.created_at, c.status,
+              EXISTS (SELECT 1 FROM pending_actions p WHERE p.command_key = c.idem_key AND p.type = 'send_draft') AS has_card
+       FROM command_sends c WHERE c.status <> 'sent' ORDER BY c.id`,
+    ).all() as Array<{ idem_key: string; account: string; to_header: string | null; created_at: string; status: CommandClaimStatus; has_card: number }>;
+    const moved: ReconciledCommandClaim[] = [];
+    for (const row of rows) {
+      let status: CommandClaimStatus | undefined;
+      let cutOff: ReconciledCommandClaim["cutOff"];
+      if (row.has_card) {
+        status = syncCommandClaim(row.idem_key, mode);
+      } else if (mode === "startup" && (row.status === "sending" || row.status === "awaiting_approval")) {
+        // No card: a 'sending' claim's call, or an awaiting claim's draft creation, was
+        // cut off. Gmail may or may not have it. Never retried.
+        markCommandSendUnconfirmed(row.idem_key);
+        status = "unconfirmed";
+        cutOff = row.status === "sending" ? "send" : "draft";
+      }
+      if (!status) continue;
+      // A card-stage claim records no recipient; its latest card does. (Plain SQL: this
+      // also runs while the module is still loading, for the migration.)
+      const card = row.to_header ? undefined : db.prepare(
+        `SELECT COALESCE(live_to_header, to_header) AS to_header FROM pending_actions
+         WHERE command_key = ? ORDER BY id DESC LIMIT 1`,
+      ).get(row.idem_key) as { to_header: string | null } | undefined;
+      moved.push({ key: row.idem_key, account: row.account, to: row.to_header ?? card?.to_header ?? null, createdAt: row.created_at, from: row.status, status, cutOff });
+    }
+    return moved;
+  }).immediate();
 }
 
 /** A draft Aadi sent at once with no card (sendCreatedDraftNow): no pending_actions row
@@ -6386,16 +6558,17 @@ export function recordImmediateDraftSend(input: {
 
 export function getCommandSendByKey(
   key: string,
-): { status: string; sent_message_id: string | null } | undefined {
+): { status: CommandClaimStatus; sent_message_id: string | null } | undefined {
   return db
     .prepare("SELECT status, sent_message_id FROM command_sends WHERE idem_key = ?")
-    .get(key) as { status: string; sent_message_id: string | null } | undefined;
+    .get(key) as { status: CommandClaimStatus; sent_message_id: string | null } | undefined;
 }
 
+/** It went out: whatever the claim said before, it is 'sent' now. */
 export function recordCommandSendSent(key: string, sentMessageId: string): void {
   db.prepare(
     `UPDATE command_sends SET status = 'sent', sent_message_id = ?, sent_at = CURRENT_TIMESTAMP
-     WHERE idem_key = ? AND status = 'sending'`,
+     WHERE idem_key = ? AND status <> 'sent'`,
   ).run(sentMessageId, key);
 }
 
@@ -6420,15 +6593,30 @@ export function commandSendForTelegramMessage(
     | undefined;
 }
 
+/** A command's draft exists but its card was never saved: nothing can send it for this
+ *  command, so it ends 'not_sent'. The key stays taken. */
+export function settleCommandWithoutCard(key: string): void {
+  db.prepare(
+    `UPDATE command_sends SET status = 'not_sent' WHERE idem_key = ? AND status = 'awaiting_approval'
+       AND NOT EXISTS (SELECT 1 FROM pending_actions WHERE command_key = ?)`,
+  ).run(key, key);
+}
+
+/** A write for this command may or may not have happened: its Gmail or Calendar call
+ *  got no answer, or the Gmail draft for its card may or may not exist. */
 export function markCommandSendUnconfirmed(key: string): void {
   db.prepare(
-    "UPDATE command_sends SET status = 'unconfirmed' WHERE idem_key = ? AND status = 'sending'",
+    "UPDATE command_sends SET status = 'unconfirmed' WHERE idem_key = ? AND status IN ('sending', 'awaiting_approval')",
   ).run(key);
 }
 
-/** Gmail refused it, so the same command may try again. */
+/** Gmail (or Calendar) refused it and nothing exists, so the same command may try
+ *  again. Never a command with a card: a card that closed settles its claim instead. */
 export function releaseCommandSend(key: string): void {
-  db.prepare("DELETE FROM command_sends WHERE idem_key = ? AND status = 'sending'").run(key);
+  db.prepare(
+    `DELETE FROM command_sends WHERE idem_key = ? AND status IN ('sending', 'awaiting_approval')
+       AND NOT EXISTS (SELECT 1 FROM pending_actions WHERE command_key = ?)`,
+  ).run(key, key);
 }
 
 export function createCommandChoice(request: string, createdAt: string): number {
@@ -6765,15 +6953,14 @@ export function recordedClosedEmail(email: EmailLink): ClosedEmailContext | unde
 }
 
 export function emailDeliveryUnsettled(email: EmailLink): boolean {
-  if (email.draftId && unconfirmedDraftDelivery(email.draftId, email.account)) return true;
-  const schedules = email.draftId ? draftDeliveryRows(email.draftId, email.account) : [];
+  if (email.draftId && draftDeliveryUnresolved(email.draftId, email.account)) return true;
   const directSchedule = email.scheduledSendId ? getScheduledSend(email.scheduledSendId) : undefined;
-  if (directSchedule && scheduleEmailReference(directSchedule, "sent")?.account === email.account) schedules.push(directSchedule);
-  if (schedules.some(row => row.status === "sending" || (row.status === "failed" && row.claimed_at))) return true;
+  if (directSchedule && scheduleEmailReference(directSchedule, "sent")?.account === email.account &&
+    (directSchedule.status === "sending" || (directSchedule.status === "failed" && directSchedule.claimed_at))) return true;
   const key = email.draftId ? latestDraftAction(email.draftId, email.account)?.command_key : undefined;
   const command = key ? getCommandSendByKey(key) : undefined;
-  // A pending command card also has a claim. Only an unconfirmed command here
-  // is evidence of an unresolved external attempt.
+  // A card-stage claim ('awaiting_approval', 'not_sent') is not an external attempt.
+  // Only an unconfirmed command here is evidence of an unresolved one.
   return command?.status === "unconfirmed";
 }
 

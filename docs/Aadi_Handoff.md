@@ -396,7 +396,7 @@ Live file: phone `aadi.db`. Created/migrated in `src/db.ts`.
 | `job_runs` | Scheduler last success/attempt |
 | `message_embeddings` | One row per embedded or skipped message. `runMessageEmbed` writes it. `listSearchableEmbeddings` reads vectors for the current model and scheme |
 | `meeting_threads` | Auto-schedule conversation state |
-| `command_sends` | One row per `send_email` command: `idem_key`, status (`sending`, `sent`, `unconfirmed`), `sent_message_id`. No bodies |
+| `command_sends` | One row per command (email or calendar), under its idempotency key for its whole life: `awaiting_approval` (waiting on its Send card), `sending` (Gmail or Calendar being called directly), `sent`, `not_sent` (every card closed, nothing sent, no attempt unresolved), `unconfirmed` (outcome unknown, never retried). A card-stage claim settles with its card, in the card's transaction. `sent_message_id`. No bodies |
 | `scheduled_sends` | Emails to send later: `send_at`, `task_id`, status (`scheduled`, `held`, `sending`, `sent`, `cancelled`, `failed`), `request`, `sent_message_id`. The body is written at fire time and never stored |
 | `command_send_choices` | Requests waiting on Vishnu's tap when a name matched several addresses |
 | `sales_sequences` | One row per pitch thread: prospect, `prospect_timezone` and `prospect_timezone_source` (from `resolveProspectTimezone` or his correction), status, step, `next_step_at`. Partial unique index on `prospect_key`, the prospect's address: one open sequence per person |

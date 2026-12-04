@@ -126,9 +126,13 @@ function collect(nowIso: string): UnresolvedWrite[] {
     });
   }
 
-  // The command's unique key is taken before Gmail or Calendar; it stays taken.
+  // The command's unique key is taken before Gmail or Calendar; it stays taken. A card
+  // command's claim with no card yet: the stop cut off its draft's creation, so Gmail may
+  // have the draft (Aadi marks it unconfirmed when it next starts).
   const commands = db
-    .prepare("SELECT idem_key, status, account, thread_id, created_at FROM command_sends WHERE status IN ('sending', 'unconfirmed')")
+    .prepare(`SELECT idem_key, status, account, thread_id, created_at FROM command_sends c
+      WHERE status IN ('sending', 'unconfirmed')
+         OR (status = 'awaiting_approval' AND NOT EXISTS (SELECT 1 FROM pending_actions p WHERE p.command_key = c.idem_key))`)
     .all() as Array<{ idem_key: string; status: string; account: string; thread_id: string | null; created_at: string }>;
   for (const row of commands) {
     const reruns = probe(() => claimCommandSend({ key: row.idem_key, account: row.account, threadId: row.thread_id }));

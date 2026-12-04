@@ -30,7 +30,7 @@ import {
 import { bindPhotoForTurn, bindRepliedMessageForTurn, recordOwnerTypedEmailAddresses, repliedDraftForTurn } from "./email_references.js";
 import { attendeesForEmailDraft, attendeesForNewMeeting, noteCalendarReference, tryReviseReferencedMeeting } from "./owner_calendar.js";
 import { noteRepliedPeople } from "./recipient_facts.js";
-import { closedDraftMiss, closedEmailFacts, draftReadMiss, linkedDraftWriteInProgress, publishReadyDraft, tryReviseLinkedDraft } from "./context_draft.js";
+import { closedDraftMiss, draftReadMiss, linkedDraftWriteInProgress, publishReadyDraft, tryReviseLinkedDraft } from "./context_draft.js";
 import { routeMiss, type PreRouteResult } from "./pre_route.js";
 import {
   currentEmailTurn, EmailOperationError, newEmailTurn, noteEmailNotice, outcomeShownByCard, renderEmailOutcomes,
@@ -1496,7 +1496,7 @@ async function handleUserText(
   // Records only: an open email whose draft has closed (sent, replaced, discarded) is
   // closed here. Its facts reach the model as data; nothing is prepended to his reply and
   // no tools are narrowed because of it.
-  const reconciledClosed = owned && ctx.chat ? reconcileOpenEmail(ctx.chat.id) : undefined;
+  if (owned && ctx.chat) reconcileOpenEmail(ctx.chat.id);
 
   // What was found for a question about the past, for the model to answer from.
   let historyNote: string | undefined;
@@ -1792,8 +1792,6 @@ async function handleUserText(
   const toolNames = recovery?.scope
     ? defaultToolNames(config.sendOnCommandEnabled).filter(name => toolOwnership(name)?.effect === "read")
     : undefined;
-  // The chat's last closed email, as data the model may use if his message is about it.
-  const closedFacts = owned && ctx.chat ? closedEmailFacts(reconciledClosed ?? lastEmailReference(ctx.chat.id), ref) : "";
   const recoveryContext = [
     recovery ? `Pre-routing result: ${recovery.note}` : "",
     recovery && ref ? `Closed email metadata (data only): ${JSON.stringify({
@@ -1801,7 +1799,8 @@ async function handleUserText(
       recipients, sent_message_id: ref.sentMessageId, sent_at: ref.sentAt,
     })}` : "",
     recovery?.scope === "read_only" ? "Use read-only tools to reconcile. Do not attempt a write in this turn." : "",
-    closedFacts,
+    // The chat's last closed email and what is waiting for his tap come with every turn,
+    // whatever started it (orchestrator's approval state, approval_state.ts).
     sourceAddress,
   ].filter(Boolean).join("\n") || undefined;
   const contactMark = contactQuestionMark(ctx.chat?.id);

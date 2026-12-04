@@ -15,6 +15,7 @@ import {
   getPendingActionForDraft,
   latestDraftAction,
   listDraftsShownBefore,
+  listPendingPostedCards,
   setPendingActionDraftMeta,
   setPendingActionTelegramMessage,
   pendingDraftActionForMessage,
@@ -22,6 +23,7 @@ import {
   recordUnconfirmedDraftDelivery,
   registerPendingDraft,
   settleDraftDelivery,
+  syncCommandClaimAfterDelivery,
   supersedeDraftIfReplaced,
   transitionPendingAction,
   type GoogleAccountId,
@@ -330,6 +332,12 @@ function isStale(action: PendingAction): boolean {
     return Date.now() - sqliteTimeMs(action.created_at) >= 24 * 60 * 60 * 1000;
   }
   return Date.now() - touchedAtMs(action) >= DRAFT_STALE_MS;
+}
+
+/** The cards really waiting for his tap now, from records: pending, posted, not stale
+ *  (a stale card expires the next time it is touched) and not replaced by a newer one. */
+export function cardsAwaitingApproval(): PendingAction[] {
+  return listPendingPostedCards().filter((action) => !isStale(action));
 }
 
 function callbackMessageText(ctx: Context): string {
@@ -1021,6 +1029,9 @@ async function performDraftSend(
     markRecipientsKnown(recipients);
   } finally {
     deliveryClaim.release(unconfirmed);
+    // The command this card stands for follows the attempt's records: 'sent', or
+    // 'unconfirmed' while Gmail's answer is unknown, or still awaiting approval.
+    if (action.command_key) syncCommandClaimAfterDelivery(action.command_key);
   }
   if (sentMessageId && afterDraftSend) {
     try {
