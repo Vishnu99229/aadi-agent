@@ -1,3 +1,4 @@
+import { progress } from "./runtime_progress.js";
 import { executionBudget } from "./execution_budget.js";
 import { trace } from "./execution_trace.js";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -244,6 +245,7 @@ function admitExternalWrite(info: { kind: string; target: string }): InFlightWri
     recordedUncertain: false,
   };
   inFlight.set(entry.id, entry);
+  progress.writes = inFlight.size;
   return entry;
 }
 
@@ -278,6 +280,7 @@ export async function trackExternalWrite<T>(
     throw error;
   } finally {
     inFlight.delete(entry.id);
+    progress.writes = inFlight.size;
     trace("external." + outcome);
     settle(entry, outcome);
     writeShutdownState();
@@ -406,6 +409,7 @@ export function gracefulShutdown(signal: string, hooks: ShutdownHooks, timeoutMs
 async function runShutdown(signal: string, hooks: ShutdownHooks, timeoutMs: number): Promise<ShutdownReport> {
   const started = Date.now();
   const deadline = started + timeoutMs;
+  progress.draining = true;
   trace("process.draining");
   phase = "draining";
   admission = "turn";

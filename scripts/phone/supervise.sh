@@ -107,6 +107,11 @@ while [ "$stopping" = 0 ]; do
   exec 7>&-
   log "started Aadi pid $app_pid from $release"
 
+  watchdog=""
+  if [ -f "$HERE/watch-health.cjs" ]; then
+    node "$HERE/watch-health.cjs" "$AADI_DATA" "$app_pid" 9>&- >>"$SUP_LOG" 2>&1 &
+    watchdog=$!
+  fi
   status=0
   while :; do
     wait "$app_pid"
@@ -116,6 +121,7 @@ while [ "$stopping" = 0 ]; do
     fi
   done
 
+  if [ -n "$watchdog" ]; then kill -TERM "$watchdog" 2>/dev/null || true; wait "$watchdog" 2>/dev/null || true; fi
   intentional=""
   if deploy_holds_stop_lock; then
     intentional="a deploy stopped it"

@@ -5330,33 +5330,9 @@ export function listMeetingAutoSendIds(threadId: string): string[] {
   ).map((row) => row.message_id);
 }
 
-const claimTelegramMessageTxn = db.transaction(
-  (chatId: number, messageId: number): boolean => {
-    const existing = db
-      .prepare(
-        `SELECT 1 FROM processed_messages
-         WHERE chat_id = ? AND message_id = ?
-           AND processed_at > datetime('now', '-5 minutes')`,
-      )
-      .get(chatId, messageId);
-    if (existing) return false;
-    db.prepare(
-      `INSERT OR REPLACE INTO processed_messages (chat_id, message_id)
-       VALUES (?, ?)`,
-    ).run(chatId, messageId);
-    return true;
-  },
-);
-
-/** Atomically claims a Telegram message for processing. Returns true if this
- *  is the first time we've seen (chat_id, message_id) in the last 5 minutes,
- *  false if the message was already handled (e.g. re-delivered after a
- *  restart). */
-export function claimTelegramMessage(
-  chatId: number,
-  messageId: number,
-): boolean {
-  return claimTelegramMessageTxn(chatId, messageId);
+/** Existing message identities survive migration and suppress redelivery throughout retention. */
+export function claimTelegramMessage(chatId: number, messageId: number): boolean {
+  return db.prepare("INSERT OR IGNORE INTO processed_messages(chat_id,message_id) VALUES (?,?)").run(chatId,messageId).changes === 1;
 }
 
 /** Keep 24 hours of ids (the draft-approval lifetime): send confirmation uses
@@ -7910,6 +7886,16 @@ export function listUncertainExternalWrites(): UncertainExternalWrite[] {
     .prepare("SELECT id, kind, target, started_at, recorded_at, pid, release_sha FROM uncertain_external_writes ORDER BY recorded_at")
     .all() as UncertainExternalWrite[];
 }
+
+db.exec(`CREATE TABLE IF NOT EXISTS telegram_notices (identity TEXT PRIMARY KEY, message_id INTEGER);
+CREATE TABLE IF NOT EXISTS telegram_inbox (
+  seq INTEGER PRIMARY KEY, update_id INTEGER NOT NULL UNIQUE, identity TEXT NOT NULL UNIQUE,
+  received INTEGER NOT NULL, payload TEXT, state TEXT NOT NULL DEFAULT 'queued',
+  delivery TEXT NOT NULL DEFAULT 'none', response TEXT, chat_id INTEGER, turn_id INTEGER,
+  generated INTEGER, started INTEGER, failed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS inbox_work ON telegram_inbox(state,seq);
+CREATE INDEX IF NOT EXISTS inbox_delivery ON telegram_inbox(delivery,seq);`);
 
 export const SCHEMA_VERSION = recordSchemaVersion(db, RELEASE_SCHEMA);
 markStartup("db");

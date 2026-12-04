@@ -1,3 +1,4 @@
+import { deliveryApi } from "./telegram_transport.js";
 import { assertTestSeam } from "./test_seam.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import { installOutgoingTextGuard } from "./telegram_io.js";
@@ -128,7 +129,7 @@ function ownerApi(): Api {
     return testApi;
   }
   if (!realApi) {
-    realApi = new Api(config.telegramBotToken);
+    realApi = deliveryApi(config.telegramBotToken);
     installOutgoingTextGuard(realApi);
   }
   return realApi;

@@ -1,3 +1,4 @@
+import { progress } from "./runtime_progress.js";
 import { closeSync, fsyncSync, openSync, renameSync, writeSync } from "node:fs";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -16,6 +17,7 @@ export interface Heartbeat {
   getUpdatesCompleted: number;
   lastGetUpdatesAt: string | null;
   startup: Record<string, number>;
+  progress?: typeof progress;
   /** This process drains its external writes on SIGTERM, SIGINT or SIGHUP and writes
    *  shutdown-report.json before it exits (lifecycle.ts). The one-time migration stops
    *  an old-layout process only when its own heartbeat says this. */
@@ -50,6 +52,7 @@ export function currentHeartbeat(now = new Date()): Heartbeat {
     getUpdatesCompleted,
     lastGetUpdatesAt,
     startup: startupMarks(),
+    progress: { ...progress },
     shutdownReport: true,
   };
 }

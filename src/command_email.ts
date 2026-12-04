@@ -1,3 +1,4 @@
+import { deliveryApi } from "./telegram_transport.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import type { gmail_v1 } from "googleapis";
 import {
@@ -176,7 +177,7 @@ export function setCommandEmailTestHooks(hooks: { telegram?: Api }): void {
 
 export function commandApi(): Api {
   if (!telegram) {
-    telegram = new Api(config.telegramBotToken);
+    telegram = deliveryApi(config.telegramBotToken);
     installCaptionEditFallback(telegram);
     installOutgoingTextGuard(telegram);
   }

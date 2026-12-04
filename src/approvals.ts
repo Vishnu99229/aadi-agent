@@ -1,3 +1,4 @@
+import { deliveryApi } from "./telegram_transport.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import { randomUUID } from "node:crypto";
 import { google, type gmail_v1 } from "googleapis";
@@ -47,7 +48,7 @@ import {
   allowSendDraft,
 } from "./security/send_approval.js";
 import { parseAddressList } from "./address_list.js";
-import { installCaptionEditFallback, installNetworkRetry, installOutgoingTextGuard } from "./telegram_io.js";
+import { installCaptionEditFallback, installOutgoingTextGuard } from "./telegram_io.js";
 import { holdForVoiceNote, shortCardText } from "./voice_cards.js";
 import { draftSendCallback, postConfirmCard, type ConfirmCardSpec } from "./confirm_cards.js";
 import { repliedDraftForTurn } from "./email_references.js";
@@ -71,8 +72,8 @@ const DRAFT_SUMMARY_CHARS = 3200;
 const TELEGRAM_TEXT_LIMIT = 4000;
 const EXPIRY_SWEEP_MS = 60 * 60 * 1000;
 
-const realTelegram = new Api(config.telegramBotToken);
-installNetworkRetry(realTelegram);
+const realTelegram = deliveryApi(config.telegramBotToken);
+
 installCaptionEditFallback(realTelegram);
 installOutgoingTextGuard(realTelegram);
 let telegram: Api = realTelegram;

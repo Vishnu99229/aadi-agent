@@ -42,3 +42,16 @@ export function providerOptions(timeout?: number) {
   return { timeout: Math.max(1, Math.min(timeout ?? Infinity, budget.end - Date.now())),
     signal: budget.controller.signal, maxRetries: 0 };
 }
+
+// A cancelled model read has no authority to resume the agent loop. The SDK
+// promise still owns its governor slot until it actually settles.
+export function waitForRead<T>(work: Promise<T>): Promise<T> {
+  const signal = executionBudget()?.controller.signal;
+  if (!signal) return work;
+  return new Promise<T>((resolve, reject) => {
+    const cancel = () => reject(signal.reason);
+    signal.addEventListener("abort", cancel, { once: true });
+    if (signal.aborted) cancel();
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", cancel));
+  });
+}

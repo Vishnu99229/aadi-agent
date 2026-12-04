@@ -1,3 +1,4 @@
+import { progress } from "./runtime_progress.js";
 import { ExecutionBudget } from "./execution_budget.js";
 import { trace, withCorrelation } from "./execution_trace.js";
 import { agentModelSummary } from "./models/agent_models.js";
@@ -354,6 +355,7 @@ async function ownedJob(name: string, ms: number, fn: () => Promise<void>): Prom
       trace("job.start");
       await budget.run(fn);
       budget.check();
+      progress.jobAt = Date.now();
       trace("job.complete");
     } finally {
       budget.close();
@@ -658,8 +660,10 @@ export function formatHealthReport(now = new Date(), versionDir = appRoot(), run
     if (!iso || Number.isNaN(Date.parse(iso))) {
       iso = statSync(beatPath).mtime.toISOString();
     }
+    lines.push(`poll: ${progress.poll}, execution: ${progress.activePhase}, event loop lag: ${progress.eventLoopLagMs} ms`);
     lines.push(`heartbeat: ${agoLabel(iso, now)}`);
   } else {
+    lines.push(`poll: ${progress.poll}, execution: ${progress.activePhase}, event loop lag: ${progress.eventLoopLagMs} ms`);
     lines.push(`heartbeat: never (${HEARTBEAT_FILE} missing)`);
   }
   for (const name of HEALTH_JOBS) {

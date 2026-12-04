@@ -1,3 +1,5 @@
+import { progress } from "./runtime_progress.js";
+import { TelegramRuntime } from "./telegram_runtime.js";
 import { startTrace, trace } from "./execution_trace.js";
 import { bot, refreshReplyKeyboardOnce } from "./bot.js";
 import { installOutboundHistory } from "./outbound.js";
@@ -84,6 +86,20 @@ for (const claim of reconcileCommandClaims("startup")) {
 // no domain: the backup, the audit and the recovery scan for delegated tasks.
 const jobs: Stoppable[] = [];
 let a2aServer: { close: () => unknown } | undefined;
+const telegram = new TelegramRuntime(bot, config.ownerTelegramId, () => shutdown("SIGTERM"));
+process.on("SIGUSR2", () => telegram.reconnect());
+let previousTick = Date.now();
+const pulse = setInterval(() => {
+  const now = Date.now();
+  progress.eventLoopLagMs = Math.max(0, now - previousTick - 15_000);
+  previousTick = now;
+  try {
+    progress.oldestQueuedAt = (db.prepare("SELECT received FROM telegram_inbox WHERE state='queued' ORDER BY seq LIMIT 1").get() as { received: number } | undefined)?.received ?? 0;
+    trace("process.lag", progress.eventLoopLagMs);
+    writeHeartbeat();
+  } catch { trace("heartbeat.failed"); }
+}, 15_000);
+pulse.unref();
 let polling: Promise<void> = Promise.resolve();
 
 // Graceful shutdown (docs/DEPLOY.md): no new turns, jobs or external writes; the
@@ -94,13 +110,14 @@ let polling: Promise<void> = Promise.resolve();
 function shutdown(signal: NodeJS.Signals): void {
   void gracefulShutdown(signal, {
     stopJobs: () => {
+      clearInterval(pulse);
       for (const job of jobs) {
         job.stop();
       }
       a2aServer?.close();
     },
-    stopIntake: () => bot.stop(),
-    ordinaryWork: () => [polling, ...activeJobWork()],
+    stopIntake: () => telegram.stop(),
+    ordinaryWork: () => [polling, ...telegram.work(), ...activeJobWork()],
     report: writeShutdownReport,
     exit: (code) => { stopTrace(); process.exit(code); },
     localWrites: pendingTokenSaves,
@@ -201,8 +218,7 @@ logStartup("google_auth");
 if (isShuttingDown()) {
   console.log("Shutdown began during startup; Telegram polling was not started.");
 }
-polling = isShuttingDown() ? Promise.resolve() : bot.start({
-  onStart: async () => {
+polling = isShuttingDown() ? Promise.resolve() : telegram.start(async () => {
     logStartup("telegram_init");
     await replaceBotCommandMenu();
     try {
@@ -218,6 +234,4 @@ polling = isShuttingDown() ? Promise.resolve() : bot.start({
     );
     console.log("Aadi is running with Telegram long polling.");
     writeHeartbeat();
-  },
-});
-
+  });

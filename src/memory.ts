@@ -1,3 +1,4 @@
+import { deliveryApi } from "./telegram_transport.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import { getRoleModel, JOB } from "./model_settings.js";
 import { config } from "./config.js";
@@ -30,7 +31,6 @@ import { completeBackground } from "./llm.js";
 import { assertTestSeam } from "./test_seam.js";
 import {
   installCaptionEditFallback,
-  installNetworkRetry,
   installOutgoingTextGuard,
   TELEGRAM_MESSAGE_LIMIT,
 } from "./telegram_io.js";
@@ -73,8 +73,8 @@ export function setMemoryTestHooks(hooks: { telegram?: Api }): void {
 
 function memoryApi(): Api {
   if (!telegram) {
-    telegram = new Api(config.telegramBotToken);
-    installNetworkRetry(telegram);
+    telegram = deliveryApi(config.telegramBotToken);
+
     installCaptionEditFallback(telegram);
     installOutgoingTextGuard(telegram);
   }

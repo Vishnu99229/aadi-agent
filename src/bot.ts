@@ -1,3 +1,6 @@
+import { transport, DeliveryUncertain, pollTransportMs } from "./telegram_transport.js";
+import { queueReply } from "./telegram_inbox.js";
+import { executionBudget } from "./execution_budget.js";
 import { trace, withCorrelation } from "./execution_trace.js";
 import { Bot, InlineKeyboard, Keyboard, type Api, type Context } from "grammy";
 // Aliased: the orchestrator exports a different runOwnerTurn (the model turn), imported below.
@@ -183,7 +186,6 @@ import { ranMemoryTool } from "./memory_logic.js";
 import { quotedMessageText, withQuotedContext } from "./reply_context.js";
 import {
   installCaptionEditFallback,
-  installNetworkRetry,
   installOutgoingTextGuard,
   redactBotToken,
   safeErrorText,
@@ -214,8 +216,8 @@ function testTelegramApiRoot(): string | undefined {
 }
 
 const testApiRoot = testTelegramApiRoot();
-export const bot = new Bot(config.telegramBotToken, testApiRoot ? { client: { apiRoot: testApiRoot } } : undefined);
-installNetworkRetry(bot.api);
+export const bot = new Bot(config.telegramBotToken, { client: { apiRoot: testApiRoot, timeoutSeconds: pollTransportMs / 1000 } });
+bot.api.config.use(transport);
 installCaptionEditFallback(bot.api);
 installOutgoingTextGuard(bot.api);
 
@@ -390,8 +392,8 @@ async function completeChatReply(
       closeTurn(gate, "timeout", startedAt);
       return;
     }
-    closeTurn(gate, "ok", startedAt);
     if (isDraftCardOnly(reply)) {
+      closeTurn(gate, "ok", startedAt);
       return;
     }
     if (options.voiceReply && ctx.chat) {
@@ -427,9 +429,14 @@ async function completeChatReply(
       if (rows.length > 0) {
         await replyWithButtons(ctx, reply, rows);
       } else {
+        if (ctx.chat && queueReply(ctx.chat.id, isRawPayload(reply) ? FORMAT_PROBLEM_TEXT : reply, gate.id, startedAt)) return;
         await sendPlainText(ctx, reply);
       }
     }
+    closeTurn(gate, "ok", startedAt);
+  } catch (error) {
+    closeTurn(gate, "failed", startedAt);
+    throw error;
   } finally {
     // Failed, timed out or empty: any card the turn made still gets shown. One made
     // after a timeout posts the usual way, because the collector is closed.
@@ -2085,6 +2092,7 @@ bot.on("message:text", async (ctx) => {
     }
     await handleUserText(ctx, ctx.from.id, text);
   } catch (error) {
+    if (error instanceof DeliveryUncertain || executionBudget()?.controller.signal.aborted) throw error;
     console.error(`Agent error: ${safeErrorText(error)}`);
     const gate = beginTurn();
     attachRetryText(gate, ctx.message.text);

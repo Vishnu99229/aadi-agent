@@ -1,3 +1,4 @@
+import { postScheduledNotice } from "./telegram_notice.js";
 import { refreshIgnoreRules, reminderIsIgnored } from "./ignore.js";
 import { runWithPriority } from "./governor.js";
 import { InlineKeyboard, type Api, type Context } from "grammy";
@@ -106,9 +107,10 @@ async function deliverReminder(
     new Date(reminder.remind_at),
   )} (${reminder.tag})`;
 
-  await api.sendMessage(config.ownerTelegramId, message, {
+  const posted = await postScheduledNotice(`reminder:${reminder.id}`, () => api.sendMessage(config.ownerTelegramId, message, {
     reply_markup: reminderKeyboard(reminder.id),
-  });
+  }));
+  if (!posted) return;
 
   if (!transitionReminderStatus(reminder.id, "pending", "sent")) {
     console.warn(

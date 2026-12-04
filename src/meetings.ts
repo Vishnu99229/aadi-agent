@@ -1,3 +1,4 @@
+import { postScheduledNotice } from "./telegram_notice.js";
 import { InlineKeyboard, type Api, type Context } from "grammy";
 import { everyMs, type IntervalJob } from "./scheduler.js";
 import { google } from "googleapis";
@@ -205,7 +206,8 @@ async function sendBriefAtThreshold(
     });
   }
 
-  const posted = await api.sendMessage(config.ownerTelegramId, built.text);
+  const posted = await postScheduledNotice(`brief:${row.id}:${startKey}:${thresholdMinutes}`, () => api.sendMessage(config.ownerTelegramId, built.text));
+  if (!posted) return;
   // His reply to this brief can mean one of its attendees (from Calendar).
   linkBriefMessage(posted, event.id, built.attendees);
   recordMeetingBriefThreshold(row.id, thresholdMinutes);
@@ -264,15 +266,17 @@ export async function sendNextMeetingBrief(api: Api): Promise<string> {
   return built.text;
 }
 
-async function sendNudge(api: Api, brief: MeetingBriefRecord): Promise<void> {
+async function sendNudge(api: Api, brief: MeetingBriefRecord): Promise<boolean> {
   const attendees = parseAttendeesJson(brief.attendees_json);
-  const posted = await api.sendMessage(
+  const posted = await postScheduledNotice(`nudge:${brief.id}:${brief.nudge_status}:${brief.nudge_at}`, () => api.sendMessage(
     config.ownerTelegramId,
     nudgeQuestion(brief.title, attendees),
     { reply_markup: nudgeKeyboard(brief.id) },
-  );
+  ));
+  if (!posted) return false;
   linkBriefMessage(posted, brief.event_id, attendees);
   console.log(`Post-call nudge sent: brief=${brief.id}`);
+  return true;
 }
 
 async function fetchWorkEvent(
@@ -375,7 +379,7 @@ async function refreshNudges(
         );
         continue;
       }
-      await sendNudge(api, current);
+      if (!await sendNudge(api, current)) continue;
       updateMeetingNudge(
         brief.id,
         brief.nudge_status === "remind_scheduled" ? "re_nudged" : "nudged",

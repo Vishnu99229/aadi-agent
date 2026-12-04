@@ -144,6 +144,10 @@ function blocked(pool: Pool, priority: Priority): boolean {
   if (pool.active >= limitFor(pool.name)) {
     return true;
   }
+  if (priority === "background" && (pool.name.startsWith("model:") || pool.name === "tools")) {
+    const limit = limitFor(pool.name);
+    if (limit > 1 && pool.activeByPriority.background >= limit - 1) return true;
+  }
   return (
     priority === "background" &&
     pool.name.startsWith("model:") &&
