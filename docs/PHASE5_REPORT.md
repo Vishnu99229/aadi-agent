@@ -205,6 +205,7 @@ Every suite listed there passes, except these, which fail at the **same assertio
 - Only the scripted model was used. Live model behaviour still needs the live plan: recreating from the stored card, asking when two discarded drafts are ambiguous, and picking `search_history`.
 - A true process restart is not simulated. Rows are durable SQLite rows.
 - Backlog: F06 routing, F07–F12, F14, F16, F17, F19–F24 (see the checkpoint). F10 and F11 still answer or act in code, though their turns are now recorded.
+- Forgetting a draft clears its card and tool records and any folded summary. Messages where he or Aadi repeated the content are unchanged, and the tool's reply says so.
 - Tools not tagged in #62 still rely on the fallback convention. The guard covers the not-done wordings in use today.
 - The pre-existing failures in section 14 still block parts of those suites. Later sections were verified separately where they mattered (context-search).
 
@@ -212,9 +213,15 @@ Every suite listed there passes, except these, which fail at the **same assertio
 
 | PR | Branch | Base | Head |
 | --- | --- | --- | --- |
-| #60 | `phase5/stage2-execution-safety` | `f152739` (`main` `1187f56` plus docs) | `f227a8e` |
-| #61 | `phase5/stage3-conversation-context` | `f227a8e` | `28e0fcc` |
-| #62 | `phase5/stage4-tool-outcomes` | `28e0fcc` | see the PR |
+| #60 | `phase5/stage2-execution-safety` | `f152739` (`main` `1187f56` plus docs) | `a5179f9` (review fixes on top of `f227a8e`) |
+| #61 | `phase5/stage3-conversation-context` | #60, merged in | `c3d810a` (review fix on top of `28e0fcc`) |
+| #62 | `phase5/stage4-tool-outcomes` | #61, merged in | see the PR |
+
+Codex review round 1 raised one P1 and two P2 findings. All three are fixed, with before and after tests (checkpoint, "Review round 1"):
+
+- an unverified guest address the model passed;
+- a guest's name stripped from the meeting reference;
+- a forgotten draft left in a folded summary.
 
 ## 18. PR dependencies
 

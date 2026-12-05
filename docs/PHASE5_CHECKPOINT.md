@@ -22,9 +22,11 @@ Known failures before Phase 5. These are not regressions:
 
 | Stage | Branch | Base | Head | PR |
 | --- | --- | --- | --- | --- |
-| 2: execution safety (F01, F02) | `phase5/stage2-execution-safety` | `f152739` | `f227a8e` | #60 (draft) |
-| 3: conversational context (B04, B01, B03, F03, F04, B02) | `phase5/stage3-conversation-context` | `f227a8e` (stacked on #60) | `28e0fcc` | #61 (draft) |
-| 4: structured tool outcomes (F05), ownerText, docs | `phase5/stage4-tool-outcomes` | `28e0fcc` (stacked on #61) | see PR | see PR |
+| 2: execution safety (F01, F02) | `phase5/stage2-execution-safety` | `f152739` | `a5179f9` (first review `f227a8e`) | #60 (draft) |
+| 3: conversational context (B04, B01, B03, F03, F04, B02) | `phase5/stage3-conversation-context` | #60 head, merged in (`070389b`) | `c3d810a` (first review `28e0fcc`) | #61 (draft) |
+| 4: structured tool outcomes (F05), ownerText, docs | `phase5/stage4-tool-outcomes` | #61 head, merged in (`cc0245a`) | see PR #62 | #62 (draft) |
+
+The stack is kept by merging each fixed base branch into the next. Nothing is force-pushed.
 
 ## Test harness
 
@@ -374,6 +376,24 @@ These still fail at the **same assertion as at base**. They are pre-existing:
 - workflow-boundaries `:387`
 - command-send `:668`
 - optimizations "compression needed no model call"
+
+## Review round 1 (Codex), fixed
+
+| PR | Finding | Fix | Evidence |
+| --- | --- | --- | --- |
+| #60 | **P1.** `change_meeting_attendees` invited any address the model supplied, and remembered it as a contact. | The address is verified with `resolveCommandAttendee`, the same rule as `add_calendar_attendee`: his words, his confirmed contacts, or resolved earlier on the workflow. Anything else is refused. | `test-phase5-safety`. At `f227a8e` the invented address was invited (1 patch). Now it is refused, and a typed address is still invited. |
+| #60 | **P2.** `referencePhrase` stripped the guest's name from the meeting field. "Remove Meera from the Meera meeting" removed her from the *active* Design review. | The meeting field is matched as written. A title word scores 8 and a guest-name-only word scores 7, so the named meeting wins. | `test-phase5-safety`. At `f227a8e` Design review was patched. Now Meera 1:1 is. |
+| #61 | **P2.** Forgetting a draft left it in a running summary it had already been folded into. | The summary is cleared in the same transaction when a rewritten row is at or below `until_id`. No re-fold and no model call. The tool's reply now says exactly what was cleared. | `test-conversation-context`: 2 FAIL without the fix, 0 with it. A summary that never held the draft is kept. |
+
+After the merges, the integrated head passes these suites:
+
+- tool-outcomes, conversation-context, phase5-safety, phase5-recipients;
+- cross-turn-context, telegram-turn, execution;
+- receipt, reply-checker;
+- stage7, calendar-dates, scheduled-edits;
+- security, agent-routing, ignore-lifecycle, sequences.
+
+**Known limitation, documented in the tool reply.** Forgetting a draft clears its card and tool records and any summary that holds it. Messages where he or Aadi repeated the content are unchanged.
 
 ## Stage 5: integrated state
 
