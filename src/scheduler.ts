@@ -1,3 +1,5 @@
+import { ExecutionBudget } from "./execution_budget.js";
+import { trace, withCorrelation } from "./execution_trace.js";
 import { agentModelSummary } from "./models/agent_models.js";
 import { formatGovernorLine, runWithPriority, type Priority } from "./governor.js";
 import { formatProviderHealth } from "./models/circuit.js";
@@ -338,6 +340,27 @@ export function priorityForJob(name: string): Priority {
   return URGENT_JOBS.has(name) ? "urgent" : DELEGATED_JOBS.has(name) ? "delegated" : "background";
 }
 
+// Keep the actual job promise registered until settlement. The deadline fences
+// new writes and cancels cooperating reads without releasing the overlap guard.
+async function ownedJob(name: string, ms: number, fn: () => Promise<void>): Promise<void> {
+  const started = Date.now();
+  return withCorrelation(`job:${name}:${started}`, async () => {
+    const budget = new ExecutionBudget(ms);
+    budget.controller.signal.addEventListener("abort", () => {
+      trace("job.expired");
+      recordJobFailure(name, new Error("job-timeout"));
+    }, { once: true });
+    try {
+      trace("job.start");
+      await budget.run(fn);
+      budget.check();
+      trace("job.complete");
+    } finally {
+      budget.close();
+    }
+  });
+}
+
 export function everyMs(
   name: string,
   intervalMs: number,
@@ -380,7 +403,7 @@ export function everyMs(
     stats.started += 1;
     const startedAt = Date.now();
     try {
-      await trackTick(withTimeout(runWithPriority(priorityForJob(name), fn), timeoutMs, `job-timeout:${name}`));
+      await trackTick(ownedJob(name, timeoutMs, () => runWithPriority(priorityForJob(name), fn)));
       stats.succeeded += 1;
       recordJobRun(name, "ok");
       if (process.env.AADI_DB_PATH !== ":memory:") {
@@ -502,7 +525,7 @@ export function everyClock(
     stats.started += 1;
     const startedAt = Date.now();
     await runTrackedJob(name, () =>
-      withTimeout(fn(), timeoutMs, `job-timeout:${name}`),
+      ownedJob(name, timeoutMs, fn),
     );
     const lastStatus = getJobRun(name)?.last_status;
     if (lastStatus === "ok") {

@@ -1,3 +1,4 @@
+import { executionBudget } from "../execution_budget.js";
 import { access, readFile } from "node:fs/promises";
 import { google, type Auth } from "googleapis";
 import { writeDurableFile } from "../heartbeat.js";
@@ -216,6 +217,14 @@ function trackClientWrites(client: Auth.OAuth2Client): Auth.OAuth2Client {
   const tracked = (options: unknown, callback?: unknown): unknown => {
     const method = String((options as { method?: unknown } | undefined)?.method ?? "GET").toUpperCase();
     const url = (options as { url?: unknown } | undefined)?.url;
+    if (!googleRequestWrites(method, url)) {
+      const budget = executionBudget();
+      if (budget) {
+        budget.check();
+        const read = options as { signal?: AbortSignal };
+        return original({ ...read, signal: read.signal ? AbortSignal.any([read.signal, budget.controller.signal]) : budget.controller.signal }, callback);
+      }
+    }
     if (callback !== undefined || !googleRequestWrites(method, url)) {
       return original(options, callback);
     }

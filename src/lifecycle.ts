@@ -1,3 +1,5 @@
+import { executionBudget } from "./execution_budget.js";
+import { trace } from "./execution_trace.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -50,6 +52,8 @@ export function isShuttingDown(): boolean {
 
 /** May an external write (Gmail, Calendar) start here and now? */
 export function externalWritesOpen(): boolean {
+  const budget = executionBudget();
+  if (budget && (budget.controller.signal.aborted || Date.now() >= budget.end)) return false;
   if (admission === "open") {
     return true;
   }
@@ -263,6 +267,7 @@ export async function trackExternalWrite<T>(
 ): Promise<T> {
   // Synchronous, before any await: see admitExternalWrite.
   const entry = admitExternalWrite(info);
+  trace("external.admitted");
   let outcome: WriteOutcome = "unknown";
   try {
     const value = await operation();
@@ -273,6 +278,7 @@ export async function trackExternalWrite<T>(
     throw error;
   } finally {
     inFlight.delete(entry.id);
+    trace("external." + outcome);
     settle(entry, outcome);
     writeShutdownState();
     notifySettled();
@@ -400,6 +406,7 @@ export function gracefulShutdown(signal: string, hooks: ShutdownHooks, timeoutMs
 async function runShutdown(signal: string, hooks: ShutdownHooks, timeoutMs: number): Promise<ShutdownReport> {
   const started = Date.now();
   const deadline = started + timeoutMs;
+  trace("process.draining");
   phase = "draining";
   admission = "turn";
   shutdownSignal = signal;
