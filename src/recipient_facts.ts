@@ -98,7 +98,9 @@ export function conversationPeople(context: PeopleContext): Map<string, string> 
     if (person.resolved && person.email) add(found, person);
   }
   const closed = lastEmailReference(context.chatId, now);
-  for (const candidate of fromHeader(closed?.to)) add(found, candidate);
+  if (!closed?.receiptOnly) {
+    for (const candidate of fromHeader(closed?.to)) add(found, candidate);
+  }
   const since = new Date(now.getTime() - CONVERSATION_WINDOW_MS).toISOString();
   const participants = conversationParticipants(context.chatId, since);
   for (const person of participants) add(found, person);

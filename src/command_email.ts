@@ -1,3 +1,4 @@
+import { sentEmailBoundary } from "./sent_email_reference.js";
 import { deliveryApi } from "./telegram_transport.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import type { gmail_v1 } from "googleapis";
@@ -1315,6 +1316,8 @@ export async function sendEmailFromTool(
     draft_id?: unknown;
     photo_address?: unknown;
   };
+  const closed = sentEmailBoundary(turn, values.to);
+  if (closed) return closed;
   if (values.attachment_requested === true) {
     return "Not sent: I can't attach a file here. Ask whether to send without it or draft the email so Vishnu can add it.";
   }

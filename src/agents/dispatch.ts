@@ -1,3 +1,4 @@
+import { repliedToSentEmail } from "../sent_email_reference.js";
 import { checkExecution } from "../execution_budget.js";
 import { trace } from "../execution_trace.js";
 import type { ToolCall } from "../llm.js";
@@ -282,6 +283,9 @@ export async function dispatchTool(
       `agent dispatch: refused agent=${ownership.owner} capability=${call.name} source=${ctx.grant?.source ?? "none"}`,
     );
     return deny(`Not done: ${decision.reason}`, "not_authorized");
+  }
+  if (["send_email", "draft_new_email", "draft_mom", "draft_reply", "confirm_send_pending_draft"].includes(call.name) && repliedToSentEmail(ctx.grant?.confirmation ?? turn.confirmation)) {
+    return deny("That email has already been sent. Ask for a fresh instruction before composing another email.", "not_authorized");
   }
   if (ctx.emailTurn.uncertain && ownership.effect !== "read") {
     return deny("An email write is unconfirmed. Use read-only tools to check what happened.", "write_unconfirmed");

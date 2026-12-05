@@ -1170,7 +1170,7 @@ export async function sendCreatedDraftNow(params: {
       threadId: delivery.threadId ?? null, to, sentMessageId,
     });
     replaced = settleDraftDelivery({
-      account: params.googleAccount, to, draftId: params.draftId, sentMessageId, sentThreadId: delivery.threadId,
+      account: params.googleAccount, to, draftId: params.draftId, sentMessageId, sentThreadId: delivery.threadId, origin: params.confirmation,
       schedule: claim.state === "claimed" ? claim : undefined,
     });
     unconfirmed = false;

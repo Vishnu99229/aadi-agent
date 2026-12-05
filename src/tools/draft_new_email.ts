@@ -1,3 +1,4 @@
+import { sentEmailBoundary } from "../sent_email_reference.js";
 import type { LlmTool } from "../llm.js";
 import {
   queueDraftApproval,
@@ -74,6 +75,8 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     send_immediately?: unknown;
     photo_address?: unknown;
   };
+  const closed = sentEmailBoundary(turn, values.to);
+  if (closed) return closed;
   if (typeof values.to !== "string" || !values.to.trim()) {
     throw new Error("to must be a non-empty email address.");
   }

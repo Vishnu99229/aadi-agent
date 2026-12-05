@@ -504,6 +504,74 @@ for (let index = 0; index < 40; index += 1) {
 }
 mail({ threadId: "ravi-old", from: "Ravi K <ravi.k@sandlogic.com>", to: ME, subject: "Old", body: "x", at: 1_600_000_000_000 });
 
+if (process.argv.includes("--meeting-reminder")) {
+  setDomainLookupForTests(async () => "yes");
+  const { linkTelegramMessageParticipants } = await import("../src/db.ts");
+  const address = "selvaraj@yespanchi.com";
+  const owner = { id:1, is_bot:false, first_name:"Owner" };
+  const chat = { id:1, type:"private" as const, first_name:"Owner" };
+  const date = Math.floor(Date.now()/1000);
+  const quote = { message_id:400, from:bot.botInfo, chat, date, text:"Meeting notification" };
+  linkTelegramMessageParticipants(400, "event", "meeting-test", [{name:"Selvaraj",email:address}]);
+  const tomorrow = new Date(Date.now()+86400000).toISOString();
+  const act = async (text: string, name: string, input: Record<string,unknown>) => {
+    let called = false;
+    chatScript = () => {
+      if (called) return modelReply({text:"Done."});
+      called = true;
+      return modelReply({tools:[{name,input}]});
+    };
+    const id = nextTurn()+10000;
+    await bot.handleUpdate({update_id:id, message:{message_id:id,from:owner,chat,date,text,reply_to_message:quote}});
+    assert(called, "the meeting reached the model");
+  };
+  await act("Remind me to email Selvaraj", "set_reminder", {text:"Email Selvaraj",tag:"work",remind_at:tomorrow});
+  const reminderCount = () => (db.prepare("SELECT count(*) n FROM reminders").get() as {n:number}).n;
+  assert(reminderCount() === 1 && !sends.length && !draftsCreated.length, "personal reminder wrote only a reminder");
+  await act("Send them a meeting reminder tomorrow", "send_email", {to:[address],instruction:"Meeting reminder",send_on:tomorrow.slice(0,10)});
+  assert(listOpenScheduledSends().length === 1 && !sends.length && !draftsCreated.length, "scheduled reminder only queued once");
+  await act("Draft a reminder email for them", "draft_new_email", {to:address,subject:"Meeting reminder",body:"Meeting reminder"});
+  assert(draftsCreated.length === 1 && !sends.length && !draftsSent.length, "draft only made one Gmail draft");
+  await act(`Send a reminder to ${address}`, "send_email", {to:[address],instruction:"Meeting reminder"});
+  assert(sends.length === 1 && sends[0]!.to.includes(address) && !draftsSent.length && reminderCount() === 1 &&
+    listOpenScheduledSends().length === 1, "external reminder made exactly one addressed Gmail send");
+  log("PASS personal, scheduled, draft and external reminders produced only their expected database or mock Gmail effect");
+  process.exit(0);
+}
+
+// Focused B09 mode uses the same fake writer, Gmail and Telegram transports as
+// the full command regression. Count provider calls, including draft creation.
+if (process.argv.includes("--sent-reference")) {
+  const { bindRepliedMessageForTurn } = await import("../src/email_references.ts");
+  setDomainLookupForTests(async () => "yes");
+  const address = "selvaraj@yespanchi.com";
+  const input = { to: [address], instruction: "confirm Tuesday" };
+  await sendEmailFromTool(input, turn(`Send ${address} an email confirming Tuesday`));
+  assert(sends.length === 1 && told.length === 1, "original email and its receipt");
+  const receipt = 900 + told.length;
+  const initialWriterCalls = writerCalls.length;
+  // Outside the ordinary recent-send warning window. Its persisted receipt still identifies it.
+  db.exec("UPDATE command_sends SET sent_at=datetime('now','-2 hours') WHERE status='sent'");
+  const reference = turn("Send that one", receipt + 1);
+  bindRepliedMessageForTurn(1, reference.confirmation.messageId, receipt);
+  const guarded = await sendEmailFromTool(input, reference);
+  assert(guarded.includes("already been sent"), guarded);
+  await draftNewEmail({ to: address, subject: "Another", body: "Another", send_immediately: true },
+    { ...reference, calledTools: [], iteration: 1 });
+  assert(writerCalls.length === initialWriterCalls && draftsCreated.length === 0 && sends.length === 1,
+    "a referential instruction cannot start the writer, create a Gmail draft or send");
+  const implicit = await sendEmailFromTool(input, turn("Send it"));
+  assert(implicit.includes("already been sent") && writerCalls.length === initialWriterCalls && sends.length === 1,
+    "unquoted continuation cannot use a closed recipient as a new instruction");
+  const intentional = turn(`Send another email to ${address} confirming Friday instead`, receipt + 2);
+  const repeat = { to:[address], instruction:"confirm Friday" };
+  await sendEmailFromTool(repeat, intentional);
+  await sendEmailFromTool(repeat, intentional);
+  assert(sends.length === 2 && writerCalls.length === initialWriterCalls + 1, "explicit repeat delivered exactly once");
+  log("PASS sent receipt and implicit reference blocked before composition, fresh intentional repeat delivered once, duplicate suppressed");
+  process.exit(0);
+}
+
 // ---- an explicit send sends, with no card ----
 {
   const count = sends.length;

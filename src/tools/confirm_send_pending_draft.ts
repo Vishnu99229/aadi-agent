@@ -1,3 +1,4 @@
+import { sentEmailBoundary } from "../sent_email_reference.js";
 import { config } from "../config.js";
 import type { LlmTool } from "../llm.js";
 import {
@@ -63,6 +64,8 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   if (!turn.confirmation || turn.ownTurn !== true || turn.confirmation.chatId !== config.ownerTelegramId) {
     return "Not sent: only Vishnu's own message in the approval chat can confirm a send.";
   }
+  const closed = sentEmailBoundary(turn);
+  if (closed) return closed;
   const draftId =
     typeof input === "object" && input !== null && "draft_id" in input && typeof (input as { draft_id?: unknown }).draft_id === "string"
       ? (input as { draft_id: string }).draft_id.trim()

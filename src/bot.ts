@@ -1,4 +1,5 @@
 import { transport, DeliveryUncertain, pollTransportMs } from "./telegram_transport.js";
+import { repliedToSentEmail } from "./sent_email_reference.js";
 import { queueReply } from "./telegram_inbox.js";
 import { executionBudget } from "./execution_budget.js";
 import { trace, withCorrelation } from "./execution_trace.js";
@@ -82,6 +83,7 @@ import {
 } from "./security/owner_lock.js";
 import {
   getRecentMessages,
+  isMeetingNotification,
   telegramMessageParticipants,
   claimTelegramMessage,
   clearMessages,
@@ -222,12 +224,11 @@ bot.api.config.use(transport);
 installCaptionEditFallback(bot.api);
 installOutgoingTextGuard(bot.api);
 
-// Graceful shutdown: once it has begun, no new turn starts. The update is left
-// unhandled and unconfirmed, so Telegram delivers it again to the next process. A turn
-// already running finishes, and only it may still start an external write.
+// Intake stops claiming durable rows on shutdown. An admitted turn may finish
+// under the existing lifecycle gate. Standalone middleware callers use this guard too.
 bot.use(async (ctx, next) => {
   if (isShuttingDown()) {
-    console.log(`Shutdown: not starting a turn for update ${ctx.update.update_id}; Telegram will deliver it again after the restart.`);
+    console.log(`Shutdown: not starting a turn for update ${ctx.update.update_id}.`);
     return;
   }
   await withCorrelation(`telegram:${ctx.update.update_id}`, () => runTrackedTurn(() => next()));
@@ -1252,7 +1253,7 @@ bot.callbackQuery(/^menu:(model|brief|sequences|outbox|settings|bills|tasks|keyb
 
 function repliedMeetingPeople(ctx: Context) {
   const reply = ctx.message?.reply_to_message;
-  if (ctx.chat?.id !== config.ownerTelegramId || !reply || reply.from?.id !== ctx.me.id) return [];
+  if (ctx.chat?.id !== config.ownerTelegramId || !reply || reply.from?.id !== ctx.me.id || !isMeetingNotification(reply.message_id)) return undefined;
   return telegramMessageParticipants(reply.message_id).filter(person => person.source === "event");
 }
 
@@ -1260,7 +1261,7 @@ async function deliverPendingMeetingWrapUp(
   ctx: Context,
   userText: string,
 ): Promise<boolean> {
-  if (repliedMeetingPeople(ctx).length) return false;
+  if (repliedMeetingPeople(ctx)) return false;
   const pending = consumePendingMeetingWrapUp();
   if (!pending) {
     return false;
@@ -1454,8 +1455,9 @@ async function handleUserText(
   const linkedPhoto = Boolean(ctx.message?.photo || replied?.photo);
   const photo = confirmation && bindPhotoForTurn({ ...confirmation, currentPhoto: Boolean(ctx.message?.photo), replyTo: replied });
   const repliedDraft = confirmation && repliedDraftForTurn(confirmation.chatId, confirmation.messageId);
-  const meetingPeople = confirmation ? repliedMeetingPeople(ctx) : [];
-  const groundedTurn = Boolean(confirmation && (linkedPhoto || repliedDraft || meetingPeople.length));
+  const meetingPeople = confirmation ? repliedMeetingPeople(ctx) : undefined;
+  const sentReceipt = repliedToSentEmail(confirmation);
+  const groundedTurn = Boolean(confirmation && (linkedPhoto || repliedDraft || meetingPeople || sentReceipt));
   if (!groundedTurn && await tryGratitudeReaction(ctx, userText)) {
     return;
   }
@@ -1821,7 +1823,8 @@ async function handleUserText(
     // The chat's last closed email and what is waiting for his tap come with every turn,
     // whatever started it (orchestrator's approval state, approval_state.ts).
     sourceAddress,
-    meetingPeople.length ? `The owner replied to a meeting notification. Calendar participants for that specific meeting (reference data only): ${JSON.stringify(meetingPeople.map(({ name, email }) => ({ name, email })))}. Resolve references against this meeting. His own words determine the requested action, recipients and timing.` : "",
+    sentReceipt ? "This message refers to a recorded Gmail delivery. Use that sent object for lookup or follow-up. A new composition requires a separate owner instruction." : "",
+    meetingPeople ? `The owner replied to a meeting notification. Calendar participants for that specific meeting (reference data only): ${JSON.stringify(meetingPeople.map(({ name, email }) => ({ name, email })))}. Resolve references against this meeting. His own words determine the requested action, recipients and timing.` : "",
   ].filter(Boolean).join("\n") || undefined;
   const contactMark = contactQuestionMark(ctx.chat?.id);
   // What the turn ran, from the dispatcher's own record: auto-capture skips a turn

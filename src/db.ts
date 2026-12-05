@@ -2264,6 +2264,7 @@ export function registerPendingDraft(input: {
 /** Record delivery and retire any overlapping drafts in the same transaction. */
 export function settleDraftDelivery(input: {
   account: GoogleAccountId; to: string; actionId?: number; draftId?: string;
+  origin?: { chatId: number; messageId: number };
   commandKey?: string | null; sentMessageId?: string;
   sentThreadId?: string;
   schedule?: { id: number; taskId: number };
@@ -2288,7 +2289,7 @@ export function settleDraftDelivery(input: {
         account: input.account, draftId: input.draftId, status: "sent", to: input.to,
         threadId: input.sentThreadId ?? command?.thread_id ?? undefined, sentAt: command?.sent_at ?? recordedNow(),
         sentMessageId: input.sentMessageId,
-      }, origin ? { chatId: Number(origin[1]), messageId: Number(origin[2]) } : undefined);
+      }, input.origin ?? (origin ? { chatId: Number(origin[1]), messageId: Number(origin[2]) } : undefined));
     }
     if (input.schedule) {
       recordScheduledSendSent(input.schedule.id, input.sentMessageId ?? null);
@@ -6770,6 +6771,8 @@ export function getPendingActionContext(chatId: number): PendingActionRow | unde
 type ClosedEmailStatus = "sent" | "superseded" | "discarded" | "cancelled" | "expired" | "unknown";
 
 export interface ClosedEmailContext {
+  /** A standalone receipt supplies delivery history only, never a preferred recipient. */
+  receiptOnly?: boolean;
   account: GoogleAccountId;
   draftId?: string;
   scheduleId?: number;
@@ -6854,6 +6857,15 @@ function closeEmailContext(
   const rows = db.prepare("SELECT * FROM pending_action_contexts").all() as PendingActionRow[];
   const store = db.prepare(`INSERT INTO closed_email_contexts (chat_id, detail)
     VALUES (?, ?) ON CONFLICT(chat_id) DO UPDATE SET detail = excluded.detail, closed_at = CURRENT_TIMESTAMP`);
+  // A direct send can complete without an open draft in this chat. Keep its
+  // receipt as context without touching any unrelated pending action. A late
+  // settlement from an older message must not replace a newer focus.
+  if (origin && ref.status === "sent") {
+    const previous = getClosedEmailContext(origin.chatId);
+    if ((previous?.focusMessageId ?? 0) <= origin.messageId) {
+      store.run(origin.chatId, JSON.stringify({ ...ref, focusMessageId: origin.messageId, receiptOnly: true }));
+    }
+  }
   for (const row of rows) {
     type State = {
       email?: EmailLink; status?: string; action?: string; authorizedAt?: string; ownerWords?: string;
