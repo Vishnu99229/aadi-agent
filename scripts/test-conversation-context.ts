@@ -6,9 +6,9 @@
  *
  * memory_autosave is off throughout: recent conversation must not depend on it.
  */
-import { check, counts, failSends, finish, gmailDrafts, gmailLog, OWNER, say, sent, setAfterTools, setDecide, type ModelCall, type Step } from "./phase5_harness.ts";
+import { check, counts, failSends, finish, gmailDrafts, gmailLog, OWNER, say, sent, setAfterTools, setDecide, textUpdate, type ModelCall, type Step } from "./phase5_harness.ts";
 import { getPendingAction, rememberBookedMeeting } from "../src/action_context.ts";
-import { finishReply, type InboxRow } from "../src/telegram_inbox.ts";
+import { finishReply, finishUpdate, inUpdate, persistUpdates, takeReply, takeUpdate, type InboxRow } from "../src/telegram_inbox.ts";
 import { CONVERSATION_SUMMARY_KEY, CONVERSATION_SUMMARY_UNTIL_KEY, getRecentMessages, getSetting, latestMessageId, setSetting } from "../src/db.ts";
 import { ACTIVE_BODY_LIMIT } from "../src/draft_body.ts";
 import { RECENT_MESSAGES, RECENT_TOTAL_CHARS } from "../src/agents/context.ts";
@@ -460,19 +460,43 @@ console.log("- B04 a model reply Telegram refused is marked as unseen in the nex
   check(/not delivered/i.test(line), `the refused reply is marked as not seen by him (${line.slice(0, 120)})`);
 }
 
-console.log("- B04 the queued delivery worker marks a reply it could not deliver");
+console.log("- B04 the queued delivery worker marks the reply it could not deliver, and no other turn's");
 {
-  setDecide((): Step => ({ text: "Your dentist appointment is on Thursday at 4pm." }));
-  await say("When is my dentist appointment?");
-  const row = { seq: -1, update_id: -1, payload: "", response: "Your dentist appointment is on Thursday at 4pm.", chat_id: OWNER, turn_id: null, generated: Date.now(), started: Date.now() } satisfies InboxRow;
-  finishReply(row, "failed");
-  const stored = getRecentMessages(4).filter((message) => message.role === "assistant").map((message) => message.content);
-  check(stored.some((content) => /not delivered/i.test(content) && /dentist appointment/.test(content)), `a failed delivery is recorded on the reply (${JSON.stringify(stored.slice(-1))})`);
-  setDecide((): Step => ({ text: "Your gym class is at 7am." }));
-  await say("When is my gym class?");
-  finishReply({ ...row, response: "Your gym class is at 7am." }, "delivered");
-  const delivered = getRecentMessages(2).filter((message) => message.role === "assistant").map((message) => message.content);
-  check(delivered.some((content) => content === "Your gym class is at 7am."), "a delivered reply is left as it is");
+  /** One owner message through the real inbox: persisted, run, its reply queued and not yet sent. */
+  async function throughInbox(text: string, reply: string): Promise<{ since: number; done: number }> {
+    setDecide((): Step => ({ text: reply }));
+    const since = latestMessageId();
+    const update = textUpdate(text);
+    persistUpdates.immediate([update as never], OWNER);
+    const row = takeUpdate();
+    check(row?.update_id === update.update_id, "the inbox runs the update");
+    await inUpdate(row!, () => bot.handleUpdate(update as never));
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    finishUpdate(row!.seq, "completed");
+    return { since, done: latestMessageId() };
+  }
+  const replyRows = (turn: { since: number; done: number }) => getRecentMessages(40)
+    .filter((message) => message.role === "assistant" && message.id > turn.since && message.id <= turn.done);
+
+  // Two turns with the same reply, both queued before the worker sends either.
+  const older = await throughInbox("Did the invoice go out?", "Done.");
+  const newer = await throughInbox("And the receipt?", "Done.");
+  const first = takeReply();
+  check(first !== undefined && first.message_id === replyRows(older).at(-1)?.id, `the older reply is bound to its own row (${first?.message_id})`);
+  finishReply(first!, "failed");
+  const second = takeReply();
+  check(second !== undefined && second.message_id === replyRows(newer).at(-1)?.id, `the newer reply is bound to its own row (${second?.message_id})`);
+  finishReply(second!, "delivered");
+  check(replyRows(older).some((message) => /not delivered/i.test(message.content) && /Done\./.test(message.content)), `the older turn's reply is marked unseen (${JSON.stringify(replyRows(older).map((message) => message.content))})`);
+  check(replyRows(newer).every((message) => !/not delivered/i.test(message.content)), `the delivered newer reply is left as it is (${JSON.stringify(replyRows(newer).map((message) => message.content))})`);
+
+  // An uncertain delivery says so; a reply with no stored row marks nothing.
+  const dentist = await throughInbox("When is my dentist appointment?", "Your dentist appointment is on Thursday at 4pm.");
+  finishReply(takeReply()!, "uncertain");
+  check(replyRows(dentist).some((message) => /uncertain/i.test(message.content) && /dentist appointment/.test(message.content)), "an uncertain delivery is recorded on its reply");
+  const before = getRecentMessages(10).map((message) => message.content).join("\n");
+  finishReply({ seq: -1, update_id: -1, payload: "", response: "Your dentist appointment is on Thursday at 4pm.", chat_id: OWNER, turn_id: null, generated: Date.now(), started: Date.now(), message_id: null } satisfies InboxRow, "failed");
+  check(getRecentMessages(10).map((message) => message.content).join("\n") === before, "a reply bound to no row marks nothing");
 }
 
 finish("test-conversation-context");
