@@ -1,4 +1,4 @@
-import { sentEmailBoundary } from "../sent_email_reference.js";
+import { newEmailBoundary, newEmailIntentField, sentEmailBoundary } from "../sent_email_reference.js";
 import type { LlmTool } from "../llm.js";
 import {
   queueDraftApproval,
@@ -26,6 +26,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   inputSchema: {
     type: "object",
     properties: {
+      new_email_intent: newEmailIntentField,
       photo_address: { type: "string", description: "Exact photo address from this turn, if used. Also pass it as the sole To address." },
       to: {
         type: "string",
@@ -74,14 +75,20 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     account?: unknown;
     send_immediately?: unknown;
     photo_address?: unknown;
+    new_email_intent?: unknown;
   };
-  const closed = sentEmailBoundary(turn, values.to);
+  const closed = sentEmailBoundary(turn);
   if (closed) return closed;
   if (typeof values.to !== "string" || !values.to.trim()) {
     throw new Error("to must be a non-empty email address.");
   }
   const selectedTo = values.to.trim();
   const copyHeaders = toAddressList(values.cc);
+  const composition = await newEmailBoundary(turn, values.send_immediately === true ? "send" : "draft", values.new_email_intent, {
+    to: parseAddressList(selectedTo).map(({ email }) => [email]),
+    cc: copyHeaders.flatMap(parseAddressList).map(({ email }) => [email]),
+  });
+  if (composition) return composition;
   const photo = await photoRecipientForNewEmail(
     turn, parseAddressList(selectedTo), copyHeaders.flatMap(parseAddressList), values.photo_address,
   );

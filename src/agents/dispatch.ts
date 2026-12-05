@@ -197,6 +197,11 @@ export function newTurnContext(input: {
 
 /** Argument-dedupe key for inflight / doneCalls / emailFailures — not recovery id. */
 function stableKey(name: string, input: unknown): string {
+  if ((name === "send_email" || name === "draft_new_email") && isRecord(input) && "new_email_intent" in input) {
+    // Changing the grounding excerpt does not make the proposed write distinct.
+    const { new_email_intent: _intent, ...operation } = input;
+    return emailWriteDedupeKey(name, operation);
+  }
   return emailWriteDedupeKey(name, input);
 }
 

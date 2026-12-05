@@ -58,6 +58,8 @@ export interface PeopleContext {
   /** Addresses a card in this chat just offered him to pick from. */
   offered?: readonly ParsedMailbox[];
   threadPeople?: readonly ParsedMailbox[];
+  /** An earlier delivery must not identify the recipient of a new composition. */
+  excludeClosedEmail?: boolean;
   now?: Date;
 }
 
@@ -97,7 +99,7 @@ export function conversationPeople(context: PeopleContext): Map<string, string> 
   for (const person of [...(pending?.email?.to ?? []), ...(pending?.email?.cc ?? []), ...(pending?.meeting?.attendees ?? [])]) {
     if (person.resolved && person.email) add(found, person);
   }
-  const closed = lastEmailReference(context.chatId, now);
+  const closed = context.excludeClosedEmail ? undefined : lastEmailReference(context.chatId, now);
   if (!closed?.receiptOnly) {
     for (const candidate of fromHeader(closed?.to)) add(found, candidate);
   }

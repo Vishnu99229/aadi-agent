@@ -143,7 +143,10 @@ function clearLogs(): void {
   const commandEnabled = settings.sendOnCommandEnabled;
   settings.sendOnCommandEnabled = true;
   try {
-    const reply = await sendEmailFromTool({ to: [name], instruction: "Ask about the budget" }, fresh);
+    const reply = await sendEmailFromTool({
+      to: [name], instruction: "Ask about the budget",
+      new_email_intent: { action: "send", request: fresh.userText, to: [name] },
+    }, { ...fresh, modelCalled: true });
     assert(reply.includes("matches 2 people") && cards.sent.at(-1)?.includes(`Which ${name}?`) &&
       gmailLog.sent.length === 1 && gmailLog.created.length === 0,
       "the fresh command asks for a choice without composing or sending again");
@@ -213,13 +216,15 @@ function clearLogs(): void {
 
 {
   clearLogs();
+  const draftTurn = ownerTurn("Prepare a draft for Priya about the Thursday demo");
   const reply = await draftNewEmail(
     {
       to: "priya@acme.com",
       subject: "Demo",
       body: "Hi Priya, the demo is Thursday.",
+      new_email_intent: { action: "draft", request: draftTurn.userText, to: ["Priya"] },
     },
-    ownerTurn(),
+    { ...draftTurn, modelCalled: true },
   );
   assert(reply.includes("Waiting for your Send tap"), "draft command waits for a tap");
   assert(gmailLog.sent.length === 0, "draft command does not send");
@@ -267,9 +272,13 @@ function clearLogs(): void {
 {
   // A delegated goal (not his own turn): a card, even for a known address.
   clearLogs();
+  const delegated = ownerTurn("send priya@acme.com an email about the demo", false);
   const reply = await draftNewEmail(
-    { to: "priya@acme.com", subject: "Demo", body: "Hi Priya.", send_immediately: true },
-    ownerTurn("send priya@acme.com an email about the demo", false),
+    {
+      to: "priya@acme.com", subject: "Demo", body: "Hi Priya.", send_immediately: true,
+      new_email_intent: { action: "send", request: delegated.userText, to: ["priya@acme.com"] },
+    },
+    { ...delegated, modelCalled: true },
   );
   assert(gmailLog.sent.length === 0 && getPendingActionForDraft(/draft_id: (\S+)/.exec(reply)?.[1] ?? "")?.status === "pending", `a delegated goal only gets a card: ${reply}`);
 }

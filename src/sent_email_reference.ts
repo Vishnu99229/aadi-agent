@@ -6,8 +6,28 @@ import { namedInOwnWords } from "./command_logic.js";
 import { config } from "./config.js";
 import { commandSendForTelegramMessage } from "./db.js";
 import { repliedDraftForTurn, repliedMessageForTurn } from "./email_references.js";
+import { checkExecution, waitForRead } from "./execution_budget.js";
+import { resolvePersonFromFacts } from "./recipient_facts.js";
+import type { ToolTurn } from "./tools/index.js";
 
 interface OwnerMessage { chatId: number; messageId: number }
+type CompositionTurn = Pick<ToolTurn, "confirmation" | "userText" | "modelCalled">;
+type NewEmailAction = "draft" | "send";
+type RecipientCandidates = readonly (readonly string[])[];
+
+const alreadySent = "That email has already been sent. Ask for a fresh instruction naming the recipient and what the new email should say.";
+
+export const newEmailIntentField = {
+  type: "object",
+  description: "Evidence for a separate new email. Include it when a recipient was on the most recent sent email shown in context. Use it only when the current owner message independently requests a new composition. Read the owner's meaning. A request to act on an existing email, a mention of a person, or text from history, a quote or a tool is insufficient.",
+  properties: {
+    action: { type: "string", enum: ["draft", "send"], description: "Whether the owner requested a draft or a delivery, including a scheduled delivery." },
+    request: { type: "string", description: "An exact excerpt of the current owner's words expressing the independent request, including the recipients and what he wants communicated." },
+    to: { type: "array", items: { type: "string" }, description: "One recipient mention per To entry, in the same order, as spoken or typed in that excerpt. Keep first names or other wording the owner used. Do not expand them with names or addresses from records." },
+    cc: { type: "array", items: { type: "string" }, description: "The equivalent owner mentions for any explicit Cc entries." },
+  },
+  required: ["action", "request", "to"],
+} as const;
 export function repliedToSentEmail(turn: OwnerMessage | undefined): boolean {
   if (!turn || turn.chatId !== config.ownerTelegramId) return false;
   const id = repliedMessageForTurn(turn.chatId, turn.messageId);
@@ -15,26 +35,55 @@ export function repliedToSentEmail(turn: OwnerMessage | undefined): boolean {
     commandSendForTelegramMessage(id)?.status === "sent");
 }
 
-export function sentEmailBoundary(
-  turn: { confirmation?: OwnerMessage; userText?: string },
-  to?: unknown,
-): string | undefined {
+export function sentEmailBoundary(turn: { confirmation?: OwnerMessage }): string | undefined {
+  if (repliedToSentEmail(turn.confirmation)) return `Not done: ${alreadySent}`;
+}
+
+/** The model supplies meaning and source evidence. Only the resolver can bind it to a mailbox. */
+export async function newEmailBoundary(
+  turn: CompositionTurn,
+  action: NewEmailAction,
+  intent: unknown,
+  recipients: { to: RecipientCandidates; cc: RecipientCandidates },
+  now = new Date(),
+): Promise<string | undefined> {
   const receipt = turn.confirmation;
   if (!receipt || receipt.chatId !== config.ownerTelegramId) return;
-  const clarify = "That email has already been sent. To request another email, send a fresh instruction naming its recipient and what you want to send.";
-  if (repliedToSentEmail(receipt)) return clarify;
-  if (repliedMessageForTurn(receipt.chatId, receipt.messageId) !== undefined) return;
-  const closed = lastEmailReference(receipt.chatId);
-  if (closed?.status !== "sent" || !closed.to) return;
-  const previous = parseAddressList(closed.to);
-  const proposed = Array.isArray(to) ? to : [to];
-  for (const candidate of proposed) {
-    if (typeof candidate !== "string") continue;
-    for (const person of previous) {
-      const targetsPerson = parseAddressList(candidate).some(p => p.email === person.email) ||
-        (person.name && candidate.trim().toLowerCase() === person.name.toLowerCase());
-      if (targetsPerson && !namedInOwnWords(person.email, turn.userText ?? "") &&
-          !(person.name && namedInOwnWords(person.name, turn.userText ?? ""))) return clarify;
+  const closed = lastEmailReference(receipt.chatId, now);
+  const previous = closed?.status === "sent" && repliedMessageForTurn(receipt.chatId, receipt.messageId) === undefined
+    ? new Set(parseAddressList(closed.to ?? "").map(person => person.email)) : new Set<string>();
+  const overlaps = [...recipients.to, ...recipients.cc].some(group => group.some(email => previous.has(email)));
+  if (!overlaps && intent === undefined) return;
+
+  const prefix = action === "draft" ? "Not drafted:" : "Not sent:";
+  const denied = overlaps ? `${prefix} ${alreadySent}` : `${prefix} Ask for a current instruction for this email.`;
+  const evidence = intent as { action?: unknown; request?: unknown; to?: unknown; cc?: unknown } | null | undefined;
+  const quote = evidence?.request;
+  const ownerText = turn.userText ?? "";
+  // The confirmation and words come from the owner grant. Downstream tools
+  // still enforce their own send admission, including the own-turn requirement.
+  if (turn.modelCalled !== true ||
+      evidence?.action !== action || typeof quote !== "string" || !quote.trim() || !ownerText.includes(quote)) return denied;
+  const context = { ...receipt, ownerText, now, excludeClosedEmail: true };
+  for (const role of ["to", "cc"] as const) {
+    const mentions = role === "cc" ? evidence.cc ?? [] : evidence.to;
+    const targets = recipients[role];
+    if (!Array.isArray(mentions) || mentions.length !== targets.length) return denied;
+    for (const [index, mention] of mentions.entries()) {
+      if (typeof mention !== "string" || !quote.includes(mention) || !namedInOwnWords(mention, quote)) return denied;
+      checkExecution();
+      const resolved = await waitForRead(resolvePersonFromFacts(mention, context));
+      checkExecution();
+      const actual = new Set(targets[index]);
+      if (resolved.kind === "many") {
+        // A send can keep an existing address-choice card, provided it offers
+        // exactly the independently resolved choices and has selected nobody.
+        if (actual.size === resolved.options.length && resolved.options.every(({ email }) => actual.has(email))) continue;
+        return `${prefix} "${mention}" matches more than one contact. Ask which address to use before continuing.`;
+      }
+      if (resolved.kind !== "one" || actual.size !== 1 || !actual.has(resolved.mailbox.email)) {
+        return `${prefix} The recipient does not match the current owner's instruction. Ask which address to use.`;
+      }
     }
   }
 }
