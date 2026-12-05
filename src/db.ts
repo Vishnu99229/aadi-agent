@@ -6907,7 +6907,8 @@ function closeEmailContext(
     for (const row of previous) {
       const old = JSON.parse(row.detail) as ClosedEmailContext;
       store.run(row.chat_id, JSON.stringify({
-        ...ref, to: ref.to ?? old.to, threadId: ref.threadId ?? old.threadId, focusMessageId: old.focusMessageId,
+        ...ref, receiptOnly: old.receiptOnly, to: ref.to ?? old.to,
+        threadId: ref.threadId ?? old.threadId, focusMessageId: old.focusMessageId,
       }));
     }
   }
