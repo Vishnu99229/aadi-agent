@@ -1768,27 +1768,46 @@ const UNDELIVERED_NOTES = {
 } as const;
 
 /**
- * A stored reply Telegram did not deliver stays in the conversation, marked as unseen, so
- * the next turn never treats it as something he read. Marks the newest assistant row,
- * after `afterId` (default: the last 20 messages), that holds or is held by `text`.
+ * The conversation row a reply was stored as: the newest assistant row after `afterId`
+ * that holds or is held by `text` and is not already marked unseen. Callers bound
+ * `afterId` to their own turn, so another turn's identical reply is never taken.
  */
-export function markReplyUndelivered(text: string, outcome: "failed" | "uncertain", afterId?: number): boolean {
+export function replyRowFor(text: string, afterId: number): number | undefined {
   const sent = text.trim();
-  if (!sent) return false;
-  const after = afterId ?? Math.max(0, latestMessageId() - 20);
-  const result = db.prepare(
-    `UPDATE messages SET content = ? || content WHERE id = (
-       SELECT id FROM messages
-       WHERE role = 'assistant' AND id > ? AND length(trim(content)) > 0
-         AND (instr(?, trim(content)) > 0 OR instr(content, ?) > 0)
-         AND substr(content, 1, ?) != ? AND substr(content, 1, ?) != ?
-       ORDER BY id DESC LIMIT 1)`,
-  ).run(
-    UNDELIVERED_NOTES[outcome], after, sent, sent,
+  if (!sent) return undefined;
+  const row = db.prepare(
+    `SELECT id FROM messages
+     WHERE role = 'assistant' AND id > ? AND length(trim(content)) > 0
+       AND (instr(?, trim(content)) > 0 OR instr(content, ?) > 0)
+       AND substr(content, 1, ?) != ? AND substr(content, 1, ?) != ?
+     ORDER BY id DESC LIMIT 1`,
+  ).get(
+    afterId, sent, sent,
     UNDELIVERED_NOTES.failed.length, UNDELIVERED_NOTES.failed,
     UNDELIVERED_NOTES.uncertain.length, UNDELIVERED_NOTES.uncertain,
-  );
-  return result.changes > 0;
+  ) as { id: number } | undefined;
+  return row?.id;
+}
+
+/**
+ * A stored reply Telegram did not deliver stays in the conversation, marked as unseen, so
+ * the next turn never treats it as something he read. Marks exactly this row, once.
+ */
+export function markReplyRowUndelivered(id: number, outcome: "failed" | "uncertain"): boolean {
+  return db.prepare(
+    `UPDATE messages SET content = ? || content
+     WHERE id = ? AND role = 'assistant' AND substr(content, 1, ?) != ? AND substr(content, 1, ?) != ?`,
+  ).run(
+    UNDELIVERED_NOTES[outcome], id,
+    UNDELIVERED_NOTES.failed.length, UNDELIVERED_NOTES.failed,
+    UNDELIVERED_NOTES.uncertain.length, UNDELIVERED_NOTES.uncertain,
+  ).changes > 0;
+}
+
+/** Marks the reply `text` stored by the turn whose rows come after `afterId`. */
+export function markReplyUndelivered(text: string, outcome: "failed" | "uncertain", afterId: number): boolean {
+  const id = replyRowFor(text, afterId);
+  return id !== undefined && markReplyRowUndelivered(id, outcome);
 }
 
 /** Whether a path (the model loop, a direct answer) already saved the owner's message. */
@@ -8006,6 +8025,12 @@ CREATE TABLE IF NOT EXISTS telegram_inbox (
 );
 CREATE INDEX IF NOT EXISTS inbox_work ON telegram_inbox(state,seq);
 CREATE INDEX IF NOT EXISTS inbox_delivery ON telegram_inbox(delivery,seq);`);
+
+// The conversation row a queued reply was stored as, so a failed delivery marks that row
+// and never another turn's identical reply. Additive and nullable: older releases ignore it.
+if (!tableHasColumn("telegram_inbox", "message_id")) {
+  db.exec("ALTER TABLE telegram_inbox ADD COLUMN message_id INTEGER");
+}
 
 if (!tableHasColumn("reminders", "button_action")) {
   db.exec("ALTER TABLE reminders ADD COLUMN button_action TEXT");
