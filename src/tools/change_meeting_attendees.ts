@@ -1,6 +1,34 @@
+import { resolveCommandAttendee } from "../command_email.js";
 import type { LlmTool } from "../llm.js";
 import { changeMeetingAttendees, type AttendeeEdit } from "../owner_calendar.js";
 import type { ToolTurn } from "./index.js";
+
+const ADDRESS = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
+
+/**
+ * A guest address the model passes is invited only when it is evidence he gave: in his
+ * own words, one of his confirmed contacts, or resolved earlier on this workflow (the
+ * same rule as add_calendar_attendee). An address from a photo, an email or the model
+ * itself is refused, never invited.
+ */
+async function verifiedGuest(
+  who: string,
+  context: { chatId: number; messageId: number; ownerText: string },
+): Promise<{ who: string } | { refused: string }> {
+  const typed = who.match(ADDRESS) ?? [];
+  if (typed.length === 0) {
+    // A name: resolved later, only from addresses he supplied in this chat.
+    return { who };
+  }
+  if (typed.length > 1) {
+    return { refused: "Not changed: pass one guest at a time." };
+  }
+  const resolved = await resolveCommandAttendee(typed[0]!, context);
+  if ("refused" in resolved) {
+    return { refused: resolved.refused.replace(/^Not added:/, "Not changed:") };
+  }
+  return { who: resolved.email };
+}
 
 /**
  * Adds, removes or replaces a guest on one meeting, when Vishnu asked for that in his own
@@ -65,9 +93,20 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     return "Not changed: only Vishnu's own chat message can change a meeting's guests.";
   }
   const values = (input ?? {}) as Record<string, unknown>;
-  const edit = editFrom(values);
+  let edit = editFrom(values);
   if (typeof edit === "string") {
     return edit;
+  }
+  const context = { chatId: turn.confirmation.chatId, messageId: turn.confirmation.messageId, ownerText: turn.userText ?? "" };
+  // Only the person being invited needs evidence; someone removed is matched on the guest list.
+  if (edit.op === "add") {
+    const guest = await verifiedGuest(edit.name, context);
+    if ("refused" in guest) return guest.refused;
+    edit = { ...edit, name: guest.who };
+  } else if (edit.op === "replace") {
+    const guest = await verifiedGuest(edit.to, context);
+    if ("refused" in guest) return guest.refused;
+    edit = { ...edit, to: guest.who };
   }
   const result = await changeMeetingAttendees({
     chatId: turn.confirmation.chatId,
