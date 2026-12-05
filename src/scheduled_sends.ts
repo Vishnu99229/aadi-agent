@@ -46,6 +46,7 @@ import { recipientFingerprint } from "./security/send_decision.js";
 import { cardRecipientsForMessage, recentSendWarningsForMessage } from "./db.js";
 import { postConfirmCard, scheduleCardKey, type ConfirmCardSpec } from "./confirm_cards.js";
 import type { ToolTurn } from "./tools/index.js";
+import { toolOutcome } from "./receipt.js";
 
 const TICK_INTERVAL_MS = 60 * 1000;
 const TICK_TIMEOUT_MS = 5 * 60 * 1000;
@@ -435,30 +436,30 @@ export function cancelScheduledSendFromTool(
     if (claimed.length > 0) {
       return tooLateToCancel(claimed[0]!);
     }
-    return rows.length === 0
+    return toolOutcome("no_op", rows.length === 0
       ? "Nothing cancelled: there are no scheduled emails."
-      : `Nothing cancelled: no scheduled email matches "${target}". Scheduled:\n${list(rows)}`;
+      : `Nothing cancelled: no scheduled email matches "${target}". Scheduled:\n${list(rows)}`);
   }
   if (matched.length > 1 && !everything) {
-    return `Nothing cancelled yet: "${target}" matches more than one. Ask Vishnu which:\n${list(matched)}`;
+    return toolOutcome("refused", `Nothing cancelled yet: "${target}" matches more than one. Ask Vishnu which:\n${list(matched)}`);
   }
   const cancelled = matched.filter(cancelRow);
   if (cancelled.length > 0) {
-    return `Cancelled, and nothing will be sent:\n${list(cancelled)}`;
+    return toolOutcome("ok", `Cancelled, and nothing will be sent:\n${list(cancelled)}`);
   }
-  return matched.length === 1 ? tooLateToCancel(matched[0]!) : "Nothing cancelled: those have already gone out or ended.";
+  return matched.length === 1 ? tooLateToCancel(matched[0]!) : toolOutcome("no_op", "Nothing cancelled: those have already gone out or ended.");
 }
 
 /** Why a cancel changed nothing, from the row's status now: it lost the race to delivery. */
 function tooLateToCancel(row: ScheduledSendRecord): string {
   const status = getScheduledSend(row.id)?.status ?? row.status;
   if (status === "sending") {
-    return `Too late to cancel: that scheduled email is already being sent. (${row.item_text})`;
+    return toolOutcome("failed", `Too late to cancel: that scheduled email is already being sent. (${row.item_text})`);
   }
   if (status === "sent") {
-    return `Too late to cancel: that scheduled email already went out. (${row.item_text})`;
+    return toolOutcome("failed", `Too late to cancel: that scheduled email already went out. (${row.item_text})`);
   }
-  return "Nothing cancelled: that one has already gone out or ended.";
+  return toolOutcome("no_op", "Nothing cancelled: that one has already gone out or ended.");
 }
 
 export function scheduledSendsPanel(): { text: string; keyboard?: InlineKeyboard } {

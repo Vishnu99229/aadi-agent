@@ -27,6 +27,7 @@ import {
 } from "../ignore_pending.js";
 import { addOneMonthYmd } from "../bill_cycle.js";
 import type { ToolTurn } from "./index.js";
+import { toolOutcome } from "../receipt.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -106,7 +107,7 @@ export function handler(input: unknown, turn: ToolTurn = { iteration: 1, calledT
     }
     if (wantsCycleSkip(query, values.skip_cycle === true, userText)) {
       // "don't skip netflix this month" skips nothing; "don't ignore it, just skip it" still skips.
-      return negatesSkip(userText) ? NOTHING_SKIPPED : skipCurrentCycle(query);
+      return negatesSkip(userText) ? toolOutcome("cancelled", NOTHING_SKIPPED) : skipCurrentCycle(query);
     }
     if (
       userText &&
@@ -118,7 +119,7 @@ export function handler(input: unknown, turn: ToolTurn = { iteration: 1, calledT
     // "don't ignore the netflix bill" changes nothing, single bill or several: the
     // one shared check, counting a negation only when it governs the verb.
     if (negatesIgnore(userText)) {
-      return NOTHING_IGNORED;
+      return toolOutcome("cancelled", NOTHING_IGNORED);
     }
     const ids = Array.isArray(values.bill_ids) ? values.bill_ids.filter((id): id is number => typeof id === "number") : [];
     const matches = searchUpcomingBills(query);
@@ -146,7 +147,7 @@ export function handler(input: unknown, turn: ToolTurn = { iteration: 1, calledT
           const picked = matches.filter((bill) => ids.includes(bill.id));
           if (picked.length === 0) {
             remember();
-            return `None of those ids is in the matching bills. Which one should I ignore?\n${formatMatchList(matches)}`;
+            return toolOutcome("refused", `None of those ids is in the matching bills. Which one should I ignore?\n${formatMatchList(matches)}`);
           }
           return choose(picked.map(billCandidate));
         }
@@ -200,7 +201,7 @@ export function handler(input: unknown, turn: ToolTurn = { iteration: 1, calledT
 function skipCurrentCycle(query: string): string {
   const matches = searchUpcomingBills(query);
   if (matches.length === 0) {
-    return "No active bills found matching that description.";
+    return toolOutcome("no_op", "No active bills found matching that description.");
   }
   if (matches.length > 1) {
     return (

@@ -13,6 +13,7 @@ import {
 } from "./security/send_approval.js";
 import { routeMiss, type PreRouteResult } from "./pre_route.js";
 import { assertTestSeam } from "./test_seam.js";
+import { toolOutcome } from "./receipt.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 
@@ -1167,7 +1168,7 @@ async function wait(ms: number): Promise<void> {
 
 function failedAdd(email: string, title: string, error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  return `Failed to add ${email} to ${title}. Error: ${message}`;
+  return toolOutcome("failed", `Failed to add ${email} to ${title}. Error: ${message}`);
 }
 
 async function calendarFor(accountId: GoogleAccountId) {
@@ -1322,7 +1323,7 @@ export async function addOwnerCalendarAttendee(input: {
     return failedAdd(email, event.title, error);
   }
   console.log(`add_calendar_attendee: patched eventId=${event.eventId}`);
-  return `Added ${email} to ${event.title}.`;
+  return toolOutcome("ok", `Added ${email} to ${event.title}.`);
 }
 
 async function moveEvent(event: OwnerCalendarEvent, startIso: string, endIso: string): Promise<void> {
