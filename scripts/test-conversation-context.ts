@@ -9,7 +9,7 @@
 import { check, counts, failSends, finish, gmailDrafts, gmailLog, OWNER, say, sent, setAfterTools, setDecide, type ModelCall, type Step } from "./phase5_harness.ts";
 import { getPendingAction, rememberBookedMeeting } from "../src/action_context.ts";
 import { finishReply, type InboxRow } from "../src/telegram_inbox.ts";
-import { CONVERSATION_SUMMARY_KEY, CONVERSATION_SUMMARY_UNTIL_KEY, getRecentMessages, getSetting, setSetting } from "../src/db.ts";
+import { CONVERSATION_SUMMARY_KEY, CONVERSATION_SUMMARY_UNTIL_KEY, getRecentMessages, getSetting, latestMessageId, setSetting } from "../src/db.ts";
 import { ACTIVE_BODY_LIMIT } from "../src/draft_body.ts";
 import { RECENT_MESSAGES, RECENT_TOTAL_CHARS } from "../src/agents/context.ts";
 
@@ -270,6 +270,29 @@ console.log("- B01: \"discard it and forget what it said\" leaves nothing to rec
   const result = await say("Actually, recreate that Zara draft.");
   check(counts().created === before.created, "nothing is recreated from forgotten content");
   check(result.replies.some((reply) => /forget/.test(reply.text)), "he is told why");
+}
+
+console.log("- B01 review: forgetting a draft already folded into the summary clears that summary");
+{
+  const draftId = await draftThrough("yuki@acme.example", "Bonus pool", "Hi Yuki,\n\nThe bonus pool this year is 17 lakh.\n\nThanks,\nVishnu");
+  // As if older turns, the card included, had been folded into the running summary.
+  setSetting(CONVERSATION_SUMMARY_KEY, "Earlier: Vishnu drafted to Yuki that the bonus pool this year is 17 lakh.");
+  setSetting(CONVERSATION_SUMMARY_UNTIL_KEY, String(latestMessageId()));
+  await discardThrough(draftId, "Discard it and forget what it said.", true);
+  check(!/17 lakh/.test(getSetting(CONVERSATION_SUMMARY_KEY) ?? ""), "the summary that held it is cleared");
+  let call: ModelCall | undefined;
+  setDecide((_text, current): Step => {
+    call = current;
+    return { text: "Okay." };
+  });
+  await say("What's on my plate today?");
+  check(!/17 lakh/.test(seen(call)), "nothing the next model call gets holds it");
+
+  // A draft newer than the summary never touches it.
+  setSetting(CONVERSATION_SUMMARY_KEY, "Earlier: Vishnu planned the Q3 offsite.");
+  const newer = await draftThrough("ines@acme.example", "Offsite venue", "Hi Ines,\n\nThe venue budget is 9 lakh.\n\nThanks,\nVishnu");
+  await discardThrough(newer, "Discard it and forget what it said.", true);
+  check(getSetting(CONVERSATION_SUMMARY_KEY) === "Earlier: Vishnu planned the Q3 offsite.", "a summary that never held it is kept");
 }
 
 // ------------------------------------------------------------------ B04: more cases

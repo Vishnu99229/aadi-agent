@@ -37,8 +37,13 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   }
   const result = await discardPendingDraftByText(turn.confirmation, draftId);
   if (result.ok && values.forget_content === true) {
-    forgetShownDraftContent(draftId);
-    return `${result.message} What it said has been forgotten from this chat, so it can't be recreated from here.`;
+    const forgotten = forgetShownDraftContent(draftId);
+    return [
+      result.message,
+      "Its card and draft records in this chat were cleared, so it can't be recreated from them.",
+      forgotten.summaryCleared ? "The summary of older conversation, which held it, was cleared too." : "",
+      "Anything he or I wrote about it in other messages is unchanged.",
+    ].filter(Boolean).join(" ");
   }
   return result.message;
 }

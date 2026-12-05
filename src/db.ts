@@ -1806,7 +1806,7 @@ export function shownDraftHeader(draftId: string): string {
  * tool output about that draft keep only that a draft existed. Rows and their embeddings
  * are rewritten, not left searchable. Returns how many rows were changed.
  */
-export function forgetShownDraftContent(draftId: string): number {
+export function forgetShownDraftContent(draftId: string): { rows: number; summaryCleared: boolean } {
   const header = shownDraftHeader(draftId);
   // The exact id, never a longer one that starts with it (draft-1 is not draft-12).
   const escaped = draftId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -1829,7 +1829,16 @@ export function forgetShownDraftContent(draftId: string): number {
       );
       dropVector.run(row.id);
     }
-    return rows.length;
+    // A row already folded into the running summary may live on in it, and the summary
+    // goes to every model call: clear it. Older rows are not re-folded (its until_id stays),
+    // so no model call is needed; they stay searchable as rewritten.
+    const untilRow = db.prepare("SELECT value FROM settings WHERE key = ?").get(CONVERSATION_SUMMARY_UNTIL_KEY) as { value: string } | undefined;
+    const until = Number(untilRow?.value ?? 0);
+    const summaryCleared = rows.some((row) => Number.isFinite(until) && row.id <= until);
+    if (summaryCleared) {
+      db.prepare("DELETE FROM settings WHERE key = ?").run(CONVERSATION_SUMMARY_KEY);
+    }
+    return { rows: rows.length, summaryCleared };
   }).immediate();
 }
 

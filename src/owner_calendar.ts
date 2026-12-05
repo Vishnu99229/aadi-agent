@@ -136,18 +136,16 @@ const CAL_STOP = new Set([
 ]);
 const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 
-function referencePhrase(text: string, edit: AttendeeEdit | undefined): string {
-  const withoutNotice = text
+/**
+ * The words that name a meeting, without notification wording. The guest being changed
+ * is never stripped: the meeting reference is its own field now, so "the Meera meeting"
+ * keeps "Meera" even when Meera is the guest being removed.
+ */
+function referencePhrase(text: string): string {
+  return text
     .replace(/\b(?:quietly|without notifying|no notifications?)\b/gi, " ")
     .replace(/\b(?:don'?t|do not)\s+(?:notify|email|e-mail|tell)(?:\s+\w+){0,3}\b/gi, " ")
     .replace(/\b(?:let them know|notify them|tell them|send (?:the )?(?:invitation|update))\b/gi, " ");
-  if (!edit) {
-    return withoutNotice;
-  }
-  if (edit.op === "replace") {
-    return withoutNotice.replace(edit.from, " ").replace(edit.to, " ");
-  }
-  return withoutNotice.replace(edit.name, " ");
 }
 
 function istWeekday(now: Date): number {
@@ -346,9 +344,14 @@ function scoreMeeting(ref: MeetingRef, cues: MeetingCues, now: Date, hint?: stri
   let matched = false;
   let score = 0;
   for (const token of cues.tokens) {
-    if (tokenIn(titleWords, token) || tokenIn(people, token)) {
+    // A word of the title edges out the same word only in a guest's name: "the Meera
+    // meeting" is the one titled Meera, not any meeting Meera attends.
+    if (tokenIn(titleWords, token)) {
       matched = true;
       score += 8;
+    } else if (tokenIn(people, token)) {
+      matched = true;
+      score += 7;
     }
   }
   if (cues.tokens.length > 0 && !matched) {
@@ -513,7 +516,7 @@ async function resolveMeetingReference(input: {
   edit?: AttendeeEdit;
   now: Date;
 }): Promise<{ kind: "none" } | { kind: "many"; question: string } | { kind: "one"; ref: MeetingRef }> {
-  const phrase = referencePhrase(input.text, input.edit);
+  const phrase = referencePhrase(input.text);
   const cues = meetingCues(phrase, input.now);
   const hint = input.edit?.op === "add" ? undefined : input.edit?.op === "replace" ? input.edit.from : input.edit?.name;
   const stored = refsFromStore(input.chatId);
@@ -693,7 +696,7 @@ export async function changeMeetingAttendees(input: MeetingAttendeeChange): Prom
   const edit = input.edit;
   const text = input.meeting?.trim() ?? "";
   const pending = getPendingAction(input.chatId, now);
-  const cues = meetingCues(referencePhrase(text, edit), now);
+  const cues = meetingCues(referencePhrase(text), now);
   if (pending?.status === "open" && pending.meeting && cues.tokens.length === 0 && !namesADay(cues)) {
     const focused = refsFromStore(input.chatId).find((ref) => ref.focused);
     if (focused) {
