@@ -7,7 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import Database from "better-sqlite3";
 import { Bot } from "grammy";
 import type { Update } from "grammy/types";
-import { db } from "../src/db.ts";
+import { createReminder, transitionReminderStatus, db } from "../src/db.ts";
 import { ExecutionBudget } from "../src/execution_budget.ts";
 import { trackExternalWrite } from "../src/lifecycle.ts";
 import { progress } from "../src/runtime_progress.ts";
@@ -102,5 +102,21 @@ async function testBusyDeadline() {
   }
   console.log("PASS SQLite contention delays timers while wall-clock admission fences late writes");
 }
+async function testDuplicateReminderTap() {
+  const { handleReminderCallback } = await import("../src/reminders.ts");
+  const reminder = createReminder("fixture", "work", new Date().toISOString(), "none");
+  transitionReminderStatus(reminder.id, "pending", "sent");
+  let attempts = 0;
+  const ctx = {
+    answerCallbackQuery: async () => true,
+    editMessageText: async () => { attempts++; throw new Error("lost edit acknowledgement"); },
+  } as never;
+  await handleReminderCallback(ctx, "snooze", reminder.id);
+  await handleReminderCallback(ctx, "tomorrow", reminder.id);
+  assert.equal(attempts, 1);
+  assert.equal((db.prepare("SELECT count(*) n FROM reminders WHERE status='pending'").get() as {n:number}).n, 1);
+  console.log("PASS duplicate reminder tap after lost acknowledgement creates one snooze");
+}
+await testDuplicateReminderTap();
 await testBusyDeadline();
 await testDrainAndDelivery();

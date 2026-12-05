@@ -39,8 +39,8 @@ export function takeUpdate(): InboxRow | undefined {
 }
 export function finishUpdate(seq: number, state: "completed" | "failed" | "uncertain"): void {
   db.prepare(`UPDATE telegram_inbox SET state=CASE WHEN failed=1 AND @state='completed' THEN 'failed' ELSE @state END,
-    response=CASE WHEN @state='completed' THEN response END,
-    delivery=CASE WHEN @state!='completed' AND delivery='queued' THEN 'failed' ELSE delivery END,
+    response=CASE WHEN @state='completed' AND failed=0 THEN response END,
+    delivery=CASE WHEN (@state!='completed' OR failed=1) AND delivery='queued' THEN 'failed' ELSE delivery END,
     payload=NULL WHERE seq=@seq AND state='running'`).run({ state, seq });
 }
 export function attachInboxTurn(turnId: number): void {

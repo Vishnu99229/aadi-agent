@@ -7901,6 +7901,9 @@ CREATE TABLE IF NOT EXISTS telegram_inbox (
 CREATE INDEX IF NOT EXISTS inbox_work ON telegram_inbox(state,seq);
 CREATE INDEX IF NOT EXISTS inbox_delivery ON telegram_inbox(delivery,seq);`);
 
+if (!tableHasColumn("reminders", "button_action")) {
+  db.exec("ALTER TABLE reminders ADD COLUMN button_action TEXT");
+}
 if (!tableHasColumn("telegram_notices", "retry_at")) {
   db.exec("ALTER TABLE telegram_notices ADD COLUMN retry_at INTEGER");
 }

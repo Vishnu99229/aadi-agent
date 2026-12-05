@@ -334,7 +334,7 @@ export function alreadySucceededThisSlot(
  * replies that are due run as urgent; recovery and big jobs as delegated work;
  * scans, indexing and digests as background, which yields to Vishnu's turns.
  */
-const URGENT_JOBS = new Set(["scheduled-send", "sequence-send", "meeting-pending", "meeting-prebrief", "meeting-poll", "meeting-inbox"]);
+const URGENT_JOBS = new Set(["reminders", "scheduled-send", "sequence-send", "meeting-pending", "meeting-prebrief", "meeting-poll", "meeting-inbox"]);
 const DELEGATED_JOBS = new Set(["agent-recovery", "job-queue", "build-poll"]);
 
 export function priorityForJob(name: string): Priority {
@@ -443,6 +443,8 @@ export function everyMs(
 export async function runTrackedJob(
   name: string,
   fn: () => Promise<void>,
+  timeoutMs = JOB_TIMEOUT_MS,
+  dueAt = Date.now(),
 ): Promise<void> {
   if (isShuttingDown()) {
     console.log(`Job ${name}: skip=shutdown`);
@@ -455,7 +457,7 @@ export async function runTrackedJob(
   }
   clockInFlight.add(name);
   try {
-    await trackTick(runWithPriority(priorityForJob(name), fn));
+    await trackTick(ownedJob(name, timeoutMs, dueAt, () => runWithPriority(priorityForJob(name), fn)));
     recordJobRun(name, "ok");
   } catch (error) {
     recordJobFailure(name, error);
@@ -530,9 +532,8 @@ export function everyClock(
     }
     stats.started += 1;
     const startedAt = Date.now();
-    await runTrackedJob(name, () =>
-      ownedJob(name, timeoutMs, (options.weekdays ? lastWeeklySlotUtc(hour, minute, now, options.weekdays) ?? now : clockSlotUtc(hour, minute, now)).getTime(), fn),
-    );
+    const dueAt = options.weekdays ? lastWeeklySlotUtc(hour, minute, now, options.weekdays) ?? now : clockSlotUtc(hour, minute, now);
+    await runTrackedJob(name, fn, timeoutMs, dueAt.getTime());
     const lastStatus = getJobRun(name)?.last_status;
     if (lastStatus === "ok") {
       stats.succeeded += 1;
