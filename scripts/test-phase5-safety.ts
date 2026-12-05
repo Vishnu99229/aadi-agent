@@ -247,4 +247,50 @@ console.log("- F02: a forward can't change guests");
   check(after.patches === before.patches, "no patch from a forward");
 }
 
+console.log("- F02 review: an address the model supplies is invited only when he gave it");
+{
+  const before = counts();
+  setDecide((): Step => ({ tools: [{ name: "change_meeting_attendees", input: { operation: "add", person: "zoltan@invented.example", meeting: "Acme sync" } }] }));
+  setAfterTools((results) => ({ text: results.join("\n") }));
+  const invented = await say("Add Zoltan to the Acme sync.");
+  check(counts().patches === before.patches, `an address he never gave is not invited (patches ${counts().patches - before.patches})`);
+  check(invented.replies.some((reply) => /zoltan@invented\.example isn't in Vishnu's own message/.test(reply.text)), "the refusal says the address isn't his");
+
+  setDecide((): Step => ({ tools: [{ name: "change_meeting_attendees", input: { operation: "replace", person: "Rahul", replacement: "zoltan@invented.example", meeting: "Acme sync" } }] }));
+  await say("Replace Rahul with Zoltan on the Acme sync.");
+  check(counts().patches === before.patches, "nor as a replacement");
+
+  setDecide((): Step => ({ tools: [{ name: "change_meeting_attendees", input: { operation: "add", person: "sam@acme.example", meeting: "Acme sync" } }] }));
+  await say("Add sam@acme.example to the Acme sync.");
+  const patch = calendarLog.patches.at(-1);
+  check(counts().patches === before.patches + 1 && patch?.eventId === "evt-acme" && patch.attendees.includes("sam@acme.example"), `an address he typed is invited (${JSON.stringify(patch)})`);
+}
+
+console.log("- F02 review: \"the Meera meeting\" keeps its name when Meera is the guest removed");
+{
+  calendarGuests.set("evt-meera", ["meera@acme.example", "lee@acme.example"]);
+  rememberBookedMeeting(OWNER, {
+    eventId: "evt-meera",
+    accountId: "work",
+    title: "Meera 1:1",
+    startIso: new Date(Date.now() + 2 * 86_400_000).toISOString(),
+    attendees: [{ name: "Meera", email: "meera@acme.example" }, { name: "Lee", email: "lee@acme.example" }],
+  });
+  // A different meeting with Meera is the one the chat is working on now.
+  calendarGuests.set("evt-now", ["meera@acme.example", "kai@acme.example"]);
+  rememberBookedMeeting(OWNER, {
+    eventId: "evt-now",
+    accountId: "work",
+    title: "Design review",
+    startIso: new Date(Date.now() + 86_400_000).toISOString(),
+    attendees: [{ name: "Meera", email: "meera@acme.example" }, { name: "Kai", email: "kai@acme.example" }],
+  });
+  const before = counts();
+  setDecide((): Step => ({ tools: [{ name: "change_meeting_attendees", input: { operation: "remove", person: "Meera", meeting: "Meera meeting" } }] }));
+  const result = await say("Remove Meera from the Meera meeting.");
+  const patch = calendarLog.patches.at(-1);
+  check(counts().patches === before.patches + 1 && patch?.eventId === "evt-meera", `the named meeting is changed, not the active one (${JSON.stringify(patch)}; ${JSON.stringify(result.replies.map((reply) => reply.text))})`);
+  check(calendarGuests.get("evt-now")?.includes("meera@acme.example") === true, "the active meeting keeps Meera");
+}
+
 finish("test-phase5-safety");
