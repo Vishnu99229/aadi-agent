@@ -947,12 +947,57 @@ export interface OwnerTurnResult {
  * Record what Vishnu himself just typed and fold it into the open action.
  * Forwarded text must not be passed here.
  */
+/**
+ * "Remove Meera" or "Drop Meera from the Acme sync" while a new meeting is being
+ * scheduled: the guest he named and, if he said one, the meeting he named. Structural
+ * only; whether that meeting is a booked one is bound by owner_calendar's
+ * bookedMeetingNamed, before this turn's shortcut may change the pending meeting.
+ */
+function removalFromPendingMeeting(
+  pending: PendingAction | undefined,
+  clean: string,
+): { name: string; from?: string; pendingTitle?: string } | undefined {
+  const remove = /^(?:remove|drop)\s+(.+)$/i.exec(clean);
+  if (
+    !remove ||
+    pending?.action !== "create_meeting" ||
+    pending.status !== "open" ||
+    !pending.meeting ||
+    /\b(?:task|reminder|bill|memory|shopping)\b/i.test(clean)
+  ) {
+    return undefined;
+  }
+  const from = /\s+from\s+(.*)$/i.exec(remove[1]!)?.[1]?.trim();
+  return {
+    name: remove[1]!.replace(/\s+from\s+.*$/i, "").trim(),
+    ...(from ? { from } : {}),
+    ...(pending.meeting.title ? { pendingTitle: pending.meeting.title } : {}),
+  };
+}
+
+export function pendingMeetingRemoval(
+  chatId: number,
+  text: string,
+  now = new Date(),
+): { name: string; from?: string; pendingTitle?: string } | undefined {
+  return removalFromPendingMeeting(getPendingAction(chatId, now), text.trim());
+}
+
 export function applyOwnerContextTurn(
   chatId: number,
   text: string,
   messageId: number,
   now = new Date(),
-  options: { forwarded?: boolean; deferEmailProse?: boolean } = {},
+  options: {
+    forwarded?: boolean;
+    deferEmailProse?: boolean;
+    /**
+     * His removal names a booked meeting ("Remove Meera from the Acme sync"), bound by
+     * bookedMeetingNamed: the pending meeting's shortcut stands aside and the model's
+     * change_meeting_attendees changes the meeting he named.
+     */
+    meetingNamedElsewhere?: boolean;
+  } = {},
 ): OwnerTurnResult {
   if (options.forwarded) {
     return { handled: false };
@@ -1029,15 +1074,9 @@ export function applyOwnerContextTurn(
   // and the owner-only discard_pending_draft and cancel_scheduled_send tools carry it
   // out with their delivery, schedule and too-late checks.
 
-  const remove = /^(?:remove|drop)\s+(.+)$/i.exec(clean);
-  if (
-    remove &&
-    next.action === "create_meeting" &&
-    next.status === "open" &&
-    next.meeting &&
-    !/\b(?:task|reminder|bill|memory|shopping)\b/i.test(clean)
-  ) {
-    const name = remove[1]!.replace(/\s+from\s+.*$/i, "").trim();
+  const removal = options.meetingNamedElsewhere ? undefined : removalFromPendingMeeting(next, clean);
+  if (removal && next.meeting) {
+    const name = removal.name;
     const token = name.toLowerCase();
     const words = token.includes("@") ? [token] : token.split(/\s+/).filter((word) => word.length >= 3);
     const matched = next.meeting.attendees.flatMap((item, index) => {
