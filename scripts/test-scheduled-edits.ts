@@ -30,7 +30,8 @@ import { setCompleteForTests, setRouteModelCompleteForTests, type CompleteParams
 import { setLifecyclePhaseForTests, trackExternalWrite } from "../src/lifecycle.ts";
 import { JOB, setRoleModel } from "../src/model_settings.ts";
 import { setAgentModelSetting } from "../src/models/agent_models.ts";
-import { fireScheduledSend, handleScheduledSendCallback, runScheduledSendTick } from "../src/scheduled_sends.ts";
+import { cancelScheduledSendFromTool, fireScheduledSend, handleScheduledSendCallback, runScheduledSendTick } from "../src/scheduled_sends.ts";
+import { handler as discardPendingDraft } from "../src/tools/discard_pending_draft.ts";
 import { handler as draftNewEmail } from "../src/tools/draft_new_email.ts";
 import { handler as updateDraft } from "../src/tools/update_draft.ts";
 import { modelReply } from "./fakes.ts";
@@ -678,6 +679,7 @@ async function tapConfirmFor(id: number, data = latestConfirm(id)): Promise<stri
   const approved = "Hi Hari,\n\nThe contract is ready.";
   await updateDraft({ draft_id: draftId, body: approved }, turnIn(chat, "edit"));
   const replies: string[] = [];
+  let lateDiscard = "";
   duringSend = async () => {
     assert(getScheduledSend(row.id)!.status === "sending", "Gmail is called only after the claim");
     const draftBefore = { ...drafts.get(draftId)! };
@@ -687,7 +689,12 @@ async function tapConfirmFor(id: number, data = latestConfirm(id)): Promise<stri
     replies.push(say(chat, "Send it to ivy@example.com instead").text ?? "");
     replies.push(await updateDraft({ draft_id: draftId, body: "late body" }, turnIn(chat, "late edit")));
     replies.push(await updateDraft({ draft_id: draftId, subject: "late subject" }));
-    replies.push(say(chat, "Don't send that email").text ?? "");
+    // F01: "don't send that email" is the model's reading now; both tools it could pick
+    // refuse while the claim holds, and say why. The pre-route no longer acts on it.
+    assert(applyOwnerContextTurn(chat, "Don't send that email", ++messageId, new Date(), { deferEmailProse: true }).handled === false, "the pre-route leaves it to the model");
+    replies.push(cancelScheduledSendFromTool("Hari", turnIn(chat, "Don't send that email")));
+    // Scheduling retired the draft's card, so a discard can't even pick it: a refusal too.
+    lateDiscard = await discardPendingDraft({ draft_id: draftId }, turnIn(chat, "Don't send that email"));
     assert(JSON.stringify(drafts.get(draftId)) === JSON.stringify(draftBefore), "the Gmail draft is unchanged");
     assert(getScheduledSend(row.id)!.request === requestBefore, "the claimed request is unchanged");
   };
@@ -699,7 +706,8 @@ async function tapConfirmFor(id: number, data = latestConfirm(id)): Promise<stri
     assert(!/Updated|Using|now says|Cancelled/.test(reply), `and never acknowledged, got ${reply}`);
   }
   assert(/already being sent/.test(replies[0]!), "it says the email is going out");
-  assert(/Too late to cancel/.test(replies[5]!), "a cancel says it is too late");
+  assert(/Too late to cancel/.test(replies[5]!), `a cancel says it is too late, got ${replies[5]}`);
+  assert(/^(?:Not discarded|Too late)/.test(lateDiscard) && !/^Discarded|was discarded/.test(lateDiscard), `a discard is refused and never claimed, got ${lateDiscard}`);
   assert(sends.length === before + 1, "one email");
   const sent = sends.at(-1)!;
   assert(sent.to.includes("hari@example.com") && !sent.to.includes("ivy@example.com"), "to the claimed recipient only");
@@ -769,11 +777,19 @@ const newestOpen = () => listOpenScheduledSends().sort((left, right) => right.id
   assert(!JSON.parse(edited).schedule, `editing the work draft reports no schedule, got ${edited}`);
   assert(getScheduledSend(personal.id)!.request === personalRequest, "and the personal email is unchanged");
 
-  // Focused on the work draft, "cancel that email" retires that draft only.
+  // Focused on the work draft, "cancel that email" retires that draft only. The pre-route
+  // leaves it to the model (F01); the model's discard of the draft in focus does the rest.
   const draft = drafts.get(workDraft)!;
   focusSelectedDraft(chat, { draftId: workDraft, to: draft.to, subject: draft.subject, body: draft.body, account: "work" });
-  const cancelled = say(chat, "cancel that email");
-  assert(cancelled.retireDraftId === workDraft, "the work draft is the one cancelled");
+  assert(applyOwnerContextTurn(chat, "cancel that email", ++messageId, new Date(), { deferEmailProse: true }).handled === false, "the pre-route leaves it to the model");
+  assert(drafts.has(workDraft), "and deletes nothing itself");
+  // As production dispatches it: his own chat (the owner's id), a message after the card.
+  const cancelled = await discardPendingDraft(
+    { draft_id: workDraft },
+    { ...turnIn(chat, "cancel that email"), confirmation: { chatId: config.ownerTelegramId, messageId: 100_000 + ++messageId } },
+  );
+  assert(/^Discarded/.test(cancelled), `the work draft is the one cancelled, got ${cancelled}`);
+  assert(!drafts.has(workDraft), "its Gmail draft is gone");
   assert(getScheduledSend(personal.id)!.status === "scheduled", "the personal email stays scheduled");
 
   // Account isolation in the lookup itself: the same draft id in two mailboxes.

@@ -1,4 +1,4 @@
-import { addressIn, nameTokens, splitOwnerEmailCommand } from "./command_logic.js";
+import { addressIn, nameTokens } from "./command_logic.js";
 import { ACTIVE_BODY_LIMIT, draftBodyPreview, draftBodyVersion } from "./draft_body.js";
 import { namesFuzzyEqual } from "./contact_logic.js";
 import { rememberContactChoice } from "./contacts.js";
@@ -806,68 +806,6 @@ function recipientInstead(text: string): string | undefined {
   return name || undefined;
 }
 
-const WHEN_WORDS =
-  /\b(?:tomorrow|today|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|next week|scheduled|later)(?:'s|\u2019s)?\b/i;
-
-/** "Cancel tomorrow's email", "cancel the email to Bob": words that point at a different
- *  email than the open one. Then the open email is left alone and the scheduled-send
- *  tool finds the one he named. */
-function namesAnotherEmail(text: string, email: PendingEmailState): boolean {
-  if (WHEN_WORDS.test(text) && !email.scheduledSendId) {
-    return true;
-  }
-  const named = /\bto\s+([\p{L}][\p{L}.'-]*(?:\s+[\p{L}][\p{L}.'-]*){0,2})/iu.exec(text)?.[1] ?? "";
-  const asked = nameTokens(named).filter((token) => token.length >= 3 && !/^(?:the|that|this|him|her|them|tomorrow|today|tonight|send)$/.test(token));
-  if (asked.length === 0) {
-    return false;
-  }
-  const known = new Set(
-    [...email.to, ...email.cc].flatMap((person) => nameTokens(`${person.name} ${person.query} ${person.email.replace(/[@.]/g, " ")}`)),
-  );
-  return !asked.some((token) => known.has(token));
-}
-
-function correctionOfEmail(ownWords: string, email: PendingEmailState | undefined): boolean {
-  if (!email) {
-    return false;
-  }
-  const text = splitOwnerEmailCommand(ownWords).command;
-  if (namesAnotherEmail(ownWords, email)) {
-    return false;
-  }
-  if (/\b(?:don'?t send|do not send|never send|stop sending)\b/i.test(text)) {
-    return true;
-  }
-  if (/\b(?:cancel|stop)\b/i.test(text)) {
-    if (/\b(?:meeting|reminder|task|bill|event)\b/i.test(text)) {
-      return false;
-    }
-    return /\b(?:email|e-mail|mail|draft|it|that|sending)\b/i.test(text);
-  }
-  if (/^(?:not|no)\b/i.test(text.trim()) && /\b(?:context|explain|tell you)\b/i.test(text)) {
-    return true;
-  }
-  const token = (email.subject ?? email.purpose ?? "").split(/\s+/).find((word) => word.length > 3);
-  if (token && new RegExp(`\\bnot\\b[^.?!\\n]{0,40}\\b${token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(text)) {
-    return true;
-  }
-  return false;
-}
-
-function cancelLinkedSend(email: PendingEmailState | undefined): void {
-  if (!email?.scheduledSendId) {
-    return;
-  }
-  const row = getScheduledSend(email.scheduledSendId);
-  // Never another email's schedule, even one to the same person.
-  if (!row || !rowBelongsTo(row, email)) {
-    return;
-  }
-  if (transitionScheduledSend(row.id, ["scheduled", "held"], "cancelled")) {
-    markTaskDone(row.task_id);
-  }
-}
-
 /** A scheduled reply whose new subject no longer matches its thread. */
 function scheduledReplyLeavesThread(id: number, subject: string): boolean {
   try {
@@ -876,12 +814,6 @@ function scheduledReplyLeavesThread(id: number, subject: string): boolean {
   } catch {
     return false;
   }
-}
-
-function tooLateToCancelText(locked: LockedSchedule): string {
-  return locked.sent
-    ? `Too late to cancel: that scheduled email already went out. (${locked.itemText})`
-    : `Too late to cancel: that scheduled email is already being sent. (${locked.itemText})`;
 }
 
 /** "Change the subject to X and mention Y": the subject, and the rest as a rewrite. */
@@ -999,9 +931,6 @@ export interface OwnerTurnResult {
   historyNote?: string;
   /** The draft is complete. The caller posts one Gmail approval card and does not repeat the body. */
   publishDraft?: boolean;
-  /** A published Gmail draft whose Send card must be discarded with this turn. */
-  retireDraftId?: string;
-  retireDraftAccount?: PendingEmailState["account"];
   /** Replace only the subject of the open Gmail draft. With reviseEmail, the subject that rewrite uses. */
   subjectUpdate?: string;
   /** Change the open draft's To line without rewriting the message. */
@@ -1095,30 +1024,10 @@ export function applyOwnerContextTurn(
   }
   let next: PendingAction = { ...base, ownerSupplied: supplied, confirmMessage: messageId || base.confirmMessage };
 
-  if (correctionOfEmail(clean, next.email) && next.email && next.status === "open") {
-    const locked = lockedScheduleFor(next.email);
-    if (locked) {
-      return { handled: true, text: tooLateToCancelText(locked) };
-    }
-    cancelLinkedSend(next.email);
-    const retireDraftId = next.email.draftId;
-    next = {
-      ...next,
-      status: "cancelled",
-      action: next.action === "note" ? "draft_email" : next.action,
-      // A standalone draft still has an approval transition to close this link.
-      email: retireDraftId && !next.email.scheduledSendId ? next.email : undefined,
-      authorizedAt: undefined,
-      ownerWords: "",
-    };
-    savePendingAction(chatId, next, now);
-    return {
-      handled: true,
-      text: "Cancelled that email. It will not be sent. Tell me the context when you're ready.",
-      retireDraftId,
-      retireDraftAccount: base.email?.account,
-    };
-  }
+  // Cancelling or discarding an email is never decided here (F01). "Don't send it" is a
+  // limit on delivery, not a request to delete; only the model reads his whole message,
+  // and the owner-only discard_pending_draft and cancel_scheduled_send tools carry it
+  // out with their delivery, schedule and too-late checks.
 
   const remove = /^(?:remove|drop)\s+(.+)$/i.exec(clean);
   if (
@@ -1391,30 +1300,6 @@ export function applyOwnerContextTurn(
         notes,
         purpose: next.email.purpose ?? clean,
         waiting: next.email.to.length > 0 ? "confirm" : "recipient",
-      },
-    };
-  } else if (
-    !options.deferEmailProse &&
-    pending?.status === "cancelled" &&
-    looksLikeEmailContext(clean)
-  ) {
-    const contact = supplied[supplied.length - 1];
-    next = {
-      ...next,
-      action: "draft_email",
-      status: "open",
-      ownerWords: clean,
-      confirmChat: chatId,
-      confirmMessage: messageId,
-      email: {
-        to: contact
-          ? [{ query: contact.name, name: contact.name, email: contact.email, resolved: true }]
-          : [],
-        cc: [],
-        notes: [clean, ...(contextNote ? [contextNote] : [])],
-        purpose: clean,
-        account: "work",
-        waiting: contact ? "confirm" : "recipient",
       },
     };
   }

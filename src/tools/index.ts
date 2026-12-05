@@ -13,6 +13,7 @@ import * as resendDraftCard from "./resend_draft_card.js";
 import * as addAccount from "./add_account.js";
 import * as addSalesFact from "./add_sales_fact.js";
 import * as addCalendarAttendee from "./add_calendar_attendee.js";
+import * as changeMeetingAttendees from "./change_meeting_attendees.js";
 import * as addTask from "./add_task.js";
 import * as markBillPaid from "./mark_bill_paid.js";
 import * as removeDate from "./remove_date.js";
@@ -108,6 +109,7 @@ const modules = {
   add_account: addAccount,
   add_sales_fact: addSalesFact,
   add_calendar_attendee: addCalendarAttendee,
+  change_meeting_attendees: changeMeetingAttendees,
   add_date: addDate,
   add_task: addTask,
   book_meeting: bookMeeting,
@@ -252,6 +254,7 @@ export const TOOL_ORDER = [
   "remove_sales_fact",
   "resolve_contact",
   "latest_release",
+  "change_meeting_attendees",
   "list_documents",
 ] as const;
 

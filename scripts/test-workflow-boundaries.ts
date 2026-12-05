@@ -187,7 +187,18 @@ setCompleteForTests(async (params) => {
     return modelReply({ text: JSON.stringify({ subject: "Quarterly update", body: `${current}${extra}` }) });
   }
   const last = params.messages.at(-1);
-  if (last?.role === "tool") return modelReply({ text: "Updated the draft." });
+  if (last?.role === "tool") return modelReply({ text: typeof last.content === "string" && /^Updated Catch up/.test(last.content) ? last.content : "Updated the draft." });
+  const said = last?.role === "user" && typeof last.content === "string" ? last.content : "";
+  const system = `${params.system?.cacheable ?? ""}\n${params.system?.dynamic ?? ""}`;
+  // F02: a guest change is the model's call to change_meeting_attendees, never a pre-route.
+  if (/^Add bob@example\.com to yesterday's meeting with Nithish\./.test(said)) {
+    return modelReply({ tools: [{ name: "change_meeting_attendees", input: { operation: "add", person: "bob@example.com", meeting: "yesterday's meeting with Nithish" } }] });
+  }
+  // "Add Carol to that" with an open draft and an active meeting: the model can ask only
+  // because both reach it in the turn's context.
+  if (/^Add Carol to that\./.test(said) && /Meeting this chat is working on now/.test(system) && /alice@example\.com/.test(system)) {
+    return modelReply({ text: "Do you mean the email draft or the meeting?" });
+  }
   const target = /Revise the existing Gmail draft with ID (\S+)\./.exec(asked)?.[1];
   if (target) {
     editedIds.push(target);

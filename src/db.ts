@@ -7438,6 +7438,13 @@ export function getScheduledSend(id: number): ScheduledSendRecord | undefined {
     | undefined;
 }
 
+/** Scheduled emails claimed for delivery right now: too late to cancel or change. */
+export function listSendingScheduledSends(): ScheduledSendRecord[] {
+  return db
+    .prepare("SELECT * FROM scheduled_sends WHERE status = 'sending' ORDER BY send_at ASC, id ASC")
+    .all() as ScheduledSendRecord[];
+}
+
 export function listOpenScheduledSends(): ScheduledSendRecord[] {
   return db
     .prepare(

@@ -34,7 +34,7 @@ import {
   savePendingAction,
 } from "./action_context.js";
 import { bindPhotoForTurn, bindRepliedMessageForTurn, recordOwnerTypedEmailAddresses, repliedDraftForTurn } from "./email_references.js";
-import { attendeesForEmailDraft, attendeesForNewMeeting, noteCalendarReference, tryReviseReferencedMeeting } from "./owner_calendar.js";
+import { attendeesForEmailDraft, attendeesForNewMeeting, noteCalendarReference } from "./owner_calendar.js";
 import { noteRepliedPeople } from "./recipient_facts.js";
 import { closedDraftMiss, draftReadMiss, linkedDraftWriteInProgress, publishReadyDraft, tryReviseLinkedDraft } from "./context_draft.js";
 import { routeMiss, type PreRouteResult } from "./pre_route.js";
@@ -71,7 +71,6 @@ import {
   readDraftSnapshot,
   selectedDraftEditInstruction,
   handleApprovalCallback,
-  retireOwnerDraft,
   type SendConfirmation,
 } from "./approvals.js";
 import { sendMorningBrief } from "./brief.js";
@@ -1538,12 +1537,8 @@ async function handleUserText(
       await ctx.reply(noted);
       return;
     }
-    const revised = await tryReviseReferencedMeeting({
-      chatId: ctx.chat.id,
-      text: userText,
-      confirmation: { chatId: ctx.chat.id, messageId: ctx.message.message_id },
-    });
-    if (revised && await handleResult(revised)) return;
+    // Attendee changes to a meeting are the model's reading of his message, carried out by
+    // change_meeting_attendees (F02). Nothing here patches a calendar or invites anyone.
     const mailed = recovery ? { kind: "none" as const } : await attendeesForEmailDraft(userText);
     if (mailed.kind === "miss") recovery = routeMiss(mailed.note, { scope: "read_only" });
     if (mailed.kind === "many") {
@@ -1643,17 +1638,6 @@ async function handleUserText(
         } else if (contextTurn.text) {
           await ctx.reply(contextTurn.text);
           return;
-        }
-      }
-      if (!recovery && contextTurn.retireDraftId) {
-        const retired = await retireOwnerDraft(contextTurn.retireDraftId, contextTurn.retireDraftAccount);
-        if (retired === "delete_failed") {
-          recovery = routeMiss("Draft deletion was not confirmed. Check its status without attempting another deletion.", { scope: "read_only" });
-        } else if (retired === "missing") {
-          const account = contextTurn.retireDraftAccount;
-          if (account) {
-            await handleResult(draftReadMiss(ctx.chat.id, { account, draftId: contextTurn.retireDraftId }, undefined));
-          }
         }
       }
       if (!recovery && contextTurn.publishDraft && !hasPendingDraftEdit(userId)) {

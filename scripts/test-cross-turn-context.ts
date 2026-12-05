@@ -17,6 +17,7 @@ import {
   TASK_TTL_MS,
 } from "../src/action_context.ts";
 import { bookPendingMeetingAt, sendEmailFromTool } from "../src/command_email.ts";
+import { cancelScheduledSendFromTool } from "../src/scheduled_sends.ts";
 import { resetOwnerMeetingTestHooks, setOwnerMeetingTestHooks } from "../src/owner_meeting.ts";
 import { publishReadyDraft, reviseLinkedDraft } from "../src/context_draft.ts";
 import { CONTEXT_MESSAGE_SCAN, retrieveRelevantContext, setContextEvidenceForTests } from "../src/context_lookup.ts";
@@ -30,11 +31,11 @@ import {
   listOpenScheduledSends,
   saveMessage,
 } from "../src/db.ts";
-import { setApprovalsTestHooks, handleApprovalCallback, retireOwnerDraft } from "../src/approvals.ts";
+import { setApprovalsTestHooks, handleApprovalCallback } from "../src/approvals.ts";
 import { setRouteModelCompleteForTests } from "../src/llm.ts";
 import { JOB, setRoleModel } from "../src/model_settings.ts";
 import { resetAgentModelSettings, setAgentModelSetting } from "../src/models/agent_models.ts";
-import { attendeesForEmailDraft, attendeesForNewMeeting, noteCalendarReference, resetOwnerCalendarTestHooks, reviseReferencedMeeting, setOwnerCalendarTestHooks } from "../src/owner_calendar.ts";
+import { attendeesForEmailDraft, attendeesForNewMeeting, noteCalendarReference, resetOwnerCalendarTestHooks, changeMeetingAttendees, setOwnerCalendarTestHooks, type AttendeeEdit } from "../src/owner_calendar.ts";
 import { handler as draftNewEmail } from "../src/tools/draft_new_email.ts";
 import { handler as updateDraftTool } from "../src/tools/update_draft.ts";
 import { rememberBookedMeeting } from "../src/action_context.ts";
@@ -42,6 +43,12 @@ import { setGoogleAccountForTests } from "../src/google/auth.ts";
 import { setGmailClientForTests } from "../src/google/mail.ts";
 import { applyIgnore, taskIsIgnored } from "../src/ignore.ts";
 import { TEST_SIGNATURE_HTML } from "./fakes.ts";
+
+/** An attendee change as change_meeting_attendees passes it: structured, never parsed here. */
+async function changeGuests(chatId: number, edit: AttendeeEdit, ownerText: string, messageId: number, meeting?: string): Promise<string> {
+  const result = await changeMeetingAttendees({ chatId, edit, meeting, ownerText, confirmation: { chatId, messageId }, now: NOW });
+  return result.kind === "miss" ? result.note : result.text;
+}
 
 /** The plain-text part of a MIME message, decoded, as Gmail's payload would give it. */
 function plainOf(raw: string): string {
@@ -197,7 +204,7 @@ const say = (text: string, now = NOW) =>
     sendAt: "2026-11-18T04:30:00.000Z",
     itemText: "Send email to Raghavendra — BotCompose",
     tag: "work",
-    request: JSON.stringify({ instruction: "BotCompose", to: [], account: "work" }),
+    request: JSON.stringify({ instruction: "BotCompose", to: [], cc: [], account: "work" }),
     confirmChat: CHAT,
     confirmMessage: 3,
   });
@@ -234,11 +241,37 @@ const say = (text: string, now = NOW) =>
     },
     NOW,
   );
-  const cancelled = say("Not BotCompose. I will tell you the context.");
-  assert.equal(cancelled.handled, true);
-  assert.match(cancelled.text ?? "", /Cancelled/i);
+  // F01: "not <subject word>" used to cancel this scheduled send in code. Words that limit
+  // or postpone are never a cancellation here; only the model's reading can be, through
+  // cancel_scheduled_send.
+  // As bot.ts calls it (deferEmailProse), the only production caller.
+  const notCancelled = applyOwnerContextTurn(CHAT, "Not BotCompose. I will tell you the context.", message++, NOW, { deferEmailProse: true });
+  assert.equal(notCancelled.handled, false);
+  assert.equal(getScheduledSend(scheduled!.id)!.status, "scheduled");
+  assert.equal(listOpenScheduledSends().length, 1);
+  // The model's choice, played here: the owner-only tool cancels exactly that schedule.
+  assert.match(
+    cancelScheduledSendFromTool("BotCompose", { confirmation: { chatId: CHAT, messageId: message++ }, userText: "Cancel the BotCompose email, I will tell you the context." }),
+    /^Cancelled/,
+  );
   assert.equal(getScheduledSend(scheduled!.id)!.status, "cancelled");
   assert.equal(listOpenScheduledSends().length, 0);
+  // His context then starts a new email to the same person.
+  savePendingAction(CHAT, {
+    action: "draft_email",
+    status: "open",
+    ownerWords: "Email Raghavendra once I give you the context.",
+    confirmChat: CHAT,
+    confirmMessage: message,
+    updatedAt: NOW.toISOString(),
+    email: {
+      to: [{ query: "Raghavendra", name: "raghavendra kv", email: "raghavendra.kv@tenxpipe.com", resolved: true }],
+      cc: [],
+      notes: [],
+      account: "work",
+      waiting: "purpose",
+    },
+  }, NOW);
 
   const update = say("Raghavendra wants dialer and automated flows like KYC.");
   assert.equal(update.publishDraft, true);
@@ -657,70 +690,30 @@ const say = (text: string, now = NOW) =>
     startIso: "2026-11-18T10:30:00+05:30",
     attendees,
   }, NOW);
-  const removed = await reviseReferencedMeeting({
-    chatId: chat,
-    text: "Remove Sendhil Kumar from that meeting.",
-    confirmation: { chatId: chat, messageId: 2 },
-    now: NOW,
-  });
-  assert.match(removed ?? "", /^Updated BTS prep/);
+  const removed = await changeGuests(chat, { op: "remove", name: "Sendhil Kumar" }, "Remove Sendhil Kumar from that meeting.", 2);
+  assert.match(removed, /^Updated BTS prep/);
   assert.deepEqual(current.map((person) => person.email), ["nithish@epicode.in", "tripthi.anchan@epicode.in"]);
-  const added = await reviseReferencedMeeting({
-    chatId: chat,
-    text: "Add Hardik to that meeting.",
-    confirmation: { chatId: chat, messageId: 3 },
-    now: NOW,
-  });
-  assert.match(added ?? "", /hardik@pinnacle\.example/);
+  const added = await changeGuests(chat, { op: "add", name: "Hardik" }, "Add Hardik to that meeting.", 3);
+  assert.match(added, /hardik@pinnacle\.example/);
   assert.equal(current.some((person) => person.email === "sendhil@epicode.in"), false);
-  const replaced = await reviseReferencedMeeting({
-    chatId: chat,
-    text: "Replace Tripthi with Hardik.",
-    confirmation: { chatId: chat, messageId: 4 },
-    now: NOW,
-  });
-  assert.match(replaced ?? "", /^Updated /);
+  const replaced = await changeGuests(chat, { op: "replace", from: "Tripthi", to: "Hardik" }, "Replace Tripthi with Hardik.", 4);
+  assert.match(replaced, /^Updated /);
   assert.equal(current.some((person) => person.email === "tripthi.anchan@epicode.in"), false);
   assert.equal(current.filter((person) => person.email === "hardik@pinnacle.example").length, 1);
   assert.equal(patches, 3);
-  const byEmail = await reviseReferencedMeeting({
-    chatId: chat,
-    text: "Remove nithish@epicode.in from that meeting.",
-    confirmation: { chatId: chat, messageId: 7 },
-    now: NOW,
-  });
-  assert.match(byEmail ?? "", /^Updated /);
+  const byEmail = await changeGuests(chat, { op: "remove", name: "nithish@epicode.in" }, "Remove nithish@epicode.in from that meeting.", 7);
+  assert.match(byEmail, /^Updated /);
   assert.equal(current.some((person) => person.email === "nithish@epicode.in"), false);
   assert.equal(patches, 4);
-  const addedTyped = await reviseReferencedMeeting({
-    chatId: chat,
-    text: "Add fresh.person@example.com to that meeting.",
-    confirmation: { chatId: chat, messageId: 8 },
-    now: NOW,
-  });
-  assert.match(addedTyped ?? "", /fresh\.person@example\.com/);
+  const addedTyped = await changeGuests(chat, { op: "add", name: "fresh.person@example.com" }, "Add fresh.person@example.com to that meeting.", 8);
+  assert.match(addedTyped, /fresh\.person@example\.com/);
   assert.equal(patches, 5);
-  const quiet = await reviseReferencedMeeting({
-    chatId: chat,
-    text: "Remove Hardik from that meeting quietly.",
-    confirmation: { chatId: chat, messageId: 9 },
-    now: NOW,
-  });
-  assert.match(quiet ?? "", /^Updated /);
-  assert.match(quiet ?? "", /sendUpdates=none/);
+  const quiet = await changeGuests(chat, { op: "remove", name: "Hardik" }, "Remove Hardik from that meeting quietly.", 9);
+  assert.match(quiet, /^Updated /);
+  assert.match(quiet, /sendUpdates=none/);
   assert.equal(current.some((person) => person.email === "hardik@pinnacle.example"), false);
-  assert.equal(await reviseReferencedMeeting({
-    chatId: chat,
-    text: "add a task to buy milk",
-    confirmation: { chatId: chat, messageId: 5 },
-    now: NOW,
-  }), undefined);
-  assert.equal(await reviseReferencedMeeting({
-    chatId: chat,
-    text: "remove the shopping task",
-    confirmation: { chatId: chat, messageId: 6 },
-    now: NOW,
-  }), undefined);
+  // "add a task to buy milk" is no longer read by code at all: only the model decides
+  // whether his words are a guest change (test-phase5-safety asserts no patch before it).
   resetOwnerCalendarTestHooks();
 }
 
@@ -733,14 +726,18 @@ const say = (text: string, now = NOW) =>
   const posted = await publishReadyDraft(chat, NOW);
   assert.ok(posted.draftId);
   const leftAlone = applyOwnerContextTurn(chat, "cancel my 3pm meeting", 4, NOW);
-  assert.equal(leftAlone.retireDraftId, undefined);
+  assert.equal(leftAlone.handled, false);
   assert.equal(getPendingAction(chat, NOW)?.status, "open");
   assert.equal(getPendingAction(chat, NOW)?.email?.draftId, posted.draftId);
-  const cancelled = applyOwnerContextTurn(chat, "Cancel that email.", 5, NOW);
-  assert.equal(cancelled.retireDraftId, posted.draftId);
-  assert.equal(await retireOwnerDraft(cancelled.retireDraftId!), "retired");
-  assert.equal(getPendingActionForDraft(posted.draftId!), undefined);
-  assert.match(cards.at(-1)!.text, /Discarded/);
+  // F01: cancelling is the model's reading, carried out by discard_pending_draft. The
+  // pre-route leaves the open email, its Gmail draft and its card exactly as they were.
+  const cardsBefore = cards.length;
+  const notCancelled = applyOwnerContextTurn(chat, "Cancel that email.", 5, NOW);
+  assert.equal(notCancelled.handled, false);
+  assert.equal(getPendingAction(chat, NOW)?.status, "open");
+  assert.equal(getPendingAction(chat, NOW)?.email?.draftId, posted.draftId);
+  assert.ok(getPendingActionForDraft(posted.draftId!));
+  assert.equal(cards.length, cardsBefore);
 }
 
 {
@@ -759,9 +756,10 @@ const say = (text: string, now = NOW) =>
   assert.ok(draftId);
   assert.equal(getPendingAction(chat, NOW)?.email?.draftId, draftId);
   assert.match(getPendingAction(chat, NOW)?.email?.notes.join("\n") ?? "", /Here is the proposal/);
-  const cancelled = applyOwnerContextTurn(chat, "Cancel that email.", 2, NOW);
-  assert.equal(cancelled.retireDraftId, draftId);
-  assert.equal(await retireOwnerDraft(cancelled.retireDraftId!), "retired");
+  const notCancelled = applyOwnerContextTurn(chat, "Cancel that email.", 2, NOW);
+  assert.equal(notCancelled.handled, false);
+  assert.equal(getPendingAction(chat, NOW)?.email?.draftId, draftId);
+  assert.ok(getPendingActionForDraft(draftId!));
 }
 
 {
@@ -846,24 +844,14 @@ const say = (text: string, now = NOW) =>
     startIso: "2026-11-18T10:00:00+05:30",
     attendees,
   }, NOW);
-  const ambiguous = await reviseReferencedMeeting({
-    chatId: chat,
-    text: "Remove Alice from that meeting.",
-    confirmation: { chatId: chat, messageId: 2 },
-    now: NOW,
-  });
-  assert.match(ambiguous ?? "", /Which Alice/);
-  assert.match(ambiguous ?? "", /alice\.smith@example\.com/);
-  assert.match(ambiguous ?? "", /alice\.jones@example\.com/);
+  const ambiguous = await changeGuests(chat, { op: "remove", name: "Alice" }, "Remove Alice from that meeting.", 2);
+  assert.match(ambiguous, /Which Alice/);
+  assert.match(ambiguous, /alice\.smith@example\.com/);
+  assert.match(ambiguous, /alice\.jones@example\.com/);
   assert.equal(patches, 0);
   assert.equal(current.length, 3);
-  const one = await reviseReferencedMeeting({
-    chatId: chat,
-    text: "Remove Alice Smith from that meeting.",
-    confirmation: { chatId: chat, messageId: 3 },
-    now: NOW,
-  });
-  assert.match(one ?? "", /^Updated /);
+  const one = await changeGuests(chat, { op: "remove", name: "Alice Smith" }, "Remove Alice Smith from that meeting.", 3);
+  assert.match(one, /^Updated /);
   assert.equal(current.some((person) => person.email === "alice.smith@example.com"), false);
   assert.equal(current.some((person) => person.email === "alice.jones@example.com"), true);
   assert.equal(patches, 1);

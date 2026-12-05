@@ -65,6 +65,7 @@ export const calendarAgent: SpecialistDefinition = {
     { name: "move_event", effect: "external", retry: "never" },
     { name: "delete_calendar_event", effect: "external", retry: "never" },
     { name: "add_calendar_attendee", effect: "external", retry: "never" },
+    { name: "change_meeting_attendees", effect: "external", retry: "never" },
   ],
   sharedTools: [
     "get_current_time",

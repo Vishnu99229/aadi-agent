@@ -5,7 +5,7 @@ import {
   attendeesForNewMeeting,
   noteCalendarReference,
   resetOwnerCalendarTestHooks,
-  reviseReferencedMeeting,
+  changeMeetingAttendees,
   setOwnerCalendarTestHooks,
   type OwnerCalendarEvent,
 } from "../src/owner_calendar.ts";
@@ -72,15 +72,25 @@ setOwnerCalendarTestHooks({
 });
 
 let chat = 100;
-const edit = (text: string) =>
-  reviseReferencedMeeting({ chatId: ++chat, text, confirmation: { chatId: chat, messageId: 1 }, now: NOW });
+/** A guest removal as change_meeting_attendees passes it: the person and the meeting as he named them. */
+const edit = async (person: string, meeting: string, ownerText: string): Promise<string> => {
+  const result = await changeMeetingAttendees({
+    chatId: ++chat,
+    edit: { op: "remove", name: person },
+    meeting,
+    ownerText,
+    confirmation: { chatId: chat, messageId: 1 },
+    now: NOW,
+  });
+  return result.kind === "miss" ? result.note : result.text;
+};
 const noWeekdayOrMonthSearched = (from: number) =>
   searches.slice(from).every((search) => !/monday|tuesday|wednesday|thursday|friday|saturday|sunday|\bnov\b|november/i.test(search.title === search.date ? "" : search.title));
 
 // 1. "Last Monday" is 16 Nov. Four meetings that day; only one has Alice, so it isn't asked.
 {
   const from = searches.length;
-  const reply = await edit("Remove Alice from last Monday's meeting");
+  const reply = await edit("Alice", "last Monday's meeting", "Remove Alice from last Monday's meeting");
   assert(/^Updated Sync/.test(reply ?? ""), `the Monday Sync is updated, got ${reply}`);
   assert(patched.at(-1) === "sync-16", `on 16 Nov, not the 9 Nov Sync, got ${patched.at(-1)}`);
   assert(!calendar.find((item) => item.id === "sync-16")!.guests.includes("alice@example.com"), "Alice is removed");
@@ -92,7 +102,7 @@ const noWeekdayOrMonthSearched = (from: number) =>
 // 2. "Last Thursday" is 12 Nov.
 {
   const from = searches.length;
-  const reply = await edit("Remove Dev from last Thursday's meeting");
+  const reply = await edit("Dev", "last Thursday's meeting", "Remove Dev from last Thursday's meeting");
   assert(/^Updated Planning/.test(reply ?? "") && patched.at(-1) === "planning-12", `the Thursday Planning is updated, got ${reply}`);
   assert(noWeekdayOrMonthSearched(from), "Thursday is not a search word");
 }
@@ -100,11 +110,11 @@ const noWeekdayOrMonthSearched = (from: number) =>
 // 3. Two meetings on that Monday both have Carl: that is a real choice, so he is asked.
 {
   const before = patched.length;
-  const reply = await edit("Remove Carl from last Monday's meeting");
+  const reply = await edit("Carl", "last Monday's meeting", "Remove Carl from last Monday's meeting");
   assert(/^Which meeting\?/.test(reply ?? "") && /Standup/.test(reply ?? "") && /Sync/.test(reply ?? ""), `both are offered, got ${reply}`);
   assert(!/Review|Acme/.test(reply ?? ""), "only the meetings that match");
   assert(patched.length === before, "nothing is changed while asking");
-  const named = await edit("Remove Carl from last Monday's Standup meeting");
+  const named = await edit("Carl", "last Monday's Standup meeting", "Remove Carl from last Monday's Standup meeting");
   assert(/^Updated Standup/.test(named ?? "") && patched.at(-1) === "standup-16", `a title settles it, got ${named}`);
 }
 
@@ -112,16 +122,16 @@ const noWeekdayOrMonthSearched = (from: number) =>
 {
   calendar.find((item) => item.id === "sync-09")!.guests.push("erin@example.com", "fay@example.com");
   const from = searches.length;
-  const first = await edit("Remove Erin from the Sync meeting on 9 Nov");
+  const first = await edit("Erin", "the Sync meeting on 9 Nov", "Remove Erin from the Sync meeting on 9 Nov");
   assert(/^Updated Sync/.test(first ?? "") && patched.at(-1) === "sync-09", `9 Nov is the 9th, got ${first}`);
-  const second = await edit("Remove Fay from the Nov 9th Sync meeting");
+  const second = await edit("Fay", "the Nov 9th Sync meeting", "Remove Fay from the Nov 9th Sync meeting");
   assert(/^Updated Sync/.test(second ?? "") && patched.at(-1) === "sync-09", `Nov 9th is the 9th, got ${second}`);
   assert(noWeekdayOrMonthSearched(from), "the month is not a search word");
 }
 
 // 5. A weekday in a title still works: nothing is on a Friday, so "Friday" is part of the name.
 {
-  const reply = await edit("Remove Bob from the Friday demo meeting");
+  const reply = await edit("Bob", "the Friday demo meeting", "Remove Bob from the Friday demo meeting");
   assert(/^Updated Friday demo/.test(reply ?? "") && patched.at(-1) === "demo-18", `the Friday demo is found by title, got ${reply}`);
 }
 
