@@ -45,7 +45,9 @@ import {
 } from "./job_logic.js";
 import { planJobFromOwnerMessage } from "./job_plan.js";
 import { getRecentUpload } from "./recent_upload.js";
-import { everyMs, type IntervalJob } from "./scheduler.js";
+import { everyMs, runDetachedJob, type IntervalJob } from "./scheduler.js";
+import { executionBudget } from "./execution_budget.js";
+import { isShuttingDown } from "./lifecycle.js";
 import { assertTestSeam } from "./test_seam.js";
 
 const CHUNKS_PER_TICK = 3;
@@ -743,7 +745,7 @@ export async function drainJobSteps(maxMs = DRAIN_MAX_MS): Promise<number> {
   const startedAt = Date.now();
   let steps = 0;
   try {
-    while (Date.now() - startedAt < maxMs) {
+    while (!isShuttingDown() && !executionBudget()?.controller.signal.aborted && Date.now() - startedAt < maxMs) {
       const outcome = await processNextJobStep();
       if (outcome !== "done" && outcome !== "yield") {
         break;
@@ -754,6 +756,11 @@ export async function drainJobSteps(maxMs = DRAIN_MAX_MS): Promise<number> {
     draining = false;
   }
   return steps;
+}
+
+/** Run the durable queue now after a chat starts or resumes a job. */
+export function nudgeJobWorker(): Promise<number> {
+  return runDetachedJob("job:job-queue:chat", DRAIN_MAX_MS, () => drainJobSteps(), { externalWrites: false });
 }
 
 export function registerJobWorker(api: Api): IntervalJob {

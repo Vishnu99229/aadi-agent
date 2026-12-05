@@ -43,6 +43,8 @@ let refusedAfterClose = 0;
  *  to write once the turn itself has returned. */
 const turnScope = new AsyncLocalStorage<{ active: boolean }>();
 
+export function outsideOwnerTurn<T>(fn: () => T): T { return turnScope.exit(fn); }
+
 export function lifecyclePhase(): LifecyclePhase {
   return phase;
 }

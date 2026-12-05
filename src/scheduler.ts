@@ -1,11 +1,12 @@
 import { progress } from "./runtime_progress.js";
-import { ExecutionBudget } from "./execution_budget.js";
+import { ExecutionBudget, executionBudget } from "./execution_budget.js";
 import { trace, withCorrelation } from "./execution_trace.js";
 import { agentModelSummary } from "./models/agent_models.js";
-import { formatGovernorLine, runWithPriority, type Priority } from "./governor.js";
+import { formatGovernorLine, runDetachedPriority, runWithPriority, type Priority } from "./governor.js";
 import { formatProviderHealth } from "./models/circuit.js";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { isShuttingDown } from "./lifecycle.js";
+import { isShuttingDown, outsideOwnerTurn } from "./lifecycle.js";
+import { outsideInboxUpdate } from "./telegram_inbox.js";
 import { appRoot, dataDir } from "./paths.js";
 import { config } from "./config.js";
 import { getJobRun, isMorningBriefEnabled, listJobRuns, recordJobRun } from "./db.js";
@@ -42,6 +43,33 @@ export function trackJobWork<T>(work: Promise<T>): Promise<T> {
 /** The job runs still in progress. No new run starts once shutdown has begun. */
 export function activeJobWork(): Promise<unknown>[] {
   return [...activeTicks];
+}
+
+/** Work explicitly admitted to continue across its caller's deadline. */
+export async function runDetachedJob<T>(
+  correlation: string,
+  timeoutMs: number,
+  fn: () => Promise<T>,
+  options: { priority?: "delegated" | "background"; externalWrites?: false } = {},
+): Promise<T> {
+  const parent = executionBudget();
+  parent?.check();
+  if (isShuttingDown()) throw new Error("Shutdown in progress");
+  const budget = new ExecutionBudget(timeoutMs, {
+    externalWrites: parent?.options.externalWrites ?? options.externalWrites,
+  });
+  return trackJobWork(outsideOwnerTurn(() => outsideInboxUpdate(() => withCorrelation(correlation, () =>
+    runDetachedPriority(options.priority ?? "delegated", () => budget.run(async () => {
+      trace("detached.start");
+      try {
+        budget.check();
+        return await fn();
+      } finally {
+        trace(budget.controller.signal.aborted ? "detached.expired" : "detached.settle");
+        budget.close();
+      }
+    })),
+  ))));
 }
 const dueChecks = new Set<() => void>();
 let flushingClockJobs = false;

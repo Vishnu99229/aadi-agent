@@ -9,10 +9,12 @@ import Database from "better-sqlite3";
 import { Bot } from "grammy";
 import type { Update } from "grammy/types";
 import { beginChatTurn, createReminder, transitionReminderStatus, db } from "../src/db.ts";
-import { ExecutionBudget } from "../src/execution_budget.ts";
-import { trackExternalWrite } from "../src/lifecycle.ts";
+import { checkExecution, ExecutionBudget } from "../src/execution_budget.ts";
+import { externalWritesOpen, trackExternalWrite } from "../src/lifecycle.ts";
 import { progress } from "../src/runtime_progress.ts";
-import { finishReply, takeReply, finishUpdate, inUpdate, persistUpdates, queueReply, takeUpdate } from "../src/telegram_inbox.ts";
+import { finishReply, takeReply, finishUpdate, inUpdate, markDelivery, persistUpdates, queueReply, takeUpdate } from "../src/telegram_inbox.ts";
+import { postRecordedNotice } from "../src/telegram_notice.ts";
+import { runTrackedJob } from "../src/scheduler.ts";
 import { TelegramRuntime } from "../src/telegram_runtime.ts";
 import { deliveryMs, transport } from "../src/telegram_transport.ts";
 
@@ -157,6 +159,28 @@ async function testDuplicateReminderTap() {
 }
 testTelemetry();
 testExecutionAndDeliveryStates();
+persistUpdates.immediate([message(110)], owner);
+const recorded = takeUpdate()!;
+finishUpdate(recorded.seq, "completed");
+const finished = new ExecutionBudget(100);
+finished.close();
+let posted = 0;
+await inUpdate(recorded, () => finished.run(() => postRecordedNotice(async () => {
+  checkExecution();
+  assert(!externalWritesOpen());
+  posted++;
+  markDelivery("delivered");
+})));
+assert.equal(posted, 1);
+assert.deepEqual(state(110), { state: "completed", delivery: "none" });
+console.log("PASS recorded notice gets bounded delivery after turn closure without changing the originating inbox row");
+let prebriefWakes = 0;
+await finished.run(() => sleep(1).then(() => runTrackedJob("meeting-prebrief", async () => {
+  checkExecution();
+  prebriefWakes++;
+})));
+assert.equal(prebriefWakes, 1);
+console.log("PASS precise meeting timer callback runs under a fresh tracked scan budget");
 await testDuplicateReminderTap();
 await testBusyDeadline();
 await testDrainAndDelivery();

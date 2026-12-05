@@ -39,6 +39,11 @@ import { forgetGoalMetersForTests, goalLimits } from "./goal_policy.js";
 import { messageBytes, resultMessage, taskMessage, toAgentResult, toMessagePriority } from "./protocol.js";
 import { recordAgentMessage, recordWorkflowRun } from "../metrics.js";
 import { currentPriority } from "../governor.js";
+import { checkExecution, executionBudget, ExecutionBudget, milliseconds, waitForRead } from "../execution_budget.js";
+import { isShuttingDown } from "../lifecycle.js";
+import { runDetachedJob, trackJobWork } from "../scheduler.js";
+import { newEmailTurn, withEmailTurn } from "../email_outcomes.js";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
   GOAL_CAPABILITY,
   isTerminal,
@@ -62,6 +67,9 @@ const BACKOFF_MAX_MS = 60_000;
 /** A chat turn waits this long for a retry before leaving it to the scan. */
 const INLINE_RETRY_WAIT_MS = 8_000;
 const RESUME_CHECKPOINT = "resume_input";
+export function workflowTimeoutMs(): number {
+  return milliseconds("WORKFLOW_TIMEOUT_MS", 5 * 60_000);
+}
 
 let backoffBaseMs = BACKOFF_BASE_MS;
 
@@ -253,12 +261,8 @@ async function resolveUncertain(
 }
 
 async function executeClaimed(task: TaskRecord): Promise<void> {
-  const controller = new AbortController();
   const usage = { llmCalls: 0, costUsd: 0 };
   const entry = running.get(task.task_id);
-  if (entry) {
-    entry.controller = controller;
-  }
   const agent = getAgent(task.agent_id);
   if (!agent) {
     reject(task, "rejected", {
@@ -294,6 +298,14 @@ async function executeClaimed(task: TaskRecord): Promise<void> {
     return;
   }
 
+  const parent = executionBudget();
+  const remaining = parent ? parent.end - Date.now() : workflowTimeoutMs();
+  const budget = new ExecutionBudget(Math.max(1, Math.min(remaining, deadlineMs ?? Infinity)), parent?.options);
+  const controller = budget.controller;
+  if (entry) entry.controller = controller;
+  const cancelFromParent = () => controller.abort(parent?.controller.signal.reason);
+  parent?.controller.signal.addEventListener("abort", cancelFromParent, { once: true });
+  if (parent?.controller.signal.aborted) cancelFromParent();
   const env = buildEnv(task, controller, usage);
   const request = toRequest(task);
   // The typed task message, handed to the agent as an object (never serialized
@@ -310,28 +322,18 @@ async function executeClaimed(task: TaskRecord): Promise<void> {
   const renew = setInterval(() => {
     extendLease(task.task_id, WORKER_ID, LEASE_MS);
   }, LEASE_RENEW_MS);
-  let deadlineTimer: NodeJS.Timeout | undefined;
-  let deadlineHit = false;
-  const deadline =
-    deadlineMs === undefined
-      ? undefined
-      : new Promise<never>((_, rejectPromise) => {
-          deadlineTimer = setTimeout(() => {
-            deadlineHit = true;
-            controller.abort();
-            rejectPromise(new Error("deadline"));
-          }, deadlineMs);
-        });
-  const aborted = new Promise<never>((_, rejectPromise) => {
-    controller.signal.addEventListener("abort", () => rejectPromise(new Error("aborted")), { once: true });
-  });
-  aborted.catch(() => undefined);
-  deadline?.catch(() => undefined);
-
   let result: AgentTaskResult;
   try {
-    const work = env.resume ? agent.continueTask(request, env) : agent.executeTask(request, env);
-    result = await Promise.race([work, aborted, ...(deadline ? [deadline] : [])]);
+    result = await budget.run(async () => {
+      parent?.check();
+      budget.check();
+      // A terminal timeout prevents another attempt. The underlying work, and
+      // any provider or write slot it holds, remains tracked until it settles.
+      const work = trackJobWork(env.resume ? agent.continueTask(request, env) : agent.executeTask(request, env));
+      const value = await waitForRead(work);
+      budget.check();
+      return value;
+    });
   } catch (error) {
     const cancelRequested = running.get(task.task_id)?.cancelRequested === true;
     const message = error instanceof Error ? error.message : String(error);
@@ -339,17 +341,16 @@ async function executeClaimed(task: TaskRecord): Promise<void> {
       taskId: task.task_id,
       contextId: task.context_id,
       state: cancelRequested ? "canceled" : "failed",
-      error: deadlineHit
-        ? { code: "deadline_exceeded", message: "The deadline passed while this was running.", retryable: false, uncertain: true }
-        : cancelRequested
+      error: cancelRequested
           ? { code: "canceled", message: "Canceled.", retryable: false }
-          : { code: "failed", message: message.slice(0, 300), retryable: false, uncertain: true },
+          : controller.signal.aborted
+            ? { code: "deadline_exceeded", message: "The deadline passed while this was running.", retryable: false, uncertain: true }
+            : { code: "failed", message: message.slice(0, 300), retryable: false, uncertain: true },
     };
   } finally {
     clearInterval(renew);
-    if (deadlineTimer) {
-      clearTimeout(deadlineTimer);
-    }
+    parent?.controller.signal.removeEventListener("abort", cancelFromParent);
+    budget.close();
   }
 
   if (result.usage) {
@@ -424,7 +425,9 @@ async function executeClaimed(task: TaskRecord): Promise<void> {
 }
 
 function startTask(taskId: string): boolean {
-  if (running.has(taskId)) {
+  const budget = executionBudget();
+  if (running.has(taskId) || isShuttingDown() ||
+      (budget && (budget.controller.signal.aborted || Date.now() >= budget.end))) {
     return false;
   }
   const claimed = claimTask(taskId, WORKER_ID, LEASE_MS);
@@ -452,23 +455,30 @@ function startTask(taskId: string): boolean {
   return true;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
   const driveStartedAt = Date.now();
+  const budget = executionBudget();
   let maxParallel = 0;
   for (;;) {
     const tasks = listWorkflowTasks(workflowId);
     const byId = new Map(tasks.map((task) => [task.task_id, task]));
     const now = Date.now();
+    if (budget && now >= budget.end) budget.expire();
+    const canStart = !isShuttingDown() && !budget?.controller.signal.aborted;
     let started = 0;
     let soonest: number | undefined;
     for (const task of tasks) {
       if (task.state !== "submitted") {
         continue;
       }
+      if (task.deadline_at && Date.parse(task.deadline_at) <= now) {
+        forceTaskState(task.task_id, "failed", {
+          error: { code: "deadline_exceeded", message: "The deadline passed before this could start.", retryable: false },
+        });
+        started += 1;
+        continue;
+      }
+      if (!canStart) continue;
       const deps = taskDependencies(task.task_id).map((id) => byId.get(id) ?? getTask(id));
       const broken = deps.find(
         (dep) => !dep || dep.state === "failed" || dep.state === "canceled" || dep.state === "rejected",
@@ -515,6 +525,7 @@ async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
       await Promise.race(inFlight);
       continue;
     }
+    if (!canStart) break;
     if (started > 0) {
       continue;
     }
@@ -522,7 +533,7 @@ async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
       const wait = soonest - Date.now();
       const durable = tasks.some((task) => task.durable === 1 && task.state === "submitted");
       if (wait <= INLINE_RETRY_WAIT_MS) {
-        await sleep(Math.max(0, wait));
+        await sleep(Math.max(0, wait), undefined, { signal: budget?.controller.signal }).catch(() => undefined);
         continue;
       }
       if (!durable) {
@@ -579,22 +590,33 @@ export interface WorkflowPlan {
   grant?: AuthGrant;
   /** Survive a restart and be picked up by the recovery scan. */
   durable?: boolean;
+  /** This caller intentionally lets the durable plan outlive its foreground wait. */
+  deferred?: boolean;
   tasks: Array<Omit<NewTask, "authRef" | "durable">>;
 }
 
 /** Persists a workflow and starts it at once. */
 export async function startWorkflow(plan: WorkflowPlan): Promise<WorkflowSummary> {
+  checkExecution();
+  if (isShuttingDown()) throw new Error("Shutdown in progress");
+  const deferred = plan.durable === true && plan.deferred === true;
+  const timeout = workflowTimeoutMs();
+  const cutoff = Date.now() + timeout;
   const created = createWorkflow({
     title: plan.title,
     origin: plan.origin,
     chatId: plan.chatId,
     tasks: plan.tasks.map((task) => ({
       ...task,
+      ...(deferred ? { deadline: new Date(Math.min(cutoff, Date.parse(task.deadline ?? "") || cutoff)).toISOString() } : {}),
       authRef: plan.grant?.ref,
       durable: plan.durable === true,
     })),
   });
-  const summary = await runWorkflow(created.workflow.workflow_id);
+  const id = created.workflow.workflow_id;
+  const summary = await (deferred
+    ? runDetachedJob(`workflow:${id}`, timeout, () => withEmailTurn(newEmailTurn(), () => runWorkflow(id)))
+    : runWorkflow(id));
   if (created.reused.size === 0) {
     return summary;
   }
@@ -672,6 +694,8 @@ export async function continueTask(
   input: Record<string, unknown>,
   grant?: AuthGrant,
 ): Promise<AgentTaskResult | undefined> {
+  checkExecution();
+  if (isShuttingDown()) return undefined;
   const task = getTask(taskId);
   if (!task || (task.state !== "input-required" && task.state !== "auth-required")) {
     return undefined;
@@ -704,6 +728,7 @@ export async function cancelTask(taskId: string, reason = "Canceled."): Promise<
   const entry = running.get(taskId);
   if (entry) {
     entry.cancelRequested = true;
+    entry.controller.abort();
   }
   const agent = getAgent(task.agent_id);
   try {
@@ -717,7 +742,6 @@ export async function cancelTask(taskId: string, reason = "Canceled."): Promise<
     note: "canceled",
   });
   resolveApprovals(taskId, "denied");
-  entry?.controller.abort();
   refreshWorkflowState(task.workflow_id);
   return true;
 }
@@ -815,12 +839,12 @@ export async function recoverTasks(options: { wait?: boolean } = {}): Promise<Re
   }
 
   report.workflows = [...workflows];
-  const runs = report.workflows.map(async (workflowId) => {
+  const runs = report.workflows.map(workflowId => runDetachedJob(`workflow:${workflowId}:recovery`, workflowTimeoutMs(), async () => {
     const summary = await runWorkflow(workflowId);
     if (workflowListener && summary.state !== "working") {
       await Promise.resolve(workflowListener(summary)).catch(() => undefined);
     }
-  });
+  }));
   if (options.wait) {
     await Promise.all(runs);
   } else {

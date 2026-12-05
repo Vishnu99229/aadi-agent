@@ -1,4 +1,8 @@
 import { trace } from "../execution_trace.js";
+import { executionBudget, milliseconds, waitForRead } from "../execution_budget.js";
+import { runDetachedJob } from "../scheduler.js";
+import { deliveryMs } from "../telegram_transport.js";
+import { setTimeout as sleep } from "node:timers/promises";
 import { createHash } from "node:crypto";
 import { runAgent, newRunReport, type MetaTool, type RunAgentOptions, type RunReport } from "../agent.js";
 import { commandIntents } from "../command_intent.js";
@@ -11,6 +15,7 @@ import {
   continueTask,
   delegate,
   startWorkflow,
+  workflowTimeoutMs,
   type TaskSummary,
   type WorkflowSummary,
 } from "./engine.js";
@@ -522,47 +527,59 @@ function delegateTool(
       if (problems.length > 0) {
         return { content: problems.join(" "), isError: true };
       }
-      let running: Promise<WorkflowSummary>;
+      const foregroundWait = milliseconds("WORKFLOW_WAIT_MS", WORKFLOW_WAIT_MS);
       const workflowStartedAt = Date.now();
-      try {
-        running = startWorkflow({
-          title: String(values.title ?? "Delegated job"),
-          origin: "delegate",
-          chatId,
-          grant,
-          durable: true,
-          tasks: plan,
+      const running = startWorkflow({
+        title: String(values.title ?? "Delegated job"),
+        origin: "delegate",
+        chatId,
+        grant,
+        durable: true,
+        deferred: true,
+        tasks: plan,
+      });
+      let reportLater!: (deferred: boolean) => void;
+      const deferred = new Promise<boolean>(resolve => { reportLater = resolve; });
+      const foregroundJournal = currentEmailTurn();
+      const noticeMs = Math.min(2_147_483_647, workflowTimeoutMs() + deliveryMs);
+      // Reserve the one completion notice while this owner turn is live. Only
+      // the persisted workflow result can use it once the foreground wait ends.
+      void runDetachedJob(`workflow.notice:${turn.confirmation?.messageId ?? 0}`, noticeMs, async () => {
+        const [late, publish] = await waitForRead(Promise.all([running, deferred]));
+        if (!publish) return;
+        rememberOwnerWords(late, grant);
+        logGoalTotals(late);
+        recordLateWorkflow(turnRef?.id, workflowMeasure(late, workflowStartedAt, true));
+        const lateJournal = newEmailTurn();
+        await withEmailTurn(lateJournal, async () => {
+          addEmailOutcomes((late.toolsRun ?? []).flatMap(run =>
+            run.emailOutcomes?.filter(outcome => !foregroundJournal?.writes.has(outcome.id)) ?? [],
+          ));
+          await postCards(late, postCard);
+          const heading = late.state === "working" ? "That job is waiting for its next step." : "That job finished.";
+          const reply = renderEmailOutcomes(lateJournal, `${heading}\n${summaryForOwner(late)}`);
+          await lateNotifier?.(withLocalStepLine(reply, localStepModel(late.workflowId)));
         });
+      }, { externalWrites: false }).catch((error: unknown) => {
+        const errorType = error instanceof Error ? error.name : "UnknownError";
+        console.error(`agent orchestrator: workflow notice failed (${errorType}).`);
+      });
+      const wait = new AbortController();
+      let finished: WorkflowSummary | undefined;
+      try {
+        finished = await waitForRead(Promise.race([
+          running,
+          sleep(foregroundWait, undefined, { signal: wait.signal }),
+        ]));
+        reportLater(!finished);
       } catch (error) {
-        return { content: error instanceof Error ? error.message : String(error), isError: true };
+        reportLater(executionBudget()?.controller.signal.aborted === true);
+        throw error;
+      } finally {
+        wait.abort();
       }
-      const finished = await Promise.race([
-        running,
-        new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), WORKFLOW_WAIT_MS)),
-      ]);
       if (!finished) {
-        if (meter) {
-          meter.pending += 1;
-        }
-        void running
-          .then(async (late) => {
-            const runs = late.toolsRun ?? [];
-            rememberOwnerWords(late, grant);
-            logGoalTotals(late);
-            recordLateWorkflow(turnRef?.id, workflowMeasure(late, workflowStartedAt, true));
-            await postCards(late, postCard);
-            const active = currentEmailTurn();
-            const lateJournal = newEmailTurn();
-            withEmailTurn(lateJournal, () => addEmailOutcomes(runs.flatMap(run =>
-              run.emailOutcomes?.filter(outcome => !active?.writes.has(outcome.id)) ?? [],
-            )));
-            const reply = renderEmailOutcomes(lateJournal, `That job finished.\n${summaryForOwner(late)}`);
-            await lateNotifier?.(withLocalStepLine(reply, localStepModel(late.workflowId)));
-          })
-          .catch((error: unknown) => {
-            const errorType = error instanceof Error ? error.name : "UnknownError";
-            console.error(`agent orchestrator: late workflow failed (${errorType}).`);
-          });
+        if (meter) meter.pending += 1;
         return {
           content:
             "The job is still running. Tell Vishnu it's in progress and that you'll message him when it finishes. Do not guess the result, and do not do any of its steps yourself.",

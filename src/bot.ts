@@ -1,4 +1,5 @@
 import { transport, DeliveryUncertain, pollTransportMs } from "./telegram_transport.js";
+import { postRecordedNotice } from "./telegram_notice.js";
 import { repliedToSentEmail } from "./sent_email_reference.js";
 import { queueReply } from "./telegram_inbox.js";
 import { executionBudget } from "./execution_budget.js";
@@ -145,7 +146,7 @@ import {
 import { deliverWrapUp, handleNoteCallback } from "./notes.js";
 import { START_GREETING } from "./start_greeting.js";
 import {
-  drainJobSteps,
+  nudgeJobWorker,
   handleJobChatCommand,
   jobsListText,
   tryStartBigJob,
@@ -366,7 +367,7 @@ async function completeChatReply(
     journal.onLateOutcome = (outcome) => {
       // A card that posts after the reply (a voice turn) announces itself: no line repeats it.
       if (outcomeShownByCard(outcome)) return;
-      void sendPlainText(ctx, outcome.line).catch(() => undefined);
+      void postRecordedNotice(() => sendPlainText(ctx, outcome.line)).catch(() => undefined);
     };
     if (settled.status !== "ok" && reply) {
       gate.open = false;
@@ -1711,7 +1712,7 @@ async function handleUserText(
   if (jobCommand) {
     await ctx.reply(jobCommand);
     if (/^Continuing /i.test(jobCommand)) {
-      void drainJobSteps().catch(() => undefined);
+      void nudgeJobWorker().catch(() => undefined);
     }
     return;
   }
@@ -1782,7 +1783,7 @@ async function handleUserText(
       );
       if (started) {
         // Keep going with the next steps now, rather than at the next minute tick.
-        void drainJobSteps().catch(() => undefined);
+        void nudgeJobWorker().catch(() => undefined);
         return;
       }
     } catch (error) {

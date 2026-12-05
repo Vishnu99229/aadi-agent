@@ -1,7 +1,8 @@
-import { neverConnected } from "./telegram_transport.js";
+import { deliveryMs, neverConnected } from "./telegram_transport.js";
 import { GrammyError } from "grammy";
 import { db } from "./db.js";
-import { checkExecution } from "./execution_budget.js";
+import { checkExecution, outsideExecutionBudget } from "./execution_budget.js";
+import { runDetachedJob } from "./scheduler.js";
 
 // Scheduled notices may be revisited by every scan. Remember the acknowledgement
 // before applying it to the domain row. An interrupted attempt requires review.
@@ -24,4 +25,8 @@ export async function postScheduledNotice(key: string, post: () => Promise<{ mes
     }
     throw error;
   }
+}
+/** For a confirmed outcome or card transition whose Telegram notice is still due. */
+export function postRecordedNotice(post: () => Promise<unknown>): Promise<unknown> {
+  return outsideExecutionBudget(() => runDetachedJob("telegram:recorded-notice", deliveryMs, post, { externalWrites: false }));
 }

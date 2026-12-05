@@ -28,6 +28,7 @@
     "test:agent-engine": "AADI_DB_PATH=:memory: DOTENV_CONFIG_PATH=scripts/fixtures/test.env tsx scripts/test-agent-engine.ts",
     "test:agent-routing": "AADI_DB_PATH=:memory: DOTENV_CONFIG_PATH=scripts/fixtures/test.env SEND_ON_COMMAND_ENABLED=true tsx scripts/test-agent-routing.ts",
     "test:goal-delegation": "AADI_DB_PATH=:memory: DOTENV_CONFIG_PATH=scripts/fixtures/test.env SEND_ON_COMMAND_ENABLED=true tsx scripts/test-goal-delegation.ts",
+    "test:deferred-workflow": "AADI_DB_PATH=:memory: DOTENV_CONFIG_PATH=scripts/fixtures/test.env SEND_ON_COMMAND_ENABLED=true node --import tsx scripts/test-goal-delegation.ts --deferred",
     "live:goal-delegation": "AADI_DB_PATH=:memory: tsx --env-file=.env scripts/live-goal-delegation.ts",
     "test:agent-scenarios": "AADI_DB_PATH=:memory: DOTENV_CONFIG_PATH=scripts/fixtures/test.env CURSOR_API_KEY=test-cursor-key GITHUB_TOKEN=test-github-token tsx scripts/test-agent-scenarios.ts",
     "test:a2a": "AADI_DB_PATH=:memory: DOTENV_CONFIG_PATH=scripts/fixtures/test.env tsx scripts/test-a2a.ts",

@@ -1,6 +1,7 @@
 import { postScheduledNotice } from "./telegram_notice.js";
 import { InlineKeyboard, type Api, type Context } from "grammy";
-import { everyMs, type IntervalJob } from "./scheduler.js";
+import { everyMs, runTrackedJob, type IntervalJob } from "./scheduler.js";
+import { isShuttingDown } from "./lifecycle.js";
 import { google } from "googleapis";
 import { config } from "./config.js";
 import { calendarEventIsIgnored } from "./ignore.js";
@@ -304,7 +305,7 @@ function armBriefTimer(api: Api, atMs: number | null, now: Date): void {
     clearTimeout(briefTimer);
     briefTimer = undefined;
   }
-  if (atMs === null) {
+  if (atMs === null || isShuttingDown()) {
     return;
   }
   const delay = atMs - now.getTime();
@@ -313,7 +314,8 @@ function armBriefTimer(api: Api, atMs: number | null, now: Date): void {
   }
   briefTimer = setTimeout(() => {
     briefTimer = undefined;
-    void runMeetingScan(api);
+    // This timer fires after the scan that armed it has closed its budget.
+    void runTrackedJob("meeting-prebrief", () => runMeetingScan(api));
   }, delay);
 }
 
@@ -576,5 +578,12 @@ export function registerMeetingScan(api: Api): IntervalJob {
   console.log(
     `Pre-meeting scan every 5 minutes (thresholds: ${config.preMeetingMinutes.join(", ")} min, ${TIME_ZONE}).`,
   );
-  return task;
+  return {
+    ...task,
+    stop() {
+      task.stop();
+      clearTimeout(briefTimer);
+      briefTimer = undefined;
+    },
+  };
 }

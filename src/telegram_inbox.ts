@@ -12,6 +12,7 @@ const active = new AsyncLocalStorage<number>();
 export function inUpdate<T>(row: InboxRow, fn: () => T): T {
   return withCorrelation(`telegram:${row.update_id}`, () => active.run(row.seq, fn));
 }
+export function outsideInboxUpdate<T>(fn: () => T): T { return active.exit(fn); }
 export function availableCapacity(): number {
   return Math.max(0, inboxCapacity - pendingCount());
 }

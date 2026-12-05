@@ -38,6 +38,7 @@ export class ExecutionBudget {
 
 export function executionBudget(): ExecutionBudget | undefined { return scopes.getStore(); }
 export function checkExecution(): void { executionBudget()?.check(); }
+export function outsideExecutionBudget<T>(fn: () => T): T { return scopes.exit(fn); }
 
 export function providerOptions(timeout?: number) {
   const budget = executionBudget();

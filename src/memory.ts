@@ -30,7 +30,7 @@ import {
 import { completeBackground } from "./llm.js";
 import { checkExecution, ExecutionBudget, milliseconds } from "./execution_budget.js";
 import { trace } from "./execution_trace.js";
-import { runDetachedBackground } from "./governor.js";
+import { runDetachedPriority } from "./governor.js";
 import { isShuttingDown } from "./lifecycle.js";
 import { trackJobWork } from "./scheduler.js";
 import { assertTestSeam } from "./test_seam.js";
@@ -360,7 +360,7 @@ export async function captureFromUserMessage(userText: string, turn: CaptureTurn
   // Admit the handoff only while the originating turn still has authority.
   checkExecution();
   const budget = new ExecutionBudget(milliseconds("MEMORY_AUTOSAVE_TIMEOUT_MS", 30_000), { externalWrites: false });
-  await trackJobWork(runDetachedBackground(() => budget.run(async () => {
+  await trackJobWork(runDetachedPriority("background", () => budget.run(async () => {
     trace("memory.autosave.start");
     try {
       await captureFacts(userText);

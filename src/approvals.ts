@@ -1,4 +1,5 @@
 import { deliveryApi } from "./telegram_transport.js";
+import { postRecordedNotice } from "./telegram_notice.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import { randomUUID } from "node:crypto";
 import { google, type gmail_v1 } from "googleapis";
@@ -532,7 +533,7 @@ export async function queueDraftApproval(
   const shown = (actionId: number): void => {
     const current = getPendingAction(actionId);
     if (current?.status === "superseded") {
-      void showReplacedDrafts([current]);
+      void postRecordedNotice(() => showReplacedDrafts([current])).catch(() => undefined);
       return;
     }
     if (options.touch !== false) {
