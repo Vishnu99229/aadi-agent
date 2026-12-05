@@ -9,26 +9,28 @@ import { trace, withCorrelation } from "./execution_trace.js";
 export const inboxCapacity = milliseconds("TELEGRAM_INBOX_CAPACITY", 256);
 export interface InboxRow { seq: number; update_id: number; payload: string; response: string; chat_id: number; turn_id: number | null; generated: number; started: number }
 const active = new AsyncLocalStorage<number>();
-export function inInbox(): boolean { return active.getStore() !== undefined; }
 export function inUpdate<T>(row: InboxRow, fn: () => T): T {
   return withCorrelation(`telegram:${row.update_id}`, () => active.run(row.seq, fn));
 }
 export function availableCapacity(): number {
-  const { n } = db.prepare("SELECT count(*) n FROM telegram_inbox WHERE state IN ('queued','running') OR delivery IN ('queued','sending')").get() as { n: number };
-  return Math.max(0, inboxCapacity - n);
+  return Math.max(0, inboxCapacity - pendingCount());
+}
+function pendingCount(): number {
+  const row = db.prepare("SELECT count(*) n FROM telegram_inbox WHERE state IN ('queued','running') OR delivery IN ('queued','sending')").get() as { n: number };
+  return row.n;
 }
 export const persistUpdates = db.transaction((updates: Update[], owner: number) => {
-  const insert = db.prepare("INSERT OR IGNORE INTO telegram_inbox(update_id,identity,payload,received) VALUES(?,?,?,?)");
+  const insert = db.prepare("INSERT INTO telegram_inbox(update_id,identity,payload,received,chat_id) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING");
+  const accepted: number[] = [];
   for (const u of updates) {
     const from = u.message?.from ?? u.callback_query?.from;
     if (from?.id !== owner) continue;
     const key = u.message ? `m:${u.message.chat.id}:${u.message.message_id}` : `c:${u.callback_query!.id}`;
-    withCorrelation(`telegram:${u.update_id}`, () => {
-      trace("update.received");
-      if (insert.run(u.update_id, key, JSON.stringify(u), Date.now()).changes) trace("update.queued");
-    });
+    const chat = u.message?.chat.id ?? u.callback_query?.message?.chat.id ?? owner;
+    if (insert.run(u.update_id, key, JSON.stringify(u), Date.now(), chat).changes) accepted.push(u.update_id);
   }
-  if ((db.prepare("SELECT COUNT(*) n FROM telegram_inbox WHERE state='queued'").get() as {n:number}).n > inboxCapacity) throw new Error("Inbox full");
+  if (pendingCount() > inboxCapacity) throw new Error("Inbox full");
+  return accepted;
 });
 
 export function takeUpdate(): InboxRow | undefined {
@@ -36,7 +38,10 @@ export function takeUpdate(): InboxRow | undefined {
     SELECT seq FROM telegram_inbox WHERE state='queued' ORDER BY seq LIMIT 1) RETURNING *`).get(Date.now()) as InboxRow | undefined;
 }
 export function finishUpdate(seq: number, state: "completed" | "failed" | "uncertain"): void {
-  db.prepare("UPDATE telegram_inbox SET state=CASE WHEN failed=1 AND ?='completed' THEN 'failed' ELSE ? END,payload=NULL WHERE seq=? AND state='running'").run(state, state, seq);
+  db.prepare(`UPDATE telegram_inbox SET state=CASE WHEN failed=1 AND @state='completed' THEN 'failed' ELSE @state END,
+    response=CASE WHEN @state='completed' THEN response END,
+    delivery=CASE WHEN @state!='completed' AND delivery='queued' THEN 'failed' ELSE delivery END,
+    payload=NULL WHERE seq=@seq AND state='running'`).run({ state, seq });
 }
 export function attachInboxTurn(turnId: number): void {
   const seq = active.getStore();
@@ -55,7 +60,7 @@ export function queueReply(chatId: number, text: string, turnId: number, started
   if (seq === undefined) return false;
   checkExecution();
   const saved = db.prepare(`UPDATE telegram_inbox SET response=?, chat_id=?,turn_id=?,started=?,generated=?,delivery='queued'
-    WHERE seq=? AND state='running' AND response IS NULL`).run(text, chatId, turnId, started, Date.now(), seq);
+    WHERE seq=? AND state='running' AND response IS NULL AND delivery NOT IN ('uncertain','sending')`).run(text, chatId, turnId, started, Date.now(), seq);
   if (!saved.changes) throw new Error("Reply ownership lost");
   trace("response.queued");
   return true;
@@ -74,10 +79,10 @@ export const recoverInbox = db.transaction(() => {
   db.prepare("UPDATE telegram_inbox SET state='uncertain',payload=NULL WHERE state='running'").run();
   db.prepare("UPDATE chat_turns SET outcome='failed',ended_at=CURRENT_TIMESTAMP WHERE outcome='running' AND id IN (SELECT turn_id FROM telegram_inbox WHERE state='uncertain' OR delivery='uncertain')").run();
 });
-export function queueTimeoutNotice(row: InboxRow, chat: number): void {
+export function queueTimeoutNotice(row: InboxRow): void {
   db.prepare(`UPDATE telegram_inbox SET delivery='queued',response=?,chat_id=?,generated=?
     WHERE seq=? AND response IS NULL AND delivery='none'`)
-    .run("This request timed out. Check its status before trying again.", chat, Date.now(), row.seq);
+    .run("This request timed out. Check its status before trying again.", row.chat_id, Date.now(), row.seq);
 }
 export function pruneInbox(): void {
   db.prepare("DELETE FROM telegram_inbox WHERE received < ? AND payload IS NULL AND response IS NULL").run(Date.now()-48*3600_000);

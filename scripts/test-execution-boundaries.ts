@@ -1,0 +1,106 @@
+// Exercise the public runtime against a fake grammY Bot API and isolated storage.
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import Database from "better-sqlite3";
+import { Bot } from "grammy";
+import type { Update } from "grammy/types";
+import { db } from "../src/db.ts";
+import { ExecutionBudget } from "../src/execution_budget.ts";
+import { trackExternalWrite } from "../src/lifecycle.ts";
+import { progress } from "../src/runtime_progress.ts";
+import { finishUpdate, inUpdate, persistUpdates, queueReply, takeUpdate } from "../src/telegram_inbox.ts";
+import { TelegramRuntime } from "../src/telegram_runtime.ts";
+import { deliveryMs, transport } from "../src/telegram_transport.ts";
+
+assert.equal(process.env.AADI_DB_PATH, ":memory:");
+const owner = 1;
+const botInfo = { id: 999, is_bot: true, first_name: "Fixture", username: "fixture_bot",
+  can_join_groups: false, can_read_all_group_messages: false, supports_inline_queries: false } as const;
+const message = (id: number): Update => ({ update_id: id, message: { message_id: id, date: 1,
+  from: { id: owner, is_bot: false, first_name: "Fixture" }, chat: { id: owner, type: "private", first_name: "Fixture" }, text: "Hello" } });
+async function until(predicate: () => boolean) {
+  const end = Date.now() + 6000;
+  while (!predicate()) {
+    assert(Date.now() < end, "fixture condition timed out");
+    await sleep(5);
+  }
+}
+function state(id: number) {
+  return db.prepare("SELECT state,delivery FROM telegram_inbox WHERE update_id=?").get(id) as { state:string; delivery:string };
+}
+
+async function testDrainAndDelivery() {
+  persistUpdates.immediate([message(10), message(11), message(12)], owner);
+  const first = takeUpdate()!;
+  inUpdate(first, () => queueReply(owner, "chunk ".repeat(1600), 0, Date.now()));
+  finishUpdate(first.seq, "completed");
+  const bot = new Bot("fixture", { botInfo });
+  const dispatched: number[] = [];
+  let release!: () => void;
+  const paused = new Promise<void>(resolve => { release = resolve; });
+  let chunks = 0;
+  let polls = 0;
+  bot.use(async ctx => {
+    dispatched.push(ctx.update.update_id);
+    if (ctx.update.update_id === 11) await paused;
+  });
+  bot.api.config.use(async (_prev, method) => {
+    if (method === "getUpdates") {
+      polls++;
+      return { ok:false,error_code:429,description:"fixture",parameters:{retry_after:3600} } as never;
+    }
+    if (method === "sendMessage") {
+      chunks++;
+      await sleep(Math.round(deliveryMs * 0.67));
+      return { ok:true, result:{ message_id:chunks } } as never;
+    }
+    return { ok:true,result:true } as never;
+  });
+  bot.api.config.use(transport);
+  const runtime = new TelegramRuntime(bot, owner, () => assert.fail("unexpected recycle"));
+  const poll = runtime.start(async () => {});
+  try {
+    await until(() => state(10).delivery === "uncertain");
+    assert.equal(chunks, 2, "multiple chunks must share one absolute budget");
+    assert(progress.retryAt - Date.now() > 3500000);
+    assert.equal(polls, 1);
+    assert.deepEqual(dispatched, [11]);
+    runtime.stop();
+    release();
+    await poll;
+    await Promise.all(runtime.work());
+    assert.equal(state(11).state, "completed");
+    assert.equal(state(12).state, "queued");
+    const replacement = new TelegramRuntime(bot, owner, () => assert.fail("unexpected recycle"));
+    const restarted = replacement.start(async () => {});
+    try {
+      await until(() => state(12).state === "completed");
+      assert.deepEqual(dispatched, [11,12]);
+      assert.equal(chunks, 2, "no replay of either prior response chunk");
+    } finally { replacement.stop(); await restarted; await Promise.all(replacement.work()); }
+  } finally { runtime.stop(); release(); await poll; }
+  console.log("PASS aggregate chunk deadline, hour-long 429, graceful stop with queued work and resume");
+}
+
+async function testBusyDeadline() {
+  const dir = mkdtempSync(join(tmpdir(), "b07-contention-"));
+  const lock = new Database(join(dir, "lock.db"));
+  const waiter = new Database(join(dir, "lock.db"), { timeout: 60 });
+  const budget = new ExecutionBudget(20);
+  let writes = 0;
+  try {
+    lock.exec("CREATE TABLE fixture(id INTEGER); BEGIN IMMEDIATE");
+    assert.throws(() => waiter.exec("INSERT INTO fixture VALUES(1)"), {code:"SQLITE_BUSY"});
+    assert(Date.now() >= budget.end);
+    await assert.rejects(budget.run(() => trackExternalWrite({kind:"fixture",target:"fixture"}, async () => ++writes)));
+    assert.equal(writes, 0);
+  } finally {
+    budget.close(); waiter.close(); lock.close(); rmSync(dir, { recursive:true, force:true });
+  }
+  console.log("PASS SQLite contention delays timers while wall-clock admission fences late writes");
+}
+await testBusyDeadline();
+await testDrainAndDelivery();

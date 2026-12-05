@@ -224,12 +224,15 @@ function trackClientWrites(client: Auth.OAuth2Client): Auth.OAuth2Client {
         const read = options as { signal?: AbortSignal };
         return original({ ...read, signal: read.signal ? AbortSignal.any([read.signal, budget.controller.signal]) : budget.controller.signal }, callback);
       }
-    }
-    if (callback !== undefined || !googleRequestWrites(method, url)) {
       return original(options, callback);
     }
     const target = writeTarget(url);
-    return trackExternalWrite({ kind: `google ${method}`, target }, () => original(options) as Promise<unknown>);
+    const write = trackExternalWrite({ kind: `google ${method}`, target }, () => original(options) as Promise<unknown>);
+    if (typeof callback === "function") {
+      void write.then(result => callback(null, result), error => callback(error));
+      return;
+    }
+    return write;
   };
   (client as unknown as { request: typeof tracked }).request = tracked;
   return client;

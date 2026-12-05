@@ -1,5 +1,4 @@
-import { GrammyError, HttpError, type Api } from "grammy";
-import { emailProviderWriteInProgress } from "./email_outcomes.js";
+import { GrammyError, type Api } from "grammy";
 import { assertSendableText } from "./raw_text_guard.js";
 
 const GUARDED = new WeakSet<Api>();
@@ -66,40 +65,6 @@ export function safeErrorText(error: unknown): string {
       ? (error.stack ?? `${error.name}: ${error.message}`)
       : String(error);
   return redactBotToken(text);
-}
-
-const RETRY_METHODS = new Set(["sendMessage", "editMessageText"]);
-const RETRY_DELAYS_MS = [1_000, 3_000];
-
-/** Retries plain-text sends and edits on network failures (HttpError), not on
- *  Telegram API rejections (GrammyError). A retry after a lost response can
- *  duplicate a message, which beats silently dropping a reply. */
-export function installNetworkRetry(
-  api: Api,
-  delaysMs: readonly number[] = RETRY_DELAYS_MS,
-): void {
-  api.config.use(async (prev, method, payload, signal) => {
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        return await prev(method, payload, signal);
-      } catch (error) {
-        const delay = delaysMs[attempt];
-        if (
-          !(error instanceof HttpError) ||
-          !RETRY_METHODS.has(method) ||
-          emailProviderWriteInProgress() ||
-          delay === undefined ||
-          signal?.aborted
-        ) {
-          throw error;
-        }
-        console.warn(
-          `Telegram ${method} network error; retry ${attempt + 1} in ${delay}ms.`,
-        );
-        await new Promise((resolve) => setTimeout(resolve, delay));
-      }
-    }
-  });
 }
 
 /** A card can live on a voice note, which has a caption, not text. When a tap edits

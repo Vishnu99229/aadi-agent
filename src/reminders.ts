@@ -7,6 +7,7 @@ import {
   cancelPendingRemindersForBill,
   cancelPendingRemindersForTask,
   createReminder,
+  db,
   getDueReminders,
   getReminder,
   markTaskDone,
@@ -112,25 +113,11 @@ async function deliverReminder(
   }));
   if (!posted) return;
 
-  if (!transitionReminderStatus(reminder.id, "pending", "sent")) {
-    console.warn(
-      `Reminder ${reminder.id}: delivered, but status was no longer pending`,
-    );
-    return;
-  }
-  console.log(`Reminder ${reminder.id}: status -> sent`);
-
-  const nextAt = nextOccurrence(reminder, new Date());
-  if (nextAt) {
-    const next = createReminder(
-      reminder.text,
-      reminder.tag,
-      nextAt,
-      reminder.recurrence,
-      { seriesId: reminder.series_id },
-    );
-    console.log(`Reminder ${next.id}: recurring occurrence -> pending`);
-  }
+  db.transaction(() => {
+    if (!transitionReminderStatus(reminder.id, "pending", "sent")) return;
+    const nextAt = nextOccurrence(reminder, new Date());
+    if (nextAt) createReminder(reminder.text, reminder.tag, nextAt, reminder.recurrence, { seriesId: reminder.series_id });
+  }).immediate();
 }
 
 async function processDue(

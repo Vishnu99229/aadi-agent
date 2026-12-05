@@ -2609,6 +2609,10 @@ export function linkTelegramMessageParticipants(
   ).run(messageId, source, sourceRef, JSON.stringify(list), now.toISOString());
 }
 
+export function isMeetingNotification(messageId: number): boolean {
+  return Boolean(db.prepare("SELECT 1 FROM telegram_message_participants WHERE message_id=? AND source='event'").get(messageId));
+}
+
 export function telegramMessageParticipants(messageId: number): ConversationParticipant[] {
   const rows = db.prepare(
     "SELECT source, source_ref, participants_json, created_at FROM telegram_message_participants WHERE message_id = ?",
@@ -7897,5 +7901,8 @@ CREATE TABLE IF NOT EXISTS telegram_inbox (
 CREATE INDEX IF NOT EXISTS inbox_work ON telegram_inbox(state,seq);
 CREATE INDEX IF NOT EXISTS inbox_delivery ON telegram_inbox(delivery,seq);`);
 
+if (!tableHasColumn("telegram_notices", "retry_at")) {
+  db.exec("ALTER TABLE telegram_notices ADD COLUMN retry_at INTEGER");
+}
 export const SCHEMA_VERSION = recordSchemaVersion(db, RELEASE_SCHEMA);
 markStartup("db");

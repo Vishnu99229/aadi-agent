@@ -1,3 +1,5 @@
+import { rejects } from "node:assert/strict";
+import { DeliveryUncertain, transport } from "../src/telegram_transport.ts";
 import { Api, HttpError } from "grammy";
 import {
   createPendingAction,
@@ -7,7 +9,6 @@ import {
 } from "../src/db.ts";
 import { plainTextBody } from "../src/google/mail.ts";
 import {
-  installNetworkRetry,
   redactBotToken,
   safeErrorText,
   splitForTelegram,
@@ -100,7 +101,7 @@ async function testNetworkRetry(): Promise<void> {
   let calls = 0;
   api.config.use(async (_prev, method) => {
     calls += 1;
-    if (method === "sendMessage" && calls < 3) {
+    if (method === "sendMessage") {
       throw new HttpError("Network request for 'sendMessage' failed!", new Error("ECONNABORTED"));
     }
     if (method === "getMe") {
@@ -108,10 +109,10 @@ async function testNetworkRetry(): Promise<void> {
     }
     return { ok: true, result: { message_id: 7 } } as never;
   });
-  installNetworkRetry(api, [0, 0]);
+  api.config.use(transport);
 
-  const sent = await api.sendMessage(1, "hi");
-  assert(sent.message_id === 7 && calls === 3, "sendMessage retried twice then succeeded");
+  await rejects(api.sendMessage(1, "hi"), DeliveryUncertain);
+  assert(calls === 1, "lost acknowledgement must not send a second copy");
 
   calls = 0;
   let threw = false;

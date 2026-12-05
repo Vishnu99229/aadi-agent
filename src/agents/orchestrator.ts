@@ -1,3 +1,4 @@
+import { trace } from "../execution_trace.js";
 import { createHash } from "node:crypto";
 import { runAgent, newRunReport, type MetaTool, type RunAgentOptions, type RunReport } from "../agent.js";
 import { commandIntents } from "../command_intent.js";
@@ -754,6 +755,7 @@ export async function runOwnerTurn(modelText: string, options: OwnerTurnOptions)
   const picked = pickRoute(ownerText, { quoted, chatId });
   // A direct answer is taken before this point, so here it only means "let the model try".
   const route: Route = picked.kind === "direct" ? { kind: "aadi", reason: "direct answer fell back" } : picked;
+  trace(`route.${route.kind}`);
   const report = newRunReport();
   const startedAt = Date.now();
   const meter = newTurnMeter();

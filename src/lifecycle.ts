@@ -112,6 +112,7 @@ type WriteOutcome = "resolved" | "rejected" | "unknown";
 /** Where an unresolved write is kept durably (the database). Installed at startup, so
  *  this module never opens the database itself. */
 export interface UncertainWriteStore {
+  admit?: (entry: WriteSummary & { releaseSha: string }) => void;
   record: (entry: { id: string; kind: string; target: string; startedAt: string; releaseSha: string }) => void;
   clear: (id: string) => void;
 }
@@ -244,6 +245,16 @@ function admitExternalWrite(info: { kind: string; target: string }): InFlightWri
     startedAt: new Date().toISOString(),
     recordedUncertain: false,
   };
+  if (uncertainStore?.admit) {
+    // Commit before invoking the remote API. Process death leaves this record
+    // available alongside the domain claim even without a shutdown callback.
+    try {
+      uncertainStore.admit({ ...summary(entry), releaseSha: releaseSha() });
+      entry.recordedUncertain = true;
+    } catch {
+      throw new ExternalWritesClosedError("durable write registration");
+    }
+  }
   inFlight.set(entry.id, entry);
   progress.writes = inFlight.size;
   return entry;

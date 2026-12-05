@@ -232,6 +232,7 @@ export async function acquire(name: PoolName, priority: Priority = currentPriori
         enqueuedAt,
         grant: () => {
           signal?.removeEventListener("abort", cancel);
+          try { budget?.check(); } catch (error) { reject(error); return; }
           pool.active += 1;
           pool.activeByPriority[priority] += 1;
           resolve();
@@ -271,6 +272,7 @@ export async function acquire(name: PoolName, priority: Priority = currentPriori
 export async function withSlot<T>(name: PoolName, fn: () => Promise<T>, priority: Priority = currentPriority()): Promise<T> {
   const slot = await acquire(name, priority);
   try {
+    executionBudget()?.check();
     return await fn();
   } finally {
     slot.release();

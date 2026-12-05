@@ -29,7 +29,11 @@ export class ExecutionBudget {
     this.controller.signal.throwIfAborted();
   }
   run<T>(fn: () => T): T { return scopes.run(this, fn); }
-  close(): void { clearTimeout(this.timer); }
+  close(): void {
+    clearTimeout(this.timer);
+    // Detached continuations inherit this object. Completion ends admission too.
+    if (!this.controller.signal.aborted) this.controller.abort(new Error("Execution completed"));
+  }
 }
 
 export function executionBudget(): ExecutionBudget | undefined { return scopes.getStore(); }

@@ -99,7 +99,7 @@ while [ "$stopping" = 0 ]; do
     # Aadi must not inherit the supervisor's locks.
     exec 9>&- 7>&-
     cd "$AADI_DATA" || exit 1
-    AADI_DATA_DIR="$AADI_DATA" exec node "$release/dist/index.js" >>"$APP_LOG" 2>&1 </dev/null
+    AADI_SUPERVISED_HEALTH=1 AADI_DATA_DIR="$AADI_DATA" exec node "$release/dist/index.js" >>"$APP_LOG" 2>&1 </dev/null
   ) &
   app_pid=$!
   printf 'pid=%s\nrelease=%s\nstarted=%s\n' "$app_pid" "$release" "$started" > "$AADI_SUP/app.pid"
@@ -108,8 +108,8 @@ while [ "$stopping" = 0 ]; do
   log "started Aadi pid $app_pid from $release"
 
   watchdog=""
-  if [ -f "$HERE/watch-health.cjs" ]; then
-    node "$HERE/watch-health.cjs" "$AADI_DATA" "$app_pid" 9>&- >>"$SUP_LOG" 2>&1 &
+  if [ -f "$release/scripts/phone/watch-health.cjs" ]; then
+    node "$release/scripts/phone/watch-health.cjs" "$AADI_DATA" "$app_pid" 9>&- >>"$SUP_LOG" 2>&1 &
     watchdog=$!
   fi
   status=0

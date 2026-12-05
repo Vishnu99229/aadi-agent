@@ -343,21 +343,24 @@ export function priorityForJob(name: string): Priority {
 
 // Keep the actual job promise registered until settlement. The deadline fences
 // new writes and cancels cooperating reads without releasing the overlap guard.
-async function ownedJob(name: string, ms: number, fn: () => Promise<void>): Promise<void> {
+async function ownedJob(name: string, ms: number, dueAt: number, fn: () => Promise<void>): Promise<void> {
   const started = Date.now();
   return withCorrelation(`job:${name}:${started}`, async () => {
     const budget = new ExecutionBudget(ms);
-    budget.controller.signal.addEventListener("abort", () => {
+    const onDeadline = () => {
       trace("job.expired");
       recordJobFailure(name, new Error("job-timeout"));
-    }, { once: true });
+    };
+    budget.controller.signal.addEventListener("abort", onDeadline, { once: true });
     try {
+      trace("job.due", dueAt);
       trace("job.start");
       await budget.run(fn);
       budget.check();
       progress.jobAt = Date.now();
       trace("job.complete");
     } finally {
+      budget.controller.signal.removeEventListener("abort", onDeadline);
       budget.close();
     }
   });
@@ -384,12 +387,13 @@ export function everyMs(
     if (stopped) {
       return;
     }
+    const dueAt = Date.now() + delayMs;
     timer = setTimeout(() => {
-      void runTick();
+      void runTick(dueAt);
     }, delayMs);
   };
 
-  const runTick = async () => {
+  const runTick = async (dueAt: number) => {
     if (stopped || isShuttingDown()) {
       return;
     }
@@ -405,7 +409,7 @@ export function everyMs(
     stats.started += 1;
     const startedAt = Date.now();
     try {
-      await trackTick(ownedJob(name, timeoutMs, () => runWithPriority(priorityForJob(name), fn)));
+      await trackTick(ownedJob(name, timeoutMs, dueAt, () => runWithPriority(priorityForJob(name), fn)));
       stats.succeeded += 1;
       recordJobRun(name, "ok");
       if (process.env.AADI_DB_PATH !== ":memory:") {
@@ -527,7 +531,7 @@ export function everyClock(
     stats.started += 1;
     const startedAt = Date.now();
     await runTrackedJob(name, () =>
-      ownedJob(name, timeoutMs, fn),
+      ownedJob(name, timeoutMs, (options.weekdays ? lastWeeklySlotUtc(hour, minute, now, options.weekdays) ?? now : clockSlotUtc(hour, minute, now)).getTime(), fn),
     );
     const lastStatus = getJobRun(name)?.last_status;
     if (lastStatus === "ok") {
