@@ -5,7 +5,6 @@ import type { gmail_v1 } from "googleapis";
 import { clearPendingAction, getPendingAction, savePendingAction } from "../src/action_context.ts";
 import { setApprovalsTestHooks } from "../src/approvals.ts";
 import { bot } from "../src/bot.ts";
-import { wantsHistoricalContext } from "../src/context_lookup.ts";
 import { createScheduledSend, createTask, getScheduledSend, getTask } from "../src/db.ts";
 import { setGoogleAccountForTests, type LoadedGoogleAccount } from "../src/google/auth.ts";
 import { setGmailClientForTests } from "../src/google/mail.ts";
@@ -192,8 +191,10 @@ setCompleteForTests(async (params: CompleteParams): Promise<CompleteResult> => {
   if (params.tools.length === 0) {
     return modelReply({ text: '{"facts":[]}' });
   }
-  if (params.messages.at(-1)?.role === "tool") {
-    return modelReply({ text: "Done." });
+  const lastMessage = params.messages.at(-1);
+  if (lastMessage?.role === "tool") {
+    // Reports a discard as the tool returned it, as the model is told to.
+    return modelReply({ text: /^Discarded/.test(lastMessage.content) ? lastMessage.content : "Done." });
   }
   // Decide from his latest message, as a model would, not from older turns in the history.
   const asked =
@@ -207,10 +208,13 @@ setCompleteForTests(async (params: CompleteParams): Promise<CompleteResult> => {
   if (asked.includes("Mark the KYC follow-up task done")) {
     return modelReply({ tools: [{ name: "complete_task", input: { id: taskId } }] });
   }
-  const history = /<history>\n([\s\S]*?)\n<\/history>/.exec(asked)?.[1];
-  if (asked.includes("Remember my discussion with Hardik") && history) {
+  if (asked.includes("Remember my discussion with Hardik")) {
     prompts.push(asked);
-    return modelReply({ text: `From what I found: ${history}` });
+    return modelReply({ text: "Let me check our earlier chat for Hardik and Pinnacle." });
+  }
+  if (asked === "Cancel that email") {
+    const draftId = /"draft_id":"([^"]+)"/.exec(String(params.system.dynamic ?? ""))?.[1];
+    return draftId ? modelReply({ tools: [{ name: "discard_pending_draft", input: { draft_id: draftId } }] }) : modelReply({ text: "Which email do you mean?" });
   }
   if (asked.includes("Find my earlier email about KYC with Raghavendra")) {
     return modelReply({ tools: [{ name: "search_emails", input: { query: "kyc raghavendra", account: "work" } }] });
@@ -257,19 +261,8 @@ function scheduleToRaghavendra(key: string): number {
   return row!.id;
 }
 
-// 0. The intent check itself.
-assert(wantsHistoricalContext("Remember my discussion with Hardik about Pinnacle?"), "a memory question searches");
-assert(wantsHistoricalContext("Draft a follow-up based on what happened with Acme"), "a follow-up from history searches");
-for (const local of [
-  "Cancel tomorrow's email to Raghavendra",
-  "Cancel the follow-up email to Hardik",
-  "Mark the KYC follow-up task done",
-  "Make that draft shorter",
-  "3pm tomorrow",
-  "Find my earlier email about KYC with Raghavendra",
-]) {
-  assert(!wantsHistoricalContext(local), `"${local}" needs no Gmail context search`);
-}
+// 0. Phase 5 (F04): no lookup is started from his wording before the model. Which source a
+//    question is about is the model's reading; it searches with its own tools.
 
 // 1. A cancellation checks local scheduled sends only.
 {
@@ -331,26 +324,25 @@ for (const local of [
   assert(drafts.get(`draft-${counter}`)!.body.startsWith("Hi,\n\nThe plan.\nThe KYC steps."), "from the draft itself");
 }
 
-// 5. A question about the past searches both mailboxes, within the existing limits.
+// 5. A question about the past starts no Gmail search before the model: the model reads his
+//    words, with no <history> block found from them, and chooses its own search.
 {
   clearPendingAction(1);
   const from = searchQueries.length;
+  const callsFrom = calls.length;
   const said = await say("Remember my discussion with Hardik about Pinnacle?");
-  const searched = searchQueries.slice(from);
-  assert(searched.some((item) => item.account === "work") && searched.some((item) => item.account === "personal"), `both mailboxes are searched, got ${JSON.stringify(searched)}`);
-  assert(searched.every((item) => /hardik/i.test(item.q) && /pinnacle/i.test(item.q)), "for the words he used");
-  assert(prompts.length === 1 && /<history>[\s\S]*Pinnacle reseller panel[\s\S]*<\/history>/.test(prompts[0]!), "the model is given what was found, marked as data");
-  assert(said.some((text) => /Pinnacle reseller panel/.test(text)), `and answers from it, got ${said.join(" | ")}`);
+  assert(searchQueries.length === from && calls.length === callsFrom, `no Gmail call before the model, got ${JSON.stringify(searchQueries.slice(from))}`);
+  assert(prompts.length === 1 && !/<history>/.test(prompts[0]!), "the model gets his own words, nothing found by keyword attached");
+  assert(said.some((text) => /earlier chat/.test(text)), `and answers, got ${said.join(" | ")}`);
   assert(!said.some((text) => /remembered or forgotten/.test(text)), "a recall question is not treated as a memory to save");
 }
 
-// 6. Naming a mailbox searches only that one.
+// 6. Naming a mailbox in a question about the past still starts no search of its own.
 {
   clearPendingAction(1);
   const from = searchQueries.length;
   await say("Remember my discussion with Hardik in my personal email?");
-  const searched = searchQueries.slice(from);
-  assert(searched.length > 0 && searched.every((item) => item.account === "personal"), `only the personal mailbox, got ${JSON.stringify(searched)}`);
+  assert(searchQueries.length === from, `no search before the model, got ${JSON.stringify(searchQueries.slice(from))}`);
 }
 
 // 7. "Find my earlier email" is the search tool's job, on the mailbox it names, with no extra context search.
@@ -397,9 +389,12 @@ for (const local of [
   await say("Cancel the email to Bob");
   assert(drafts.has(draftId) && getChatStatus() === "open", "a cancel naming someone else leaves Raghavendra's draft alone");
 
+  // F01: the model reads "that email" as the open draft and discards it with the tool.
   const said = await say("Cancel that email");
-  assert(said.some((text) => /Cancelled that email/.test(text)), `"that email" is the open draft, got ${said.join(" | ")}`);
-  assert(!drafts.has(draftId) && getChatStatus() === "cancelled" && !getChatEmail(), "cancellation closes the chat's draft link");
+  assert(said.some((text) => /Discarded the draft/.test(text)), `"that email" is the open draft, got ${said.join(" | ")}`);
+  assert(!drafts.has(draftId), "its Gmail draft is deleted");
+  await say("ok");
+  assert(!getChatEmail(), "and the chat's draft link is closed");
 }
 
 // 10. A finished email is not the open one: "cancel that email" can't delete its draft.
