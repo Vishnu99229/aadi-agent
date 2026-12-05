@@ -22,9 +22,9 @@ Known failures before Phase 5. These are not regressions:
 
 | Stage | Branch | Base | Head | PR |
 | --- | --- | --- | --- | --- |
-| 2: execution safety (F01, F02) | `phase5/stage2-execution-safety` | `f152739` | `a5179f9` (first review `f227a8e`) | #60 (draft) |
-| 3: conversational context (B04, B01, B03, F03, F04, B02) | `phase5/stage3-conversation-context` | #60 head, merged in (`070389b`) | `c3d810a` (first review `28e0fcc`) | #61 (draft) |
-| 4: structured tool outcomes (F05), ownerText, docs | `phase5/stage4-tool-outcomes` | #61 head, merged in (`cc0245a`) | see PR #62 | #62 (draft) |
+| 2: execution safety (F01, F02) | `phase5/stage2-execution-safety` | `f152739` | `dfe03b4` (reviewed: `f227a8e`, `a5179f9`) | #60 (draft) |
+| 3: conversational context (B04, B01, B03, F03, F04, B02) | `phase5/stage3-conversation-context` | #60 head, merged in (`070389b`, `2103591`) | `e00b407` (reviewed: `28e0fcc`, `c3d810a`) | #61 (draft) |
+| 4: structured tool outcomes (F05), ownerText, docs | `phase5/stage4-tool-outcomes` | #61 head, merged in (`cc0245a`, `e3b72d6`) | see PR #62 | #62 (draft) |
 
 The stack is kept by merging each fixed base branch into the next. Nothing is force-pushed.
 
@@ -385,13 +385,35 @@ These still fail at the **same assertion as at base**. They are pre-existing:
 | #60 | **P2.** `referencePhrase` stripped the guest's name from the meeting field. "Remove Meera from the Meera meeting" removed her from the *active* Design review. | The meeting field is matched as written. A title word scores 8 and a guest-name-only word scores 7, so the named meeting wins. | `test-phase5-safety`. At `f227a8e` Design review was patched. Now Meera 1:1 is. |
 | #61 | **P2.** Forgetting a draft left it in a running summary it had already been folded into. | The summary is cleared in the same transaction when a rewritten row is at or below `until_id`. No re-fold and no model call. The tool's reply now says exactly what was cleared. | `test-conversation-context`: 2 FAIL without the fix, 0 with it. A summary that never held the draft is kept. |
 
-After the merges, the integrated head passes these suites:
+## Review round 2 (Codex), fixed
+
+#62 had no findings at `ff689b4` or `777f4f7`.
+
+| PR | Finding | Fix | Evidence |
+| --- | --- | --- | --- |
+| #60 | **P2.** With a new meeting with Meera pending, "Remove Meera from the Acme meeting" was taken by `applyOwnerContextTurn`'s pending-meeting removal. That shortcut drops the "from …" clause, so Meera came off the pending meeting and the booked Acme sync was unchanged. Before F02, the named meeting was bound first. | bot.ts binds the named meeting first with `bookedMeetingNamed`, the same binder `change_meeting_attendees` uses. If it resolves to a booked meeting, the shortcut stands aside and the model's tool changes that meeting. An unnamed removal, or one naming the pending meeting's own title, still changes only the pending meeting. If the check fails, code does not decide. | `test-phase5-safety`: 3 FAIL at `a5179f9`, 0 at `dfe03b4`. The two pending-meeting cases pass at both. |
+| #61 | **P2.** The card's Edit button runs `runAgent` with `saveUserMessage: false`, but the reply is still stored. The recorder then appended his words after the reply and stored the reply a second time. | A run that stores only its reply, inside his turn, stores his own words first (`saveOwnerMessageFirst`). Runs that store neither, and runs outside an owner turn, are unchanged. | `test-conversation-context` taps the real Edit button: 2 FAIL at `c3d810a` (reply, his words, reply), 0 at `e00b407`. |
+
+**Noted, not changed.** The pending-meeting removal shortcut reads "Remove Meera." (with a full stop) as the name "Meera.", which matches no guest. The turn then goes to the model. This is unchanged since before Phase 5 and is harmless.
+
+After the round 1 merges, the integrated head passed these suites:
 
 - tool-outcomes, conversation-context, phase5-safety, phase5-recipients;
 - cross-turn-context, telegram-turn, execution;
 - receipt, reply-checker;
 - stage7, calendar-dates, scheduled-edits;
 - security, agent-routing, ignore-lifecycle, sequences.
+
+After the round 2 merges (`e3b72d6`), the integrated head passes these suites:
+
+- tool-outcomes, conversation-context, phase5-safety, phase5-recipients;
+- cross-turn-context, telegram-turn, execution;
+- receipt, reply-checker;
+- stage7, calendar-dates, create-meeting, scheduled-edits;
+- security, agent-routing, agent-engine;
+- ignore-lifecycle, sequences, anti-laziness.
+
+`npx tsc --noEmit` passes.
 
 **Known limitation, documented in the tool reply.** Forgetting a draft clears its card and tool records and any summary that holds it. Messages where he or Aadi repeated the content are unchanged.
 

@@ -213,15 +213,22 @@ Every suite listed there passes, except these, which fail at the **same assertio
 
 | PR | Branch | Base | Head |
 | --- | --- | --- | --- |
-| #60 | `phase5/stage2-execution-safety` | `f152739` (`main` `1187f56` plus docs) | `a5179f9` (review fixes on top of `f227a8e`) |
-| #61 | `phase5/stage3-conversation-context` | #60, merged in | `c3d810a` (review fix on top of `28e0fcc`) |
+| #60 | `phase5/stage2-execution-safety` | `f152739` (`main` `1187f56` plus docs) | `dfe03b4` (two review rounds on top of `f227a8e`) |
+| #61 | `phase5/stage3-conversation-context` | #60, merged in | `e00b407` (two review rounds on top of `28e0fcc`) |
 | #62 | `phase5/stage4-tool-outcomes` | #61, merged in | see the PR |
 
-Codex review round 1 raised one P1 and two P2 findings. All three are fixed, with before and after tests (checkpoint, "Review round 1"):
+Codex review round 1 raised one P1 and two P2 findings:
 
 - an unverified guest address the model passed;
 - a guest's name stripped from the meeting reference;
 - a forgotten draft left in a folded summary.
+
+Round 2 raised two more P2s:
+
+- the pending-meeting removal shortcut took a removal that named a booked meeting;
+- an Edit-button turn stored the reply ahead of his words, and twice.
+
+#62 had no findings. All five are fixed, each with a test that fails before the fix and passes after it (checkpoint, "Review round 1" and "Review round 2").
 
 ## 18. PR dependencies
 
