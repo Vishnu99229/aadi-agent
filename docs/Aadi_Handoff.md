@@ -104,6 +104,29 @@ DeepSeek reports cache-read tokens; Gemini cache rates are zero in config. Tool 
 
 **(c) `messages` is not searchable.** Runtime reads of the `messages` table go only through `getRecentMessages` (agent lookback; outbound last-assistant check). There is no SQL search, FTS, or tool that queries chat history. `search_memories` / `search_notes` / `search_qa_bank` hit other tables. `/reset` (`clearMessages`) deletes all `messages` rows and the two summary settings.
 
+
+### Conversation context, Phase 5 (stacked draft PRs #60, #61, #62; not merged)
+
+Every owner turn reads one projection of the conversation, whatever its wording and whichever agent answers it. There are four memory layers:
+
+- **Recent conversation (`messages`).**
+  - Every owner turn is stored, however it was answered (`src/conversation_record.ts`, `recordOwnerTurn` in `handleUserText`). That includes turns code answered before any model (a calendar reference, a listing, a refusal).
+  - Each draft card he was shown is stored as `[Draft shown to Vishnu for approval · draft <id> · <account> mailbox]` with To, Cc, Subject and the body, cut at 4,000 characters with a marker. That is how a discarded draft can be recreated (as a new draft with a new card) or explained.
+  - A reply Telegram refused is marked `[Not delivered by Telegram…]`. On the direct path the turn record does this; on the B07 inbox path `finishReply` calls `markReplyUndelivered`.
+  - Forwarded text is never stored as his words.
+- **Episodic.** The running summary (`conversation_summary`) now ranks below the recent messages. Older chat is the model's choice of `search_history`. The keyword retrieval and Gmail prefetch (`context_lookup.ts`) are deleted.
+- **Semantic.** Memories, as before (`memoryContextLine`).
+- **Operational.** The pending action, approvals, the active meeting (`activeMeetingNote`) and contact picks.
+  - Wording never replaces the open email (F03).
+  - His pick for a name ("Which Hardik?") breaks the same tie for an hour (B02).
+
+**Specialists.** They get a bounded window for every request: 30 messages, at most 4,000 characters each and 16,000 in all, newest first, always keeping the latest exchange. Earlier tool output appears as references only, and the summary is capped at 2,000 characters. Aadi keeps its folded window, (a)–(b) above.
+
+**Forgetting.**
+- `/reset` clears everything.
+- `discard_pending_draft` with `forget_content` rewrites that draft's card and tool rows to "content forgotten at Vishnu's request" and deletes their embeddings.
+
+Tests: `test-conversation-context`, `test-phase5-recipients`. Record: `docs/PHASE5_CHECKPOINT.md`.
 ---
 
 ## Live features (command + safety gate)
@@ -300,6 +323,13 @@ Send-path inventory, enforced by `test-security.ts`:
 
 ### Receipt check
 
+**Tool status (Phase 5, F05).**
+- How a tool call ended is recorded by the code that knows it, using `toolOutcome(status, text)` in `src/receipt.ts`. The statuses are ok, awaiting_approval, no_op, refused, failed, uncertain, cancelled and expired.
+- The dispatcher carries it as `ToolOutcome.status`. De-duplication, caching, receipts and the reply checker's statuses all come from it.
+- The old prefix convention ("Not …", "Tool failed…", "Unknown tool…") is now only a fallback, for plain text from a tool that records no status.
+- `test-tool-outcomes` includes a static guard: a not-done wording returned in a tool path must record its status.
+- Email write tools keep the B09 recovery classification.
+
 `src/receipt.ts` + agent retry. Claimed actions: sent, booked, created, scheduled, saved, discarded, reminded, invited, deleted, updated, answered, completed, **searched**. `scripts/test-anti-laziness.ts` (send) and `scripts/test-web-search.ts` (live-news without search).
 
 ### Job done-checks and autonomy
@@ -427,6 +457,12 @@ Live file: phone `aadi.db`. Created/migrated in `src/db.ts`.
 - **TODOs in code:** none (`TODO` / `FIXME` / `XXX` not used in `src/` or `scripts/` as of this HEAD).
 - **WhatsApp:** `isOwnerWhatsApp` exists; no WhatsApp transport.
 - **`.env.example` drift:** still comments Gemini as `gemini-1.5-flash`; code default is `gemini-3.6-flash`. `FALLBACK_CHAIN`, `AADI_DB_PATH`, `VOICE_NOTES_ENABLED` are used but not listed there.
+- **Phase 5 follow-ups (backlog, not started):**
+  - Regex specialist routing (`pickRoute`, audit F06). The history gate is fixed; routing is not.
+  - Objective state spread across stores (F17, Phase 7).
+  - `noteCalendarReference` still answers in code (F10); its reply is now recorded.
+  - P2/P3 items F07–F09, F11, F12, F14–F16 and F19–F24 in `docs/PHASE5_CHECKPOINT.md`.
+- **Phase 5 live validation:** `docs/PHASE5_LIVE_VALIDATION_PLAN.md`, to run after review, merge and deploy, each authorized separately.
 - **Untracked local scripts** (not on main): `scripts/live-gemini-check.ts`, `scripts/cleanup-oct27-stale.ts`, `scripts/list-oct27-catchup.ts`, `docs/ARCHITECTURE_DUMP.md`.
 
 ---

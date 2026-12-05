@@ -2,7 +2,7 @@ import { repliedToSentEmail } from "../sent_email_reference.js";
 import { checkExecution } from "../execution_budget.js";
 import { trace } from "../execution_trace.js";
 import type { ToolCall } from "../llm.js";
-import { isSuccessfulToolResult } from "../receipt.js";
+import { legacyToolStatus, runToolCall, toolSucceeded, type ToolStatus } from "../receipt.js";
 import {
   allocateEmailExecutionId,
   clearLinkedRecoverableFailure,
@@ -49,6 +49,9 @@ const PREVIEW_CHARS = 200;
 
 export interface ToolOutcome {
   content: string;
+  /** How the call ended, as the tool or this dispatcher recorded it (F05). Authoritative
+   *  for de-duplication, caching, receipts and the reply check; never read from content. */
+  status: ToolStatus;
   isError?: boolean;
   /** Turn-wide execution identity for recoveries (not the provider tool-call id). */
   executionId?: string;
@@ -123,9 +126,9 @@ export interface TurnContext {
   /** The call is already a recorded task of its own, so don't record it again. */
   skipRecord?: boolean;
   /** Results of writes already done this turn, so a repeated call can't do it twice. */
-  doneWrites: Map<string, string>;
+  doneWrites: Map<string, { content: string; status: ToolStatus }>;
   /** Every successful call this turn, so a provider fallback can be handed the same result. */
-  doneCalls: Map<string, string>;
+  doneCalls: Map<string, { content: string; status: ToolStatus }>;
   /** The model answering this step is a fallback. An identical call is not run again. */
   suppressRepeat: boolean;
   /** One entry per call, in order: what ran and who ran it. */
@@ -264,7 +267,7 @@ export async function dispatchTool(
     if (emailRecoveryUpdate) {
       recordEmailRecovery(ctx.emailTurn, emailRecoveryUpdate);
     }
-    const outcome = { content, isError: true, emailRecovery: recovery, executionId: operationId, emailRecoveryUpdate };
+    const outcome: ToolOutcome = { content, status: "refused", isError: true, emailRecovery: recovery, executionId: operationId, emailRecoveryUpdate };
     noteWorkflowToolRun(ctx, { tool: call.name, ok: false, ...outcome });
     return outcome;
   };
@@ -274,7 +277,7 @@ export async function dispatchTool(
   const tool = toolRegistry[call.name];
   const ownership = toolOwnership(call.name);
   if (!tool || !ownership) {
-    return { content: `Unknown tool: ${call.name}`, isError: true };
+    return { content: `Unknown tool: ${call.name}`, status: "refused", isError: true };
   }
   // Under another agent's request, only a tool that is itself open to other agents runs.
   const decision = authorize(ctx.grant, {
@@ -307,7 +310,7 @@ export async function dispatchTool(
     console.log(
       `agent dispatch: duplicate skipped agent=${ownership.owner} capability=${call.name} fallback=${ctx.suppressRepeat}`,
     );
-    return { content: prior };
+    return { content: prior.content, status: prior.status };
   }
 
   // The same write started twice in one step (parallel calls): the second waits
@@ -315,7 +318,7 @@ export async function dispatchTool(
   const running = ctx.inflight.get(key);
   if (running && (!repeatable || ctx.suppressRepeat)) {
     const first = await running;
-    ctx.trace.push({ tool: call.name, owner: ownership.owner, ok: !first.isError, reused: true, ms: 0 });
+    ctx.trace.push({ tool: call.name, owner: ownership.owner, ok: toolSucceeded(first.status), reused: true, ms: 0 });
     console.log(`agent dispatch: duplicate joined agent=${ownership.owner} capability=${call.name}`);
     return { ...first, emailOutcomes: undefined };
   }
@@ -353,12 +356,13 @@ async function runCall(
   } else if (cacheable) {
     const hit = cacheGet(call.name, input, ctx.actor);
     if (hit) {
-      ctx.doneCalls.set(key, hit.result);
+      // Only a successful read is ever cached.
+      ctx.doneCalls.set(key, { content: hit.result, status: "ok" });
       ctx.cacheHits += 1;
       ctx.trace.push({ tool: call.name, owner: ownership.owner, ok: true, cached: true, ms: 0 });
-      noteWorkflowToolRun(ctx, { tool: call.name, ok: true, content: hit.result });
+      noteWorkflowToolRun(ctx, { tool: call.name, ok: true, content: hit.result, status: "ok" });
       console.log(`agent dispatch: cache hit actor=${ctx.actor} capability=${call.name} key=${hit.cacheKey}`);
-      return { content: hit.result };
+      return { content: hit.result, status: "ok" };
     }
   }
   const askChat = turn.confirmation?.chatId ?? ctx.chatId;
@@ -412,28 +416,32 @@ async function runCall(
       crash = { error };
       throw error;
     }
-    const content = intercepted !== undefined ? intercepted : await withEmailTurn(ctx.emailTurn, () =>
-      observeEmailTool(observation, () => {
-        if (!repeatable && ctx.emailTurn.uncertain) {
-          throw new EmailOperationError("An email write is unconfirmed. Use read-only tools to check what happened.", "write_unconfirmed");
-        }
-        return tool.handler(input, handlerTurn);
-      }),
+    // The status the tool recorded (toolOutcome) is the call's status. A plain-text result
+    // from a tool that records none falls back to the historical convention.
+    const { value: content, status } = intercepted !== undefined ? { value: intercepted, status: undefined } : await runToolCall(() =>
+      withEmailTurn(ctx.emailTurn, () =>
+        observeEmailTool(observation, () => {
+          if (!repeatable && ctx.emailTurn.uncertain) {
+            throw new EmailOperationError("An email write is unconfirmed. Use read-only tools to check what happened.", "write_unconfirmed");
+          }
+          return tool.handler(input, handlerTurn);
+        }),
+      ),
     );
-    outcome = { content };
+    outcome = { content, status: status ?? legacyToolStatus(content) };
     if (!outcome.isError) {
       notePresentedFromTool(call.name, outcome.content, turn.confirmation?.chatId ?? ctx.chatId);
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (error instanceof EmailOperationError && !observation.failure) observation.failure = error;
-    outcome = { content: `Tool failed: ${message}`, isError: true };
+    outcome = { content: `Tool failed: ${message}`, status: "failed", isError: true };
   } finally {
     trace("tool.settle");
     slot.release();
   }
   if (observation.writes.length) outcome.emailOutcomes = observation.writes;
-  const ok = isSuccessfulToolResult(outcome.content, outcome.isError);
+  const ok = toolSucceeded(outcome.status);
   if (tracksRecovery && !stubbed && operationId) {
     const target = executionTargetFromInput(call.name, input, observation.target);
     rememberEmailExecution(ctx.emailTurn, operationId, target);
@@ -458,9 +466,9 @@ async function runCall(
   }
   const ms = Date.now() - startedAt;
   if (ok) {
-    ctx.doneCalls.set(key, outcome.content);
+    ctx.doneCalls.set(key, { content: outcome.content, status: outcome.status });
     if (!repeatable) {
-      ctx.doneWrites.set(key, outcome.content);
+      ctx.doneWrites.set(key, { content: outcome.content, status: outcome.status });
       // Something changed: this agent's cached reads may no longer be true.
       invalidateOwner(ownership.owner);
     }

@@ -67,6 +67,7 @@ import {
   currentEmailTurn, noteEmailFailure, noteEmailNotice, noteEmailTarget, oneLine, outcomeRecipient, recordEmailOutcome,
   sentOutcomeLine, trackEmailProviderWrite,
 } from "./email_outcomes.js";
+import { toolOutcome } from "./receipt.js";
 
 const PREVIEW_LIMIT = 3800;
 /** Only a draft that would not fit in one Telegram message is shortened on the card. */
@@ -1780,15 +1781,16 @@ async function markCardDiscarded(action: PendingAction): Promise<void> {
 function discardRefusal(reason: Extract<DiscardOutcome, { ok: false }>["reason"]): string {
   switch (reason) {
     case "in_progress":
-      return "Too late to discard: that email is already being sent.";
+      return toolOutcome("failed", "Too late to discard: that email is already being sent.");
     case "already_sent":
-      return "Too late to discard: that email already went out.";
+      return toolOutcome("failed", "Too late to discard: that email already went out.");
     case "no_draft":
-      return "Not discarded: that card has no Gmail draft.";
+      return toolOutcome("refused", "Not discarded: that card has no Gmail draft.");
     case "delete_failed":
-      return "Discarding failed. The draft is still pending; please try again.";
+      return toolOutcome("failed", "Discarding failed. The draft is still pending; please try again.");
     case "status_update_failed":
-      return "The draft was discarded, but its approval status could not be updated.";
+      // The Gmail draft is gone: the discard happened; only its card record lags.
+      return toolOutcome("ok", "The draft was discarded, but its approval status could not be updated.");
   }
 }
 
@@ -1809,7 +1811,7 @@ export async function discardPendingDraftByText(
     };
   }
   if (activeActions.has(action.id)) {
-    return { ok: false, message: "That draft is already being processed." };
+    return { ok: false, message: toolOutcome("refused", "That draft is already being processed.") };
   }
   activeActions.add(action.id);
   try {
@@ -1819,7 +1821,7 @@ export async function discardPendingDraftByText(
     }
     await markCardDiscarded(action);
     const recipient = await fetchDraftRecipientLabel(action);
-    return { ok: true, message: `Discarded the draft to ${recipient}.` };
+    return { ok: true, message: toolOutcome("ok", `Discarded the draft to ${recipient}.`) };
   } finally {
     activeActions.delete(action.id);
   }

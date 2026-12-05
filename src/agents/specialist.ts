@@ -2,7 +2,7 @@ import type { Api } from "grammy";
 import { readFile } from "node:fs/promises";
 import type { MetaTool } from "../agent.js";
 import type { LlmTool, ToolCall } from "../llm.js";
-import { isSuccessfulToolResult } from "../receipt.js";
+import { toolSucceeded } from "../receipt.js";
 import { tools as toolRegistry, type ToolTurn } from "../tools/index.js";
 import { authorize } from "./auth.js";
 import { dispatchTool, newTurnContext, type TurnContext } from "./dispatch.js";
@@ -781,7 +781,7 @@ export class LocalSpecialist implements AgentHandle {
     }
     return {
       text: outcome.content,
-      output: { ok: isSuccessfulToolResult(outcome.content, false) },
+      output: { ok: toolSucceeded(outcome.status) },
     };
   }
 
