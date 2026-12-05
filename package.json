@@ -19,6 +19,8 @@
     "live:models": "AADI_DB_PATH=:memory: tsx --env-file=.env scripts/live-models.ts",
     "test:model-adapters": "AADI_DB_PATH=:memory: DOTENV_CONFIG_PATH=scripts/fixtures/test.env tsx scripts/test-model-adapters.ts",
     "test:a2a-v1": "AADI_DB_PATH=:memory: DOTENV_CONFIG_PATH=scripts/fixtures/test.env SEND_ON_COMMAND_ENABLED=true tsx scripts/test-a2a-v1.ts",
+    "pretest": "npm run test:provider-accounting",
+    "test:provider-accounting": "AADI_DB_PATH=:memory: DOTENV_CONFIG_PATH=scripts/fixtures/test.env node --import tsx scripts/test-provider-accounting.ts",
     "test:optimizations": "AADI_DB_PATH=:memory: DOTENV_CONFIG_PATH=scripts/fixtures/test.env OPENAI_API_KEY=test-openai GEMINI_API_KEY=test-gemini DEEPSEEK_API_KEY=test-deepseek KIMI_API_KEY=test-kimi SEND_ON_COMMAND_ENABLED=true tsx scripts/test-optimizations.ts",
     "test:agent-engine": "AADI_DB_PATH=:memory: DOTENV_CONFIG_PATH=scripts/fixtures/test.env tsx scripts/test-agent-engine.ts",
     "test:agent-routing": "AADI_DB_PATH=:memory: DOTENV_CONFIG_PATH=scripts/fixtures/test.env SEND_ON_COMMAND_ENABLED=true tsx scripts/test-agent-routing.ts",

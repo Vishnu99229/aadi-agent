@@ -1132,33 +1132,43 @@ async function governedCall(
   const slot = await acquire(providerPool(provider));
   // A local model runs on this machine's CPU: it also takes the one CPU slot.
   let cpu: Awaited<ReturnType<typeof acquire>> | undefined;
-  const startedAt = Date.now();
   try {
     if (provider === "local") cpu = await acquire("cpu");
     checkExecution();
     trace("provider.start");
-    const result = await call();
+    const startedAt = Date.now();
+    const record = (outcome: CallOutcome) => {
+      const ms = Date.now() - startedAt;
+      recordCall(provider, outcome, ms);
+      if (modelKey) recordCall(`model:${modelKey}`, outcome, ms);
+    };
+
+    let result: CompleteResult;
+    try {
+      result = await call();
+    } catch (error) {
+      // An HTTP rejection is provider evidence even if the caller just expired.
+      // Transport aborts can wrap the budget's reason in an SDK-specific error.
+      const status = (error as { status?: number } | null)?.status;
+      if (typeof status !== "number" || status < 400 || status >= 600) checkExecution();
+      record(classifyFailure(error));
+      checkExecution();
+      throw error;
+    }
     checkExecution();
-    const outcome = outcomeOf(result);
-    const ms = Date.now() - startedAt;
-    recordCall(provider, outcome, ms);
-    if (modelKey) {
-      recordCall(`model:${modelKey}`, outcome, ms);
-    }
+    record(outcomeOf(result));
     return { ...result, queueMs: (result.queueMs ?? 0) + slot.waitedMs + (cpu?.waitedMs ?? 0) };
-  } catch (error) {
-    const ms = Date.now() - startedAt;
-    const outcome = classifyFailure(error);
-    recordCall(provider, outcome, ms);
-    if (modelKey) {
-      recordCall(`model:${modelKey}`, outcome, ms);
-    }
-    throw error;
   } finally {
     trace("provider.settle");
     cpu?.release();
     slot.release();
   }
+}
+
+/** Exercises the local CPU path without configuring a live model. */
+export function governedCallForTests(...args: Parameters<typeof governedCall>): Promise<CompleteResult> {
+  assertTestSeam("governedCallForTests");
+  return governedCall(...args);
 }
 
 function circuitOpenFor(spec: ModelSpec): boolean {
