@@ -1765,24 +1765,20 @@ async function markCardDiscarded(action: PendingAction): Promise<void> {
   }
 }
 
-/** Drops a draft the owner cancelled in chat, including its Send card. */
-export async function retireOwnerDraft(
-  draftId: string,
-  account?: GoogleAccountId,
-): Promise<"retired" | "missing" | "delete_failed"> {
-  const action = getPendingActionForDraft(draftId, account);
-  if (!action?.draft_id) {
-    return "missing";
+/** What a discard that did not happen says: never that it was discarded when delivery won. */
+function discardRefusal(reason: Extract<DiscardOutcome, { ok: false }>["reason"]): string {
+  switch (reason) {
+    case "in_progress":
+      return "Too late to discard: that email is already being sent.";
+    case "already_sent":
+      return "Too late to discard: that email already went out.";
+    case "no_draft":
+      return "Not discarded: that card has no Gmail draft.";
+    case "delete_failed":
+      return "Discarding failed. The draft is still pending; please try again.";
+    case "status_update_failed":
+      return "The draft was discarded, but its approval status could not be updated.";
   }
-  const outcome = await performDraftDiscard(action);
-  if (outcome.ok) {
-    await markCardDiscarded(action);
-    return "retired";
-  }
-  if (outcome.reason === "delete_failed" && transitionPendingAction(action.id, "pending", "discarded")) {
-    await markCardDiscarded(action);
-  }
-  return "delete_failed";
 }
 
 export async function discardPendingDraftByText(
@@ -1808,13 +1804,7 @@ export async function discardPendingDraftByText(
   try {
     const outcome = await performDraftDiscard(action);
     if (!outcome.ok) {
-      return {
-        ok: false,
-        message:
-          outcome.reason === "delete_failed"
-            ? "Discarding failed. The draft is still pending; please try again."
-            : "The draft was discarded, but its approval status could not be updated.",
-      };
+      return { ok: false, message: discardRefusal(outcome.reason) };
     }
     await markCardDiscarded(action);
     const recipient = await fetchDraftRecipientLabel(action);

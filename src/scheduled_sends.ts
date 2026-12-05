@@ -17,6 +17,7 @@ import {
   claimDraftDelivery,
   claimScheduledSend,
   getScheduledSend,
+  listSendingScheduledSends,
   releaseScheduledSendClaim,
   settleRejectedScheduledSend,
   holdScheduledSend,
@@ -424,23 +425,40 @@ export function cancelScheduledSendFromTool(
     return `Not cancelled: ${reason}. Ask him if he wants it cancelled.`;
   }
   const rows = listOpenScheduledSends();
-  if (rows.length === 0) {
-    return "Nothing cancelled: there are no scheduled emails.";
-  }
   const list = (items: readonly ScheduledSendRecord[]) => items.map((row) => `- ${row.item_text}`).join("\n");
   const everything = /^(?:all|everything|all of them|every(?:one| one)?)$/i.test(target.trim());
   const words = scheduledTargetWords(target);
   const matched = everything ? rows : rows.filter((row) => matchesTarget(row, words));
   if (matched.length === 0) {
-    return `Nothing cancelled: no scheduled email matches "${target}". Scheduled:\n${list(rows)}`;
+    // One he means may already be claimed for delivery: say so rather than "no match".
+    const claimed = everything ? [] : listSendingScheduledSends().filter((row) => matchesTarget(row, words));
+    if (claimed.length > 0) {
+      return tooLateToCancel(claimed[0]!);
+    }
+    return rows.length === 0
+      ? "Nothing cancelled: there are no scheduled emails."
+      : `Nothing cancelled: no scheduled email matches "${target}". Scheduled:\n${list(rows)}`;
   }
   if (matched.length > 1 && !everything) {
     return `Nothing cancelled yet: "${target}" matches more than one. Ask Vishnu which:\n${list(matched)}`;
   }
   const cancelled = matched.filter(cancelRow);
-  return cancelled.length > 0
-    ? `Cancelled, and nothing will be sent:\n${list(cancelled)}`
-    : "Nothing cancelled: that one has already gone out or ended.";
+  if (cancelled.length > 0) {
+    return `Cancelled, and nothing will be sent:\n${list(cancelled)}`;
+  }
+  return matched.length === 1 ? tooLateToCancel(matched[0]!) : "Nothing cancelled: those have already gone out or ended.";
+}
+
+/** Why a cancel changed nothing, from the row's status now: it lost the race to delivery. */
+function tooLateToCancel(row: ScheduledSendRecord): string {
+  const status = getScheduledSend(row.id)?.status ?? row.status;
+  if (status === "sending") {
+    return `Too late to cancel: that scheduled email is already being sent. (${row.item_text})`;
+  }
+  if (status === "sent") {
+    return `Too late to cancel: that scheduled email already went out. (${row.item_text})`;
+  }
+  return "Nothing cancelled: that one has already gone out or ended.";
 }
 
 export function scheduledSendsPanel(): { text: string; keyboard?: InlineKeyboard } {
