@@ -53,6 +53,7 @@ import { installCaptionEditFallback, installOutgoingTextGuard } from "./telegram
 import { holdForVoiceNote, shortCardText } from "./voice_cards.js";
 import { draftSendCallback, postConfirmCard, type ConfirmCardSpec } from "./confirm_cards.js";
 import { repliedDraftForTurn } from "./email_references.js";
+import { recordShownToOwner, shownDraftText } from "./conversation_record.js";
 import { COMPLETE_BODY_LIMIT, revisableBody } from "./draft_body.js";
 import { knownRecipients, markRecipientsKnown } from "./known_recipients.js";
 import { offerFollowupsAfterCardSend } from "./sequences.js";
@@ -543,6 +544,16 @@ export async function queueDraftApproval(
         subject: preview.subject,
       });
     }
+    // What he was shown is conversation: after the Gmail draft is gone, he can still ask
+    // what it said or have it recreated (as a new draft, with a new card).
+    recordShownToOwner(shownDraftText({
+      draftId: preview.draftId,
+      account: preview.googleAccount,
+      to: preview.to,
+      cc: preview.cc,
+      subject: preview.subject,
+      body: preview.body,
+    }));
     options.onShown?.(actionId);
   };
 

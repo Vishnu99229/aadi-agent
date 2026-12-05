@@ -2,7 +2,7 @@
 // while needed. A previously started execution is never reconstructed from chat history.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Update } from "grammy/types";
-import { db } from "./db.js";
+import { db, markReplyUndelivered } from "./db.js";
 import { checkExecution, milliseconds } from "./execution_budget.js";
 import { trace, withCorrelation } from "./execution_trace.js";
 
@@ -74,6 +74,8 @@ export function takeReply(): InboxRow | undefined {
 }
 export const finishReply = db.transaction((row: InboxRow, status: "delivered" | "failed" | "uncertain" | "expired") => {
   db.prepare("UPDATE telegram_inbox SET delivery=?,response=NULL WHERE seq=?").run(status, row.seq);
+  // The conversation keeps the reply, marked as one he has not (or may not have) seen.
+  if (status !== "delivered" && row.response) markReplyUndelivered(row.response, status === "uncertain" ? "uncertain" : "failed");
   if (row.turn_id) db.prepare("UPDATE chat_turns SET ended_at=CURRENT_TIMESTAMP,duration_ms=?,outcome=? WHERE id=? AND outcome='running'")
     .run(Date.now()-row.started, status === "delivered" ? "ok" : "failed", row.turn_id);
 });

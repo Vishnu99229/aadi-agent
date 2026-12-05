@@ -22,8 +22,8 @@ Known failures before Phase 5. These are not regressions:
 
 | Stage | Branch | Base | Head | PR |
 | --- | --- | --- | --- | --- |
-| 2: execution safety (F01, F02) | `phase5/stage2-execution-safety` | `1187f56` | _pending commit_ | _pending_ |
-| 3: conversational context | _not started_ | stage 2 head | | |
+| 2: execution safety (F01, F02) | `phase5/stage2-execution-safety` | `f152739` | `f227a8e` | #60 (draft) |
+| 3: conversational context (B04, B01, B03, F03, F04, B02) | `phase5/stage3-conversation-context` | `f227a8e` (stacked on #60) | see PR | _pending_ |
 | 4: structured tool outcomes (F05) | _not started_ | | | |
 
 ## Test harness
@@ -94,23 +94,42 @@ The same branch also cancelled a linked scheduled send on "Not <subject word>".
 - One prompt sentence in each of `system.md` and `calendar.md` says when to use the tool.
 - The meeting the chat is working on now reaches the model through `activeMeetingNote`, in the orchestrator's `actionContext`. That way the model can tell "add X to that" about a meeting apart from an open email, and ask. Days-old meetings are not shown.
 
-### Stage 3 and later
+### Stage 3: conversational context. Confirmed and fixed.
 
-| ID | Status |
-| --- | --- |
-| B04 | Root causes identified from source; reproduction is the next step. |
-| B01, B03 | Root causes identified from source; reproduction is the next step. |
-| F03 | Not started. |
-| F04 | Not started. |
-| B02 | Not started. |
-| F05 | Not started. |
-| ownerText TypeError | Not started. |
+Reproduced on the Stage 2 head `f227a8e` with `scripts/test-conversation-context.ts`. That run had 29 FAIL lines (log `context-baseline-stage2-final.log`). The branch has 0.
 
-B04 has three root causes:
+**B04: recent conversation was not reliably in the model's context.** Pineapple/orange, the greeting recall and "what were we just talking about" all failed. There were four root causes, each reproduced:
 
-1. the specialist history regex gate (`historyForSpecialist`, `FOLLOW_UP`);
-2. keyword-triggered retrieval and Gmail prefetch (`HISTORY_CUE`, F04);
-3. pre-route replies are not persisted to `messages`.
+1. **The specialist regex gate.** `historyForSpecialist` gave a specialist the last exchange only when `FOLLOW_UP`/`ANSWER_LIKE` matched the request. "Reply to …" routed to the Email agent with zero history.
+2. **F04, keyword retrieval.** `HISTORY_CUE` (`remember`, `follow-up`, `our conversation`, …) ran `retrieveRelevantContext` and a live Gmail prefetch before the model.
+   - "What was our conversation just now about?" got the code-written "I found more than one match. Which one?" after 2 Gmail searches and 0 model calls.
+   - "follow-up" alone cost 2 Gmail searches.
+3. **Code-answered turns were not stored.** Pre-route replies (a calendar reference, a direct listing) never reached `messages`, so the next turn could not see them.
+4. **Draft cards were not conversation.** What he was shown on an approval card existed only in Gmail and the card. This is also the B01/B03 root cause.
+
+**B01 and B03.** After "Discard the current draft", the body he had been shown was gone, so the model could neither recreate the draft nor say what it was for.
+
+**F03.** In the owner chat, "Can you write that email more formally?" matched `freshDraft`. That replaced the open email's state with `waiting: "recipient"` and a `recipient query: <his sentence>` note. The ACTIVE EMAIL block, including its `draft_id`, then dropped out of the model's context.
+
+**B02.** His own answer to "Which Hardik?", which `rememberContactChoice` keeps for an hour, did not settle the same tie on the next request. It was used only as an extra source of addresses, never as a tie-break, and never in the conversation tier.
+
+**Undelivered replies.** A model reply that Telegram refused (failed, expired or uncertain) was stored and later shown to the model as something he had read.
+
+**Fix: four memory layers, one per-turn projection.** The projection is the same for every request. No extra model call. No new agent, classifier or store.
+
+| Layer | Where | Change |
+| --- | --- | --- |
+| Recent conversation | `messages` | Every owner turn is stored whichever path answers it (`src/conversation_record.ts`, `recordOwnerTurn`): his words, cards shown during the turn, then the replies Telegram accepted. Draft cards are stored as `[Draft shown to Vishnu for approval · draft <id> · <account> mailbox]` with To, Cc, Subject and the body, cut at 4,000 characters with a marker. A refused reply is marked "Not delivered by Telegram" on both the direct path and the B07 inbox worker (`markReplyUndelivered`, called from `finishReply`). Forwarded text is never stored as his words. Nothing here depends on `memory_autosave`. |
+| Episodic (older chat) | running summary plus `search_history` | The summary label now says it ranks below the recent messages and current records. Searching older chat is the model's choice of tool. The keyword retrieval is deleted (`src/context_lookup.ts`, the `historyNote` and `<history>` block, and the "Who should I write to?" branch). |
+| Semantic (memories) | unchanged | `memoryContextLine` as before. The bicycle-preference test confirms facts and conversation coexist. |
+| Operational (records) | pending action, approvals, active meeting | F03: the open email is never replaced from his wording. In the owner chat (`deferEmailProse`, the only production caller) no email shell is started from wording at all. The code-assembled shell survives only for the test-only path, and only when no email is open. |
+
+Other changes:
+
+- **Specialist window.** The regex gate is replaced with a fixed bounded window for every request: up to 30 messages, 4,000 characters each and 16,000 in all (about 4,000 tokens), newest first, always keeping the latest exchange. Earlier tool output is kept as references only, and the whole running summary is included, capped at 2,000 characters.
+- **Explicit forgetting.** `discard_pending_draft` has a new `forget_content` flag. In one transaction, `forgetShownDraftContent` rewrites the shown card and that draft's tool rows to "content forgotten at Vishnu's request" and deletes their embeddings. The match is on the exact id, so `draft-1` never matches `draft-12`.
+- **B02.** In `recipient_facts.decide`, his pick for exactly this name breaks a tie when exactly one tied address is the pick. It applies in both tiers. In the conversation tier it only chooses among people already there and adds no one, so the PR #59 independent-source filtering still runs first. The one-hour expiry and the different-name case are tested.
+- **Prompts.** Two JUDGMENT lines, on using the conversation and on recreating a discarded draft: a new draft and a new card, never a send, and say so when the content is missing or forgotten. The "Past chat" line now says recent messages are already in context.
 
 ## Tests
 
@@ -166,7 +185,85 @@ These fail **identically at base**, at the same assertion. They are pre-existing
 | goal-delegation | `:293` "ordinary judgments still run" (the known raw-reply fixture) |
 | workflow-boundaries | `:377` at base, `:388` here: the same `editedIds` assertion, 11 lines lower. The F02 steps before it now go through `change_meeting_attendees` and pass. |
 
+## Stage 3 verification
+
+**Base comparison.** Both new suites were run at the Stage 2 head `f227a8e`, in the base worktree. The two budget constants are inlined there because they don't exist at that commit.
+
+| Suite | At `f227a8e` | On the branch |
+| --- | --- | --- |
+| `test-conversation-context` (new) | 29 FAIL | 0 |
+| `test-phase5-recipients` (new) | 2 FAIL | 0 |
+
+`test-conversation-context` covers:
+
+- pineapple/orange;
+- greeting recall with an unrelated older summary;
+- fact versus conversation;
+- specialist continuity and cross-specialist continuity;
+- a code-answered turn;
+- discard, recreate and ask the purpose;
+- several revisions, then recreate the latest;
+- two discarded drafts after unrelated turns (both in context under their own ids; nothing created or sent while it is unclear);
+- a cut body marker;
+- discard and forget (body gone, refusal, nothing recreated);
+- topic transitions;
+- a failed model turn (his message is kept);
+- a code reply Telegram refused (not recorded);
+- a model reply Telegram refused (marked unseen);
+- the inbox worker's failed delivery (marked) and a successful one (untouched);
+- forwarded text not stored as his;
+- 20-turn truncation (the specialist window bounded at 30 messages, about 5,500 characters, with the latest kept);
+- F03.
+
+Every check looks at the context the scripted model actually received, or at stored rows and Gmail effects.
+
+**Affected suites.** Run via `npm run test:<name>` with a watchdog.
+
+These pass:
+
+- execution (reliability, boundaries, restart, intent), inbox-guards, deploy-runtime, telegram-turn;
+- cross-turn-context, phase5-safety, conversation-context, phase5-recipients, scheduled-edits;
+- calendar-dates, pending-drafts, create-meeting, delete-calendar;
+- agent-routing, agent-engine, security, stage7, stage11;
+- direct-send, proactive-context, memory, no-model-ids, receipt;
+- agent-scenarios, followup-removal, sequences, sequence-send, contacts;
+- chat-history, fold-truncation, email-grounding, message-embeddings.
+
+These still fail at the **same assertion as at base**. They are pre-existing:
+
+- selected-draft `:238`
+- draft-fidelity T04 "subject changed, body kept exactly"
+- command-send `:668`
+- context-search section 4 "the draft is revised". A temporary copy without that one assertion passes every later section. The copy was deleted.
+- people-from-records `:329`
+- goal-delegation `:293`
+- workflow-boundaries: the same `editedIds` assertion, at `:387`
+- optimizations "compression needed no model call of its own"
+- search-everywhere `:113`. Newly run in this stage; it fails at `f227a8e` too.
+
+**Tests converted, not weakened:**
+
+- `test-optimizations`: the specialist-window contract (bounded, newest kept, summary whole).
+- `test-cross-turn-context`:
+  - the retrieval unit tests are removed along with the retrieval;
+  - the attacker memory-injection check is kept;
+  - F03: wording never replaces the open draft.
+- `test-draft-fidelity`: T01, T02, T04, T09, T37–T39 now assert that no code question or keyword evidence is produced before the model.
+- `test-workflow-boundaries`: the prefetch block becomes a `noteCalendarReference` check.
+- `test-context-search`:
+  - sections 0, 5 and 6 assert no search before the model;
+  - section 9 plays the cancel through `discard_pending_draft`.
+
+**Limitations.**
+
+- A true process restart is not simulated. Conversation rows are durable SQLite rows, and the recreate-after-restart case reads them the same way.
+- A code-answered turn detects whether the model loop already stored it by checking for a user row saved after the turn began. Owner updates run one at a time (`telegram_runtime.drain`), so that is sound for owner turns. A B07 deferred workflow only saves assistant rows, so it cannot confuse the check.
+- Undelivered replies are matched to their stored row by text, within the last 20 messages or the current turn. A reply with outcome lines added (`renderEmailOutcomes`) still matches, because the stored prose sits inside the sent text.
+- The specialist window costs up to about 4,000 more input tokens per specialist call than the gated version did, when the chat is busy. It adds no model calls.
+- Live model behaviour, such as recreating from the stored card or asking when two discarded drafts are ambiguous, is verified only with the scripted model. It needs the live validation plan.
+
 ## Next step
 
-1. Commit stage 2, push, open a draft PR and request a Codex review.
-2. Start stage 3 on a branch stacked on stage 2.
+1. Stage 3: commit, push, open a draft PR stacked on #60, request a Codex review.
+2. Stage 4: F05 structured tool outcomes and the `ownerText` TypeError.
+3. Stage 5: integrated regression, docs, the live validation plan and the final report.

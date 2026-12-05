@@ -1,0 +1,104 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { GrammyError, type Context } from "grammy";
+import { ACTIVE_BODY_LIMIT } from "./draft_body.js";
+import { latestMessageId, markReplyUndelivered, saveMessage, shownDraftHeader, userMessageSavedAfter } from "./db.js";
+
+/**
+ * Recent conversation (memory layer 1): every owner turn he got an answer to is in
+ * `messages`, whichever path answered it, so the next turn can read it whatever the
+ * route. The model loop and direct answers save their own turn. A turn answered in code
+ * before any model (a pre-route reply, a code-written question, a refusal) is saved here
+ * when it ends: his words, then anything shown to him during it (a draft card), then the
+ * replies Telegram accepted. A reply the model loop stored that Telegram then refused is
+ * marked as unseen. Nothing here depends on memory_autosave.
+ */
+interface OwnerTurnRecord {
+  since: number;
+  ownerText: string;
+  delivered: string[];
+  /** Replies Telegram refused (failed) or may not have delivered (uncertain). */
+  undelivered: Array<{ text: string; outcome: "failed" | "uncertain" }>;
+  shown: string[];
+  finished: boolean;
+}
+
+const turns = new AsyncLocalStorage<OwnerTurnRecord>();
+
+export function recordingOwnerTurn(): boolean {
+  return turns.getStore()?.finished === false;
+}
+
+/** Runs one owner-typed turn (never forwarded text) and keeps its record. */
+export async function recordOwnerTurn<T>(ctx: Context, ownerText: string, run: () => Promise<T>): Promise<T> {
+  if (recordingOwnerTurn()) {
+    return run();
+  }
+  const record: OwnerTurnRecord = { since: latestMessageId(), ownerText, delivered: [], undelivered: [], shown: [], finished: false };
+  const original = ctx.reply;
+  // Only what Telegram accepted is what he saw.
+  ctx.reply = (async (...args: Parameters<Context["reply"]>) => {
+    try {
+      const sent = await original.apply(ctx, args);
+      record.delivered.push(String(args[0]));
+      return sent;
+    } catch (error) {
+      record.undelivered.push({ text: String(args[0]), outcome: error instanceof GrammyError ? "failed" : "uncertain" });
+      throw error;
+    }
+  }) as Context["reply"];
+  try {
+    return await turns.run(record, run);
+  } finally {
+    ctx.reply = original;
+    finishTurn(record);
+  }
+}
+
+function finishTurn(record: OwnerTurnRecord): void {
+  record.finished = true;
+  if (userMessageSavedAfter(record.since)) {
+    // The model loop or a direct answer recorded this turn and its reply.
+    for (const text of record.shown) saveMessage("assistant", text);
+    for (const { text, outcome } of record.undelivered) markReplyUndelivered(text, outcome, record.since);
+    return;
+  }
+  saveMessage("user", record.ownerText);
+  for (const text of record.shown) saveMessage("assistant", text);
+  if (record.delivered.length > 0) {
+    saveMessage("assistant", record.delivered.join("\n\n"));
+  }
+}
+
+/**
+ * Something shown to him outside a plain reply, such as a draft card, is part of the
+ * conversation. Within a turn answered in code it waits so his message comes first.
+ */
+export function recordShownToOwner(text: string): void {
+  const record = turns.getStore();
+  if (record && !record.finished && !userMessageSavedAfter(record.since)) {
+    record.shown.push(text);
+    return;
+  }
+  saveMessage("assistant", text);
+}
+
+/** The draft card he was shown, as conversation: who, subject and the body he read. */
+export function shownDraftText(draft: {
+  draftId: string;
+  account: string;
+  to: string;
+  cc?: string;
+  subject: string;
+  body: string;
+}): string {
+  const characters = Array.from(draft.body);
+  const cut = characters.length > ACTIVE_BODY_LIMIT;
+  return [
+    `${shownDraftHeader(draft.draftId)} · ${draft.account} mailbox]`,
+    `To: ${draft.to}`,
+    `Cc: ${draft.cc?.trim() || "none"}`,
+    `Subject: ${draft.subject}`,
+    "",
+    cut ? `${characters.slice(0, ACTIVE_BODY_LIMIT).join("")}\n[the rest of this body is not recorded here]` : draft.body,
+  ].join("\n");
+}

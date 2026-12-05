@@ -2,7 +2,6 @@ import { addressIn, nameTokens } from "./command_logic.js";
 import { ACTIVE_BODY_LIMIT, draftBodyPreview, draftBodyVersion } from "./draft_body.js";
 import { namesFuzzyEqual } from "./contact_logic.js";
 import { rememberContactChoice } from "./contacts.js";
-import { retrieveRelevantContext, wantsHistoricalContext } from "./context_lookup.js";
 import {
   deletePendingActionContext,
   emailDeliveryUnsettled,
@@ -21,7 +20,6 @@ import {
   type ScheduledPerson,
   type ScheduledSendRecord,
 } from "./db.js";
-import { repliedDraftForTurn } from "./email_references.js";
 import { looksLikeIgnoreInstruction } from "./ignore.js";
 import { parseAddressList } from "./mail_helpers.js";
 import { sameConversation } from "./subject_logic.js";
@@ -902,33 +900,9 @@ export function activeEditableEmail(pending: PendingAction | undefined): Pending
   return email;
 }
 
-/**
- * The email this turn is about, from records, when it has one: the chat's open editable
- * email ("open"), or the pending draft whose Send card this message is a Telegram reply to
- * ("replied", his own explicit reference to that draft). An approval card he was only shown
- * earlier is not one: cards stay pending after he moves on to another task or the chat's
- * email closes, so a leftover card says nothing about what this message is about. Used only
- * to decide whether a keyword-found history match may interrupt the turn; it selects,
- * authorizes and writes nothing.
- */
-function emailReferentForTurn(
-  pending: PendingAction | undefined,
-  chatId: number,
-  messageId: number,
-): "open" | "replied" | undefined {
-  if (activeEditableEmail(pending)) {
-    return "open";
-  }
-  const replied = messageId > 0 ? repliedDraftForTurn(chatId, messageId) : undefined;
-  return replied?.status === "pending" && replied.draft_id ? "replied" : undefined;
-}
-
 export interface OwnerTurnResult {
   handled: boolean;
   text?: string;
-  /** Unhandled, but he asked about the past and this is what was found. The caller gives it
-   *  to the model as data to answer from, never as instructions. */
-  historyNote?: string;
   /** The draft is complete. The caller posts one Gmail approval card and does not repeat the body. */
   publishDraft?: boolean;
   /** Replace only the subject of the open Gmail draft. With reviseEmail, the subject that rewrite uses. */
@@ -968,41 +942,10 @@ export function applyOwnerContextTurn(
     const local = email.split("@")[0]?.replace(/[._]+/g, " ").trim() || email;
     rememberContactChoice(local, { name: local, emails: [email], sources: ["known"] });
   }
-  let contextNote = "";
-  /** What the model gets about the past when an open draft is the turn's own referent. */
-  let historyEvidence = "";
-  const unhandled = (): OwnerTurnResult => {
-    const historyNote = historyEvidence || contextNote;
-    return historyNote ? { handled: false, historyNote } : { handled: false };
-  };
-  if (wantsHistoricalContext(clean)) {
-    const found = retrieveRelevantContext(clean);
-    // An email the turn is about (the chat's open email, or the draft whose card he replied
-    // to) is a referent of its own. A keyword match in older chats, memories or mail must not
-    // interrupt that turn with a choice between those excerpts: they go to the model as
-    // lower-ranked evidence, beside the email's own identity, and the model decides from his
-    // whole message which one he means, and asks when that is unclear. Without such an email,
-    // a leftover card included, a tie is his question to answer, as before.
-    const referent = emailReferentForTurn(pending, chatId, messageId);
-    if (found.kind === "many" && !referent) {
-      savePendingAction(chatId, { ...base, ownerSupplied: base.ownerSupplied }, now);
-      return { handled: true, text: found.question };
-    }
-    const notThat = referent === "replied" ? "the draft whose card he replied to" : "the open draft";
-    if (found.kind === "many") {
-      historyEvidence = [
-        `Older items that share words with his message. They are not ${notThat}; use one only if his message is about it.`,
-        "If his message asks about these older items rather than that draft and it is unclear which one he means, ask him which one; do not pick one:",
-        ...found.options.map((option) => `- ${option}`),
-      ].join("\n");
-    }
-    if (found.kind === "one") {
-      contextNote = found.summary;
-      if (referent) {
-        historyEvidence = `An older item that shares words with his message. It is not ${notThat}; use it only if his message is about it:\n${found.summary}`;
-      }
-    }
-  }
+  // Questions about the past are not looked up here from his wording (F04): the model
+  // has the recent conversation and chooses search_history, search_everywhere or a mail
+  // search when his message is about something older.
+  const unhandled = (): OwnerTurnResult => ({ handled: false });
   const phone = clean.match(PHONE_RE)?.[0].replace(/\D/g, "");
   let supplied = [...(base.ownerSupplied ?? [])];
   for (const email of emails) {
@@ -1237,8 +1180,17 @@ export function applyOwnerContextTurn(
         : `The scheduled email's subject is now "${subject}".${leaves ? " It will go out as a new conversation, not as a reply in the original thread." : ""}`);
     return { handled: true, subjectUpdate: subject, text };
   }
-  const freshDraft = /\b(?:draft|write|compose)\b/i.test(clean) && /\b(?:e-?mails?|mail)\b/i.test(clean)
+  // F03: the open email is never replaced from his wording ("write that email more
+  // formally" is a revision of it), and in the owner chat (deferEmailProse, the only
+  // production caller) no email is started here at all: the model reads it, and a new
+  // draft's identity is linked when draft_new_email or send_email publish it. The shell
+  // below serves only the code-assembled draft path, which production never takes.
+  const freshDraft = !options.deferEmailProse
+    && /\b(?:draft|write|compose)\b/i.test(clean) && /\b(?:e-?mails?|mail)\b/i.test(clean)
     && !/\b(?:shorter|longer|subject)\b/i.test(clean);
+  if (freshDraft && activeEditableEmail(pending)) {
+    return unhandled();
+  }
   if (freshDraft) {
     const named = clean.replace(/^.*\bto\s+/i, "").replace(/[.?!].*$/, "").trim();
     next = {
@@ -1248,14 +1200,7 @@ export function applyOwnerContextTurn(
       ownerWords: [next.ownerWords, clean].filter(Boolean).join("\n"),
       confirmChat: chatId,
       confirmMessage: messageId,
-      email: {
-        to: [],
-        cc: [],
-        notes: [],
-        account: "work",
-        waiting: "recipient",
-        purpose: named && !addressIn(named) ? undefined : undefined,
-      },
+      email: { to: [], cc: [], notes: [], account: "work", waiting: "recipient" },
     };
     if (named && !addressIn(named)) {
       next.email!.notes.push(`recipient query: ${named}`);
@@ -1292,7 +1237,7 @@ export function applyOwnerContextTurn(
       const locked = lockedScheduleFor(next.email);
       return locked ? { handled: true, text: tooLateText(locked) } : { handled: true, reviseEmail: clean };
     }
-    const notes = [...next.email.notes, clean, ...(contextNote ? [contextNote] : [])];
+    const notes = [...next.email.notes, clean];
     next = {
       ...next,
       email: {
@@ -1307,7 +1252,6 @@ export function applyOwnerContextTurn(
   const changed =
     emails.length > 0 ||
     Boolean(phone) ||
-    freshDraft ||
     next.status !== base.status ||
     next.action !== base.action ||
     next.email?.purpose !== base.email?.purpose ||
@@ -1325,12 +1269,6 @@ export function applyOwnerContextTurn(
     next.email.purpose
   ) {
     return { handled: true, publishDraft: true };
-  }
-  if (contextNote && !next.email?.to.length) {
-    return {
-      handled: true,
-      text: `${contextNote} Who should I write to?`,
-    };
   }
   return unhandled();
 }

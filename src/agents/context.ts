@@ -103,46 +103,22 @@ export function measureTask(message: AgentMessage, deps: Record<string, Dependen
 // ---------------------------------------------------------------- a specialist's own turn
 
 /**
- * A message that only makes sense with the previous exchange: a pronoun or a
- * pointer back ("send it", "that meeting", "the same time"), or a reply that
- * starts like an answer ("yes", "no, Friday", "and also…").
+ * The recent conversation a specialist's turn reads, the same for every request whatever
+ * its wording (no pronoun or keyword gate): his latest messages and the replies he saw,
+ * newest kept first within a fixed budget, with earlier tool output reduced to references.
+ * Budget: the same message count as Aadi's window (30), at most 4,000 characters each (a
+ * whole draft body) and 16,000 in all, about 4,000 tokens; Aadi's own window is up to 30
+ * messages and 8,000 tokens. Measured in test-conversation-context: 20 short turns
+ * fill about 5,000 characters.
  */
-const FOLLOW_UP =
-  /\b(?:it|them|him|her|those|these|same|again|instead|also|too|above|previous|earlier|last one|(?:this|that)(?!\s+(?:week|weekend|month|morning|afternoon|evening|night|year|quarter|time|(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b)|the (?:email|mail|meeting|draft|message|event|reminder|task|one|thread|doc|document|account|build|reply))\b/i;
-const ANSWER_LIKE = /^(?:yes|yeah|yep|no|nope|ok|okay|sure|and|also|then|but|actually|instead)\b/i;
+export const RECENT_MESSAGES = 30;
+export const RECENT_MESSAGE_CHARS = 4_000;
+export const RECENT_TOTAL_CHARS = 16_000;
+/** The running summary of older conversation is written under 250 words; this is its cap. */
+const SUMMARY_CHARS = 2_000;
 
-export function looksLikeFollowUp(text: string): boolean {
-  const words = text.trim().split(/\s+/).filter(Boolean);
-  return ANSWER_LIKE.test(text.trim()) || (words.length <= 25 && FOLLOW_UP.test(text));
-}
-
-const EXCHANGE_CHARS = 700;
-const SUMMARY_FACT_CHARS = 400;
-const STOPWORDS = new Set(["the", "and", "for", "that", "this", "with", "from", "what", "when", "about", "have", "your", "please", "can", "you", "my", "me"]);
-
-function keywords(text: string): Set<string> {
-  return new Set(
-    text
-      .toLowerCase()
-      .split(/[^a-z0-9@.]+/)
-      .filter((word) => word.length > 2 && !STOPWORDS.has(word)),
-  );
-}
-
-/** Sentences of the running summary that share a word with the request. */
-export function relevantFacts(summary: string, request: string): string {
-  if (!summary.trim()) {
-    return "";
-  }
-  const wanted = keywords(request);
-  if (wanted.size === 0) {
-    return "";
-  }
-  const facts = summary
-    .split(/(?<=[.!?])\s+|\n+/)
-    .filter((sentence) => [...keywords(sentence)].some((word) => wanted.has(word)));
-  const joined = facts.join(" ").trim();
-  return joined.length <= SUMMARY_FACT_CHARS ? joined : `${joined.slice(0, SUMMARY_FACT_CHARS - 1)}…`;
+function clipped(text: string, limit: number): string {
+  return text.length <= limit ? text : `${text.slice(0, limit - 1)}…`;
 }
 
 export interface SpecialistHistory {
@@ -155,9 +131,9 @@ export interface SpecialistHistory {
 }
 
 /**
- * The part of the recent conversation a specialist's turn gets. Nothing when
- * the request stands alone; the previous exchange (clipped) when it plainly
- * follows on, with earlier tool output reduced to references.
+ * The part of the conversation a specialist's turn gets: the bounded recent window and
+ * the running summary of what came before it, the same projection for every request.
+ * The request itself never decides how much of the chat is seen.
  */
 export function historyForSpecialist(
   request: string,
@@ -166,35 +142,33 @@ export function historyForSpecialist(
   startedAt = Date.now(),
 ): SpecialistHistory {
   const fullText = `${runningSummary}\n${recent.map((message) => message.content).join("\n")}`;
-  let kept: StoredMessage[] = [];
   const refs = new Set<string>();
-  if (looksLikeFollowUp(request) && recent.length > 0) {
-    // The last exchange: Vishnu's previous message and what came after it.
-    let start = recent.length - 1;
-    while (start > 0 && recent[start]!.role !== "user") {
-      start -= 1;
-    }
-    const exchange = recent.slice(Math.max(0, start - 2), recent.length);
-    for (const message of exchange) {
-      if (message.role === "tool") {
-        for (const ref of extractRefs(message.content)) {
-          refs.add(ref);
-        }
-        continue;
+  const conversation: StoredMessage[] = [];
+  for (const message of recent) {
+    if (message.role === "tool") {
+      for (const ref of extractRefs(message.content)) {
+        refs.add(ref);
       }
-      kept.push({
-        ...message,
-        content: message.content.length <= EXCHANGE_CHARS ? message.content : `${message.content.slice(0, EXCHANGE_CHARS - 1)}…`,
-      });
+      continue;
     }
-    kept = kept.slice(-4);
+    conversation.push({ ...message, content: clipped(message.content, RECENT_MESSAGE_CHARS) });
   }
-  const summary = relevantFacts(runningSummary, request);
+  // Newest first until the budget is spent; the latest exchange is always kept.
+  const kept: StoredMessage[] = [];
+  let total = 0;
+  for (const message of conversation.slice(-RECENT_MESSAGES).reverse()) {
+    if (kept.length >= 2 && total + message.content.length > RECENT_TOTAL_CHARS) {
+      break;
+    }
+    kept.unshift(message);
+    total += message.content.length;
+  }
+  const summary = clipped(runningSummary.trim(), SUMMARY_CHARS);
   const keptText = `${summary}\n${kept.map((message) => message.content).join("\n")}\n${[...refs].join(" ")}`;
   return {
     messages: kept,
     summary,
-    refs: [...refs].slice(0, 8),
+    refs: [...refs].slice(-8),
     measure: {
       originalTokens: estimateTokens(fullText) + estimateTokens(request),
       compressedTokens: estimateTokens(keptText) + estimateTokens(request),

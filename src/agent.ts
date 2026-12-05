@@ -722,8 +722,8 @@ async function runAgentLoop(
   const basePrompt = specialist ? await specialist.prompt() : await readAadiPrompt();
   const recentUpload = recentUploadLine();
   const memories = memoryContextLine(userText);
-  // A specialist's own turn gets only what the request needs from the chat,
-  // never the whole conversation. Aadi keeps its full window.
+  // A specialist's own turn gets the same bounded recent window whatever the request
+  // says, with earlier tool output as references. Aadi keeps its full folded window.
   let history: { summary: string; messages: StoredMessage[] };
   let historyRefs: string[] = [];
   if (specialist && !options.delegation && options.skipHistory !== true) {
@@ -768,7 +768,7 @@ async function runAgentLoop(
       "If Vishnu asked a specific question about a document or photo, answer only that question. Do not dump a full summary unless he asked for a summary.",
       memories,
       history.summary
-        ? `Earlier conversation summary:\n${history.summary}`
+        ? `Summary of older conversation, before the recent messages (the recent messages and current records come first when they differ):\n${history.summary}`
         : "",
       historyRefs.length > 0
         ? `Earlier tool results referenced (open with your tools if needed): ${historyRefs.join(", ")}`

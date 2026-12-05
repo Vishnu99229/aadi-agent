@@ -1756,6 +1756,83 @@ export function saveMessage(
   insertMessage.run(role, content, role === "tool" ? toolName ?? "tool" : null);
 }
 
+/** The newest conversation row, so a turn can tell what it saved itself. */
+export function latestMessageId(): number {
+  const row = db.prepare("SELECT COALESCE(MAX(id), 0) AS id FROM messages").get() as { id: number };
+  return row.id;
+}
+
+const UNDELIVERED_NOTES = {
+  failed: "[Not delivered by Telegram: Vishnu has not seen this reply]\n",
+  uncertain: "[Delivery by Telegram uncertain: Vishnu may not have seen this reply]\n",
+} as const;
+
+/**
+ * A stored reply Telegram did not deliver stays in the conversation, marked as unseen, so
+ * the next turn never treats it as something he read. Marks the newest assistant row,
+ * after `afterId` (default: the last 20 messages), that holds or is held by `text`.
+ */
+export function markReplyUndelivered(text: string, outcome: "failed" | "uncertain", afterId?: number): boolean {
+  const sent = text.trim();
+  if (!sent) return false;
+  const after = afterId ?? Math.max(0, latestMessageId() - 20);
+  const result = db.prepare(
+    `UPDATE messages SET content = ? || content WHERE id = (
+       SELECT id FROM messages
+       WHERE role = 'assistant' AND id > ? AND length(trim(content)) > 0
+         AND (instr(?, trim(content)) > 0 OR instr(content, ?) > 0)
+         AND substr(content, 1, ?) != ? AND substr(content, 1, ?) != ?
+       ORDER BY id DESC LIMIT 1)`,
+  ).run(
+    UNDELIVERED_NOTES[outcome], after, sent, sent,
+    UNDELIVERED_NOTES.failed.length, UNDELIVERED_NOTES.failed,
+    UNDELIVERED_NOTES.uncertain.length, UNDELIVERED_NOTES.uncertain,
+  );
+  return result.changes > 0;
+}
+
+/** Whether a path (the model loop, a direct answer) already saved the owner's message. */
+export function userMessageSavedAfter(id: number): boolean {
+  return db.prepare("SELECT 1 FROM messages WHERE id > ? AND role = 'user' LIMIT 1").get(id) !== undefined;
+}
+
+/** The header of a draft shown to him for approval, as recorded in the conversation. */
+export function shownDraftHeader(draftId: string): string {
+  return `[Draft shown to Vishnu for approval · draft ${draftId}`;
+}
+
+/**
+ * He asked for a discarded draft's content to be forgotten: its recorded cards and the
+ * tool output about that draft keep only that a draft existed. Rows and their embeddings
+ * are rewritten, not left searchable. Returns how many rows were changed.
+ */
+export function forgetShownDraftContent(draftId: string): number {
+  const header = shownDraftHeader(draftId);
+  // The exact id, never a longer one that starts with it (draft-1 is not draft-12).
+  const escaped = draftId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const exact = new RegExp(`(?:^|[^\\w-])${escaped}(?:[^\\w-]|$)`);
+  return db.transaction(() => {
+    const rows = (db.prepare(
+      `SELECT id, role, content FROM messages
+       WHERE (role = 'assistant' AND substr(content, 1, ?) = ?)
+          OR (role = 'tool' AND instr(content, ?) > 0)`,
+    ).all(`${header} ·`.length, `${header} ·`, draftId) as Array<{ id: number; role: string; content: string }>)
+      .filter((row) => row.role === "assistant" || exact.test(row.content));
+    const stub = db.prepare("UPDATE messages SET content = ? WHERE id = ?");
+    const dropVector = db.prepare("DELETE FROM message_embeddings WHERE message_id = ?");
+    for (const row of rows) {
+      stub.run(
+        row.role === "tool"
+          ? `[Tool output about draft ${draftId}: content forgotten at Vishnu's request]`
+          : `${header}: content forgotten at Vishnu's request]`,
+        row.id,
+      );
+      dropVector.run(row.id);
+    }
+    return rows.length;
+  }).immediate();
+}
+
 export function getRecentMessages(limit = 10): StoredMessage[] {
   const safeLimit = Math.max(0, Math.floor(limit));
   const rows = db

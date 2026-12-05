@@ -253,6 +253,10 @@ function decide(
     .filter((mailbox) => pickedFor.has(mailbox.email) || mailboxMatches(mailbox, tokens));
   if (matches.length === 0) return undefined;
   if (matches.length === 1) return { kind: "one", mailbox: matches[0]!, tier };
+  // His own answer to "Which <name>?" for exactly this name, kept for an hour, settles the
+  // same tie again (B02). It is never a different name's answer and never permanent.
+  const chosen = matches.filter((mailbox) => pickedFor.has(mailbox.email));
+  if (chosen.length === 1) return { kind: "one", mailbox: chosen[0]!, tier };
   return { kind: "many", options: matches };
 }
 
@@ -273,13 +277,14 @@ export async function resolvePersonFromFacts(query: string, context: PeopleConte
   }
   const tokens = nameTokens(query);
   if (tokens.length === 0) return { kind: "none", reason: "no_match" };
-  const inConversation = decide(conversation, tokens, "conversation");
+  const picked = new Set((chosenContact(query)?.emails ?? []).map(lower));
+  // A pick only breaks a tie among people already in the conversation; it adds no one.
+  const inConversation = decide(conversation, tokens, "conversation", new Set([...picked].filter((email) => conversation.has(email))));
   if (inConversation) return inConversation;
   const saved = eligible(savedPeople(query, tokens), selfAddresses);
   for (const [email, name] of await sentPeople(tokens)) {
     if (!selfAddresses.has(email) && !isSelfEmail(email) && !isAutomatedAddress(email)) add(saved, { email, name });
   }
-  const picked = new Set((chosenContact(query)?.emails ?? []).map(lower));
   return decide(saved, tokens, "saved", picked) ?? { kind: "none", reason: "no_match" };
 }
 
