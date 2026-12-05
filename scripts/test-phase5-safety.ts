@@ -15,7 +15,7 @@
  * does nothing destructive before it, and enforces identity and authority after it.
  */
 import { check, counts, finish, gmailDrafts, gmailLog, calendarGuests, calendarLog, OWNER, say, setAfterTools, setDecide, type Step } from "./phase5_harness.ts";
-import { rememberBookedMeeting } from "../src/action_context.ts";
+import { clearPendingAction, getPendingAction, rememberBookedMeeting, savePendingAction } from "../src/action_context.ts";
 import { createReminder, createScheduledSend, getReminder, transitionScheduledSend } from "../src/db.ts";
 
 const ASHWINI = "ashwini.pai@acme.example";
@@ -291,6 +291,49 @@ console.log("- F02 review: \"the Meera meeting\" keeps its name when Meera is th
   const patch = calendarLog.patches.at(-1);
   check(counts().patches === before.patches + 1 && patch?.eventId === "evt-meera", `the named meeting is changed, not the active one (${JSON.stringify(patch)}; ${JSON.stringify(result.replies.map((reply) => reply.text))})`);
   check(calendarGuests.get("evt-now")?.includes("meera@acme.example") === true, "the active meeting keeps Meera");
+}
+
+console.log("- F02 review: a removal naming a booked meeting changes that meeting, not the one being scheduled");
+{
+  const pendingMeeting = () => savePendingAction(OWNER, {
+    action: "create_meeting",
+    status: "open",
+    ownerWords: "Book a planning call with Meera and Lee.",
+    confirmChat: OWNER,
+    confirmMessage: 1,
+    updatedAt: new Date().toISOString(),
+    meeting: {
+      title: "Planning call",
+      calendar: "work",
+      waiting: "time",
+      resolutionAttempts: {},
+      attendees: [
+        { query: "Meera", name: "Meera", email: "meera@acme.example", resolved: true },
+        { query: "Lee", name: "Lee", email: "lee@acme.example", resolved: true },
+      ],
+    },
+  });
+  const pendingGuests = () => (getPendingAction(OWNER)?.meeting?.attendees ?? []).map((person) => person.email);
+  calendarGuests.set("evt-acme", ["rahul@acme.example", "meera@acme.example"]);
+  pendingMeeting();
+  let before = counts();
+  setDecide((): Step => ({ tools: [{ name: "change_meeting_attendees", input: { operation: "remove", person: "Meera", meeting: "Acme meeting" } }] }));
+  const named = await say("Remove Meera from the Acme meeting.");
+  let patch = calendarLog.patches.at(-1);
+  check(counts().patches === before.patches + 1 && patch?.eventId === "evt-acme" && !patch.attendees.includes("meera@acme.example"), `the named Acme sync lost Meera (${JSON.stringify(patch)})`);
+  check(pendingGuests().includes("meera@acme.example"), `the meeting being scheduled keeps Meera (${JSON.stringify(pendingGuests())})`);
+  check(!named.replies.some((reply) => /pending meeting/.test(reply.text)), "no reply claims the pending meeting changed");
+
+  // Unnamed, or named by its own title, it is still the meeting being scheduled: no calendar call.
+  for (const words of ["Remove Meera", "Remove Meera from the planning call."]) {
+    pendingMeeting();
+    before = counts();
+    setDecide((): Step => ({ text: "The model was not needed." }));
+    const result = await say(words);
+    check(counts().patches === before.patches && !pendingGuests().includes("meera@acme.example"), `"${words}" changes only the meeting being scheduled (${JSON.stringify(pendingGuests())}, patches ${counts().patches - before.patches})`);
+    check(result.replies.some((reply) => /Removed Meera from the pending meeting/.test(reply.text)), "and says so");
+  }
+  clearPendingAction(OWNER);
 }
 
 finish("test-phase5-safety");
