@@ -37,12 +37,14 @@ export function takeUpdate(): InboxRow | undefined {
   return db.prepare(`UPDATE telegram_inbox SET state='running',started=? WHERE seq=(
     SELECT seq FROM telegram_inbox WHERE state='queued' ORDER BY seq LIMIT 1) RETURNING *`).get(Date.now()) as InboxRow | undefined;
 }
-export function finishUpdate(seq: number, state: "completed" | "failed" | "uncertain"): void {
+export const finishUpdate = db.transaction((seq: number, state: "completed" | "failed" | "uncertain") => {
   db.prepare(`UPDATE telegram_inbox SET state=CASE WHEN failed=1 AND @state='completed' THEN 'failed' ELSE @state END,
     response=CASE WHEN @state='completed' AND failed=0 THEN response END,
     delivery=CASE WHEN (@state!='completed' OR failed=1) AND delivery='queued' THEN 'failed' ELSE delivery END,
     payload=NULL WHERE seq=@seq AND state='running'`).run({ state, seq });
-}
+  db.prepare(`UPDATE chat_turns SET outcome='failed',ended_at=CURRENT_TIMESTAMP
+    WHERE outcome='running' AND id=(SELECT turn_id FROM telegram_inbox WHERE seq=? AND state IN ('failed','uncertain'))`).run(seq);
+});
 export function attachInboxTurn(turnId: number): void {
   const seq = active.getStore();
   if (seq !== undefined) db.prepare("UPDATE telegram_inbox SET turn_id=? WHERE seq=?").run(turnId, seq);

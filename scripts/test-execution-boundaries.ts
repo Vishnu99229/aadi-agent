@@ -1,3 +1,4 @@
+import { startTrace, trace, withCorrelation } from "../src/execution_trace.ts";
 // Exercise the public runtime against a fake grammY Bot API and isolated storage.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -7,11 +8,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import Database from "better-sqlite3";
 import { Bot } from "grammy";
 import type { Update } from "grammy/types";
-import { createReminder, transitionReminderStatus, db } from "../src/db.ts";
+import { beginChatTurn, createReminder, transitionReminderStatus, db } from "../src/db.ts";
 import { ExecutionBudget } from "../src/execution_budget.ts";
 import { trackExternalWrite } from "../src/lifecycle.ts";
 import { progress } from "../src/runtime_progress.ts";
-import { finishUpdate, inUpdate, persistUpdates, queueReply, takeUpdate } from "../src/telegram_inbox.ts";
+import { finishReply, takeReply, finishUpdate, inUpdate, persistUpdates, queueReply, takeUpdate } from "../src/telegram_inbox.ts";
 import { TelegramRuntime } from "../src/telegram_runtime.ts";
 import { deliveryMs, transport } from "../src/telegram_transport.ts";
 
@@ -30,6 +31,43 @@ async function until(predicate: () => boolean) {
 }
 function state(id: number) {
   return db.prepare("SELECT state,delivery FROM telegram_inbox WHERE update_id=?").get(id) as { state:string; delivery:string };
+}
+
+function testExecutionAndDeliveryStates() {
+  for (const [id, terminal] of ["delivered", "failed", "uncertain", "expired", "interrupted"].entries()) {
+    persistUpdates.immediate([message(100 + id)], owner);
+    const row = takeUpdate()!;
+    const turnId = beginChatTurn();
+    const outcome = () => (db.prepare("SELECT outcome FROM chat_turns WHERE id=?").get(turnId) as {outcome:string}).outcome;
+    inUpdate(row, () => queueReply(owner, "sample", turnId, Date.now()));
+    assert.equal(takeReply(), undefined);
+    if (terminal === "interrupted") {
+      finishUpdate(row.seq, "uncertain");
+      assert.equal(takeReply(), undefined);
+      assert.equal(outcome(), "failed");
+      continue;
+    }
+    finishUpdate(row.seq, "completed");
+    assert.equal(outcome(), "running");
+    const delivery = takeReply()!;
+    assert.equal(outcome(), "running");
+    finishReply(delivery, terminal as "delivered" | "failed" | "uncertain" | "expired");
+    assert.equal(outcome(), terminal === "delivered" ? "ok" : "failed");
+    assert.deepEqual(state(100 + id), {state:"completed", delivery:terminal});
+  }
+  console.log("PASS handler completion, delivery claim, ack, rejection, expiry and lost ack have distinct records");
+}
+
+function testTelemetry() {
+  const stop = startTrace(db);
+  withCorrelation("telegram:fixture", () => {
+    for (let i=0; i<600; i++) trace("test.phase", i);
+  });
+  stop();
+  const events = db.prepare("SELECT at,execution,phase,value FROM execution_events WHERE phase='test.phase'").all() as {at:string;execution:string;value:number}[];
+  assert(events.length > 0 && events.length <= 512);
+  assert(events.every(event => event.execution === "telegram:fixture" && event.at.endsWith("Z") && typeof event.value === "number"));
+  console.log("PASS correlated UTC metadata and bounded trace buffer");
 }
 
 async function testDrainAndDelivery() {
@@ -117,6 +155,8 @@ async function testDuplicateReminderTap() {
   assert.equal((db.prepare("SELECT count(*) n FROM reminders WHERE status='pending'").get() as {n:number}).n, 1);
   console.log("PASS duplicate reminder tap after lost acknowledgement creates one snooze");
 }
+testTelemetry();
+testExecutionAndDeliveryStates();
 await testDuplicateReminderTap();
 await testBusyDeadline();
 await testDrainAndDelivery();
