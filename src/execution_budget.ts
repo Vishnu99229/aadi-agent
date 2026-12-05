@@ -18,7 +18,7 @@ export class ExecutionBudget {
   readonly controller = new AbortController();
   readonly end: number;
   private timer: NodeJS.Timeout;
-  constructor(ms: number) {
+  constructor(ms: number, readonly options: { externalWrites?: false } = {}) {
     this.end = Date.now() + ms;
     this.timer = setTimeout(() => this.expire(), ms);
     this.timer.unref();

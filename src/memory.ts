@@ -28,6 +28,11 @@ import {
   type AccountRecord,
 } from "./account_logic.js";
 import { completeBackground } from "./llm.js";
+import { checkExecution, ExecutionBudget, milliseconds } from "./execution_budget.js";
+import { trace } from "./execution_trace.js";
+import { runDetachedBackground } from "./governor.js";
+import { isShuttingDown } from "./lifecycle.js";
+import { trackJobWork } from "./scheduler.js";
 import { assertTestSeam } from "./test_seam.js";
 import {
   installCaptionEditFallback,
@@ -351,6 +356,22 @@ export async function captureFromUserMessage(userText: string, turn: CaptureTurn
     console.log(`Memory capture: skipped (${JOB.memoryAutosave} is not set)`);
     return;
   }
+  if (isShuttingDown()) return;
+  // Admit the handoff only while the originating turn still has authority.
+  checkExecution();
+  const budget = new ExecutionBudget(milliseconds("MEMORY_AUTOSAVE_TIMEOUT_MS", 30_000), { externalWrites: false });
+  await trackJobWork(runDetachedBackground(() => budget.run(async () => {
+    trace("memory.autosave.start");
+    try {
+      await captureFacts(userText);
+    } finally {
+      trace(budget.controller.signal.aborted ? "memory.autosave.expired" : "memory.autosave.settle");
+      budget.close();
+    }
+  })));
+}
+
+async function captureFacts(userText: string): Promise<void> {
   // The same kind of candidates save_memory shows the model, with their ids.
   const candidates = memoryCandidates(userText);
   let facts: ExtractedFact[];
@@ -368,7 +389,9 @@ export async function captureFromUserMessage(userText: string, turn: CaptureTurn
   ]
     .filter((item) => !isSensitiveMemoryText(item.content))
     .slice(0, 2);
+  if (isShuttingDown()) return;
   for (const fact of toSave) {
+    checkExecution();
     // An update only of a memory it was shown; any other id is saved as new.
     const target = validUpdateTarget(fact, candidateIds);
     if (fact.action === "update" && target === undefined) {

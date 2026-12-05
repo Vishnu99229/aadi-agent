@@ -297,6 +297,11 @@ export async function runWithPriority<T>(priority: Priority, fn: () => Promise<T
   }
 }
 
+/** Deferred work owns its queue time and yields to the turn that started it. */
+export function runDetachedBackground<T>(fn: () => Promise<T>): Promise<T> {
+  return context.run({ priority: "background" }, fn);
+}
+
 /** Measures queue time for one piece of work (a turn, a goal loop). */
 export async function measuringQueue<T>(fn: () => Promise<T>): Promise<{ value: T; queueMs: number }> {
   const queue = { ms: 0 };

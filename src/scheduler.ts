@@ -30,7 +30,7 @@ const clockInFlight = new Set<string>();
 /** Job runs in progress, so a graceful shutdown can let them finish (up to its cap). */
 const activeTicks = new Set<Promise<unknown>>();
 
-function trackTick<T>(work: Promise<T>): Promise<T> {
+export function trackJobWork<T>(work: Promise<T>): Promise<T> {
   activeTicks.add(work);
   work.then(
     () => activeTicks.delete(work),
@@ -409,7 +409,7 @@ export function everyMs(
     stats.started += 1;
     const startedAt = Date.now();
     try {
-      await trackTick(ownedJob(name, timeoutMs, dueAt, () => runWithPriority(priorityForJob(name), fn)));
+      await trackJobWork(ownedJob(name, timeoutMs, dueAt, () => runWithPriority(priorityForJob(name), fn)));
       stats.succeeded += 1;
       recordJobRun(name, "ok");
       if (process.env.AADI_DB_PATH !== ":memory:") {
@@ -457,7 +457,7 @@ export async function runTrackedJob(
   }
   clockInFlight.add(name);
   try {
-    await trackTick(ownedJob(name, timeoutMs, dueAt, () => runWithPriority(priorityForJob(name), fn)));
+    await trackJobWork(ownedJob(name, timeoutMs, dueAt, () => runWithPriority(priorityForJob(name), fn)));
     recordJobRun(name, "ok");
   } catch (error) {
     recordJobFailure(name, error);

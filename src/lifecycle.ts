@@ -54,7 +54,7 @@ export function isShuttingDown(): boolean {
 /** May an external write (Gmail, Calendar) start here and now? */
 export function externalWritesOpen(): boolean {
   const budget = executionBudget();
-  if (budget && (budget.controller.signal.aborted || Date.now() >= budget.end)) return false;
+  if (budget && (budget.options.externalWrites === false || budget.controller.signal.aborted || Date.now() >= budget.end)) return false;
   if (admission === "open") {
     return true;
   }
