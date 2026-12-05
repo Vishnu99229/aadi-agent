@@ -79,6 +79,7 @@ import {
   redactAllSecrets,
   stubLongToolOutputs,
 } from "./chat_history.js";
+import { saveOwnerMessageFirst } from "./conversation_record.js";
 import { maybeShadowFoldSummary } from "./local_model.js";
 import { assertTestSeam } from "./test_seam.js";
 
@@ -648,9 +649,7 @@ export async function runAgent(
       { ...options, saveUserMessage: false, saveAssistantMessage: false, report: localReport },
       { model: plan.model, readTools: plan.readTools, deadline: startedAt + plan.model.totalTimeoutMs },
     );
-    if (options.saveUserMessage ?? true) {
-      saveMessage("user", userText);
-    }
+    saveTurnOpening(userText, options.saveUserMessage ?? true, options.saveAssistantMessage ?? true);
     if (options.saveAssistantMessage ?? true) {
       saveMessage("assistant", reply);
     }
@@ -670,6 +669,18 @@ export async function runAgent(
       `local model: agent=${options.modelAgent} model=${plan.model.model} fell back to cloud reason=${note} ms=${Date.now() - startedAt}`,
     );
     return withLine(await runAgentLoop(userText, options), LOCAL_NOTES[note]);
+  }
+}
+
+/**
+ * The turn's opening row: the prompt, when the run stores it. A run that stores only its
+ * reply, inside his own turn, stores his own words first so the reply never precedes them.
+ */
+function saveTurnOpening(userText: string, saveUser: boolean, saveAssistant: boolean): void {
+  if (saveUser) {
+    saveMessage("user", userText);
+  } else if (saveAssistant) {
+    saveOwnerMessageFirst();
   }
 }
 
@@ -721,9 +732,7 @@ async function runAgentLoop(
     // Never another model in its place, and checked before history is loaded or
     // folded: he is told, in code, with no model call of any kind.
     console.log(`agent model: ${resolved.primaryRole} is not set; answered in code.`);
-    if (saveUserMessage) {
-      saveMessage("user", userText);
-    }
+    saveTurnOpening(userText, saveUserMessage, saveAssistantMessage);
     return saveReply(noModelMessage(resolved.primaryRole), saveAssistantMessage);
   }
   const basePrompt = specialist ? await specialist.prompt() : await readAadiPrompt();
@@ -753,9 +762,7 @@ async function runAgentLoop(
   } else {
     history = await historyForAgent(options.skipHistory === true);
   }
-  if (saveUserMessage) {
-    saveMessage("user", userText);
-  }
+  saveTurnOpening(userText, saveUserMessage, saveAssistantMessage);
   const system = {
     cacheable: basePrompt.trim(),
     dynamic: [

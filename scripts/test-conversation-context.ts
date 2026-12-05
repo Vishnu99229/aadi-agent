@@ -12,6 +12,9 @@ import { finishReply, type InboxRow } from "../src/telegram_inbox.ts";
 import { CONVERSATION_SUMMARY_KEY, CONVERSATION_SUMMARY_UNTIL_KEY, getRecentMessages, getSetting, latestMessageId, setSetting } from "../src/db.ts";
 import { ACTIVE_BODY_LIMIT } from "../src/draft_body.ts";
 import { RECENT_MESSAGES, RECENT_TOTAL_CHARS } from "../src/agents/context.ts";
+import { bot } from "../src/bot.ts";
+import { nextMessageId } from "./fakes.ts";
+import { clearRoleModel, JOB, setRoleModel } from "../src/model_settings.ts";
 
 /** Everything the call could read: earlier turns and the per-turn context. */
 const seen = (call: ModelCall | undefined) => `${call?.history.join("\n") ?? ""}\n${call?.dynamic ?? ""}`;
@@ -293,6 +296,37 @@ console.log("- B01 review: forgetting a draft already folded into the summary cl
   const newer = await draftThrough("ines@acme.example", "Offsite venue", "Hi Ines,\n\nThe venue budget is 9 lakh.\n\nThanks,\nVishnu");
   await discardThrough(newer, "Discard it and forget what it said.", true);
   check(getSetting(CONVERSATION_SUMMARY_KEY) === "Earlier: Vishnu planned the Q3 offsite.", "a summary that never held it is kept");
+}
+
+console.log("- B04 review: an edit through the card's Edit button keeps his words ahead of the reply, stored once");
+{
+  const draftId = await draftThrough("oren@acme.example", "Renewal call", "Hi Oren,\n\nCan we talk about the renewal on Monday?\n\nThanks,\nVishnu");
+  const edit = sent.flatMap((message) => message.buttons).filter((data) => data.startsWith("approval:edit:")).at(-1);
+  check(edit !== undefined, `the draft card has an Edit button (${edit})`);
+  const id = nextMessageId();
+  await bot.handleUpdate({
+    update_id: id,
+    callback_query: {
+      id: String(id),
+      chat_instance: "test",
+      from: { id: OWNER, is_bot: false, first_name: "Vishnu" },
+      message: { message_id: nextMessageId(), date: 0, chat: { id: OWNER, type: "private", first_name: "Vishnu" }, text: "card" },
+      data: edit!,
+    },
+  } as never);
+  const since = latestMessageId();
+  // The revision runs on its own job's model, set only for this turn.
+  setRoleModel(JOB.draftRevision, "anthropic", "test-model-b", "test");
+  setDecide((): Step => ({ text: "Moved the renewal call to Tuesday in the draft." }));
+  await say("Make it Tuesday instead of Monday.");
+  clearRoleModel(JOB.draftRevision, "test");
+  const rows = getRecentMessages(20).filter((row) => row.id > since && (row.role === "user" || row.role === "assistant"));
+  const mine = rows.findIndex((row) => row.role === "user" && row.content.includes("Make it Tuesday instead of Monday."));
+  const reply = rows.map((row, index) => ({ row, index })).filter(({ row }) => row.role === "assistant" && row.content.includes("Moved the renewal call to Tuesday"));
+  check(mine >= 0, `his edit request is in the conversation (${JSON.stringify(rows.map((row) => `${row.role}: ${row.content.slice(0, 60)}`))})`);
+  check(reply.length === 1, `the reply is stored once (${reply.length})`);
+  check(mine >= 0 && reply.length > 0 && mine < reply[0]!.index, "his words come before the reply");
+  check(!rows.some((row) => row.role === "user" && row.content.includes(draftId) && row.content.includes("Hi Oren")), "the edit instruction built around the draft is not stored as his words");
 }
 
 // ------------------------------------------------------------------ B04: more cases

@@ -674,6 +674,30 @@ export async function noteCalendarReference(input: {
 }
 
 /**
+ * Whether the meeting he named in a removal is a booked one, and not the meeting being
+ * scheduled: "Remove Meera from the Acme sync" while a new meeting with Meera is pending.
+ * The same binder as change_meeting_attendees; no wording of its own. Unnamed ("from
+ * it"), or named by the pending meeting's own title, it is the pending meeting.
+ */
+export async function bookedMeetingNamed(
+  chatId: number,
+  phrase: string,
+  pendingTitle: string | undefined,
+  now = new Date(),
+): Promise<boolean> {
+  const cues = meetingCues(referencePhrase(phrase), now);
+  if (cues.tokens.length === 0 && !namesADay(cues)) {
+    return false;
+  }
+  const own = pendingTitle ? nameTokens(pendingTitle) : [];
+  if (!namesADay(cues) && own.length > 0 && cues.tokens.every((token) => tokenIn(own, token))) {
+    return false;
+  }
+  const resolved = await resolveMeetingReference({ chatId, text: phrase, now });
+  return resolved.kind !== "none";
+}
+
+/**
  * Changes the guest list of one meeting: the model read his message as an attendee edit
  * and passed the change as structured fields (change_meeting_attendees). The meeting is
  * bound here, deterministically: named by title or day, or else the one this chat is

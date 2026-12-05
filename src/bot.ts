@@ -26,6 +26,7 @@ import { runCapability, runOwnerTurn, tryDirectAnswer, type Route } from "./agen
 import { parseSettingPhrase } from "./settings_logic.js";
 import {
   applyOwnerContextTurn,
+  pendingMeetingRemoval,
   continuePendingAction,
   focusSelectedDraft,
   getPendingAction,
@@ -34,7 +35,7 @@ import {
   savePendingAction,
 } from "./action_context.js";
 import { bindPhotoForTurn, bindRepliedMessageForTurn, recordOwnerTypedEmailAddresses, repliedDraftForTurn } from "./email_references.js";
-import { attendeesForEmailDraft, attendeesForNewMeeting, noteCalendarReference } from "./owner_calendar.js";
+import { attendeesForEmailDraft, attendeesForNewMeeting, bookedMeetingNamed, noteCalendarReference } from "./owner_calendar.js";
 import { noteRepliedPeople } from "./recipient_facts.js";
 import { closedDraftMiss, draftReadMiss, linkedDraftWriteInProgress, publishReadyDraft, tryReviseLinkedDraft } from "./context_draft.js";
 import { routeMiss, type PreRouteResult } from "./pre_route.js";
@@ -1613,12 +1614,25 @@ async function handleUserText(
         );
         return;
       }
+      // "Remove Meera from the Acme sync" while a new meeting with Meera is pending: the
+      // meeting he named is bound first, as before F02, so the pending meeting's shortcut
+      // never changes the wrong guest list. If it can't be bound, code doesn't decide.
+      const removal = recovery ? undefined : pendingMeetingRemoval(ctx.chat.id, userText);
+      let meetingNamedElsewhere = false;
+      if (removal?.from) {
+        try {
+          meetingNamedElsewhere = await bookedMeetingNamed(ctx.chat.id, removal.from, removal.pendingTitle);
+        } catch (error) {
+          console.warn(`Meeting reference check failed; leaving the removal to the model: ${error instanceof Error ? error.message : String(error)}`);
+          meetingNamedElsewhere = true;
+        }
+      }
       const contextTurn = recovery ? { handled: false } : applyOwnerContextTurn(
         ctx.chat.id,
         userText,
         ctx.message.message_id,
         undefined,
-        { deferEmailProse: true },
+        { deferEmailProse: true, meetingNamedElsewhere },
       );
       if (contextTurn.recoveryNote) recovery = routeMiss(contextTurn.recoveryNote, { scope: "read_only" });
       if (!recovery && contextTurn.fieldDraft) {

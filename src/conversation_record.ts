@@ -70,6 +70,21 @@ function finishTurn(record: OwnerTurnRecord): void {
 }
 
 /**
+ * A run inside his turn that stores its reply but not its own prompt (the Edit button's
+ * draft revision runs on an instruction built around his words): his own message is
+ * stored first, with anything already shown to him, so the conversation keeps his words
+ * ahead of the reply and finishTurn stores nothing twice.
+ */
+export function saveOwnerMessageFirst(): void {
+  const record = turns.getStore();
+  if (!record || record.finished || userMessageSavedAfter(record.since)) {
+    return;
+  }
+  saveMessage("user", record.ownerText);
+  for (const text of record.shown.splice(0)) saveMessage("assistant", text);
+}
+
+/**
  * Something shown to him outside a plain reply, such as a draft card, is part of the
  * conversation. Within a turn answered in code it waits so his message comes first.
  */
