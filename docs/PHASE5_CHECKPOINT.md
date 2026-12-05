@@ -23,8 +23,8 @@ Known failures before Phase 5. These are not regressions:
 | Stage | Branch | Base | Head | PR |
 | --- | --- | --- | --- | --- |
 | 2: execution safety (F01, F02) | `phase5/stage2-execution-safety` | `f152739` | `dfe03b4` (reviewed: `f227a8e`, `a5179f9`) | #60 (draft) |
-| 3: conversational context (B04, B01, B03, F03, F04, B02) | `phase5/stage3-conversation-context` | #60 head, merged in (`070389b`, `2103591`) | `e00b407` (reviewed: `28e0fcc`, `c3d810a`) | #61 (draft) |
-| 4: structured tool outcomes (F05), ownerText, docs | `phase5/stage4-tool-outcomes` | #61 head, merged in (`cc0245a`, `e3b72d6`) | see PR #62 | #62 (draft) |
+| 3: conversational context (B04, B01, B03, F03, F04, B02) | `phase5/stage3-conversation-context` | #60 head, merged in (`070389b`, `2103591`) | `c04fd34` (reviewed: `28e0fcc`, `c3d810a`, `e00b407`) | #61 (draft) |
+| 4: structured tool outcomes (F05), ownerText, docs | `phase5/stage4-tool-outcomes` | #61 head, merged in (`cc0245a`, `e3b72d6`, `6096a53`) | see PR #62 | #62 (draft) |
 
 The stack is kept by merging each fixed base branch into the next. Nothing is force-pushed.
 
@@ -395,6 +395,24 @@ These still fail at the **same assertion as at base**. They are pre-existing:
 | #61 | **P2.** The card's Edit button runs `runAgent` with `saveUserMessage: false`, but the reply is still stored. The recorder then appended his words after the reply and stored the reply a second time. | A run that stores only its reply, inside his turn, stores his own words first (`saveOwnerMessageFirst`). Runs that store neither, and runs outside an owner turn, are unchanged. | `test-conversation-context` taps the real Edit button: 2 FAIL at `c3d810a` (reply, his words, reply), 0 at `e00b407`. |
 
 **Noted, not changed.** The pending-meeting removal shortcut reads "Remove Meera." (with a full stop) as the name "Meera.", which matches no guest. The turn then goes to the model. This is unchanged since before Phase 5 and is harmless.
+
+## Review round 3 (Codex), fixed
+
+#60 had no findings at `dfe03b4`, and #62 none at `47ad533`.
+
+| PR | Finding | Fix | Evidence |
+| --- | --- | --- | --- |
+| #61 | **P2.** `finishReply` marked an undelivered reply by text, against the newest assistant row in the last 20 messages. The inbox worker keeps running updates while the sender works, so with two queued "Done." replies, the older reply's failed delivery marked the newer, delivered one as unseen. | `inUpdate` notes the newest conversation row when its update begins. `queueReply` binds the reply to the row this update stored it as, in a new nullable `telegram_inbox.message_id`. `finishReply` marks exactly that row, or nothing when none is bound. No schema bump: a 1187f56 database gains the column at schema 2, and 1187f56 reopens it unchanged. | `test-conversation-context` drives the real inbox: 4 FAIL at `e00b407` (no row bound, and the wrong reply marked), 0 at `c04fd34`. execution, latest-release, inbox-guards, telegram-turn and deploy-runtime pass. |
+
+After the round 3 merge (`6096a53`), the integrated head passes these suites:
+
+- tool-outcomes, conversation-context, phase5-safety, phase5-recipients;
+- cross-turn-context, telegram-turn, execution, latest-release, inbox-guards;
+- receipt, reply-checker;
+- stage7, calendar-dates, scheduled-edits;
+- security, agent-routing, agent-engine, sequences.
+
+`npx tsc --noEmit` passes.
 
 After the round 1 merges, the integrated head passed these suites:
 

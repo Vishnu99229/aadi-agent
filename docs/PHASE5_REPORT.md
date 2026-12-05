@@ -152,10 +152,11 @@ The per-file detail is in each PR body and in the checkpoint:
 
 ## 11. Database and migration
 
-- No schema change, so schema 2 is unchanged.
+- **One additive column**, with no schema bump; schema 2 is unchanged. `telegram_inbox.message_id INTEGER` (nullable) is added with the existing `tableHasColumn`/`ALTER TABLE … ADD COLUMN` pattern (#61, review round 3). It binds a queued reply to the conversation row it was stored as.
+- **Migration, verified on a scratch database.** A database created by `1187f56` gains the column on first open by the Phase 5 code, with `user_version` staying 2. `1187f56` then reopens the same database unchanged. Rows queued before the upgrade have no `message_id`, so a failed delivery among them marks nothing.
 - New rows go into the existing `messages` table.
-- `markReplyUndelivered` and `forgetShownDraftContent` update existing rows. The FTS triggers keep search in step.
-- Rolling back to `1187f56` stays possible. The extra rows are ordinary assistant messages.
+- `markReplyRowUndelivered`, `markReplyUndelivered` and `forgetShownDraftContent` update existing rows. The FTS triggers keep search in step.
+- Rolling back to `1187f56` stays possible. The extra rows are ordinary assistant messages, and 1187f56 ignores the extra column.
 
 ## 12. Context and performance
 
@@ -213,8 +214,8 @@ Every suite listed there passes, except these, which fail at the **same assertio
 
 | PR | Branch | Base | Head |
 | --- | --- | --- | --- |
-| #60 | `phase5/stage2-execution-safety` | `f152739` (`main` `1187f56` plus docs) | `dfe03b4` (two review rounds on top of `f227a8e`) |
-| #61 | `phase5/stage3-conversation-context` | #60, merged in | `e00b407` (two review rounds on top of `28e0fcc`) |
+| #60 | `phase5/stage2-execution-safety` | `f152739` (`main` `1187f56` plus docs) | `dfe03b4` (two review rounds on top of `f227a8e`; Codex clean at `dfe03b4`) |
+| #61 | `phase5/stage3-conversation-context` | #60, merged in | `c04fd34` (three review rounds on top of `28e0fcc`) |
 | #62 | `phase5/stage4-tool-outcomes` | #61, merged in | see the PR |
 
 Codex review round 1 raised one P1 and two P2 findings:
@@ -228,7 +229,11 @@ Round 2 raised two more P2s:
 - the pending-meeting removal shortcut took a removal that named a booked meeting;
 - an Edit-button turn stored the reply ahead of his words, and twice.
 
-#62 had no findings. All five are fixed, each with a test that fails before the fix and passes after it (checkpoint, "Review round 1" and "Review round 2").
+Round 3 raised one P2 on #61:
+
+- a failed queued delivery could mark another turn's identical reply.
+
+#62 had no findings in any round, and #60 none at `dfe03b4`. All six findings are fixed, each with a test that fails before the fix and passes after it (checkpoint, "Review round 1" to "Review round 3").
 
 ## 18. PR dependencies
 
@@ -242,7 +247,7 @@ Round 2 raised two more P2s:
    - that no owner gate, shown-set check or recipient rule changed (#60, #61);
    - that nothing triggers an action from his wording before the model (#60, #61);
    - `recordOwnerTurn`'s detection of an already-stored turn (#61);
-   - that `markReplyUndelivered` matches the right row (#61);
+   - that a queued reply is bound to its own conversation row (`queueReply`, `telegram_inbox.message_id`), and that the in-turn path stays bounded to the turn (#61);
    - that every `ToolOutcome` construction sets a status, and that email recoveries still take precedence (#62).
 4. Review the combined stack.
 5. Merging and deploying each need the owner's separate authorization.
