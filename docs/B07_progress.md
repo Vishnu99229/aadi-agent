@@ -1,8 +1,8 @@
 # B07–B09 implementation and verification
 
-Production baseline is PR #57, `d87324f6b1534f7d36ec6274b2a1e13f4542a33f`. The December 4 production incident cause remains unconfirmed. The review stack contains local changes verified with isolated databases and mocked providers.
+Production runs `1187f565a9b7c994efd8bc93340f74b2f1e0372e` (PR #58 and PR #59 combined) on schema 2 since 2026-12-05. The previous production release was PR #57, `d87324f6b1534f7d36ec6274b2a1e13f4542a33f`. The December 4 production incident cause remains unconfirmed. Device suspension was measured after the deploy; see [Production deployment](#production-deployment-2026-12-05).
 
-Review [draft PR #58](https://github.com/Vishnu99229/aadi-agent/pull/58) against main, then [draft PR #59](https://github.com/Vishnu99229/aadi-agent/pull/59) against the foundation branch. The latter contains the integrated runtime.
+[PR #58](https://github.com/Vishnu99229/aadi-agent/pull/58) merged as `8441ad8`. [PR #59](https://github.com/Vishnu99229/aadi-agent/pull/59) merged as `1187f56`. The tree of `1187f56` is identical to the reviewed head `7406ec1`. The latter contains the integrated runtime.
 
 ## Implementation checkpoints
 
@@ -53,7 +53,7 @@ The default queue holds 256 pending items, external delivery has a 10-second bud
 
 The B09 tests exercise sent Telegram receipts and an unquoted continuation with a recorded closed recipient. An explicit repeat attached to a sent receipt requires a fresh owner message. A standalone receipt stays out of the resolver's preferred recipient set so two same-name contacts still require disambiguation.
 
-Independent review is pending. Review PR #58 first, then review inbox transaction ordering, recovery, provider settlement and the semantic fixtures in the dependent PR. Physical Android suspension, phone storage and live provider behavior require an authorized validation window.
+Codex reviewed `7406ec1e61` and found no major issues (2026-12-05 14:03Z). Live provider behavior and live-model reminder interpretation still require owner Telegram validation.
 
 ## Verification status
 
@@ -74,3 +74,25 @@ The final serial run exited 0 for all six checks at implementation head `653ce70
 | B09 | Implemented for recorded references. The candidate prevented the duplicate demonstrated on PR #57 and allowed an intentional repeat. |
 
 No outstanding P0 or P1 defect was demonstrated by these targeted checks. The pre-existing command-send fixture mismatch is a P2 verification gap. P3 operational limits include on-device-only health reporting and the lack of measured phone-specific overhead. The effect of an actual Android suspension, release readiness on the physical host and live-model reminder interpretation still require owner-authorized validation.
+
+## Production deployment, 2026-12-05
+
+The owner authorized `npm run deploy -- 1187f565a9b7c994efd8bc93340f74b2f1e0372e`. The deploy ran once with the standard settings and no overrides. It exited 0 in state `stable`. All times are UTC.
+
+| Item | Result |
+|---|---|
+| Pre-checks | `1187f56` was origin/main. `npx tsc --noEmit` exited 0 on the exact commit in an isolated worktree. Deploy lock free, supervisor running and not held, one Aadi process, 193 GB free, database 8.7 MB with no hot journal. |
+| Previous release | `d87324f`, pid 32721, running since 2026-12-04 03:59Z |
+| New release | `1187f56`, pid 13931. Its own `watch-health.cjs` observer is pid 14123 because the supervisor is still the 2026-12-03 process 15178. |
+| Stages | started 14:13:51, built 14:14:10 (node_modules reused, same lock hash, node v24.18.0), quiesced 14:14:15, backed-up 14:14:17, switched 14:14:19, ready 14:16:00, stable 14:18:08, done 14:18:19 |
+| Graceful stop | SIGTERM 14:14:12, exit 14:14:14. Shutdown report `clean`: 0 writes in flight, 0 uncertain, 0 record failures |
+| Backup | `shared/backups/aadi-pre-deploy-1187f56-20261205T141415Z.db`, 8,712,192 bytes, sha256 `fdffd339…f09e`, `integrity_check` ok. Schema 1, taken before migration. |
+| Schema | 1 → 2. The release check migrated an isolated copy and found no unresolved external write. On the live database after start, `user_version` = 2 and `integrity_check` = ok. |
+| Downtime | Measured. Telegram intake stopped at SIGTERM 14:14:12, and the new process started its first long poll at 14:14:45: about 33 s without intake. No Aadi process ran from 14:14:14 to 14:14:19. Telegram holds updates sent during the gap. |
+| Rollback | `previous` = `d87324f`. That release declares schema versions 0 and 1 only, so the rollback check refuses it on this schema 2 database. |
+
+Record counts were taken read-only before (14:12:34) and after (14:19:16), and only counts were read. Every pre-existing table kept its row count and status breakdown, including memories, messages, chat turns, reminders, tasks, pending actions, command sends, scheduled sends, sequence steps and meeting records. The only differences were the three new schema 2 tables (`execution_events` 80, `telegram_inbox` 0, `telegram_notices` 0) and one new `job_runs` row: the tracked `reminders` job, status ok. Unresolved external writes were 0 before and after in all five categories. Command sends stayed at 24 sent and 2 not_sent. No notice was posted. The 12 overdue pending reminders, which the active ignore rules hold back, stayed pending. The startup meeting inbox scan marked all 4 known inbound messages `dup`. The application log showed no error, exception or migration failure after startup.
+
+**Device suspension measured.** On the new release, `process.lag` showed the 15-second heartbeat pulse arriving 13–49 s late while Telegram polls completed back to back every ~30.3 s. A probe process on the phone armed a 60-second monotonic timer, and 168.5 s of wall time passed before it fired. The device was suspended for about 108 s of that window despite `termux-wake-lock`. Network traffic wakes it, so polling continues. Monotonic timers fall behind wall time: the heartbeat pulse, schedulers and the health observer. Lag drops to ~10 ms while an SSH session keeps the device awake. The observer requests a graceful SIGTERM only when the heartbeat is more than 90 s old on two consecutive samples. The largest gap observed in the first 10 minutes left the heartbeat about 64 s old, and no health incident was logged. The earlier release had no lag telemetry, so this is the first measurement of a pre-existing condition, not a regression.
+
+Technical deployment is verified. Live functional validation requires real owner Telegram messages and has not been done.

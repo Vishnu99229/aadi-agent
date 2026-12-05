@@ -23,7 +23,7 @@ Aadi is Vishnu’s personal Telegram agent. One process, one owner, one SQLite f
 
 A reply to a known meeting notification supplies its recorded attendees as reference data, including an empty attendee list. The model receives the owner’s original request. The personal reminder, draft, scheduled send and external send tools apply their usual authority checks. A sent email receipt identifies a completed delivery. A separate instruction naming the recipient can initiate a repeat through the normal approval flow.
 
-Review the [foundation draft](https://github.com/Vishnu99229/aadi-agent/pull/58) first and the [dependent runtime draft](https://github.com/Vishnu99229/aadi-agent/pull/59) second. Independent review and production validation are pending.
+[PR #58](https://github.com/Vishnu99229/aadi-agent/pull/58) (merge `8441ad8`) and [PR #59](https://github.com/Vishnu99229/aadi-agent/pull/59) (reviewed head `7406ec1`, merge `1187f56`) are merged. Codex found no issues at `7406ec1`. Production has run `1187f565a9b7c994efd8bc93340f74b2f1e0372e` on schema 2 since 2026-12-05 14:14:19Z. The deploy reached `stable` at 14:18:08Z. Live Telegram validation by the owner is pending. See [B07 progress: production deployment](B07_progress.md#production-deployment-2026-12-05).
 
 The [verification and state-transition report](B07_progress.md) records the review stack, evidence, migration boundary and operating limits. The [deployment guide](DEPLOY.md) covers readiness, drain and supervisor signals.
 
