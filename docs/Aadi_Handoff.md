@@ -1,6 +1,6 @@
 # Aadi handoff
 
-Regenerated from the repo at **`55211bb`** on `main` (31 Oct 2026). Do not treat older handoffs as current. Timezone for everything user-facing is **Asia/Kolkata**.
+The original handoff describes `55211bb`. The execution and deployment sections include the B07–B09 review branch based on PR #57. Timezone for everything user-facing is **Asia/Kolkata**.
 
 Aadi is Vishnu’s personal Telegram agent. One process, one owner, one SQLite file. The model decides; TypeScript executes tools.
 
@@ -13,9 +13,19 @@ Aadi is Vishnu’s personal Telegram agent. One process, one owner, one SQLite f
 - **Interface:** Telegram bot (grammY, long polling) in `src/bot.ts`. No HTTP server, no WhatsApp path wired up (owner-lock helpers for WhatsApp numbers exist in `src/security/owner_lock.ts` but the bot never uses them).
 - **Brain:** `src/agent.ts` `runAgent` — up to **8** tool-use iterations. `complete()` in `src/llm.ts` talks to Claude (official `@anthropic-ai/sdk`) or OpenAI-compatible DeepSeek / Gemini / local Gemma.
 - **Tools:** one file per tool under `src/tools/`, registered in `src/tools/index.ts` as `TOOL_ORDER` (fixed order so Anthropic’s cached tool prefix does not churn).
-- **Store:** SQLite via `better-sqlite3` (`src/db.ts`). Path `AADI_DB_PATH` or `./aadi.db`. Live DB is the phone’s `~/aadi-agent/aadi.db`. Deploy never copies `*.db` or Google token files.
+- **Store:** SQLite via `better-sqlite3` (`src/db.ts`). Path `AADI_DB_PATH` or `./aadi.db`. The release layout uses `~/aadi/shared/aadi.db`. Deploy never copies `*.db` or Google token files.
 - **Stack:** TypeScript, Node 20+, ESM, `tsx` in dev (`npm start` / `npm run dev`).
 - **Prompt:** `prompts/system.md` (cacheable) plus a dynamic block (Kolkata clock, send-intent context, recent upload, memories, folded history summary).
+
+### Telegram execution and recovery, B07–B09 candidate
+
+`TelegramRuntime.start` owns a single long poll with grammY and commits owner messages, commands and callbacks to SQLite before advancing the offset. A single worker calls `bot.handleUpdate` in receipt order. Plain model replies use a separate ordered sender. Cards and media that need a real message ID retain the bounded acknowledgement path. Approval grants and draft versions continue to live in their existing domain records.
+
+A reply to a known meeting notification supplies its recorded attendees as reference data, including an empty attendee list. The model receives the owner’s original request. The personal reminder, draft, scheduled send and external send tools apply their usual authority checks. A sent email receipt identifies a completed delivery. A separate instruction naming the recipient can initiate a repeat through the normal approval flow.
+
+Review the [foundation draft](https://github.com/Vishnu99229/aadi-agent/pull/58) first and the [dependent runtime draft](https://github.com/Vishnu99229/aadi-agent/pull/59) second. Independent review and production validation are pending.
+
+The [verification and state-transition report](B07_progress.md) records the review stack, evidence, migration boundary and operating limits. The [deployment guide](DEPLOY.md) covers readiness, drain and supervisor signals.
 
 ### Agent loop (`src/agent.ts`)
 

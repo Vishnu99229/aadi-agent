@@ -87,7 +87,7 @@ stage, the backup path and, on failure, the reason and the recovery steps.
 | g. Back up `aadi.db` with SQLite's backup API to `shared/backups/aadi-pre-deploy-<sha7>-<time>.db`, then run `integrity_check` on the copy. Any failure stops the deploy. | `backed-up` |
 | h. The release check: the new release opens a copy of the backup with its own migrations and shows that it keeps every unresolved external write and will run none again (below). It reports them. It refuses only if the release would repeat one, or cannot open the database. | |
 | i. `previous` → `last_stable` (below), then `current` → `releases/<sha>`, each swapped atomically (`ln -sfn` + `mv -T`). With no stable release on record, `previous` is left as it is. Release `stop.lock`; the supervisor starts the new release. | `switched` |
-| j. Readiness within `READY_TIMEOUT_S`: the heartbeat names exactly `<sha>` and the supervisor's PID, counts at least one completed `getUpdates`, and is advancing. Then the same PID must stay up for `STABLE_WINDOW_S`. | `ready`, `stable` |
+| j. Readiness within `READY_TIMEOUT_S`: the heartbeat names exactly `<sha>` and the app PID recorded by the supervisor, shows two increasing counts of successful `getUpdates` after the inbox transaction. An empty successful poll counts. Then the same PID must stay up for `STABLE_WINDOW_S`. | `ready`, `stable` |
 | k. Prune releases down to `KEEP_RELEASES`, and remove leftovers of interrupted deploys. Never deleted: current, previous, the last stable release, or a `.build-*` folder whose builder is alive. Other commands' `deploy-tools/<id>/` are removed only when over an hour old and no process runs from them or names them. | |
 | l. Write `VERSION` into the release, then release the lock. | |
 
@@ -204,16 +204,20 @@ ever rolls back.
 
 At startup, before any migration, Aadi refuses to open a database whose `user_version`
 is not in `supportsSchemaVersions`. After its migrations it records `schemaVersion` (it
-never lowers it). Today's migrations are all additive, so version 1 supports 0 and 1.
+never lowers it). The B07 candidate supports versions 0, 1 and 2 and records version 2. Its additive inbox migration changes who acknowledges and resumes accepted Telegram work. PR #57 declares versions 0 and 1 only. After migration, the compatibility check refuses that rollback. A compatible release must honor pending inbox, delivery and external-write claims.
 
 When a change would break an older release, bump `schemaVersion` and leave the old
 version out of `supportsSchemaVersions` where it no longer applies. Examples are a
 dropped or renamed column, or a changed meaning. Rollback then refuses rather than
 start a release that cannot read the data.
 
+## Progress monitoring on the phone
+
+The observer samples the current PID's heartbeat every 30 seconds. Two consecutive stale-poll observations request a reconnect with SIGUSR2. Repeated connectivity failures or a Telegram Retry-After produce a local incident entry and use application backoff. A sustained stale event loop can request one graceful SIGTERM when the last snapshot shows zero external writes. The current process rechecks actual in-flight ownership during drain. A persistent provider write holds the drain. The existing supervisor crash limit still applies. Incident transitions appear in the shared supervisor log even when Telegram is unavailable. With a PR #57 supervisor still running, the new release starts the same observer for its own PID.
+
 ## Graceful shutdown (what Aadi does on SIGTERM, SIGINT or SIGHUP)
 
-1. **Polling stops and no new turn starts.** Telegram polling stops. An update that arrives during the drain is not confirmed, so Telegram delivers it again to the next process.
+1. **Polling stops and no new turn starts.** The poll request is aborted and the worker stops claiming new rows. SQLite retains accepted queued updates for the next process. Telegram can redeliver a batch whose new offset it has not seen. The unique inbox identity absorbs that replay.
 2. **Background work starts no new external write.** This covers schedulers, background jobs, scheduled sends, sequence steps, meeting and pre-brief jobs, and delegated workflows. Every Gmail and Calendar write goes through one gate in `createGoogleClient`. It decides by operation, not by HTTP method alone: Calendar `freebusy.query` is sent as POST but only reads, so it is never tracked, refused or recorded as uncertain. Any other POST is a write. Once the drain begins, a write outside the running turn is refused before it is sent. Job loops also check before they claim anything.
    - **A refusal is a postponement, not a failure.** Nothing reached Google. Each sender holding a claim checks for the gate's refusal (`ExternalWritesClosedError`) before it reads any status, and puts its claim back exactly as it was. That covers scheduled sends (also when claimed through the draft-delivery claim), command sends, sequence steps and a tapped draft send. The time, request, retry state and failure count are unchanged. A scheduled send or sequence step is not reported as failed: the next process sends it once on its original schedule. A command or a tapped Send in a turn cut off at the deadline answers "Not sent: Aadi is restarting, so nothing went out", and the draft stays pending.
    - **A confirmed Gmail rejection is settled, not left open.** Gmail answered and refused it, so nothing went out. A schedule's claim becomes `failed` with no claim, in one statement for that attempt only. This holds whether the scheduled worker or his tap on the draft's Send took the claim; a tap also clears its unconfirmed-delivery record in the same transaction. It is never retried by itself: he is told, the task stays open, and his own tap on the draft's card may still send it. A `failed` row with no claim delivered nothing, so it is not unresolved.
@@ -224,7 +228,7 @@ start a release that cannot read the data.
    - At the deadline, or as soon as ordinary work has finished, write admission closes for good. No write may start after that, the abandoned turn's included. It gets the same 423 refusal before anything is sent.
    - The admission check and the in-flight registration are one synchronous step, and admission closes inside the deadline timer itself. So every write either is already tracked or is refused.
    - An external write in flight is never abandoned: shutdown waits until it resolves or hits its own request timeout (Google: 30 s).
-   - A write still unresolved at the cap is recorded at once in `uncertain_external_writes`. The record is cleared if the write later resolves.
+   - Each Google write is recorded in `uncertain_external_writes` before provider admission. A known result clears the provisional record. An interrupted or ambiguous result remains available for reconciliation alongside its domain claim.
    - After the last write settles, shutdown yields so callers can record their outcomes, then checks again. That final check, the report and the exit run with no `await` in between.
 5. **Refreshed Google tokens.** A token save still running after the last write is finished before exit (up to 10 s). Each save replaces the file atomically, so a process stopped at any moment leaves the previous token file whole.
 6. **Shutdown files.** `shared/shutdown-state.json` shows the writes in flight while it runs. `shared/shutdown-report.json` is written before exit 0; the deploy reads it.
@@ -301,7 +305,7 @@ folder). None of it ever lives inside a release.
 | `google-credentials.json` | owner / `npm run google:auth` | OAuth client. |
 | `google-token.json`, `google-token-work.json` | Aadi (token refresh), `google:auth` | Rewritten whenever Google refreshes a token, atomically (temp file, fsync, rename), keeping the refresh token. |
 | `aadi.db` (+ `aadi.db-journal` while writing) | Aadi | All state, including the outbox: scheduled sends, sequence steps, command sends, pending cards, uncertain writes. No WAL, so no `-wal`/`-shm`. |
-| `.aadi-heartbeat` | Aadi | JSON: time, running sha, PID, start time, completed `getUpdates`. |
+| `.aadi-heartbeat` | Aadi | UTC heartbeat, release, PID, completed poll count, poll state and retry time, active update and phase, oldest queue entry, last delivery acknowledgement, scheduler progress, event-loop lag, writes and shutdown state. |
 | `shutdown-state.json`, `shutdown-report.json` | Aadi | Graceful-shutdown progress and result. |
 | `.aadi-deploy-result.json` | old `/build` deploy | Read once at startup. Nothing writes it now. |
 | `.aadi-merge.json`, `.aadi-pr.json` | old `phone-self-deploy.sh` | Obsolete. Copied by the migration only to keep them. |
