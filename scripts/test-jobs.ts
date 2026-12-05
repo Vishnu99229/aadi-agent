@@ -29,6 +29,7 @@ import {
 import { planJobFromOwnerMessage } from "../src/job_plan.ts";
 import {
   handleJobChatCommand,
+  nudgeJobWorker,
   persistPlannedJob,
   processNextJobStep,
   setJobExecutorForTests,
@@ -36,6 +37,9 @@ import {
 } from "../src/job_worker.ts";
 import { recordRecentUpload, setRecentUploadsForTests } from "../src/recent_upload.ts";
 import { setCompleteForTests } from "../src/llm.ts";
+import { checkExecution, ExecutionBudget } from "../src/execution_budget.ts";
+import { externalWritesOpen } from "../src/lifecycle.ts";
+import { activeJobWork } from "../src/scheduler.ts";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) {
@@ -455,6 +459,38 @@ function testCancelParse(): void {
   assert(getJob(job.job_id)?.status === "cancelled", "job cancelled");
 }
 
+async function testChatNudgeOutlivesTurn(): Promise<void> {
+  const job = persistPlannedJob("Summarise the source material", {
+    title: "Detached summary",
+    steps: [
+      { id: "late", type: "summarise", input_ref: {}, depends_on: [],
+        done_condition: { kind: "text_exists", field: "summary" } },
+    ],
+  });
+  const turn = new ExecutionBudget(1_000);
+  let settle!: () => void;
+  const hold = new Promise<void>(resolve => { settle = resolve; });
+  setJobExecutorForTests(async () => {
+    await hold;
+    checkExecution();
+    assert(!externalWritesOpen(), "the job nudge has no external-write authority");
+    return { summary: "Done after the chat turn" };
+  });
+  try {
+    const queued = turn.run(nudgeJobWorker);
+    turn.close();
+    assert(activeJobWork().length > 0, "shutdown tracks the nudged queue");
+    settle();
+    await queued;
+    assert(listJobSteps(job.job_id)[0]?.status === "done" && getJob(job.job_id)?.status === "done",
+      "the durable step and job complete after the Telegram budget closes");
+  } finally {
+    settle();
+    turn.close();
+    setJobExecutorForTests(undefined);
+  }
+}
+
 async function main(): Promise<void> {
   testDetectAndSanitize();
   testQuestionsAndDoneCheck();
@@ -465,6 +501,7 @@ async function main(): Promise<void> {
   await testDocumentCannotInjectSteps();
   await testDictatedEmailSkipsTheJob();
   testCancelParse();
+  await testChatNudgeOutlivesTurn();
   console.log("test-jobs: ok");
 }
 

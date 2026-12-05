@@ -172,7 +172,7 @@ check_release() {
 # PID, counts a completed getUpdates, and advances. Sets READY_PID.
 await_ready() {
   _t0="$(now_epoch)"
-  _first_at=""
+  _first_count=""
   _first_pid=""
   READY_PID=""
   _last=""
@@ -184,12 +184,12 @@ await_ready() {
     set -- $(node "$HERE/deploy-tool.cjs" heartbeat-line "$AADI_DATA/.aadi-heartbeat" 2>/dev/null || echo "- - - -")
     _last="pid=${_pid:-none} heartbeat sha=$1 pid=$2 getUpdates=$3 at=$4"
     if [ -n "$_pid" ] && [ "$2" = "$_pid" ] && [ "$1" = "$SHA" ] && [ "$3" != "-" ] && [ "$3" -ge 1 ] 2>/dev/null; then
-      if [ -z "$_first_at" ] || [ "$_first_pid" != "$_pid" ]; then
-        _first_at="$4"
+      if [ -z "$_first_count" ] || [ "$_first_pid" != "$_pid" ]; then
+        _first_count="$3"
         _first_pid="$_pid"
-      elif [ "$4" != "$_first_at" ]; then
+      elif [ "$3" -gt "$_first_count" ]; then
         READY_PID="$_pid"
-        say "Ready: pid $_pid runs $1, getUpdates completed $3, heartbeat advancing ($_first_at -> $4)"
+        say "Ready: pid $_pid runs $1, getUpdates completed $3, poll count advancing ($_first_count -> $3)"
         return 0
       fi
     fi

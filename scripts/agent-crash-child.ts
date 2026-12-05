@@ -12,6 +12,8 @@ import { registerRemoteAgents } from "../src/agents/a2a/remote.ts";
 import { recoverTasks, startWorkflow, delegate } from "../src/agents/engine.ts";
 import { registerSpecialist } from "../src/agents/index.ts";
 import { db } from "../src/db.ts";
+import { checkExecution, ExecutionBudget } from "../src/execution_budget.ts";
+import { activeJobWork } from "../src/scheduler.ts";
 
 const mode = process.argv[2] ?? "";
 const effectsFile = process.env.CRASH_EFFECTS_FILE ?? "";
@@ -40,6 +42,7 @@ function crashy(name: string, effect: "read" | "external", retry: "safe" | "neve
     usesLlm: false,
     inputSchema: { type: "object" as const, properties: {} },
     handler: async () => {
+      checkExecution();
       appendFileSync(effectsFile, `${name}\n`);
       if (starting) {
         await hang();
@@ -87,11 +90,13 @@ if (mode === "engine-start") {
     origin: "chat",
     grant,
     durable: true,
+    deferred: true,
     tasks: [
       { key: "lookup", agentId: "crashlab", capability: "lookup", input: {} },
       { key: "send", agentId: "crashlab", capability: "send_like", input: {} },
       { key: "book", agentId: "crashlab", capability: "book_like", input: {} },
       { key: "after", agentId: "crashlab", capability: "after_lookup", input: {}, dependsOn: ["lookup"] },
+      { key: "needs_owner", agentId: "crashlab", capability: "send_like", input: {}, dependsOn: ["lookup"] },
     ],
   });
   const timer = setInterval(() => {
@@ -101,7 +106,12 @@ if (mode === "engine-start") {
     }
   }, 50);
 } else if (mode === "engine-recover") {
-  const report = await recoverTasks({ wait: true });
+  const scan = new ExecutionBudget(30_000);
+  const report = await scan.run(() => recoverTasks());
+  scan.close();
+  // Production's scan returns before its workflows finish. The recovered
+  // lookup has a retry delay, so it runs after the scan's budget closes.
+  await Promise.all(activeJobWork());
   console.log(`RESULT ${JSON.stringify({ report, tasks: states() })}`);
   process.exit(0);
 } else if (mode === "a2a-start" || mode === "a2a-recover") {

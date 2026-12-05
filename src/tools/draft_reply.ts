@@ -1,3 +1,4 @@
+import { sentEmailBoundary } from "../sent_email_reference.js";
 import type { gmail_v1 } from "googleapis";
 import type { LlmTool } from "../llm.js";
 import {
@@ -118,6 +119,8 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     cc?: unknown;
     send_immediately?: unknown;
   };
+  const closed = sentEmailBoundary(turn);
+  if (closed) return closed;
   if (typeof values.email_id !== "string" || !values.email_id.trim()) {
     throw new Error("email_id must be a non-empty Gmail message ID.");
   }

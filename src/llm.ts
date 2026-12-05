@@ -1,4 +1,4 @@
-import { checkExecution, providerOptions } from "./execution_budget.js";
+import { checkExecution, providerOptions, waitForRead } from "./execution_budget.js";
 import { trace } from "./execution_trace.js";
 import Anthropic from "@anthropic-ai/sdk";
 import type {
@@ -1271,7 +1271,12 @@ async function completeOnRoute(params: CompleteParams): Promise<CompleteResult> 
   throw new LlmChainError(`All models for ${route.agentId} failed: [${failures.join("; ")}]`, structured);
 }
 
-export async function complete(
+export function complete(params: CompleteParams): Promise<CompleteResult> {
+  checkExecution();
+  return waitForRead(completeWithinBudget(params));
+}
+
+async function completeWithinBudget(
   params: CompleteParams,
 ): Promise<CompleteResult> {
   if (fakeComplete) {

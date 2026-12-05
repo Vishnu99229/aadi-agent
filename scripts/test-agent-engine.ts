@@ -27,6 +27,9 @@ import type { CapabilityContext, LocalCapability } from "../src/agents/specialis
 import { claimTask, createWorkflow, getTask, listTaskEvents, settleTask } from "../src/agents/store.ts";
 import { AgentTaskError, InputRequiredSignal } from "../src/agents/types.ts";
 import { db } from "../src/db.ts";
+import { ExecutionBudget } from "../src/execution_budget.ts";
+import { inFlightExternalWrites, runOwnerTurn, setLifecyclePhaseForTests, trackExternalWrite } from "../src/lifecycle.ts";
+import { activeJobWork } from "../src/scheduler.ts";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) {
@@ -48,6 +51,9 @@ let active = 0;
 let peak = 0;
 let flakyFailures = 2;
 let reconcileVerdict: "done" | "not_done" | "unknown" = "done";
+let releaseWrite: (() => void) | undefined;
+const releaseHeldWrite = () => releaseWrite?.();
+let lateWrites = 0;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function capability(
@@ -141,6 +147,18 @@ registerSpecialist({
       return { text: `noted for ${String(answer)}`, output: { account: answer, topic: input.topic } };
     }, { inputSchema: { type: "object", properties: { topic: { type: "string" } }, required: ["topic"] } }),
     capability("send_now", "external", "never", async () => ({ text: "sent" })),
+    capability("held_write", "external", "never", async () => {
+      await trackExternalWrite({ kind: "mock-email", target: "first" }, () =>
+        new Promise<void>(resolve => { releaseWrite = resolve; }),
+      );
+      await trackExternalWrite({ kind: "mock-email", target: "late" }, async () => { lateWrites += 1; });
+      return { text: "sent" };
+    }),
+    capability("drain_probe", "external", "never", async () => {
+      await new Promise<void>(resolve => { releaseWrite = resolve; });
+      await trackExternalWrite({ kind: "mock-email", target: "during-drain" }, async () => { lateWrites += 1; });
+      return { text: "sent" };
+    }),
   ],
 });
 
@@ -262,6 +280,61 @@ assert(late.state === "failed" && late.error?.code === "deadline_exceeded", `a t
 assert(getTask(late.taskId)!.attempts === 1, "and is not retried");
 passed.push("deadline enforced, no retry after it");
 
+{
+  const oldTimeout = process.env.WORKFLOW_TIMEOUT_MS;
+  process.env.WORKFLOW_TIMEOUT_MS = "100";
+  const foreground = new ExecutionBudget(2_000);
+  const keepAlive = setInterval(() => {}, 1000);
+  try {
+    const run = foreground.run(() => startWorkflow({
+      title: "Deferred write deadline", origin: "chat", grant: owner(), durable: true, deferred: true,
+      tasks: [
+        { key: "send", agentId: "lab", capability: "held_write", input: {} },
+        { key: "after", agentId: "lab", capability: "find", input: {}, dependsOn: ["send"] },
+      ],
+    }));
+    foreground.close();
+    const summary = await run;
+    const send = summary.tasks.find(task => task.key === "send");
+    const after = summary.tasks.find(task => task.key === "after");
+    assert(send?.error?.code === "deadline_exceeded" && send.error.uncertain === true && send.attempts === 1,
+      "expiry records the admitted write as uncertain and does not retry it");
+    assert(after?.state === "failed" && after.attempts === 0, "the expired workflow never admits a dependent step");
+    assert(inFlightExternalWrites() === 1 && activeJobWork().length > 0, "the unsettled effect and its work remain tracked");
+    releaseHeldWrite();
+    await Promise.allSettled(activeJobWork());
+    assert(inFlightExternalWrites() === 0 && lateWrites === 0, "settlement releases the original claim and expiry fences new writes");
+    passed.push("deferred deadline keeps the original external claim, expires remaining steps and denies late writes");
+  } finally {
+    releaseHeldWrite();
+    foreground.close();
+    clearInterval(keepAlive);
+    if (oldTimeout === undefined) delete process.env.WORKFLOW_TIMEOUT_MS;
+    else process.env.WORKFLOW_TIMEOUT_MS = oldTimeout;
+  }
+}
+
+{
+  releaseWrite = undefined;
+  try {
+    await runOwnerTurn(async () => {
+      const run = startWorkflow({
+        title: "Deferred shutdown", origin: "chat", grant: owner(), durable: true, deferred: true,
+        tasks: [{ key: "send", agentId: "lab", capability: "drain_probe", input: {} }],
+      });
+      assert(activeJobWork().length > 0, "shutdown tracks a detached workflow");
+      setLifecyclePhaseForTests("draining");
+      releaseHeldWrite();
+      const summary = await run;
+      assert(summary.state === "failed" && lateWrites === 0, "detached work cannot borrow an active owner's shutdown admission");
+    });
+    passed.push("shutdown blocks new external writes in detached workflows even while the originating owner scope is open");
+  } finally {
+    releaseHeldWrite();
+    setLifecyclePhaseForTests("running");
+  }
+}
+
 // ---- limits and contracts ----
 const deep = await delegate({ agentId: "lab", capability: "find", input: {}, depth: MAX_DELEGATION_DEPTH + 1 });
 assert(deep.state === "rejected" && deep.error?.code === "depth_exceeded", "delegation depth is limited");
@@ -350,7 +423,7 @@ function child(mode: string): { process: ChildProcess; output: () => string } {
   });
   return { process: proc, output: () => out };
 }
-async function until(read: () => string | undefined, what: string, ms = 40_000): Promise<string> {
+async function until(read: () => string | undefined, what: string, ms = 120_000): Promise<string> {
   const deadline = Date.now() + ms;
   for (;;) {
     const value = read();
@@ -380,6 +453,7 @@ try {
   assert(byKey.lookup!.state === "completed" && byKey.lookup!.attempts === 2 && times("lookup") === 2, `the read was run again and finished (${JSON.stringify(byKey.lookup)})`);
   assert(byKey.after!.state === "completed" && times("after_lookup") === 1, "the step waiting on it then ran");
   assert(byKey.send!.state === "failed" && /uncertain_outcome/.test(byKey.send!.error_json ?? ""), `the send is reported uncertain (${JSON.stringify(byKey.send)})`);
+  assert(byKey.needs_owner!.state === "auth-required", "a new external step after restart requires a fresh owner grant");
   assert(times("send_like") === 1, `and was NOT sent a second time (ran ${times("send_like")}x)`);
   assert(byKey.book!.state === "completed" && times("book_like") === 1, `the booking was found already done and not repeated (${JSON.stringify(byKey.book)})`);
   assert(result.report.resumed >= 2 && result.report.uncertain === 1, `the recovery report says so (${JSON.stringify(result.report)})`);

@@ -1,3 +1,4 @@
+import { deliveryApi } from "./telegram_transport.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import { JOB } from "./model_settings.js";
 import type { gmail_v1 } from "googleapis";
@@ -53,7 +54,7 @@ import {
 } from "./security/send_approval.js";
 import { allowInboundCommands } from "./security/owner_lock.js";
 import { everyMs, type IntervalJob } from "./scheduler.js";
-import { installCaptionEditFallback, installNetworkRetry, installOutgoingTextGuard } from "./telegram_io.js";
+import { installCaptionEditFallback, installOutgoingTextGuard } from "./telegram_io.js";
 import { assertTestSeam } from "./test_seam.js";
 import { holdForVoiceNote, shortCardText } from "./voice_cards.js";
 import type { ToolTurn } from "./tools/index.js";
@@ -93,8 +94,8 @@ const DETECT_LOOKBACK_DAYS = 3;
 const EXPLICIT_LOOKBACK_DAYS = 60;
 const EXPLICIT_THREAD_LIMIT = 10;
 
-const telegram = new Api(config.telegramBotToken);
-installNetworkRetry(telegram);
+const telegram = deliveryApi(config.telegramBotToken);
+
 installCaptionEditFallback(telegram);
 installOutgoingTextGuard(telegram);
 let telegramForTests: Api | undefined;

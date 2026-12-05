@@ -1,3 +1,4 @@
+import { deliveryApi } from "./telegram_transport.js";
 import { randomUUID } from "node:crypto";
 import { InlineKeyboard, type Api, type Context } from "grammy";
 import { installOutgoingTextGuard } from "./telegram_io.js";
@@ -2094,7 +2095,7 @@ export async function processDuePendingBookings(
 
 async function sendOwnerTelegram(text: string, markup?: InlineKeyboard): Promise<void> {
   const { Api } = await import("grammy");
-  const api = new Api(config.telegramBotToken);
+  const api = deliveryApi(config.telegramBotToken);
   installOutgoingTextGuard(api);
   await api.sendMessage(
     config.ownerTelegramId,

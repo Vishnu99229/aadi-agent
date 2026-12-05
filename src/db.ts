@@ -2264,6 +2264,7 @@ export function registerPendingDraft(input: {
 /** Record delivery and retire any overlapping drafts in the same transaction. */
 export function settleDraftDelivery(input: {
   account: GoogleAccountId; to: string; actionId?: number; draftId?: string;
+  origin?: { chatId: number; messageId: number };
   commandKey?: string | null; sentMessageId?: string;
   sentThreadId?: string;
   schedule?: { id: number; taskId: number };
@@ -2288,7 +2289,7 @@ export function settleDraftDelivery(input: {
         account: input.account, draftId: input.draftId, status: "sent", to: input.to,
         threadId: input.sentThreadId ?? command?.thread_id ?? undefined, sentAt: command?.sent_at ?? recordedNow(),
         sentMessageId: input.sentMessageId,
-      }, origin ? { chatId: Number(origin[1]), messageId: Number(origin[2]) } : undefined);
+      }, input.origin ?? (origin ? { chatId: Number(origin[1]), messageId: Number(origin[2]) } : undefined));
     }
     if (input.schedule) {
       recordScheduledSendSent(input.schedule.id, input.sentMessageId ?? null);
@@ -2607,6 +2608,10 @@ export function linkTelegramMessageParticipants(
     `INSERT OR REPLACE INTO telegram_message_participants (message_id, source, source_ref, participants_json, created_at)
      VALUES (?, ?, ?, ?, ?)`,
   ).run(messageId, source, sourceRef, JSON.stringify(list), now.toISOString());
+}
+
+export function isMeetingNotification(messageId: number): boolean {
+  return Boolean(db.prepare("SELECT 1 FROM telegram_message_participants WHERE message_id=? AND source='event'").get(messageId));
 }
 
 export function telegramMessageParticipants(messageId: number): ConversationParticipant[] {
@@ -5330,33 +5335,9 @@ export function listMeetingAutoSendIds(threadId: string): string[] {
   ).map((row) => row.message_id);
 }
 
-const claimTelegramMessageTxn = db.transaction(
-  (chatId: number, messageId: number): boolean => {
-    const existing = db
-      .prepare(
-        `SELECT 1 FROM processed_messages
-         WHERE chat_id = ? AND message_id = ?
-           AND processed_at > datetime('now', '-5 minutes')`,
-      )
-      .get(chatId, messageId);
-    if (existing) return false;
-    db.prepare(
-      `INSERT OR REPLACE INTO processed_messages (chat_id, message_id)
-       VALUES (?, ?)`,
-    ).run(chatId, messageId);
-    return true;
-  },
-);
-
-/** Atomically claims a Telegram message for processing. Returns true if this
- *  is the first time we've seen (chat_id, message_id) in the last 5 minutes,
- *  false if the message was already handled (e.g. re-delivered after a
- *  restart). */
-export function claimTelegramMessage(
-  chatId: number,
-  messageId: number,
-): boolean {
-  return claimTelegramMessageTxn(chatId, messageId);
+/** Existing message identities survive migration and suppress redelivery throughout retention. */
+export function claimTelegramMessage(chatId: number, messageId: number): boolean {
+  return db.prepare("INSERT OR IGNORE INTO processed_messages(chat_id,message_id) VALUES (?,?)").run(chatId,messageId).changes === 1;
 }
 
 /** Keep 24 hours of ids (the draft-approval lifetime): send confirmation uses
@@ -6790,6 +6771,8 @@ export function getPendingActionContext(chatId: number): PendingActionRow | unde
 type ClosedEmailStatus = "sent" | "superseded" | "discarded" | "cancelled" | "expired" | "unknown";
 
 export interface ClosedEmailContext {
+  /** A standalone receipt supplies delivery history only, never a preferred recipient. */
+  receiptOnly?: boolean;
   account: GoogleAccountId;
   draftId?: string;
   scheduleId?: number;
@@ -6874,6 +6857,15 @@ function closeEmailContext(
   const rows = db.prepare("SELECT * FROM pending_action_contexts").all() as PendingActionRow[];
   const store = db.prepare(`INSERT INTO closed_email_contexts (chat_id, detail)
     VALUES (?, ?) ON CONFLICT(chat_id) DO UPDATE SET detail = excluded.detail, closed_at = CURRENT_TIMESTAMP`);
+  // A direct send can complete without an open draft in this chat. Keep its
+  // receipt as context without touching any unrelated pending action. A late
+  // settlement from an older message must not replace a newer focus.
+  if (origin && ref.status === "sent") {
+    const previous = getClosedEmailContext(origin.chatId);
+    if ((previous?.focusMessageId ?? 0) <= origin.messageId) {
+      store.run(origin.chatId, JSON.stringify({ ...ref, focusMessageId: origin.messageId, receiptOnly: true }));
+    }
+  }
   for (const row of rows) {
     type State = {
       email?: EmailLink; status?: string; action?: string; authorizedAt?: string; ownerWords?: string;
@@ -6915,7 +6907,8 @@ function closeEmailContext(
     for (const row of previous) {
       const old = JSON.parse(row.detail) as ClosedEmailContext;
       store.run(row.chat_id, JSON.stringify({
-        ...ref, to: ref.to ?? old.to, threadId: ref.threadId ?? old.threadId, focusMessageId: old.focusMessageId,
+        ...ref, receiptOnly: old.receiptOnly, to: ref.to ?? old.to,
+        threadId: ref.threadId ?? old.threadId, focusMessageId: old.focusMessageId,
       }));
     }
   }
@@ -7911,5 +7904,21 @@ export function listUncertainExternalWrites(): UncertainExternalWrite[] {
     .all() as UncertainExternalWrite[];
 }
 
+db.exec(`CREATE TABLE IF NOT EXISTS telegram_notices (identity TEXT PRIMARY KEY, message_id INTEGER);
+CREATE TABLE IF NOT EXISTS telegram_inbox (
+  seq INTEGER PRIMARY KEY, update_id INTEGER NOT NULL UNIQUE, identity TEXT NOT NULL UNIQUE,
+  received INTEGER NOT NULL, payload TEXT, state TEXT NOT NULL DEFAULT 'queued',
+  delivery TEXT NOT NULL DEFAULT 'none', response TEXT, chat_id INTEGER, turn_id INTEGER,
+  generated INTEGER, started INTEGER, failed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS inbox_work ON telegram_inbox(state,seq);
+CREATE INDEX IF NOT EXISTS inbox_delivery ON telegram_inbox(delivery,seq);`);
+
+if (!tableHasColumn("reminders", "button_action")) {
+  db.exec("ALTER TABLE reminders ADD COLUMN button_action TEXT");
+}
+if (!tableHasColumn("telegram_notices", "retry_at")) {
+  db.exec("ALTER TABLE telegram_notices ADD COLUMN retry_at INTEGER");
+}
 export const SCHEMA_VERSION = recordSchemaVersion(db, RELEASE_SCHEMA);
 markStartup("db");

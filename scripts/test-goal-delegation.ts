@@ -7,13 +7,16 @@
 import { issueGrant } from "../src/agents/auth.ts";
 import { delegate } from "../src/agents/engine.ts";
 import { goalLimits, goalSpend, setGoalLimitsForTests, type GoalDelegationConfig } from "../src/agents/goal_policy.ts";
-import { runOwnerTurn, tryDirectAnswer } from "../src/agents/orchestrator.ts";
+import { runOwnerTurn, setLateNotifier, tryDirectAnswer } from "../src/agents/orchestrator.ts";
 import { listGoalRuns } from "../src/agents/store.ts";
 import { db } from "../src/db.ts";
 import { setCompleteForTests, type CompleteParams, type CompleteResult } from "../src/llm.ts";
 import { setToolInterceptorForTests } from "../src/agent.ts";
 import { modelReply, nextMessageId } from "./fakes.ts";
 import { resetAgentModelSettings, setAgentModelSetting } from "../src/models/agent_models.ts";
+import { ExecutionBudget, checkExecution } from "../src/execution_budget.ts";
+import { externalWritesOpen } from "../src/lifecycle.ts";
+import { activeJobWork } from "../src/scheduler.ts";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) {
@@ -272,6 +275,12 @@ function runs(): ReturnType<typeof listGoalRuns> {
   return workflows.flatMap((workflow) => listGoalRuns(workflow.workflow_id));
 }
 
+if (process.argv.includes("--deferred")) {
+  await testDeferredWorkflow();
+  console.log(passed.at(-1));
+  process.exit(0);
+}
+
 assert(goalLimits().enabled === false, "goal delegation defaults off");
 assert(goalSpend("What's the latest release?").workflowUsd === 0.05, "an ordinary request keeps the small workflow cap");
 assert(goalSpend("What's the latest release?").goalUsd === 0.02, "an ordinary request keeps the small goal cap");
@@ -493,6 +502,59 @@ setCompleteForTests(async (params) => {
 await ask("Look those two up, but only one loop at a time.");
 assert(goalMaxInFlight === 1, `the concurrency limit held the second loop (${goalMaxInFlight})`);
 passed.push("the concurrency limit holds a second goal loop until the first finishes");
+
+// Shorten the production 45s wait. Hold a real model-loop call until after
+// the enclosing Telegram-style scope closes, then check its dependent step and report.
+async function testDeferredWorkflow(): Promise<void> {
+  setGoalLimitsForTests({ enabled: true, maxConcurrent: 1 });
+  const oldWait = process.env.WORKFLOW_WAIT_MS;
+  process.env.WORKFLOW_WAIT_MS = "20";
+  const turn = new ExecutionBudget(2_000);
+  const notices: string[] = [];
+  let finishLookup!: () => void;
+  const hold = new Promise<void>(resolve => { finishLookup = resolve; });
+  setLateNotifier(async text => {
+    checkExecution();
+    assert(!externalWritesOpen(), "a completion notice cannot start a domain write");
+    notices.push(text);
+  });
+  setCompleteForTests(async params => {
+    if (!isGoal(params)) {
+      const last = params.messages.at(-1);
+      return last?.role === "tool"
+        ? priced({ text: last.content }, 0)
+        : priced({ tools: [{ name: "delegate_tasks", input: PLAN }] }, 0);
+    }
+    if (agentOf(params) === "knowledge") {
+      await hold;
+      checkExecution();
+      return priced({ text: RESEARCH });
+    }
+    assert(lastText(params).includes(RESEARCH), "the deferred dependent receives the durable lookup result");
+    return priced({ text: ACCOUNT });
+  });
+  try {
+    const foreground = await turn.run(() => ask(
+      "Decide whether the latest A2A release is a breaking change and whether an account named Northwind is worth a conversation.",
+    ));
+    assert(foreground.reply.includes("still running") && notices.length === 0, "the foreground only announces pending work");
+    turn.close();
+    assert(!turn.run(externalWritesOpen), "the old Telegram continuation has lost admission");
+    assert(activeJobWork().length > 0, "shutdown can see the deferred workflow and its pending notice");
+    finishLookup();
+    await Promise.all(activeJobWork());
+    assert(notices.length === 1 && notices[0]!.includes(RESEARCH) && notices[0]!.includes(ACCOUNT),
+      "a single late notice reports both completed steps after the parent closes");
+    passed.push("foreground wait ends, dependent workflow finishes under its own budget and reports once");
+  } finally {
+    turn.close();
+    finishLookup();
+    setLateNotifier(undefined);
+    if (oldWait === undefined) delete process.env.WORKFLOW_WAIT_MS;
+    else process.env.WORKFLOW_WAIT_MS = oldWait;
+  }
+}
+await testDeferredWorkflow();
 
 setCompleteForTests(undefined);
 resetAgentModelSettings();

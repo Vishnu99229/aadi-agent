@@ -146,7 +146,7 @@ export const operationsAgent: SpecialistDefinition = {
     const { registerImportantDateReminders } = await import("../../important_dates.js");
     const { registerPromiseScan } = await import("../../promises.js");
     const { registerReminderScheduler } = await import("../../reminders.js");
-    const reminders = await registerReminderScheduler(api);
+    const reminders = await registerReminderScheduler(api, false);
     const jobs: Stoppable[] = [
       registerMorningBrief(api),
       registerWeeklyReview(api),

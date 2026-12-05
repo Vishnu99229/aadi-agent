@@ -65,6 +65,7 @@ import {
   markTaskDone,
   recordConversationParticipants,
   recordKnownRecipient,
+  upsertCanonicalContact,
 } from "../src/db.ts";
 import { setDomainLookupForTests } from "../src/email_grounding.ts";
 import { newEmailTurn, observeEmailTool, renderEmailOutcomes, withEmailTurn, type EmailToolObservation } from "../src/email_outcomes.ts";
@@ -503,6 +504,134 @@ for (let index = 0; index < 40; index += 1) {
   mail({ threadId: `ravi-${index}`, from: "Ravi Kumar <ravi@sandlogic.com>", to: ME, subject: "Busy", body: "x" });
 }
 mail({ threadId: "ravi-old", from: "Ravi K <ravi.k@sandlogic.com>", to: ME, subject: "Old", body: "x", at: 1_600_000_000_000 });
+
+if (process.argv.includes("--meeting-reminder")) {
+  setDomainLookupForTests(async () => "yes");
+  const { linkTelegramMessageParticipants } = await import("../src/db.ts");
+  const address = "selvaraj@yespanchi.com";
+  const owner = { id:1, is_bot:false, first_name:"Owner" };
+  const chat = { id:1, type:"private" as const, first_name:"Owner" };
+  const date = Math.floor(Date.now()/1000);
+  const quote = { message_id:400, from:bot.botInfo, chat, date, text:"Meeting notification" };
+  linkTelegramMessageParticipants(400, "event", "meeting-test", [{name:"Selvaraj",email:address}]);
+  const tomorrow = new Date(Date.now()+86400000).toISOString();
+  const act = async (text: string, name: string, input: Record<string,unknown>) => {
+    let called = false;
+    chatScript = () => {
+      if (called) return modelReply({text:"Done."});
+      called = true;
+      return modelReply({tools:[{name,input}]});
+    };
+    const id = nextTurn()+10000;
+    await bot.handleUpdate({update_id:id, message:{message_id:id,from:owner,chat,date,text,reply_to_message:quote}});
+    assert(called, "the meeting reached the model");
+  };
+  await act("Remind me to email Selvaraj", "set_reminder", {text:"Email Selvaraj",tag:"work",remind_at:tomorrow});
+  const reminderCount = () => (db.prepare("SELECT count(*) n FROM reminders").get() as {n:number}).n;
+  assert(reminderCount() === 1 && !sends.length && !draftsCreated.length, "personal reminder wrote only a reminder");
+  await act("Send them a meeting reminder tomorrow", "send_email", {to:[address],instruction:"Meeting reminder",send_on:tomorrow.slice(0,10)});
+  assert(listOpenScheduledSends().length === 1 && !sends.length && !draftsCreated.length, "scheduled reminder only queued once");
+  await act("Draft a reminder email for them", "draft_new_email", {to:address,subject:"Meeting reminder",body:"Meeting reminder"});
+  assert(draftsCreated.length === 1 && !sends.length && !draftsSent.length, "draft only made one Gmail draft");
+  await act(`Send a reminder to ${address}`, "send_email", {to:[address],instruction:"Meeting reminder"});
+  assert(sends.length === 1 && sends[0]!.to.includes(address) && !draftsSent.length && reminderCount() === 1 &&
+    listOpenScheduledSends().length === 1, "external reminder made exactly one addressed Gmail send");
+  log("PASS personal, scheduled, draft and external reminders produced only their expected database or mock Gmail effect");
+  process.exit(0);
+}
+
+// Focused B09 mode uses the same fake writer, Gmail and Telegram transports as
+// the full command regression. Count provider calls, including draft creation.
+if (process.argv.includes("--sent-reference")) {
+  const { bindRepliedMessageForTurn } = await import("../src/email_references.ts");
+  setDomainLookupForTests(async () => "yes");
+  const address = "alex.smith@grounded.example";
+  const saveContact = (displayName: string, email: string) => upsertCanonicalContact({
+    nameKey: email, displayName, emailsJson: JSON.stringify([email]),
+    aliasesJson: "[]", sourcesJson: "[]", confirmed: true, updatedAt: new Date().toISOString(),
+  });
+  saveContact("Alex Smith", address);
+  recordKnownRecipient(address, "test");
+  const input = { to: ["Alex Smith"], instruction: "confirm Tuesday" };
+  const original = "Send Alex Smith an email confirming Tuesday";
+  await sendEmailFromTool(input, turn(original));
+  assert(sends.length === 1 && told.length === 1, "original email and its receipt");
+  const receipt = 900 + told.length;
+  const initialWriterCalls = writerCalls.length;
+  // Outside the ordinary recent-send warning window. Its persisted receipt still identifies it.
+  db.exec("UPDATE command_sends SET sent_at=datetime('now','-2 hours') WHERE status='sent'");
+  const reference = turn("Send that one", receipt + 1);
+  bindRepliedMessageForTurn(1, reference.confirmation.messageId, receipt);
+  const guarded = await sendEmailFromTool(input, reference);
+  assert(guarded.includes("already been sent"), guarded);
+  await draftNewEmail({ to: address, subject: "Another", body: "Another", send_immediately: true },
+    { ...reference, calledTools: [], iteration: 1 });
+  assert(writerCalls.length === initialWriterCalls && draftsCreated.length === 0 && sends.length === 1,
+    "a referential instruction cannot start the writer, create a Gmail draft or send");
+  const implicit = await sendEmailFromTool({ ...input, to: ["Alex"] }, turn("Send it"));
+  assert(implicit.includes("already been sent") && writerCalls.length === initialWriterCalls && sends.length === 1,
+    "an unquoted continuation using a first name cannot reuse a closed recipient as authorization");
+  const historical = await sendEmailFromTool({
+    ...input, new_email_intent: { action: "send", request: original, to: ["Alex Smith"] },
+  }, { ...turn("That one can go"), modelCalled: true });
+  assert(historical.includes("already been sent") && sends.length === 1, "old owner words cannot ground the current operation");
+
+  type EmailCall = { name: "draft_new_email" | "send_email"; input: Record<string, unknown> };
+  const runModelTurn = async (words: string, calls: EmailCall[]) => {
+    let modelSteps = 0;
+    const ownerTurn = turn(words);
+    chatScript = params => {
+      if (++modelSteps !== 1) return modelReply({ text: "Done." });
+      assert(calls.every(call => params.tools.some(tool => tool.type === "function" &&
+        tool.name === call.name && JSON.stringify(tool.inputSchema).includes("new_email_intent"))),
+      "the existing planning call receives the grounding schema");
+      return modelReply({ tools: calls });
+    };
+    try {
+      await runAgent(words, {
+        guardText: words, sendConfirmation: ownerTurn.confirmation, saveUserMessage: false, saveAssistantMessage: false,
+        toolNames: [...new Set(calls.map(call => call.name))],
+      });
+      assert(modelSteps === 2, `one planning step and one reply step, got ${modelSteps}`);
+    } finally { chatScript = undefined; }
+    return ownerTurn;
+  };
+  const draft = { to: address, subject: "Friday handoff", body: "Hi Alex, can we move the handoff to Friday?" };
+  const draftWords = "Could you put a note together for Alex about moving the handoff to Friday and leave it for me to review?";
+  const draftIntent = { action: "draft", request: draftWords, to: ["Alex"] };
+  await runModelTurn(draftWords, [
+    { name: "draft_new_email", input: { ...draft, new_email_intent: draftIntent } },
+    { name: "draft_new_email", input: { ...draft, new_email_intent: { ...draftIntent, request: draftWords.slice(10) } } },
+  ]);
+  assert(draftsCreated.length === 1 && draftRawById.get(draftsCreated[0]!)?.includes(address) === true &&
+    draftsSent.length === 0 && sends.length === 1, "a first-name draft is addressed correctly and a different excerpt cannot create it twice");
+
+  const repeatWords = "Alex should hear from me that Friday works. Please get a fresh note over to him.";
+  const repeat = { to: ["Alex"], instruction: "confirm Friday", new_email_intent: { action: "send", request: repeatWords, to: ["Alex"] } };
+  const repeatTurn = await runModelTurn(repeatWords, [{ name: "send_email", input: repeat }]);
+  await sendEmailFromTool({ ...repeat, to: [address] }, { ...repeatTurn, modelCalled: true });
+  assert(sends.length === 2 && sends[1]!.to.includes(address) && writerCalls.length === initialWriterCalls + 1,
+    "an intentional repeat sends once even when replayed with the resolved address instead of the name");
+
+  clearPendingAction(1);
+  const other = "alex.johnson@grounded.example";
+  saveContact("Alex Johnson", other);
+  const ambiguousWords = "Please sketch a message for Alex about the new timetable. I'll check it before we send.";
+  const ambiguous = await draftNewEmail({
+    ...draft, new_email_intent: { action: "draft", request: ambiguousWords, to: ["Alex"] },
+  }, { ...turn(ambiguousWords), modelCalled: true, calledTools: [], iteration: 1 });
+  assert(ambiguous.includes("matches more than one contact") && draftsCreated.length === 1,
+    "a prior recipient or a model-selected address must not disambiguate a fresh first name");
+
+  const mismatchWords = "I'd like a draft for Alex Johnson explaining the revised timetable.";
+  const badDraft = await draftNewEmail({
+    ...draft, new_email_intent: { action: "draft", request: mismatchWords, to: ["Alex Johnson"] },
+  }, { ...turn(mismatchWords), modelCalled: true, calledTools: [], iteration: 1 });
+  assert(badDraft.includes("recipient does not match") && draftsCreated.length === 1 && sends.length === 2,
+    "a grounded mention that resolves to another mailbox does not authorize the selected address");
+  log("PASS grounded first-name draft and intentional repeat, preserved ambiguity, and no writes for receipt references, stale quotes or duplicate attempts");
+  process.exit(0);
+}
 
 // ---- an explicit send sends, with no card ----
 {

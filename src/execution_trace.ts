@@ -1,3 +1,4 @@
+import { progress } from "./runtime_progress.js";
 // Event names and numeric values only. Request payloads, provider errors and API URLs
 // never enter this buffer. Authoritative inbox transitions are committed separately.
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -16,6 +17,8 @@ export function withCorrelation<T>(id: string, fn: () => T): T {
 }
 
 export function trace(phase: string, value?: number): void {
+  const id = correlation.getStore();
+  if (progress.activeUpdate && id === `telegram:${progress.activeUpdate}`) progress.activePhase = phase;
   if (!enabled) return;
   if (pending.length >= 512) { dropped++; return; }
   pending.push({ at: new Date().toISOString(), execution: correlation.getStore() ?? processId, phase, value: value ?? null });

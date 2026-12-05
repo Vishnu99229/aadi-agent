@@ -87,6 +87,8 @@ async function waitFor(what: string, test: () => boolean, timeoutMs = 20_000): P
 }
 
 async function section(name: string, body: () => Promise<void> | void): Promise<void> {
+  const selection = process.argv.slice(2);
+  if (selection.length && !selection.some(part => name.includes(part))) return;
   console.log(`- ${name}`);
   try {
     await body();
@@ -1304,4 +1306,4 @@ for (const cleanup of cleanups) {
   }
 }
 console.log(`deploy scripts: ${passes} passed, ${failures} failed`);
-process.exit(failures > 0 ? 1 : 0);
+process.exit(failures > 0 || passes === 0 ? 1 : 0);

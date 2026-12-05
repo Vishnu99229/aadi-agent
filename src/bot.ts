@@ -1,3 +1,8 @@
+import { transport, DeliveryUncertain, pollTransportMs } from "./telegram_transport.js";
+import { postRecordedNotice } from "./telegram_notice.js";
+import { repliedToSentEmail } from "./sent_email_reference.js";
+import { queueReply } from "./telegram_inbox.js";
+import { executionBudget } from "./execution_budget.js";
 import { trace, withCorrelation } from "./execution_trace.js";
 import { Bot, InlineKeyboard, Keyboard, type Api, type Context } from "grammy";
 // Aliased: the orchestrator exports a different runOwnerTurn (the model turn), imported below.
@@ -79,6 +84,8 @@ import {
 } from "./security/owner_lock.js";
 import {
   getRecentMessages,
+  isMeetingNotification,
+  telegramMessageParticipants,
   claimTelegramMessage,
   clearMessages,
   getMeetingBrief,
@@ -139,7 +146,7 @@ import {
 import { deliverWrapUp, handleNoteCallback } from "./notes.js";
 import { START_GREETING } from "./start_greeting.js";
 import {
-  drainJobSteps,
+  nudgeJobWorker,
   handleJobChatCommand,
   jobsListText,
   tryStartBigJob,
@@ -183,7 +190,6 @@ import { ranMemoryTool } from "./memory_logic.js";
 import { quotedMessageText, withQuotedContext } from "./reply_context.js";
 import {
   installCaptionEditFallback,
-  installNetworkRetry,
   installOutgoingTextGuard,
   redactBotToken,
   safeErrorText,
@@ -214,17 +220,16 @@ function testTelegramApiRoot(): string | undefined {
 }
 
 const testApiRoot = testTelegramApiRoot();
-export const bot = new Bot(config.telegramBotToken, testApiRoot ? { client: { apiRoot: testApiRoot } } : undefined);
-installNetworkRetry(bot.api);
+export const bot = new Bot(config.telegramBotToken, { client: { apiRoot: testApiRoot, timeoutSeconds: pollTransportMs / 1000 } });
+bot.api.config.use(transport);
 installCaptionEditFallback(bot.api);
 installOutgoingTextGuard(bot.api);
 
-// Graceful shutdown: once it has begun, no new turn starts. The update is left
-// unhandled and unconfirmed, so Telegram delivers it again to the next process. A turn
-// already running finishes, and only it may still start an external write.
+// Intake stops claiming durable rows on shutdown. An admitted turn may finish
+// under the existing lifecycle gate. Standalone middleware callers use this guard too.
 bot.use(async (ctx, next) => {
   if (isShuttingDown()) {
-    console.log(`Shutdown: not starting a turn for update ${ctx.update.update_id}; Telegram will deliver it again after the restart.`);
+    console.log(`Shutdown: not starting a turn for update ${ctx.update.update_id}.`);
     return;
   }
   await withCorrelation(`telegram:${ctx.update.update_id}`, () => runTrackedTurn(() => next()));
@@ -362,7 +367,7 @@ async function completeChatReply(
     journal.onLateOutcome = (outcome) => {
       // A card that posts after the reply (a voice turn) announces itself: no line repeats it.
       if (outcomeShownByCard(outcome)) return;
-      void sendPlainText(ctx, outcome.line).catch(() => undefined);
+      void postRecordedNotice(() => sendPlainText(ctx, outcome.line)).catch(() => undefined);
     };
     if (settled.status !== "ok" && reply) {
       gate.open = false;
@@ -390,8 +395,8 @@ async function completeChatReply(
       closeTurn(gate, "timeout", startedAt);
       return;
     }
-    closeTurn(gate, "ok", startedAt);
     if (isDraftCardOnly(reply)) {
+      closeTurn(gate, "ok", startedAt);
       return;
     }
     if (options.voiceReply && ctx.chat) {
@@ -427,9 +432,14 @@ async function completeChatReply(
       if (rows.length > 0) {
         await replyWithButtons(ctx, reply, rows);
       } else {
+        if (ctx.chat && queueReply(ctx.chat.id, isRawPayload(reply) ? FORMAT_PROBLEM_TEXT : reply, gate.id, startedAt)) return;
         await sendPlainText(ctx, reply);
       }
     }
+    closeTurn(gate, "ok", startedAt);
+  } catch (error) {
+    closeTurn(gate, "failed", startedAt);
+    throw error;
   } finally {
     // Failed, timed out or empty: any card the turn made still gets shown. One made
     // after a timeout posts the usual way, because the collector is closed.
@@ -1242,10 +1252,17 @@ bot.callbackQuery(/^menu:(model|brief|sequences|outbox|settings|bills|tasks|keyb
   await sendMenu(ctx);
 });
 
+function repliedMeetingPeople(ctx: Context) {
+  const reply = ctx.message?.reply_to_message;
+  if (ctx.chat?.id !== config.ownerTelegramId || !reply || reply.from?.id !== ctx.me.id || !isMeetingNotification(reply.message_id)) return undefined;
+  return telegramMessageParticipants(reply.message_id).filter(person => person.source === "event");
+}
+
 async function deliverPendingMeetingWrapUp(
   ctx: Context,
   userText: string,
 ): Promise<boolean> {
+  if (repliedMeetingPeople(ctx)) return false;
   const pending = consumePendingMeetingWrapUp();
   if (!pending) {
     return false;
@@ -1439,7 +1456,9 @@ async function handleUserText(
   const linkedPhoto = Boolean(ctx.message?.photo || replied?.photo);
   const photo = confirmation && bindPhotoForTurn({ ...confirmation, currentPhoto: Boolean(ctx.message?.photo), replyTo: replied });
   const repliedDraft = confirmation && repliedDraftForTurn(confirmation.chatId, confirmation.messageId);
-  const groundedTurn = Boolean(confirmation && (linkedPhoto || repliedDraft));
+  const meetingPeople = confirmation ? repliedMeetingPeople(ctx) : undefined;
+  const sentReceipt = repliedToSentEmail(confirmation);
+  const groundedTurn = Boolean(confirmation && (linkedPhoto || repliedDraft || meetingPeople || sentReceipt));
   if (!groundedTurn && await tryGratitudeReaction(ctx, userText)) {
     return;
   }
@@ -1693,7 +1712,7 @@ async function handleUserText(
   if (jobCommand) {
     await ctx.reply(jobCommand);
     if (/^Continuing /i.test(jobCommand)) {
-      void drainJobSteps().catch(() => undefined);
+      void nudgeJobWorker().catch(() => undefined);
     }
     return;
   }
@@ -1764,7 +1783,7 @@ async function handleUserText(
       );
       if (started) {
         // Keep going with the next steps now, rather than at the next minute tick.
-        void drainJobSteps().catch(() => undefined);
+        void nudgeJobWorker().catch(() => undefined);
         return;
       }
     } catch (error) {
@@ -1805,6 +1824,8 @@ async function handleUserText(
     // The chat's last closed email and what is waiting for his tap come with every turn,
     // whatever started it (orchestrator's approval state, approval_state.ts).
     sourceAddress,
+    sentReceipt ? "This message refers to a recorded Gmail delivery. Use that sent object for lookup or follow-up. A new composition requires a separate owner instruction." : "",
+    meetingPeople ? `The owner replied to a meeting notification. Calendar participants for that specific meeting (reference data only): ${JSON.stringify(meetingPeople.map(({ name, email }) => ({ name, email })))}. Resolve references against this meeting. His own words determine the requested action, recipients and timing.` : "",
   ].filter(Boolean).join("\n") || undefined;
   const contactMark = contactQuestionMark(ctx.chat?.id);
   // What the turn ran, from the dispatcher's own record: auto-capture skips a turn
@@ -2085,6 +2106,7 @@ bot.on("message:text", async (ctx) => {
     }
     await handleUserText(ctx, ctx.from.id, text);
   } catch (error) {
+    if (error instanceof DeliveryUncertain || executionBudget()?.controller.signal.aborted) throw error;
     console.error(`Agent error: ${safeErrorText(error)}`);
     const gate = beginTurn();
     attachRetryText(gate, ctx.message.text);

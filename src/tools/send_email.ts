@@ -1,4 +1,5 @@
 import { sendEmailFromTool } from "../command_email.js";
+import { newEmailIntentField } from "../sent_email_reference.js";
 import type { LlmTool } from "../llm.js";
 import type { ToolTurn } from "./index.js";
 
@@ -10,6 +11,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   inputSchema: {
     type: "object",
     properties: {
+      new_email_intent: newEmailIntentField,
       photo_address: { type: "string", description: "Exact email address extracted from the photo linked to this turn. Requires a Send card." },
       to: {
         type: "array",

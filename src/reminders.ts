@@ -1,11 +1,14 @@
+import { postScheduledNotice } from "./telegram_notice.js";
 import { refreshIgnoreRules, reminderIsIgnored } from "./ignore.js";
-import { runWithPriority } from "./governor.js";
+import { runTrackedJob } from "./scheduler.js";
+import { checkExecution } from "./execution_budget.js";
 import { InlineKeyboard, type Api, type Context } from "grammy";
 import { config } from "./config.js";
 import {
   cancelPendingRemindersForBill,
   cancelPendingRemindersForTask,
   createReminder,
+  db,
   getDueReminders,
   getReminder,
   markTaskDone,
@@ -16,7 +19,6 @@ import {
 
 const TIME_ZONE = "Asia/Kolkata";
 const ONE_DAY_MS = 24 * 60 * 60 * 1_000;
-const handledButtons = new Set<number>();
 const activeButtons = new Set<number>();
 const missedAtStartup = new Set<number>();
 let processingDueReminders = false;
@@ -106,29 +108,16 @@ async function deliverReminder(
     new Date(reminder.remind_at),
   )} (${reminder.tag})`;
 
-  await api.sendMessage(config.ownerTelegramId, message, {
+  const posted = await postScheduledNotice(`reminder:${reminder.id}`, () => api.sendMessage(config.ownerTelegramId, message, {
     reply_markup: reminderKeyboard(reminder.id),
-  });
+  }));
+  if (!posted) return;
 
-  if (!transitionReminderStatus(reminder.id, "pending", "sent")) {
-    console.warn(
-      `Reminder ${reminder.id}: delivered, but status was no longer pending`,
-    );
-    return;
-  }
-  console.log(`Reminder ${reminder.id}: status -> sent`);
-
-  const nextAt = nextOccurrence(reminder, new Date());
-  if (nextAt) {
-    const next = createReminder(
-      reminder.text,
-      reminder.tag,
-      nextAt,
-      reminder.recurrence,
-      { seriesId: reminder.series_id },
-    );
-    console.log(`Reminder ${next.id}: recurring occurrence -> pending`);
-  }
+  db.transaction(() => {
+    if (!transitionReminderStatus(reminder.id, "pending", "sent")) return;
+    const nextAt = nextOccurrence(reminder, new Date());
+    if (nextAt) createReminder(reminder.text, reminder.tag, nextAt, reminder.recurrence, { seriesId: reminder.series_id });
+  }).immediate();
 }
 
 async function processDue(
@@ -146,6 +135,7 @@ async function processDue(
       (reminder) => !reminderIsIgnored(reminder),
     );
     for (const reminder of reminders) {
+      checkExecution();
       try {
         await deliverReminder(api, reminder, missedAtStartup.has(reminder.id));
         missedAtStartup.delete(reminder.id);
@@ -163,16 +153,19 @@ async function processDue(
 
 export async function registerReminderScheduler(
   api: Api,
+  waitForStartupScan = true,
 ): Promise<NodeJS.Timeout> {
   const started = new Date();
   refreshIgnoreRules(started);
   for (const reminder of getDueReminders(started.toISOString())) {
     missedAtStartup.add(reminder.id);
   }
-  await runWithPriority("urgent", () => processDue(api));
+  const scan = () => runTrackedJob("reminders", () => processDue(api));
+  const first = scan();
+  if (waitForStartupScan) await first;
   const interval = setInterval(() => {
     // Reminders are due now: they go ahead of agent and background work.
-    void runWithPriority("urgent", () => processDue(api));
+    void scan();
   }, 60_000);
   console.log(`Reminder scheduler registered (every minute, ${TIME_ZONE}).`);
   return interval;
@@ -201,11 +194,6 @@ export async function handleReminderCallback(
     await ctx.answerCallbackQuery("Already processing.");
     return;
   }
-  if (handledButtons.has(reminderId)) {
-    await ctx.answerCallbackQuery("This reminder was already handled.");
-    return;
-  }
-
   const reminder = getReminder(reminderId);
   if (!reminder || reminder.status !== "sent") {
     await ctx.answerCallbackQuery("This reminder is no longer available.");
@@ -216,61 +204,28 @@ export async function handleReminderCallback(
   try {
     await ctx.answerCallbackQuery();
 
-    if (operation === "done") {
-      // If this reminder is tied to a promise/task, close the task and
-      // cancel any sibling reminders (e.g. a promise's T-24h and morning-of).
-      if (reminder.related_task_id !== null) {
-        const taskClosed = markTaskDone(reminder.related_task_id);
-        const siblings = cancelPendingRemindersForTask(
-          reminder.related_task_id,
-        );
-        console.log(
-          `Reminder ${reminderId}: linked task ${reminder.related_task_id} ` +
-            `closed=${taskClosed} siblings_cancelled=${siblings}`,
-        );
+    checkExecution();
+    // The claim and domain changes commit together. A lost edit acknowledgement
+    // or a second tap after a process restart cannot create another reminder.
+    const statusLine = db.transaction(() => {
+      const claimed = db.prepare("UPDATE reminders SET button_action=? WHERE id=? AND status='sent' AND button_action IS NULL").run(operation, reminderId);
+      if (!claimed.changes) return undefined;
+      if (operation === "done") {
+        if (reminder.related_task_id !== null) {
+          markTaskDone(reminder.related_task_id);
+          cancelPendingRemindersForTask(reminder.related_task_id);
+        }
+        if (reminder.related_bill_id !== null) {
+          transitionBillStatus(reminder.related_bill_id, "upcoming", "paid");
+          cancelPendingRemindersForBill(reminder.related_bill_id);
+        }
+        return "Done";
       }
-      // Same for bills: mark the linked bill paid and cancel the T-3d /
-      // T-1d / due-day sibling reminders.
-      if (reminder.related_bill_id !== null) {
-        const billPaid = transitionBillStatus(
-          reminder.related_bill_id,
-          "upcoming",
-          "paid",
-        );
-        const siblings = cancelPendingRemindersForBill(
-          reminder.related_bill_id,
-        );
-        console.log(
-          `Reminder ${reminderId}: linked bill ${reminder.related_bill_id} ` +
-            `paid=${billPaid} siblings_cancelled=${siblings}`,
-        );
-      }
-      await editHandledMessage(ctx, "Done");
-      handledButtons.add(reminderId);
-      console.log(`Reminder ${reminderId}: button -> done`);
-      return;
-    }
-
-    const remindAt =
-      operation === "snooze"
-        ? new Date(Date.now() + 60 * 60 * 1_000)
-        : tomorrowAtNineInKolkata(new Date());
-    const next = createReminder(
-      reminder.text,
-      reminder.tag,
-      remindAt.toISOString(),
-      "none",
-    );
-    const statusLine =
-      operation === "snooze"
-        ? `Snoozed until ${formatKolkataDateTime(remindAt)}`
-        : `Rescheduled for ${formatKolkataDateTime(remindAt)}`;
-
-    await editHandledMessage(ctx, statusLine);
-    handledButtons.add(reminderId);
-    console.log(
-      `Reminder ${reminderId}: button -> ${operation}; reminder ${next.id}: status -> pending`,
-    );
+      const at = operation === "snooze" ? new Date(Date.now() + 3600000) : tomorrowAtNineInKolkata(new Date());
+      createReminder(reminder.text, reminder.tag, at.toISOString(), "none");
+      return `${operation === "snooze" ? "Snoozed" : "Rescheduled"} until ${formatKolkataDateTime(at)}`;
+    }).immediate();
+    if (statusLine) await editHandledMessage(ctx, statusLine);
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(

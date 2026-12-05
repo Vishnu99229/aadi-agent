@@ -1,3 +1,5 @@
+import { attachInboxTurn, noteTurnFailure } from "./telegram_inbox.js";
+import { milliseconds, executionBudget } from "./execution_budget.js";
 import { InlineKeyboard } from "grammy";
 import { LlmChainError } from "./llm.js";
 import { NoModelError } from "./model_settings.js";
@@ -25,7 +27,7 @@ export function setTurnTimeoutMsForTests(ms: number | undefined): void {
 }
 
 export function turnTimeoutMs(): number {
-  return timeoutOverride ?? TURN_TIMEOUT_MS;
+  return timeoutOverride ?? milliseconds("TURN_TIMEOUT_MS", TURN_TIMEOUT_MS);
 }
 
 export interface TurnGate {
@@ -101,6 +103,7 @@ export function retryKeyboard(turnId: number): InlineKeyboard {
 
 export function beginTurn(): TurnGate {
   const id = insertChatTurn();
+  attachInboxTurn(id);
   return { id, open: true };
 }
 
@@ -127,6 +130,7 @@ export function closeTurn(
   error?: string,
 ): void {
   const durationMs = Math.max(0, Date.now() - startedAt);
+  if (outcome !== "ok") noteTurnFailure();
   updateChatTurn(gate.id, {
     outcome,
     durationMs,
@@ -159,7 +163,9 @@ export async function settleChatWork(
   | { status: "failed"; reason: string; cause: TurnFailureCause }
 > {
   try {
-    const raced = await raceTimeout(work(), timeoutMs);
+    const budget = executionBudget();
+    const raced = budget ? { timedOut: false as const, value: await work() } : await raceTimeout(work(), timeoutMs);
+    budget?.check();
     if (raced.timedOut) {
       return { status: "timeout" };
     }
@@ -168,6 +174,7 @@ export async function settleChatWork(
     }
     return { status: "ok", reply: raced.value };
   } catch (error) {
+    if (executionBudget()?.controller.signal.aborted) return { status: "timeout" };
     // The reason is kept for the turn log only; Telegram gets formatTurnFailure(cause).
     const reason =
       error instanceof Error && error.message.trim()

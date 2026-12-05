@@ -1,3 +1,8 @@
+import { spawn } from "node:child_process";
+import { closeSync, openSync } from "node:fs";
+import { join } from "node:path";
+import { progress } from "./runtime_progress.js";
+import { TelegramRuntime } from "./telegram_runtime.js";
 import { startTrace, trace } from "./execution_trace.js";
 import { bot, refreshReplyKeyboardOnce } from "./bot.js";
 import { installOutboundHistory } from "./outbound.js";
@@ -15,7 +20,7 @@ import { noteGetUpdatesCompleted, writeHeartbeat } from "./heartbeat.js";
 import { gracefulShutdown, isShuttingDown, setUncertainWriteStore, writeShutdownReport } from "./lifecycle.js";
 import { onMeetingDraftSent } from "./meeting_book.js";
 import { runMwfAudit } from "./mwf_audit.js";
-import { dataDir, releaseSha } from "./paths.js";
+import { appRoot, dataDir, isReleaseFolder, releaseSha } from "./paths.js";
 import { activeJobWork, everyMs, registerMwfAuditJob } from "./scheduler.js";
 import { logStartup } from "./startup_timing.js";
 import { splitForTelegram } from "./telegram_io.js";
@@ -25,32 +30,21 @@ const stopTrace = startTrace(db);
 logStartup("db");
 logStartup("modules");
 console.log(`Release ${releaseSha() || "unknown"}; data folder ${dataDir()}.`);
-setUncertainWriteStore({ record: recordUncertainExternalWrite, clear: clearUncertainExternalWrite });
+setUncertainWriteStore({ admit: recordUncertainExternalWrite, record: recordUncertainExternalWrite, clear: clearUncertainExternalWrite });
 
 // The heartbeat says which commit is running and that Telegram polling works: it is
 // rewritten after each completed getUpdates (at most every few seconds) and after jobs.
 const HEARTBEAT_MIN_GAP_MS = 5_000;
 let lastPollHeartbeatAt = 0;
-bot.api.config.use(async (prev, method, payload, signal) => {
-  if (method === "getUpdates") trace("poll.start", (payload as { offset?: number }).offset);
-  const result = await prev(method, payload, signal);
-  if (method === "getUpdates" && result.ok) {
-    trace("poll.complete");
-    if (noteGetUpdatesCompleted() === 1) {
-      logStartup("first_get_updates");
-    }
-    const now = Date.now();
-    if (now - lastPollHeartbeatAt >= HEARTBEAT_MIN_GAP_MS) {
-      lastPollHeartbeatAt = now;
-      try {
-        writeHeartbeat();
-      } catch (error) {
-        console.error(`Heartbeat write failed (${error instanceof Error ? error.name : "UnknownError"}).`);
-      }
-    }
-  }
-  return result;
-});
+function pollCommitted(): void {
+  if (noteGetUpdatesCompleted() === 1) logStartup("first_get_updates");
+  const now = Date.now();
+  if (now - lastPollHeartbeatAt < HEARTBEAT_MIN_GAP_MS) return;
+  lastPollHeartbeatAt = now;
+  try {
+    writeHeartbeat();
+  } catch { trace("heartbeat.failed"); }
+}
 
 installOutboundHistory(bot.api);
 setAfterDraftSend(onMeetingDraftSent);
@@ -84,6 +78,33 @@ for (const claim of reconcileCommandClaims("startup")) {
 // no domain: the backup, the audit and the recovery scan for delegated tasks.
 const jobs: Stoppable[] = [];
 let a2aServer: { close: () => unknown } | undefined;
+const telegram = new TelegramRuntime(bot, config.ownerTelegramId, () => shutdown("SIGTERM"), pollCommitted);
+process.on("SIGUSR2", () => telegram.reconnect());
+// A supervisor from PR #57 survives the release switch and cannot start a
+// monitor itself. Give its new child the same out-of-process observer.
+if (isReleaseFolder() && process.env.AADI_HOME && !process.env.AADI_SUPERVISED_HEALTH) {
+  const log = openSync(join(dataDir(), "logs/supervisor.log"), "a");
+  try {
+    const monitor = spawn(process.execPath, [join(appRoot(), "scripts/phone/watch-health.cjs"), dataDir(), String(process.pid)], {
+      stdio: ["ignore", log, log], env: {},
+    });
+    monitor.on("error", () => console.error("Supervisor health monitor failed to start."));
+    process.once("exit", () => monitor.kill("SIGTERM"));
+    monitor.unref();
+  } finally { closeSync(log); }
+}
+let previousTick = Date.now();
+const pulse = setInterval(() => {
+  const now = Date.now();
+  progress.eventLoopLagMs = Math.max(0, now - previousTick - 15_000);
+  previousTick = now;
+  try {
+    progress.oldestQueuedAt = (db.prepare("SELECT received FROM telegram_inbox WHERE state='queued' ORDER BY seq LIMIT 1").get() as { received: number } | undefined)?.received ?? 0;
+    trace("process.lag", progress.eventLoopLagMs);
+    writeHeartbeat();
+  } catch { trace("heartbeat.failed"); }
+}, 15_000);
+pulse.unref();
 let polling: Promise<void> = Promise.resolve();
 
 // Graceful shutdown (docs/DEPLOY.md): no new turns, jobs or external writes; the
@@ -94,13 +115,14 @@ let polling: Promise<void> = Promise.resolve();
 function shutdown(signal: NodeJS.Signals): void {
   void gracefulShutdown(signal, {
     stopJobs: () => {
+      clearInterval(pulse);
       for (const job of jobs) {
         job.stop();
       }
       a2aServer?.close();
     },
-    stopIntake: () => bot.stop(),
-    ordinaryWork: () => [polling, ...activeJobWork()],
+    stopIntake: () => telegram.stop(),
+    ordinaryWork: () => [polling, ...telegram.work(), ...activeJobWork()],
     report: writeShutdownReport,
     exit: (code) => { stopTrace(); process.exit(code); },
     localWrites: pendingTokenSaves,
@@ -201,23 +223,20 @@ logStartup("google_auth");
 if (isShuttingDown()) {
   console.log("Shutdown began during startup; Telegram polling was not started.");
 }
-polling = isShuttingDown() ? Promise.resolve() : bot.start({
-  onStart: async () => {
+polling = isShuttingDown() ? Promise.resolve() : telegram.start(async () => {
     logStartup("telegram_init");
-    await replaceBotCommandMenu();
     try {
+      await replaceBotCommandMenu();
       if (await refreshReplyKeyboardOnce(bot.api)) {
         console.log("Reply keyboard refreshed: Sequences replaces Waiting on.");
       }
     } catch (error) {
       const errorType = error instanceof Error ? error.name : "UnknownError";
-      console.error(`Reply keyboard refresh failed (${errorType}); it will retry next start.`);
+      console.error(`Telegram menu or keyboard refresh failed (${errorType}); it will retry next start.`);
     }
     console.log(
       `Telegram / menu: ${MENU_COMMANDS.map((item) => `/${item.command}`).join(", ")}`,
     );
     console.log("Aadi is running with Telegram long polling.");
     writeHeartbeat();
-  },
-});
-
+  });

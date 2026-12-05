@@ -4,10 +4,13 @@ import {
   sendCreatedDraftNow,
   setApprovalsTestHooks,
 } from "../src/approvals.ts";
-import { getPendingActionForDraft } from "../src/db.ts";
+import { sendEmailFromTool, setCommandEmailTestHooks } from "../src/command_email.ts";
+import { config } from "../src/config.ts";
+import { getClosedEmailContext, getPendingActionForDraft, recordKnownRecipient, upsertCanonicalContact } from "../src/db.ts";
 import { setGoogleAccountForTests } from "../src/google/auth.ts";
 import { setGmailClientForTests } from "../src/google/mail.ts";
 import type { LoadedGoogleAccount } from "../src/google/auth.ts";
+import { resolvePersonFromFacts } from "../src/recipient_facts.ts";
 import { handler as draftNewEmail } from "../src/tools/draft_new_email.ts";
 import type { ToolTurn } from "../src/tools/index.ts";
 import {
@@ -69,7 +72,7 @@ const workAccount = {
 } as unknown as LoadedGoogleAccount;
 setGoogleAccountForTests((id) => (id === "work" ? workAccount : undefined));
 
-function ownerTurn(userText = "send priya@acme.com an email about the demo", ownTurn = true): ToolTurn {
+function ownerTurn(userText = "send priya@acme.com an email about the demo", ownTurn = true) {
   return {
     iteration: 1,
     calledTools: ["draft_new_email"],
@@ -77,7 +80,7 @@ function ownerTurn(userText = "send priya@acme.com an email about the demo", own
     userText,
     // Dispatch marks his own chat turn; these tests stand in for it.
     ownTurn,
-  };
+  } satisfies ToolTurn;
 }
 
 function clearLogs(): void {
@@ -104,6 +107,58 @@ function clearLogs(): void {
     "immediate send does not create a pending action",
   );
   assert(cards.sent.length === 0, "immediate send does not post an approval card");
+}
+
+{
+  clearLogs();
+  const name = "Mina Shah";
+  const addresses = ["mina@one.example", "mina@two.example"] as const;
+  for (const email of addresses) {
+    upsertCanonicalContact({
+      nameKey: email, displayName: name, emailsJson: JSON.stringify([email]),
+      aliasesJson: "[]", sourcesJson: "[]", confirmed: true, updatedAt: new Date().toISOString(),
+    });
+  }
+  const [recipient] = addresses;
+  recordKnownRecipient(recipient, "test");
+  const draftId = "draft-receipt-only";
+  draftMeta[draftId] = { to: `${name} <${recipient}>`, subject: "Meeting notes" };
+  const origin = ownerTurn(`Send the meeting notes to ${recipient} now`);
+  const sent = await sendCreatedDraftNow({
+    draftId, googleAccount: "work", target: { tool: "draft_new_email" }, ...origin,
+  });
+  assert(sent.ok && gmailLog.sent.length === 1 && gmailLog.sent[0] === draftId &&
+    cards.sent.length === 0, "Gmail delivers the draft once without approval");
+
+  const fresh = ownerTurn(`Email ${name} about the budget`);
+  const { chatId, messageId } = fresh.confirmation;
+  const match = await resolvePersonFromFacts(name, {
+    chatId, messageId, ownerText: fresh.userText,
+  });
+  assert(match.kind === "many" && match.options.length === 2 &&
+    addresses.every(email => match.options.some(option => option.email === email)),
+    `the receipt must not break the tie between two saved contacts: ${JSON.stringify(match)}`);
+  setCommandEmailTestHooks({ telegram: fakeTelegramApi(cards) });
+  const settings = config as { sendOnCommandEnabled: boolean };
+  const commandEnabled = settings.sendOnCommandEnabled;
+  settings.sendOnCommandEnabled = true;
+  try {
+    const reply = await sendEmailFromTool({
+      to: [name], instruction: "Ask about the budget",
+      new_email_intent: { action: "send", request: fresh.userText, to: [name] },
+    }, { ...fresh, modelCalled: true });
+    assert(reply.includes("matches 2 people") && cards.sent.at(-1)?.includes(`Which ${name}?`) &&
+      gmailLog.sent.length === 1 && gmailLog.created.length === 0,
+      "the fresh command asks for a choice without composing or sending again");
+  } finally {
+    settings.sendOnCommandEnabled = commandEnabled;
+    setCommandEmailTestHooks({});
+  }
+
+  const receipt = getClosedEmailContext(chatId);
+  assert(receipt?.receiptOnly === true && receipt.draftId === draftId && receipt.status === "sent" &&
+    receipt.sentMessageId === `sent-${draftId}` && receipt.focusMessageId === origin.confirmation.messageId,
+    "reconciliation preserves the receipt marker and the identity of the delivered email");
 }
 
 {
@@ -161,13 +216,15 @@ function clearLogs(): void {
 
 {
   clearLogs();
+  const draftTurn = ownerTurn("Prepare a draft for Priya about the Thursday demo");
   const reply = await draftNewEmail(
     {
       to: "priya@acme.com",
       subject: "Demo",
       body: "Hi Priya, the demo is Thursday.",
+      new_email_intent: { action: "draft", request: draftTurn.userText, to: ["Priya"] },
     },
-    ownerTurn(),
+    { ...draftTurn, modelCalled: true },
   );
   assert(reply.includes("Waiting for your Send tap"), "draft command waits for a tap");
   assert(gmailLog.sent.length === 0, "draft command does not send");
@@ -215,9 +272,13 @@ function clearLogs(): void {
 {
   // A delegated goal (not his own turn): a card, even for a known address.
   clearLogs();
+  const delegated = ownerTurn("send priya@acme.com an email about the demo", false);
   const reply = await draftNewEmail(
-    { to: "priya@acme.com", subject: "Demo", body: "Hi Priya.", send_immediately: true },
-    ownerTurn("send priya@acme.com an email about the demo", false),
+    {
+      to: "priya@acme.com", subject: "Demo", body: "Hi Priya.", send_immediately: true,
+      new_email_intent: { action: "send", request: delegated.userText, to: ["priya@acme.com"] },
+    },
+    { ...delegated, modelCalled: true },
   );
   assert(gmailLog.sent.length === 0 && getPendingActionForDraft(/draft_id: (\S+)/.exec(reply)?.[1] ?? "")?.status === "pending", `a delegated goal only gets a card: ${reply}`);
 }

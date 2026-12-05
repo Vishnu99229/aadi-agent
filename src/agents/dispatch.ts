@@ -1,3 +1,4 @@
+import { repliedToSentEmail } from "../sent_email_reference.js";
 import { checkExecution } from "../execution_budget.js";
 import { trace } from "../execution_trace.js";
 import type { ToolCall } from "../llm.js";
@@ -196,6 +197,11 @@ export function newTurnContext(input: {
 
 /** Argument-dedupe key for inflight / doneCalls / emailFailures — not recovery id. */
 function stableKey(name: string, input: unknown): string {
+  if ((name === "send_email" || name === "draft_new_email") && isRecord(input) && "new_email_intent" in input) {
+    // Changing the grounding excerpt does not make the proposed write distinct.
+    const { new_email_intent: _intent, ...operation } = input;
+    return emailWriteDedupeKey(name, operation);
+  }
   return emailWriteDedupeKey(name, input);
 }
 
@@ -282,6 +288,9 @@ export async function dispatchTool(
       `agent dispatch: refused agent=${ownership.owner} capability=${call.name} source=${ctx.grant?.source ?? "none"}`,
     );
     return deny(`Not done: ${decision.reason}`, "not_authorized");
+  }
+  if (["send_email", "draft_new_email", "draft_mom", "draft_reply", "confirm_send_pending_draft"].includes(call.name) && repliedToSentEmail(ctx.grant?.confirmation ?? turn.confirmation)) {
+    return deny("That email has already been sent. Ask for a fresh instruction before composing another email.", "not_authorized");
   }
   if (ctx.emailTurn.uncertain && ownership.effect !== "read") {
     return deny("An email write is unconfirmed. Use read-only tools to check what happened.", "write_unconfirmed");

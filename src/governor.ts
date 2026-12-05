@@ -144,6 +144,10 @@ function blocked(pool: Pool, priority: Priority): boolean {
   if (pool.active >= limitFor(pool.name)) {
     return true;
   }
+  if (priority === "background" && (pool.name.startsWith("model:") || pool.name === "tools")) {
+    const limit = limitFor(pool.name);
+    if (limit > 1 && pool.activeByPriority.background >= limit - 1) return true;
+  }
   return (
     priority === "background" &&
     pool.name.startsWith("model:") &&
@@ -228,6 +232,7 @@ export async function acquire(name: PoolName, priority: Priority = currentPriori
         enqueuedAt,
         grant: () => {
           signal?.removeEventListener("abort", cancel);
+          try { budget?.check(); } catch (error) { reject(error); return; }
           pool.active += 1;
           pool.activeByPriority[priority] += 1;
           resolve();
@@ -267,6 +272,7 @@ export async function acquire(name: PoolName, priority: Priority = currentPriori
 export async function withSlot<T>(name: PoolName, fn: () => Promise<T>, priority: Priority = currentPriority()): Promise<T> {
   const slot = await acquire(name, priority);
   try {
+    executionBudget()?.check();
     return await fn();
   } finally {
     slot.release();
@@ -289,6 +295,11 @@ export async function runWithPriority<T>(priority: Priority, fn: () => Promise<T
       pumpAll();
     }
   }
+}
+
+/** Deferred work owns its queue time and yields to the turn that started it. */
+export function runDetachedPriority<T>(priority: "delegated" | "background", fn: () => Promise<T>): Promise<T> {
+  return context.run({ priority }, fn);
 }
 
 /** Measures queue time for one piece of work (a turn, a goal loop). */

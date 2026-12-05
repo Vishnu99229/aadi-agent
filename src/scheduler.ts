@@ -1,10 +1,12 @@
-import { ExecutionBudget } from "./execution_budget.js";
+import { progress } from "./runtime_progress.js";
+import { ExecutionBudget, executionBudget } from "./execution_budget.js";
 import { trace, withCorrelation } from "./execution_trace.js";
 import { agentModelSummary } from "./models/agent_models.js";
-import { formatGovernorLine, runWithPriority, type Priority } from "./governor.js";
+import { formatGovernorLine, runDetachedPriority, runWithPriority, type Priority } from "./governor.js";
 import { formatProviderHealth } from "./models/circuit.js";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { isShuttingDown } from "./lifecycle.js";
+import { isShuttingDown, outsideOwnerTurn } from "./lifecycle.js";
+import { outsideInboxUpdate } from "./telegram_inbox.js";
 import { appRoot, dataDir } from "./paths.js";
 import { config } from "./config.js";
 import { getJobRun, isMorningBriefEnabled, listJobRuns, recordJobRun } from "./db.js";
@@ -29,7 +31,7 @@ const clockInFlight = new Set<string>();
 /** Job runs in progress, so a graceful shutdown can let them finish (up to its cap). */
 const activeTicks = new Set<Promise<unknown>>();
 
-function trackTick<T>(work: Promise<T>): Promise<T> {
+export function trackJobWork<T>(work: Promise<T>): Promise<T> {
   activeTicks.add(work);
   work.then(
     () => activeTicks.delete(work),
@@ -41,6 +43,33 @@ function trackTick<T>(work: Promise<T>): Promise<T> {
 /** The job runs still in progress. No new run starts once shutdown has begun. */
 export function activeJobWork(): Promise<unknown>[] {
   return [...activeTicks];
+}
+
+/** Work explicitly admitted to continue across its caller's deadline. */
+export async function runDetachedJob<T>(
+  correlation: string,
+  timeoutMs: number,
+  fn: () => Promise<T>,
+  options: { priority?: "delegated" | "background"; externalWrites?: false } = {},
+): Promise<T> {
+  const parent = executionBudget();
+  parent?.check();
+  if (isShuttingDown()) throw new Error("Shutdown in progress");
+  const budget = new ExecutionBudget(timeoutMs, {
+    externalWrites: parent?.options.externalWrites ?? options.externalWrites,
+  });
+  return trackJobWork(outsideOwnerTurn(() => outsideInboxUpdate(() => withCorrelation(correlation, () =>
+    runDetachedPriority(options.priority ?? "delegated", () => budget.run(async () => {
+      trace("detached.start");
+      try {
+        budget.check();
+        return await fn();
+      } finally {
+        trace(budget.controller.signal.aborted ? "detached.expired" : "detached.settle");
+        budget.close();
+      }
+    })),
+  ))));
 }
 const dueChecks = new Set<() => void>();
 let flushingClockJobs = false;
@@ -333,7 +362,7 @@ export function alreadySucceededThisSlot(
  * replies that are due run as urgent; recovery and big jobs as delegated work;
  * scans, indexing and digests as background, which yields to Vishnu's turns.
  */
-const URGENT_JOBS = new Set(["scheduled-send", "sequence-send", "meeting-pending", "meeting-prebrief", "meeting-poll", "meeting-inbox"]);
+const URGENT_JOBS = new Set(["reminders", "scheduled-send", "sequence-send", "meeting-pending", "meeting-prebrief", "meeting-poll", "meeting-inbox"]);
 const DELEGATED_JOBS = new Set(["agent-recovery", "job-queue", "build-poll"]);
 
 export function priorityForJob(name: string): Priority {
@@ -342,20 +371,24 @@ export function priorityForJob(name: string): Priority {
 
 // Keep the actual job promise registered until settlement. The deadline fences
 // new writes and cancels cooperating reads without releasing the overlap guard.
-async function ownedJob(name: string, ms: number, fn: () => Promise<void>): Promise<void> {
+async function ownedJob(name: string, ms: number, dueAt: number, fn: () => Promise<void>): Promise<void> {
   const started = Date.now();
   return withCorrelation(`job:${name}:${started}`, async () => {
     const budget = new ExecutionBudget(ms);
-    budget.controller.signal.addEventListener("abort", () => {
+    const onDeadline = () => {
       trace("job.expired");
       recordJobFailure(name, new Error("job-timeout"));
-    }, { once: true });
+    };
+    budget.controller.signal.addEventListener("abort", onDeadline, { once: true });
     try {
+      trace("job.due", dueAt);
       trace("job.start");
       await budget.run(fn);
       budget.check();
+      progress.jobAt = Date.now();
       trace("job.complete");
     } finally {
+      budget.controller.signal.removeEventListener("abort", onDeadline);
       budget.close();
     }
   });
@@ -382,12 +415,13 @@ export function everyMs(
     if (stopped) {
       return;
     }
+    const dueAt = Date.now() + delayMs;
     timer = setTimeout(() => {
-      void runTick();
+      void runTick(dueAt);
     }, delayMs);
   };
 
-  const runTick = async () => {
+  const runTick = async (dueAt: number) => {
     if (stopped || isShuttingDown()) {
       return;
     }
@@ -403,7 +437,7 @@ export function everyMs(
     stats.started += 1;
     const startedAt = Date.now();
     try {
-      await trackTick(ownedJob(name, timeoutMs, () => runWithPriority(priorityForJob(name), fn)));
+      await trackJobWork(ownedJob(name, timeoutMs, dueAt, () => runWithPriority(priorityForJob(name), fn)));
       stats.succeeded += 1;
       recordJobRun(name, "ok");
       if (process.env.AADI_DB_PATH !== ":memory:") {
@@ -437,6 +471,8 @@ export function everyMs(
 export async function runTrackedJob(
   name: string,
   fn: () => Promise<void>,
+  timeoutMs = JOB_TIMEOUT_MS,
+  dueAt = Date.now(),
 ): Promise<void> {
   if (isShuttingDown()) {
     console.log(`Job ${name}: skip=shutdown`);
@@ -449,7 +485,7 @@ export async function runTrackedJob(
   }
   clockInFlight.add(name);
   try {
-    await trackTick(runWithPriority(priorityForJob(name), fn));
+    await trackJobWork(ownedJob(name, timeoutMs, dueAt, () => runWithPriority(priorityForJob(name), fn)));
     recordJobRun(name, "ok");
   } catch (error) {
     recordJobFailure(name, error);
@@ -524,9 +560,8 @@ export function everyClock(
     }
     stats.started += 1;
     const startedAt = Date.now();
-    await runTrackedJob(name, () =>
-      ownedJob(name, timeoutMs, fn),
-    );
+    const dueAt = options.weekdays ? lastWeeklySlotUtc(hour, minute, now, options.weekdays) ?? now : clockSlotUtc(hour, minute, now);
+    await runTrackedJob(name, fn, timeoutMs, dueAt.getTime());
     const lastStatus = getJobRun(name)?.last_status;
     if (lastStatus === "ok") {
       stats.succeeded += 1;
@@ -658,8 +693,10 @@ export function formatHealthReport(now = new Date(), versionDir = appRoot(), run
     if (!iso || Number.isNaN(Date.parse(iso))) {
       iso = statSync(beatPath).mtime.toISOString();
     }
+    lines.push(`poll: ${progress.poll}, execution: ${progress.activePhase}, event loop lag: ${progress.eventLoopLagMs} ms`);
     lines.push(`heartbeat: ${agoLabel(iso, now)}`);
   } else {
+    lines.push(`poll: ${progress.poll}, execution: ${progress.activePhase}, event loop lag: ${progress.eventLoopLagMs} ms`);
     lines.push(`heartbeat: never (${HEARTBEAT_FILE} missing)`);
   }
   for (const name of HEALTH_JOBS) {

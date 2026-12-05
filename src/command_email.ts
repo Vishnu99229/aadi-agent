@@ -1,10 +1,11 @@
+import { newEmailBoundary, sentEmailBoundary } from "./sent_email_reference.js";
+import { deliveryApi } from "./telegram_transport.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import type { gmail_v1 } from "googleapis";
 import {
   isAutomatedAddress,
   mailboxMatches,
   nameTokens,
-  namedInOwnWords,
   notAnEventCommand,
 } from "./command_logic.js";
 import {
@@ -176,7 +177,7 @@ export function setCommandEmailTestHooks(hooks: { telegram?: Api }): void {
 
 export function commandApi(): Api {
   if (!telegram) {
-    telegram = new Api(config.telegramBotToken);
+    telegram = deliveryApi(config.telegramBotToken);
     installCaptionEditFallback(telegram);
     installOutgoingTextGuard(telegram);
   }
@@ -1210,9 +1211,10 @@ async function threadPeopleOf(values: { thread_id?: unknown; account?: unknown }
  *  (a new address, a recent send, not his own turn) is decided downstream as before. */
 async function recipientSlots(
   queries: readonly string[],
-  context: { chatId: number; messageId: number; ownerText: string; threadPeople?: readonly ParsedMailbox[] },
+  context: Parameters<typeof resolvePersonFromFacts>[1],
   now: Date,
   refusal: string,
+  record: (effect: () => void) => void = effect => effect(),
 ): Promise<RecipientSlot[] | string> {
   // A card that offered him addresses to pick from: typing one of them answers it.
   const open = listOpenCommandChoices(new Date(now.getTime() - CHOICE_TTL_MS).toISOString());
@@ -1245,12 +1247,12 @@ async function recipientSlots(
     // A name found in what's saved is remembered for the next turn, as the Gmail lookup
     // this replaces did. One found only in this conversation is not.
     if (match.tier === "saved" && parseAddressList(query).length === 0) {
-      rememberContactChoice(query, { name: match.mailbox.name, emails: [match.mailbox.email], company: undefined, sources: ["gmail"] });
+      record(() => rememberContactChoice(query, { name: match.mailbox.name, emails: [match.mailbox.email], company: undefined, sources: ["gmail"] }));
     }
     slots.push({ query, mailbox: match.mailbox });
   }
   // Answered by typing, so the old buttons can't act a second time.
-  answered.forEach((id) => closeCommandChoice(id, "used"));
+  if (answered.size) record(() => answered.forEach(id => closeCommandChoice(id, "used")));
   return slots;
 }
 
@@ -1313,7 +1315,10 @@ export async function sendEmailFromTool(
     subject?: unknown;
     draft_id?: unknown;
     photo_address?: unknown;
+    new_email_intent?: unknown;
   };
+  const closed = sentEmailBoundary(turn);
+  if (closed) return closed;
   if (values.attachment_requested === true) {
     return "Not sent: I can't attach a file here. Ask whether to send without it or draft the email so Vishnu can add it.";
   }
@@ -1347,11 +1352,16 @@ export async function sendEmailFromTool(
   const referencedSlot: RecipientSlot | undefined = referencedEmail
     ? { query: referencedEmail, mailbox: { email: referencedEmail, name: "" } }
     : undefined;
+  const recipientEffects: Array<() => void> = [];
   const resolvedSlots = await recipientSlots(
     referencedSlot ? ccQueries : [...toQueries, ...ccQueries],
-    { chatId: confirmation.chatId, messageId: confirmation.messageId, ownerText: ownWords, threadPeople },
+    {
+      chatId: confirmation.chatId, messageId: confirmation.messageId, ownerText: ownWords, threadPeople,
+      excludeClosedEmail: values.new_email_intent !== undefined,
+    },
     now,
     when ? "Not scheduled" : "Not sent",
+    effect => { recipientEffects.push(effect); },
   );
   const slots = typeof resolvedSlots === "string" || !referencedSlot ? resolvedSlots : [referencedSlot, ...resolvedSlots];
   if (typeof slots === "string") {
@@ -1359,7 +1369,7 @@ export async function sendEmailFromTool(
     // instruction and time. A follow-up can identify the person without
     // having to repeat all the wording. This stores no permission beyond the
     // existing short send-authorization window, and does not schedule yet.
-    if (when && turn.ownTurn === true) {
+    if (when && turn.ownTurn === true && values.new_email_intent === undefined) {
       const unresolved = (query: string): ResolvedAttendee => ({
         query, name: query, email: "", resolved: false,
       });
@@ -1379,15 +1389,23 @@ export async function sendEmailFromTool(
     }
     return slots;
   }
+  const to = slots.slice(0, toQueries.length);
+  const cc = slots.slice(toQueries.length);
+  const candidates = ({ mailbox, options }: RecipientSlot) => (mailbox ? [mailbox] : options ?? []).map(({ email }) => email);
+  const composition = await newEmailBoundary(turn, "send", values.new_email_intent, {
+    to: to.map(candidates), cc: cc.map(candidates),
+  }, now);
+  if (composition) return composition;
   const resolvedPeople = slots.slice(referencedEmail ? 1 : 0)
     .flatMap(slot => slot.mailbox ? [slot.mailbox] : slot.options ?? []);
   if ((await photoOnlyRecipients(turn, resolvedPeople, sourceOptions)).size > 0) {
     return "Not sent: select the address from the linked photo as To to prepare its Send card.";
   }
+  for (const effect of recipientEffects) effect();
   const request: CommandRequest = {
     kind: "email",
-    to: slots.slice(0, toQueries.length),
-    cc: slots.slice(toQueries.length),
+    to,
+    cc,
     threadId:
       typeof values.thread_id === "string" && values.thread_id.trim() ? values.thread_id.trim() : null,
     instruction,
