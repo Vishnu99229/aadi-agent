@@ -12,6 +12,7 @@ import {
 import { resolveReferentPhrase, type ReferentEntity } from "../referents.js";
 import { leavesSomeOut, savePendingIgnoreQuestion } from "../ignore_pending.js";
 import type { ToolTurn } from "./index.js";
+import { toolOutcome } from "../receipt.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -77,11 +78,11 @@ export function handler(input: unknown, turn: ToolTurn): string {
   // "don't ignore the netflix bill" changes nothing and "ignore the AWS alerts,
   // I don't need them" goes ahead.
   if (negatesIgnore(ownWords)) {
-    return NOTHING_IGNORED;
+    return toolOutcome("cancelled", NOTHING_IGNORED);
   }
   // "all of them except the 2nd": the whole list would be too much. Ask.
   if (referents.kind === "collection" && leavesSomeOut(ownWords)) {
-    return "Which of them should I ignore? Nothing changed. Name them or give their numbers.";
+    return toolOutcome("refused", "Which of them should I ignore? Nothing changed. Name them or give their numbers.");
   }
   const values = input as {
     query?: unknown;
@@ -187,7 +188,7 @@ function applyReferentIgnores(
     lines.push(confirmationForIgnore(result, entity.label));
   }
   if (lines.length === 0) {
-    return "Which item or source should I ignore? Name the bill, task, reminder or sender.";
+    return toolOutcome("refused", "Which item or source should I ignore? Name the bill, task, reminder or sender.");
   }
   return lines.join("\n");
 }

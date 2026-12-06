@@ -11,6 +11,7 @@ import {
   resumeIgnoreByQuery,
 } from "../ignore.js";
 import type { ToolTurn } from "./index.js";
+import { toolOutcome } from "../receipt.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -55,7 +56,7 @@ export function handler(input: unknown, turn: ToolTurn): string {
   if (typeof values.id === "number" && Number.isSafeInteger(values.id) && values.id > 0) {
     const rule = resumeIgnore(values.id, authRef, instruction);
     if (!rule) {
-      return "That ignore rule is not active.";
+      return toolOutcome("no_op", "That ignore rule is not active.");
     }
     return confirmationForResume([rule]);
   }
