@@ -615,7 +615,13 @@ function toolsRunIn(summary: WorkflowSummary): WorkflowToolRun[] {
   const direct = summary.tasks
     .filter((task) => getAgent(task.agentId)?.getCapabilities().find((item) => item.name === task.capability)?.kind === "tool")
     .filter((task) => !inner.some((run) => run.taskId === task.taskId && run.tool === task.capability))
-    .map((task) => ({ taskId: task.taskId, tool: task.capability, ok: task.state === "completed", content: task.text ?? "" }));
+    .map((task) => ({
+      taskId: task.taskId,
+      tool: task.capability,
+      ok: task.state === "completed",
+      status: task.state === "completed" ? "ok" as const : "failed" as const,
+      content: task.text ?? "",
+    }));
   return [...inner, ...direct];
 }
 

@@ -35,6 +35,7 @@ import {
   type ReminderRecurrence,
   type TaskRecord,
 } from "./db.js";
+import { toolOutcome } from "./receipt.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 
@@ -1627,7 +1628,7 @@ export function confirmationForIgnore(
 
 export function confirmationForResume(rules: IgnoreRuleRecord[]): string {
   if (rules.length === 0) {
-    return "Nothing matching that is currently ignored.";
+    return toolOutcome("no_op", "Nothing matching that is currently ignored.");
   }
   if (rules.length === 1) {
     const rule = rules[0]!;

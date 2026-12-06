@@ -43,7 +43,7 @@ import { specialistFor } from "./agents/index.js";
 import { toolOwnership } from "./agents/registry.js";
 import { AgentTaskError } from "./agents/types.js";
 import type { ReactionSession } from "./contextual_react.js";
-import { isSuccessfulToolResult, isDeliveryTool, type ToolReceipt } from "./receipt.js";
+import { isDeliveryTool, legacyToolStatus, toolSucceeded, type ToolReceipt, type ToolStatus } from "./receipt.js";
 import { confirmedSentReads, deliveryReadsFromTool, recordedReceipt } from "./receipt_records.js";
 import { emailRecoveryForModel, hasEmailRecovery, recordEmailRecovery, type EmailRecovery } from "./email_recovery.js";
 import {
@@ -79,6 +79,7 @@ import {
   redactAllSecrets,
   stubLongToolOutputs,
 } from "./chat_history.js";
+import { saveOwnerMessageFirst } from "./conversation_record.js";
 import { maybeShadowFoldSummary } from "./local_model.js";
 import { assertTestSeam } from "./test_seam.js";
 
@@ -259,6 +260,8 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   recordIds?: string[];
   /** What code already showed Vishnu for this call's writes (its card, its outcome line). */
   shownToOwner?: string[];
+  /** How the call ended, from the dispatcher's records (F05). Absent for a meta tool. */
+  status?: ToolStatus;
 };
 
 /**
@@ -267,7 +270,7 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
  * they leave out. Built from the outcome records, never from the reply's words.
  */
 function toolResultForModel(result: AgentToolResult): LlmMessage {
-  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, shownToOwner, ...raw } = result;
+  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, shownToOwner, status: _status, ...raw } = result;
   const content = emailRecovery
     ? raw.content.replace(/\bTry again\./gi, "").trim() + emailRecoveryForModel(emailRecovery, executionId)
     : raw.content;
@@ -325,6 +328,7 @@ async function runTool(
     role: "tool",
     toolCallId: call.id,
     content: outcome.content,
+    status: outcome.status,
     ...(outcome.executionId ? { executionId: outcome.executionId } : {}),
     ...(outcome.emailRecovery ? { emailRecovery: outcome.emailRecovery } : {}),
     ...(outcome.emailOutcomes?.length ? { recordIds: outcome.emailOutcomes.map((item) => item.id) } : {}),
@@ -334,12 +338,13 @@ async function runTool(
 }
 
 /** A tool's status for the reply check, from the call's own records. */
-function toolStatus(success: boolean, recovery: EmailRecovery | undefined, isError: boolean | undefined): CheckedToolStatus {
+function toolStatus(status: ToolStatus, recovery: EmailRecovery | undefined): CheckedToolStatus {
   const reason = recovery?.reason;
   if (reason === "write_unconfirmed") {
     return "uncertain";
   }
-  if (success && !recovery) {
+  // A card waiting on his tap is a finished draft-effect call; the checker reads the effect.
+  if (toolSucceeded(status) && !recovery) {
     return "ok";
   }
   if (
@@ -351,7 +356,10 @@ function toolStatus(success: boolean, recovery: EmailRecovery | undefined, isErr
   if (reason) {
     return "refused";
   }
-  return isError ? "failed" : "refused";
+  if (status === "uncertain") {
+    return "uncertain";
+  }
+  return status === "failed" || status === "expired" ? "failed" : "refused";
 }
 
 function statusLine(content: string): string {
@@ -641,9 +649,7 @@ export async function runAgent(
       { ...options, saveUserMessage: false, saveAssistantMessage: false, report: localReport },
       { model: plan.model, readTools: plan.readTools, deadline: startedAt + plan.model.totalTimeoutMs },
     );
-    if (options.saveUserMessage ?? true) {
-      saveMessage("user", userText);
-    }
+    saveTurnOpening(userText, options.saveUserMessage ?? true, options.saveAssistantMessage ?? true);
     if (options.saveAssistantMessage ?? true) {
       saveMessage("assistant", reply);
     }
@@ -663,6 +669,18 @@ export async function runAgent(
       `local model: agent=${options.modelAgent} model=${plan.model.model} fell back to cloud reason=${note} ms=${Date.now() - startedAt}`,
     );
     return withLine(await runAgentLoop(userText, options), LOCAL_NOTES[note]);
+  }
+}
+
+/**
+ * The turn's opening row: the prompt, when the run stores it. A run that stores only its
+ * reply, inside his own turn, stores his own words first so the reply never precedes them.
+ */
+function saveTurnOpening(userText: string, saveUser: boolean, saveAssistant: boolean): void {
+  if (saveUser) {
+    saveMessage("user", userText);
+  } else if (saveAssistant) {
+    saveOwnerMessageFirst();
   }
 }
 
@@ -714,16 +732,14 @@ async function runAgentLoop(
     // Never another model in its place, and checked before history is loaded or
     // folded: he is told, in code, with no model call of any kind.
     console.log(`agent model: ${resolved.primaryRole} is not set; answered in code.`);
-    if (saveUserMessage) {
-      saveMessage("user", userText);
-    }
+    saveTurnOpening(userText, saveUserMessage, saveAssistantMessage);
     return saveReply(noModelMessage(resolved.primaryRole), saveAssistantMessage);
   }
   const basePrompt = specialist ? await specialist.prompt() : await readAadiPrompt();
   const recentUpload = recentUploadLine();
   const memories = memoryContextLine(userText);
-  // A specialist's own turn gets only what the request needs from the chat,
-  // never the whole conversation. Aadi keeps its full window.
+  // A specialist's own turn gets the same bounded recent window whatever the request
+  // says, with earlier tool output as references. Aadi keeps its full folded window.
   let history: { summary: string; messages: StoredMessage[] };
   let historyRefs: string[] = [];
   if (specialist && !options.delegation && options.skipHistory !== true) {
@@ -746,9 +762,7 @@ async function runAgentLoop(
   } else {
     history = await historyForAgent(options.skipHistory === true);
   }
-  if (saveUserMessage) {
-    saveMessage("user", userText);
-  }
+  saveTurnOpening(userText, saveUserMessage, saveAssistantMessage);
   const system = {
     cacheable: basePrompt.trim(),
     dynamic: [
@@ -768,7 +782,7 @@ async function runAgentLoop(
       "If Vishnu asked a specific question about a document or photo, answer only that question. Do not dump a full summary unless he asked for a summary.",
       memories,
       history.summary
-        ? `Earlier conversation summary:\n${history.summary}`
+        ? `Summary of older conversation, before the recent messages (the recent messages and current records come first when they differ):\n${history.summary}`
         : "",
       historyRefs.length > 0
         ? `Earlier tool results referenced (open with your tools if needed): ${historyRefs.join(", ")}`
@@ -868,9 +882,8 @@ async function runAgentLoop(
         }
         if (run.emailRecoveryUpdate) recordEmailRecovery(turnContext.emailTurn, run.emailRecoveryUpdate);
         toolsUsed.add(run.tool);
-        noteToolReceipt({ name: run.tool, success: run.ok, content: run.content }, {
+        noteToolReceipt({ name: run.tool, success: toolSucceeded(run.status), status: run.status, content: run.content }, {
           recovery: run.emailRecovery,
-          isError: !run.ok,
           recordIds: run.emailOutcomes?.map((item) => item.id),
           // Recorded into this journal just above, under the run's execution id.
           recoveryRecorded: run.emailRecoveryUpdate !== undefined && "recovery" in run.emailRecoveryUpdate,
@@ -931,7 +944,6 @@ async function runAgentLoop(
     receipt: ToolReceipt,
     extra: {
       recovery?: EmailRecovery;
-      isError?: boolean;
       recordIds?: readonly string[];
       /** The dispatcher put this call's recovery in the turn's email journal under its
        *  execution id, so renderEmailOutcomes shows it (or a linked retry resolved it). */
@@ -940,7 +952,7 @@ async function runAgentLoop(
   ): void {
     receipts.push(receipt);
     const effect = toolOwnership(receipt.name)?.effect;
-    const status = toolStatus(receipt.success, extra.recovery, extra.isError);
+    const status = toolStatus(receipt.status, extra.recovery);
     let shownByCode = Boolean(extra.recovery && extra.recoveryRecorded);
     if (effect === "read" && receipt.success && receipt.content !== undefined) {
       receiptReads.push(...deliveryReadsFromTool(receipt.name, receipt.content));
@@ -1209,10 +1221,11 @@ async function runAgentLoop(
       for (let i = 0; i < clientToolCalls.length; i += 1) {
         const call = clientToolCalls[i]!;
         const result = toolResults[i]!;
-        const success = isSuccessfulToolResult(result.content, result.isError);
-        noteToolReceipt({ name: call.name, success, content: result.content }, {
+        // The dispatcher's recorded status; only a meta tool's plain text falls back.
+        const status = result.status ?? legacyToolStatus(result.content, result.isError);
+        const success = toolSucceeded(status);
+        noteToolReceipt({ name: call.name, success, status, content: result.content }, {
           recovery: result.emailRecovery,
-          isError: result.isError,
           recordIds: result.recordIds,
           // dispatchTool records a recovery in the journal exactly when it allocates an
           // execution id for it (recordEmailRecovery with { operation, recovery }).

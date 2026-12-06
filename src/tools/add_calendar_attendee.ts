@@ -3,6 +3,7 @@ import { config } from "../config.js";
 import type { LlmTool } from "../llm.js";
 import { addOwnerCalendarAttendee } from "../owner_calendar.js";
 import type { ToolTurn } from "./index.js";
+import { toolOutcome } from "../receipt.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -66,6 +67,6 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.log(`add_calendar_attendee: handler failed (${errorType})`);
     const message = error instanceof Error ? error.message : String(error);
-    return `Failed to add ${attendeeEmail} to ${eventTitle}. Error: ${message}`;
+    return toolOutcome("failed", `Failed to add ${attendeeEmail} to ${eventTitle}. Error: ${message}`);
   }
 }

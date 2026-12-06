@@ -11,7 +11,7 @@ import { readFileSync } from "node:fs";
 import { newRunReport, setToolInterceptorForTests } from "../src/agent.ts";
 import { issueGrant } from "../src/agents/auth.ts";
 import { cacheGet, cachePut, cacheStats, clearCacheForTests, isCacheable } from "../src/agents/cache.ts";
-import { historyForSpecialist, looksLikeFollowUp } from "../src/agents/context.ts";
+import { historyForSpecialist, RECENT_MESSAGES, RECENT_TOTAL_CHARS } from "../src/agents/context.ts";
 import { delegate, startWorkflow } from "../src/agents/engine.ts";
 import { setGoalLimitsForTests } from "../src/agents/goal_policy.ts";
 import { runOwnerTurn } from "../src/agents/orchestrator.ts";
@@ -174,12 +174,16 @@ const callsBefore = modelCalls.length;
 await say("What's on my calendar on Friday afternoon please");
 const specialistCall = modelCalls.find((params) => params.route?.agentId === "calendar")!;
 
-assert(specialistCall !== undefined && specialistCall.messages.length === 1, `a standalone request gives the specialist no chat history (${specialistCall?.messages.length})`);
+// Phase 5 (B04): the same bounded recent window whatever the request says; no pronoun gate.
+const windowed = specialistCall?.messages.length ?? 0;
+assert(specialistCall !== undefined && windowed > 1 && windowed <= RECENT_MESSAGES + 1, `a standalone request gives the specialist the bounded recent window (${windowed} messages)`);
+const standaloneText = JSON.stringify(specialistCall.messages);
+assert(standaloneText.includes("Earlier answer 29") && !standaloneText.includes("Earlier question 3 "), "the latest exchanges, not the older conversation");
 const standalone = db.prepare(`SELECT ctx_original_tokens, ctx_compressed_tokens FROM metric_agent_runs WHERE agent_id = 'calendar' AND kind = 'turn' ORDER BY id DESC LIMIT 1`).get() as {
   ctx_original_tokens: number;
   ctx_compressed_tokens: number;
 };
-assert(standalone.ctx_original_tokens > 1000 && standalone.ctx_compressed_tokens < standalone.ctx_original_tokens / 10, `the turn records what was avoided (${JSON.stringify(standalone)})`);
+assert(standalone.ctx_original_tokens > 1000 && standalone.ctx_compressed_tokens <= standalone.ctx_original_tokens && standalone.ctx_compressed_tokens <= RECENT_TOTAL_CHARS / 4 + 700, `the turn records what was avoided, within the window budget (${JSON.stringify(standalone)})`);
 assert(modelCalls.length - callsBefore === 2, "compression needed no model call of its own");
 saveMessage("user", "Find Hardik's latest email.");
 saveMessage("tool", '{"id":"18c92abcdef01234","from":"hardik@pinnacle.in","account":"work"} [work]', "search_emails");
@@ -191,10 +195,9 @@ const followText = JSON.stringify(followCall.messages) + JSON.stringify(followCa
 assert(followCall.messages.length >= 2 && followText.includes("Hardik asked for the renewal terms"), "a follow-up gets the previous exchange");
 assert(!followText.includes("Earlier question 3 "), "but not the older conversation");
 assert(followText.includes("email:work:18c92abcdef01234"), "and earlier tool output only as a reference");
-assert(looksLikeFollowUp("send it to him") && !looksLikeFollowUp("What's the weather in Bangalore this week"), "follow-ups are told apart by pattern");
 const measured = historyForSpecialist("Draft it", [], "Vishnu prefers short emails. The Q3 numbers are final.");
-assert(measured.summary === "" && measured.measure.compressedTokens <= measured.measure.originalTokens, "only summary facts that share a word with the request are kept");
-passed.push("context compression: no history for standalone requests, last exchange plus references for follow-ups, tokens avoided recorded, no model call");
+assert(measured.summary === "Vishnu prefers short emails. The Q3 numbers are final." && measured.measure.compressedTokens <= measured.measure.originalTokens, "the running summary comes whole, not by shared words");
+passed.push("context projection: the same bounded recent window for every specialist request, older conversation as the summary, tool output as references, tokens avoided recorded, no model call");
 
 // ---------------------------------------------------------------- shared result cache
 clearCacheForTests();

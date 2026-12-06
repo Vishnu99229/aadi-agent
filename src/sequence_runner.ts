@@ -75,6 +75,7 @@ import { prepareSequenceStep } from "./sequence_writer.js";
 import { ownAddressOf, workGmail } from "./sequences.js";
 import { assertTestSeam } from "./test_seam.js";
 import type { ToolTurn } from "./tools/index.js";
+import { toolOutcome } from "./receipt.js";
 
 const TICK_INTERVAL_MS = 5 * 60 * 1000;
 const TICK_TIMEOUT_MS = 10 * 60 * 1000;
@@ -653,16 +654,16 @@ export async function stopSequenceFromTool(
   allowOwnerChatStopSequence(turn.confirmation);
   const rows = listActiveSalesSequences();
   if (rows.length === 0) {
-    return "Nothing stopped: there are no active follow-up sequences.";
+    return toolOutcome("no_op", "Nothing stopped: there are no active follow-up sequences.");
   }
   const match = matchSequencesForStop(rows, target);
   const options = (items: SalesSequenceRecord[]): string =>
     items.map((row) => `- ${listLine(row)} (${progress(row)})`).join("\n");
   if (match.kind === "none") {
-    return `Nothing stopped: no active sequence matches "${target}". Active sequences:\n${options(rows)}`;
+    return toolOutcome("no_op", `Nothing stopped: no active sequence matches "${target}". Active sequences:\n${options(rows)}`);
   }
   if (match.kind === "ambiguous") {
-    return `Nothing stopped yet: "${target}" matches more than one sequence. Ask Vishnu which:\n${options(match.rows)}`;
+    return toolOutcome("refused", `Nothing stopped yet: "${target}" matches more than one sequence. Ask Vishnu which:\n${options(match.rows)}`);
   }
   const stopped: SalesSequenceRecord[] = [];
   for (const row of match.rows) {
@@ -770,20 +771,20 @@ export function setSequenceTimezoneFromTool(
   allowOwnerChatSequenceTimezone(turn.confirmation);
   const zone = zoneFromWords(input.timezone);
   if (!zone) {
-    return `Nothing changed: I don't know the time zone for "${input.timezone}". Ask Vishnu for a city or a zone such as Pacific, Eastern or IST.`;
+    return toolOutcome("refused", `Nothing changed: I don't know the time zone for "${input.timezone}". Ask Vishnu for a city or a zone such as Pacific, Eastern or IST.`);
   }
   const rows = listActiveSalesSequences();
   if (rows.length === 0) {
-    return "Nothing changed: there are no active follow-up sequences.";
+    return toolOutcome("no_op", "Nothing changed: there are no active follow-up sequences.");
   }
   const match = matchSequencesForStop(rows, input.target);
   const options = (items: SalesSequenceRecord[]): string =>
     items.map((row) => `- ${zoneLine(row)}`).join("\n");
   if (match.kind === "none") {
-    return `Nothing changed: no active sequence matches "${input.target}". Active sequences:\n${options(rows)}`;
+    return toolOutcome("no_op", `Nothing changed: no active sequence matches "${input.target}". Active sequences:\n${options(rows)}`);
   }
   if (match.kind !== "one") {
-    return `Nothing changed yet: "${input.target}" matches more than one sequence. Ask Vishnu which:\n${options(match.rows)}`;
+    return toolOutcome("refused", `Nothing changed yet: "${input.target}" matches more than one sequence. Ask Vishnu which:\n${options(match.rows)}`);
   }
   const row = match.rows[0]!;
   setSalesSequenceTimezone(row.id, zone, "owner");

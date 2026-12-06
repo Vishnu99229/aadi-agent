@@ -32,9 +32,18 @@ export function failureCount(): number {
 // ---------------------------------------------------------------- Telegram
 export interface SentMessage { chatId: number; messageId: number; text: string; buttons: string[] }
 export const sent: SentMessage[] = [];
+let failSendsMatching: RegExp | undefined;
+/** Telegram refuses every sendMessage whose text matches, until cleared. */
+export function failSends(pattern: RegExp | undefined): void {
+  failSendsMatching = pattern;
+}
 bot.api.config.use(async (_prev, method, payload) => {
   if (method === "getMe") {
     return { ok: true, result: { id: 999, is_bot: true, first_name: "Aadi", username: "aadi_test_bot" } } as never;
+  }
+  if (method === "sendMessage" && failSendsMatching?.test(String((payload as { text?: unknown }).text ?? ""))) {
+    // Telegram refused it: nothing was delivered.
+    return { ok: false, error_code: 400, description: "Bad Request: simulated delivery failure" } as never;
   }
   if (method === "sendMessage" || method === "editMessageText") {
     const body = payload as { chat_id: number; text: string; reply_markup?: { inline_keyboard?: Array<Array<{ text?: string; callback_data?: string }>> } };

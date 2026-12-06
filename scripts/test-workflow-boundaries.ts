@@ -18,7 +18,6 @@ import { handleApprovalCallback, setApprovalsTestHooks } from "../src/approvals.
 import { bot } from "../src/bot.ts";
 import { setCommandEmailTestHooks } from "../src/command_email.ts";
 import { rememberContactChoice } from "../src/contacts.ts";
-import { retrieveRelevantContext, setContextEvidenceForTests, stageExternalContext } from "../src/context_lookup.ts";
 import {
   claimDraftDelivery,
   createScheduledSend,
@@ -624,22 +623,11 @@ await fireScheduledSend(closedSchedule, new Date());
 assert.equal(messageSends.length, messagesBeforeClosed);
 assert.equal(getScheduledSend(closedSchedule.id)?.status, "scheduled");
 
-saveMessage("user", "Hardik said Pinnacle wants the proposal on Friday.");
-const history = retrieveRelevantContext("remember the discussion with Hardik about Pinnacle");
-assert.equal(history.kind, "one");
-if (history.kind === "one") assert.match(history.summary, /Pinnacle/);
-let evidenceCalls = 0;
-setContextEvidenceForTests(() => {
-  evidenceCalls += 1;
-  return [{ source: "gmail:work", text: "should not be searched" }];
-});
+// Phase 5 (F04): no lookup is started from his wording before the model; a task never
+// touches the calendar either.
 const listsBefore = calendarLists;
-await stageExternalContext("Add a task about reviewing the proposal");
 await noteCalendarReference({ chatId: 1, text: "Add a task about reviewing the proposal" });
-assert.equal(evidenceCalls, 0);
 assert.equal(calendarLists, listsBefore);
-await stageExternalContext("remember the discussion with Hardik about Pinnacle");
-assert.equal(evidenceCalls, 1);
 
 rememberContactChoice("Hardik", { name: "Hardik", emails: ["hardik@pinnacle.example"], sources: ["known"] });
 const expired = new Date(Date.now() - AUTH_TTL_MS - 60_000).toISOString();

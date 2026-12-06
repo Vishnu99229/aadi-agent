@@ -53,6 +53,7 @@ import { installCaptionEditFallback, installOutgoingTextGuard } from "./telegram
 import { holdForVoiceNote, shortCardText } from "./voice_cards.js";
 import { draftSendCallback, postConfirmCard, type ConfirmCardSpec } from "./confirm_cards.js";
 import { repliedDraftForTurn } from "./email_references.js";
+import { recordShownToOwner, shownDraftText } from "./conversation_record.js";
 import { COMPLETE_BODY_LIMIT, revisableBody } from "./draft_body.js";
 import { knownRecipients, markRecipientsKnown } from "./known_recipients.js";
 import { offerFollowupsAfterCardSend } from "./sequences.js";
@@ -66,6 +67,7 @@ import {
   currentEmailTurn, noteEmailFailure, noteEmailNotice, noteEmailTarget, oneLine, outcomeRecipient, recordEmailOutcome,
   sentOutcomeLine, trackEmailProviderWrite,
 } from "./email_outcomes.js";
+import { toolOutcome } from "./receipt.js";
 
 const PREVIEW_LIMIT = 3800;
 /** Only a draft that would not fit in one Telegram message is shortened on the card. */
@@ -543,6 +545,16 @@ export async function queueDraftApproval(
         subject: preview.subject,
       });
     }
+    // What he was shown is conversation: after the Gmail draft is gone, he can still ask
+    // what it said or have it recreated (as a new draft, with a new card).
+    recordShownToOwner(shownDraftText({
+      draftId: preview.draftId,
+      account: preview.googleAccount,
+      to: preview.to,
+      cc: preview.cc,
+      subject: preview.subject,
+      body: preview.body,
+    }));
     options.onShown?.(actionId);
   };
 
@@ -1769,15 +1781,16 @@ async function markCardDiscarded(action: PendingAction): Promise<void> {
 function discardRefusal(reason: Extract<DiscardOutcome, { ok: false }>["reason"]): string {
   switch (reason) {
     case "in_progress":
-      return "Too late to discard: that email is already being sent.";
+      return toolOutcome("failed", "Too late to discard: that email is already being sent.");
     case "already_sent":
-      return "Too late to discard: that email already went out.";
+      return toolOutcome("failed", "Too late to discard: that email already went out.");
     case "no_draft":
-      return "Not discarded: that card has no Gmail draft.";
+      return toolOutcome("refused", "Not discarded: that card has no Gmail draft.");
     case "delete_failed":
-      return "Discarding failed. The draft is still pending; please try again.";
+      return toolOutcome("failed", "Discarding failed. The draft is still pending; please try again.");
     case "status_update_failed":
-      return "The draft was discarded, but its approval status could not be updated.";
+      // The Gmail draft is gone: the discard happened; only its card record lags.
+      return toolOutcome("ok", "The draft was discarded, but its approval status could not be updated.");
   }
 }
 
@@ -1798,7 +1811,7 @@ export async function discardPendingDraftByText(
     };
   }
   if (activeActions.has(action.id)) {
-    return { ok: false, message: "That draft is already being processed." };
+    return { ok: false, message: toolOutcome("refused", "That draft is already being processed.") };
   }
   activeActions.add(action.id);
   try {
@@ -1808,7 +1821,7 @@ export async function discardPendingDraftByText(
     }
     await markCardDiscarded(action);
     const recipient = await fetchDraftRecipientLabel(action);
-    return { ok: true, message: `Discarded the draft to ${recipient}.` };
+    return { ok: true, message: toolOutcome("ok", `Discarded the draft to ${recipient}.`) };
   } finally {
     activeActions.delete(action.id);
   }
