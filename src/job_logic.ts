@@ -25,6 +25,7 @@ const FORBIDDEN_TYPES = new Set([
   "confirm_send_pending_draft",
   "delete_calendar_event",
   "add_calendar_attendee",
+  "change_meeting_attendees",
   "invite",
 ]);
 

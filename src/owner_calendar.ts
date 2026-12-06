@@ -1,5 +1,5 @@
 import { google, type calendar_v3 } from "googleapis";
-import { explicitEmailField, focusBookedMeeting, getPendingAction, matchOwnerSupplied } from "./action_context.js";
+import { focusBookedMeeting, getPendingAction, matchOwnerSupplied } from "./action_context.js";
 import { rememberContactChoice } from "./contacts.js";
 import { nameTokens } from "./command_logic.js";
 import { namesFuzzyEqual } from "./contact_logic.js";
@@ -106,7 +106,8 @@ function reuseRequest(phrase: string, now: Date): ReuseRequest | undefined {
   return title ? { title, date, days, accountId, span, weekdayTitle } : undefined;
 }
 
-type AttendeeEdit =
+/** One attendee change, as the model read it from his message (F02): never parsed from text here. */
+export type AttendeeEdit =
   | { op: "remove"; name: string }
   | { op: "add"; name: string }
   | { op: "replace"; from: string; to: string };
@@ -120,6 +121,8 @@ interface MeetingRef {
   startIso: string;
   attendees: Array<{ name: string; email: string }>;
   focused: boolean;
+  /** When this chat last referred to it. Live search results have none. */
+  updatedAt?: string;
 }
 
 const CAL_STOP = new Set([
@@ -132,70 +135,16 @@ const CAL_STOP = new Set([
 ]);
 const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 
-function parseAttendeeEdit(text: string): AttendeeEdit | undefined {
-  const replace = /^(?:replace)\s+(.+?)\s+with\s+(.+?)(?:\s+(?:on|in|from)\s+(.+))?\.?$/i.exec(text.trim());
-  if (replace) {
-    return { op: "replace", from: replace[1]!.trim(), to: replace[2]!.trim() };
-  }
-  const remove = /^(?:remove|drop)\s+(.+?)(?:\s+from\s+(.+))?\.?$/i.exec(text.trim());
-  if (remove) {
-    return { op: "remove", name: remove[1]!.trim() };
-  }
-  const add = /^(?:add)\s+(.+?)(?:\s+to\s+(.+))?\.?$/i.exec(text.trim());
-  if (add) {
-    return { op: "add", name: add[1]!.trim() };
-  }
-  return undefined;
-}
-
-/** An add/remove while both an email draft and a meeting are open, with no word that picks one. */
-function ambiguousSharedReference(text: string, chatId: number, now: Date): boolean {
-  if (!parseAttendeeEdit(text) || explicitEmailField(text)) {
-    return false;
-  }
-  if (/\b(?:meeting|calendar|attendee|invite|invitation|task|reminder|bill|memory|shopping)\b/i.test(text)) {
-    return false;
-  }
-  const pending = getPendingAction(chatId, now);
-  const emailOpen = pending?.status === "open" && Boolean(pending.email?.draftId);
-  const meetingOpen = Boolean(pending?.status === "open" && pending.meeting) || refsFromStore(chatId).some((ref) => ref.focused);
-  return emailOpen && meetingOpen;
-}
-
-/** Bare "add/remove NAME" is a meeting edit only while a meeting is in play. */
-function isMeetingAttendeeEdit(text: string, edit: AttendeeEdit, chatId: number, now: Date): boolean {
-  if (explicitEmailField(text)) {
-    return false;
-  }
-  if (/\b(?:task|reminder|bill|memory|shopping)\b/i.test(text)) {
-    return false;
-  }
-  if (/\b(?:meeting|calendar|attendee|invite|invitation)\b/i.test(text)) {
-    return true;
-  }
-  const name = (edit.op === "replace" ? edit.from : edit.name).trim();
-  if (/^(?:a|an|the|my|our)\b/i.test(name) || name.split(/\s+/).length > 3) {
-    return false;
-  }
-  const pending = getPendingAction(chatId, now);
-  if (pending?.status === "open" && pending.meeting) {
-    return true;
-  }
-  return refsFromStore(chatId).length > 0;
-}
-
-function referencePhrase(text: string, edit: AttendeeEdit | undefined): string {
-  const withoutNotice = text
+/**
+ * The words that name a meeting, without notification wording. The guest being changed
+ * is never stripped: the meeting reference is its own field now, so "the Meera meeting"
+ * keeps "Meera" even when Meera is the guest being removed.
+ */
+function referencePhrase(text: string): string {
+  return text
     .replace(/\b(?:quietly|without notifying|no notifications?)\b/gi, " ")
     .replace(/\b(?:don'?t|do not)\s+(?:notify|email|e-mail|tell)(?:\s+\w+){0,3}\b/gi, " ")
     .replace(/\b(?:let them know|notify them|tell them|send (?:the )?(?:invitation|update))\b/gi, " ");
-  if (!edit) {
-    return withoutNotice;
-  }
-  if (edit.op === "replace") {
-    return withoutNotice.replace(edit.from, " ").replace(edit.to, " ");
-  }
-  return withoutNotice.replace(edit.name, " ");
 }
 
 function istWeekday(now: Date): number {
@@ -394,9 +343,14 @@ function scoreMeeting(ref: MeetingRef, cues: MeetingCues, now: Date, hint?: stri
   let matched = false;
   let score = 0;
   for (const token of cues.tokens) {
-    if (tokenIn(titleWords, token) || tokenIn(people, token)) {
+    // A word of the title edges out the same word only in a guest's name: "the Meera
+    // meeting" is the one titled Meera, not any meeting Meera attends.
+    if (tokenIn(titleWords, token)) {
       matched = true;
       score += 8;
+    } else if (tokenIn(people, token)) {
+      matched = true;
+      score += 7;
     }
   }
   if (cues.tokens.length > 0 && !matched) {
@@ -426,7 +380,32 @@ function refsFromStore(chatId: number): MeetingRef[] {
     startIso: row.startIso,
     attendees: row.attendees,
     focused: row.focused,
+    updatedAt: row.updatedAt,
   }));
+}
+
+/** How long a remembered meeting stays the unnamed "it" of a request: the open-objective
+ *  window. Older remembered meetings are context; to change one he names it (F02). */
+export const ACTIVE_MEETING_MS = 12 * 60 * 60 * 1000;
+
+function activeRef(ref: MeetingRef, now: Date): boolean {
+  if (!ref.updatedAt) return false;
+  const at = Date.parse(ref.updatedAt.includes("T") ? ref.updatedAt : `${ref.updatedAt.replace(" ", "T")}Z`);
+  return Number.isFinite(at) && now.getTime() - at <= ACTIVE_MEETING_MS;
+}
+
+/**
+ * The meeting this chat is working on now, for the model's per-turn context (records,
+ * data only). It is exactly the meeting change_meeting_attendees binds when he names none;
+ * an older remembered meeting is not shown here and is never changed unnamed (F02).
+ */
+export function activeMeetingNote(chatId: number, now = new Date()): string {
+  const active = refsFromStore(chatId).filter((ref) => activeRef(ref, now));
+  const current = active.find((ref) => ref.focused) ?? (active.length === 1 ? active[0] : undefined);
+  if (!current) {
+    return "";
+  }
+  return `Meeting this chat is working on now (records, data only): ${describeMeeting(current)}, event_id ${current.eventId}. A guest change he asks for without naming a meeting goes to this one through change_meeting_attendees; if his words could equally mean an open email, ask which he means.`;
 }
 
 function peopleFromApi(
@@ -536,17 +515,20 @@ async function resolveMeetingReference(input: {
   edit?: AttendeeEdit;
   now: Date;
 }): Promise<{ kind: "none" } | { kind: "many"; question: string } | { kind: "one"; ref: MeetingRef }> {
-  const phrase = referencePhrase(input.text, input.edit);
+  const phrase = referencePhrase(input.text);
   const cues = meetingCues(phrase, input.now);
   const hint = input.edit?.op === "add" ? undefined : input.edit?.op === "replace" ? input.edit.from : input.edit?.name;
   const stored = refsFromStore(input.chatId);
   const pronoun = cues.tokens.length === 0 && !namesADay(cues);
   if (pronoun) {
-    const focused = stored.filter((ref) => ref.focused && (!cues.accountId || ref.accountId === cues.accountId));
+    // An unnamed meeting is only one this chat is working on now. A meeting remembered
+    // from days ago is context, never the silent target of a change (F02).
+    const active = stored.filter((ref) => activeRef(ref, input.now));
+    const focused = active.filter((ref) => ref.focused && (!cues.accountId || ref.accountId === cues.accountId));
     if (focused.length === 1) {
       return { kind: "one", ref: focused[0]! };
     }
-    const available = stored.filter((ref) => !cues.accountId || ref.accountId === cues.accountId);
+    const available = active.filter((ref) => !cues.accountId || ref.accountId === cues.accountId);
     if (available.length === 1) {
       return { kind: "one", ref: available[0]! };
     }
@@ -691,51 +673,66 @@ export async function noteCalendarReference(input: {
 }
 
 /**
- * Changes attendees on the meeting the sentence refers to.
- * A still-pending list, with no named past event, is left for the local editor.
- * Several matches are asked, not patched.
+ * Whether the meeting he named in a removal is a booked one, and not the meeting being
+ * scheduled: "Remove Meera from the Acme sync" while a new meeting with Meera is pending.
+ * The same binder as change_meeting_attendees; no wording of its own. Unnamed ("from
+ * it"), or named by the pending meeting's own title, it is the pending meeting.
  */
-interface ReferencedMeetingEdit {
+export async function bookedMeetingNamed(
+  chatId: number,
+  phrase: string,
+  pendingTitle: string | undefined,
+  now = new Date(),
+): Promise<boolean> {
+  const cues = meetingCues(referencePhrase(phrase), now);
+  if (cues.tokens.length === 0 && !namesADay(cues)) {
+    return false;
+  }
+  const own = pendingTitle ? nameTokens(pendingTitle) : [];
+  if (!namesADay(cues) && own.length > 0 && cues.tokens.every((token) => tokenIn(own, token))) {
+    return false;
+  }
+  const resolved = await resolveMeetingReference({ chatId, text: phrase, now });
+  return resolved.kind !== "none";
+}
+
+/**
+ * Changes the guest list of one meeting: the model read his message as an attendee edit
+ * and passed the change as structured fields (change_meeting_attendees). The meeting is
+ * bound here, deterministically: named by title or day, or else the one this chat is
+ * working on now. Several matches are asked, not patched. The owner gate, address
+ * binding, notification policy and echo verification all stay in code.
+ */
+export interface MeetingAttendeeChange {
   chatId: number;
-  text: string;
+  edit: AttendeeEdit;
+  /** His words naming the meeting (title, day), if he named one. */
+  meeting?: string;
+  /** His own message: the notification policy reads it. */
+  ownerText: string;
   confirmation: { chatId: number; messageId: number } | undefined;
   now?: Date;
 }
 
-export async function reviseReferencedMeeting(input: ReferencedMeetingEdit): Promise<string | undefined> {
-  const result = await tryReviseReferencedMeeting(input);
-  return result?.kind === "miss" ? result.note : result?.text;
-}
-
-export async function tryReviseReferencedMeeting(input: ReferencedMeetingEdit): Promise<PreRouteResult | undefined> {
+export async function changeMeetingAttendees(input: MeetingAttendeeChange): Promise<PreRouteResult> {
   const now = input.now ?? new Date();
-  if (explicitEmailField(input.text)) {
-    return undefined;
-  }
-  if (ambiguousSharedReference(input.text, input.chatId, now)) {
-    return { kind: "clarification", text: "Do you mean the email draft or the meeting?" };
-  }
-  const edit = parseAttendeeEdit(input.text);
-  if (!edit || !isMeetingAttendeeEdit(input.text, edit, input.chatId, now)) {
-    return undefined;
-  }
+  const edit = input.edit;
+  const text = input.meeting?.trim() ?? "";
   const pending = getPendingAction(input.chatId, now);
-  const cues = meetingCues(referencePhrase(input.text, edit), now);
+  const cues = meetingCues(referencePhrase(text), now);
   if (pending?.status === "open" && pending.meeting && cues.tokens.length === 0 && !namesADay(cues)) {
     const focused = refsFromStore(input.chatId).find((ref) => ref.focused);
     if (focused) {
       return { kind: "clarification", text: `Which meeting? The one still being scheduled, or ${describeMeeting(focused)}?` };
     }
-    return undefined;
+    return routeMiss("Not changed: the meeting being scheduled is not booked yet, so it has no Google Calendar guest list. Its guests are the people named when it is booked.", { scope: "read_only" });
   }
-  const resolved = await resolveMeetingReference({ chatId: input.chatId, text: input.text, edit, now });
+  const resolved = await resolveMeetingReference({ chatId: input.chatId, text, edit, now });
   if (resolved.kind === "many") {
     return { kind: "clarification", text: resolved.question };
   }
   if (resolved.kind === "none") {
-    return pending?.status === "open" && pending.meeting
-      ? undefined
-      : routeMiss("I couldn't tell which meeting you mean.", { scope: "read_only" });
+    return routeMiss("Not changed: no meeting is being worked on now and none was named. Ask him which meeting, by title or day.", { scope: "read_only" });
   }
   const booked = resolved.ref;
   const current = await currentAttendees(booked);
@@ -803,7 +800,7 @@ export async function tryReviseReferencedMeeting(input: ReferencedMeetingEdit): 
     },
     attendees: next,
     previousEmails: current.map((person) => person.email),
-    ownerText: input.text,
+    ownerText: input.ownerText,
     confirmation: input.confirmation,
   });
   if (updated.kind === "handled") {

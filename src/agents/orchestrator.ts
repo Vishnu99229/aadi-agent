@@ -42,6 +42,7 @@ import { toAgentResult } from "./protocol.js";
 import { parseRef } from "./refs.js";
 import { formatPendingAction, getPendingAction } from "../action_context.js";
 import { approvalStateNote } from "../approval_state.js";
+import { activeMeetingNote } from "../owner_calendar.js";
 import { isRawPayload } from "../raw_text_guard.js";
 
 /**
@@ -731,7 +732,8 @@ const escalateTool: MetaTool = {
 function actionContext(chatId: number | undefined): string {
   const approvals = approvalStateNote(chatId);
   const pending = chatId === undefined ? undefined : getPendingAction(chatId);
-  return [approvals, pending ? formatPendingAction(pending) : ""].filter(Boolean).join("\n\n");
+  const meeting = chatId === undefined ? "" : activeMeetingNote(chatId);
+  return [approvals, pending ? formatPendingAction(pending) : "", meeting].filter(Boolean).join("\n\n");
 }
 
 function pausedContext(chatId: number | undefined): string {
