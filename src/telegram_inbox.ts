@@ -2,15 +2,17 @@
 // while needed. A previously started execution is never reconstructed from chat history.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Update } from "grammy/types";
-import { db } from "./db.js";
+import { db, latestMessageId, markReplyRowUndelivered, replyRowFor } from "./db.js";
 import { checkExecution, milliseconds } from "./execution_budget.js";
 import { trace, withCorrelation } from "./execution_trace.js";
 
 export const inboxCapacity = milliseconds("TELEGRAM_INBOX_CAPACITY", 256);
-export interface InboxRow { seq: number; update_id: number; payload: string; response: string; chat_id: number; turn_id: number | null; generated: number; started: number }
+export interface InboxRow { seq: number; update_id: number; payload: string; response: string; chat_id: number; turn_id: number | null; generated: number; started: number; message_id?: number | null }
 const active = new AsyncLocalStorage<number>();
+/** The newest conversation row when this update began: its own rows come after it. */
+const rowsAfter = new AsyncLocalStorage<number>();
 export function inUpdate<T>(row: InboxRow, fn: () => T): T {
-  return withCorrelation(`telegram:${row.update_id}`, () => active.run(row.seq, fn));
+  return withCorrelation(`telegram:${row.update_id}`, () => active.run(row.seq, () => rowsAfter.run(latestMessageId(), fn)));
 }
 export function outsideInboxUpdate<T>(fn: () => T): T { return active.exit(fn); }
 export function availableCapacity(): number {
@@ -62,8 +64,10 @@ export function queueReply(chatId: number, text: string, turnId: number, started
   const seq = active.getStore();
   if (seq === undefined) return false;
   checkExecution();
-  const saved = db.prepare(`UPDATE telegram_inbox SET response=?, chat_id=?,turn_id=?,started=?,generated=?,delivery='queued'
-    WHERE seq=? AND state='running' AND response IS NULL AND delivery NOT IN ('uncertain','sending')`).run(text, chatId, turnId, started, Date.now(), seq);
+  // The row this update stored the reply as (the drain runs one update at a time).
+  const messageId = replyRowFor(text, rowsAfter.getStore() ?? latestMessageId()) ?? null;
+  const saved = db.prepare(`UPDATE telegram_inbox SET response=?, chat_id=?,turn_id=?,started=?,generated=?,delivery='queued',message_id=?
+    WHERE seq=? AND state='running' AND response IS NULL AND delivery NOT IN ('uncertain','sending')`).run(text, chatId, turnId, started, Date.now(), messageId, seq);
   if (!saved.changes) throw new Error("Reply ownership lost");
   trace("response.queued");
   return true;
@@ -74,6 +78,9 @@ export function takeReply(): InboxRow | undefined {
 }
 export const finishReply = db.transaction((row: InboxRow, status: "delivered" | "failed" | "uncertain" | "expired") => {
   db.prepare("UPDATE telegram_inbox SET delivery=?,response=NULL WHERE seq=?").run(status, row.seq);
+  // The conversation keeps the reply, marked as one he has not (or may not have) seen:
+  // exactly the row it was stored as. With none bound, no other turn's row is guessed at.
+  if (status !== "delivered" && row.message_id) markReplyRowUndelivered(row.message_id, status === "uncertain" ? "uncertain" : "failed");
   if (row.turn_id) db.prepare("UPDATE chat_turns SET ended_at=CURRENT_TIMESTAMP,duration_ms=?,outcome=? WHERE id=? AND outcome='running'")
     .run(Date.now()-row.started, status === "delivered" ? "ok" : "failed", row.turn_id);
 });
