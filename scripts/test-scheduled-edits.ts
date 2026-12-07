@@ -33,6 +33,7 @@ import { setAgentModelSetting } from "../src/models/agent_models.ts";
 import { cancelScheduledSendFromTool, fireScheduledSend, handleScheduledSendCallback, runScheduledSendTick } from "../src/scheduled_sends.ts";
 import { handler as discardPendingDraft } from "../src/tools/discard_pending_draft.ts";
 import { handler as draftNewEmail } from "../src/tools/draft_new_email.ts";
+import { handler as readDraft } from "../src/tools/read_draft.ts";
 import { handler as updateDraft } from "../src/tools/update_draft.ts";
 import { modelReply } from "./fakes.ts";
 
@@ -1163,6 +1164,76 @@ function deployWriteCheck(): { status: number; out: string; count: (table: strin
   assert(sends.length === count + 1, "it goes exactly once");
   const checkSent = deployWriteCheck();
   assert(checkSent.status === checkBefore.status && checkSent.out === checkBefore.out, "and leaves nothing unresolved");
+}
+
+// 16. A narrow edit (update_draft body_edits) to a draft bound to a scheduled email: the Gmail
+//     draft, the scheduled copy and the refreshed card all carry the edited body; the recipient
+//     and delivery time stay as they were; the edit sends nothing. Fake Gmail only.
+{
+  const chat = 165;
+  const address = "nisha@example.com";
+  recordKnownRecipient(address, "test");
+  const { draftId, row } = await draftThenSchedule(chat, address, "Proposal");
+  const scheduledBefore = getScheduledSend(row.id)!;
+  /** The draft body he wrote, and the signature Gmail holds after it. */
+  const parts = () => {
+    const [authored, signature] = drafts.get(draftId)!.body.split("\n\n-- \n");
+    return { authored, signature };
+  };
+  const signatureBefore = parts().signature;
+  const words = "In the scheduled email, change 'a first note' to 'a short note' and mention next week's pricing.";
+  const modelTurn = () => ({ ...turnIn(chat, words), modelCalled: true });
+  const version = /Body version: (bv-[0-9a-f]+)/.exec(await readDraft({ draft_id: draftId }, modelTurn()))?.[1];
+  assert(version, "read_draft gives the whole body with its version");
+  const mailBefore = sends.length;
+  const draftSendsBefore = draftSend.sent.length;
+  const toldBefore = told.length;
+  const edited = await updateDraft({
+    draft_id: draftId,
+    body_edits: [{ find: "A first note about the proposal.", replace: "A short note about the proposal and next week's pricing." }],
+    base_version: version,
+  }, modelTurn());
+  const result = JSON.parse(edited) as { schedule?: string; changed?: string[]; to?: string };
+  const expected = "Hi,\n\nA short note about the proposal and next week's pricing.";
+  assert(result.schedule === "synced" && JSON.stringify(result.changed) === '["body"]' && (result.to ?? "").includes(`<${address}>`),
+    `body_edits reach the schedule and change only the body, got ${edited}`);
+  assert(parts().authored === expected && parts().signature === signatureBefore && drafts.get(draftId)!.to === result.to &&
+    drafts.get(draftId)!.cc === "" && drafts.get(draftId)!.subject === "Proposal",
+    `the Gmail draft has the edited body, its signature, the same recipient and subject, got ${JSON.stringify(drafts.get(draftId))}`);
+  const stored = requestOf(row.id);
+  assert(stored.finalBody === expected, `the scheduled copy carries the edited body, got ${stored.finalBody}`);
+  assert(stored.draftId === draftId && stored.to.length === 1 && stored.to[0]!.mailbox.email === address && stored.cc.length === 0,
+    "the scheduled copy keeps the same draft and recipient, and gains no Cc");
+  const scheduledAfter = getScheduledSend(row.id)!;
+  assert(scheduledAfter.status === scheduledBefore.status && scheduledAfter.send_at === scheduledBefore.send_at && scheduledAfter.claimed_at === null,
+    `the delivery time and state are unchanged, got ${scheduledAfter.status} ${scheduledAfter.send_at}`);
+  const card = told.slice(toldBefore).at(-1) ?? "";
+  assert(card.includes("A short note about the proposal and next week's pricing.") && !card.includes("A first note") &&
+    card.includes(address) && card.includes("The scheduled email was updated to match this draft."),
+    `the refreshed card shows the edited body, the recipient and the schedule note, got ${card}`);
+  const action = latestDraftAction(draftId, "work");
+  assert(action?.status === "pending" && (action.live_to_header ?? action.to_header ?? "").includes(address), "its card still waits for his tap, to the same recipient");
+  assert(sends.length === mailBefore && draftSend.sent.length === draftSendsBefore, "the edit sends nothing");
+
+  // A passage from before the edit is no longer in the body: nothing changes anywhere.
+  const fresh = /Body version: (bv-[0-9a-f]+)/.exec(await readDraft({ draft_id: draftId }, modelTurn()))?.[1];
+  let refused = "";
+  try {
+    await updateDraft({ draft_id: draftId, body_edits: [{ find: "A first note about the proposal.", replace: "A first note." }], base_version: fresh }, modelTurn());
+  } catch (error) {
+    refused = error instanceof Error ? error.message : String(error);
+  }
+  assert(/not in the draft's current body/.test(refused), `a stale passage is refused, got ${refused}`);
+  assert(parts().authored === expected && requestOf(row.id).finalBody === expected && getScheduledSend(row.id)!.send_at === scheduledBefore.send_at,
+    "the draft and the scheduled copy are untouched by the refused edit");
+
+  // At the scheduled time, in the fake Gmail only: the edited copy goes to the same person, once.
+  await fireScheduledSend(getScheduledSend(row.id)!, FIRE);
+  const out = sends.at(-1)!;
+  assert(sends.length === mailBefore + 1 && draftSend.sent.length === draftSendsBefore, "one scheduled email, and the Gmail draft itself is not sent");
+  assert(out.to.includes(address) && out.cc === "" && out.subject === "Proposal" && out.body.startsWith(expected),
+    `the scheduled email carries the edited body to the same recipient, got ${JSON.stringify(out)}`);
+  assert(getScheduledSend(row.id)!.status === "sent", "recorded as sent");
 }
 
 // ---- his tap on Send for a draft that also has a schedule: every outcome settles ----

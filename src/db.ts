@@ -1821,6 +1821,21 @@ export function shownDraftHeader(draftId: string): string {
 }
 
 /**
+ * The latest card for this draft recorded in the conversation, as he was last shown it, or
+ * "forgotten" when he asked for its content to be forgotten. Read-only.
+ */
+export function latestShownDraftCard(draftId: string): { text: string } | "forgotten" | undefined {
+  const header = shownDraftHeader(draftId);
+  const row = db.prepare(
+    `SELECT content FROM messages
+     WHERE role = 'assistant' AND (substr(content, 1, ?) = ? OR content = ?)
+     ORDER BY id DESC LIMIT 1`,
+  ).get(`${header} ·`.length, `${header} ·`, `${header}: content forgotten at Vishnu's request]`) as { content: string } | undefined;
+  if (!row) return undefined;
+  return row.content.startsWith(`${header} ·`) ? { text: row.content } : "forgotten";
+}
+
+/**
  * He asked for a discarded draft's content to be forgotten: its recorded cards and the
  * tool output about that draft keep only that a draft existed. Rows and their embeddings
  * are rewritten, not left searchable. Returns how many rows were changed.
