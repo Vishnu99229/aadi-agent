@@ -97,6 +97,8 @@ export function recordShownToOwner(text: string): void {
   saveMessage("assistant", text);
 }
 
+const CUT_BODY_MARK = "\n[the rest of this body is not recorded here]";
+
 /** The draft card he was shown, as conversation: who, subject and the body he read. */
 export function shownDraftText(draft: {
   draftId: string;
@@ -114,6 +116,30 @@ export function shownDraftText(draft: {
     `Cc: ${draft.cc?.trim() || "none"}`,
     `Subject: ${draft.subject}`,
     "",
-    cut ? `${characters.slice(0, ACTIVE_BODY_LIMIT).join("")}\n[the rest of this body is not recorded here]` : draft.body,
+    cut ? `${characters.slice(0, ACTIVE_BODY_LIMIT).join("")}${CUT_BODY_MARK}` : draft.body,
   ].join("\n");
+}
+
+/** A card recorded by shownDraftText, read back. `complete` is false when its body was cut. */
+export interface ShownDraft {
+  account: "work" | "personal";
+  to: string;
+  cc: string;
+  subject: string;
+  body: string;
+  complete: boolean;
+}
+
+export function parseShownDraft(draftId: string, text: string): ShownDraft | undefined {
+  const prefix = `${shownDraftHeader(draftId)} · `;
+  if (!text.startsWith(prefix)) return undefined;
+  const match = /^(work|personal) mailbox\]\nTo: (.*)\nCc: (.*)\nSubject: (.*)\n\n([\s\S]*)$/.exec(text.slice(prefix.length));
+  if (!match) return undefined;
+  const [, account, to, cc, subject, recorded] = match as unknown as [string, "work" | "personal", string, string, string, string];
+  const complete = !recorded.endsWith(CUT_BODY_MARK);
+  return {
+    account, to, cc: cc === "none" ? "" : cc, subject,
+    body: complete ? recorded : recorded.slice(0, -CUT_BODY_MARK.length),
+    complete,
+  };
 }

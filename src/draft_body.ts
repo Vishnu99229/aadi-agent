@@ -55,3 +55,49 @@ export function revisableBody(account: string, draftId: string, body: string): R
     ? { whole: true, text: body, characters: characters.length, version: draftBodyVersion(account, draftId, body) }
     : { whole: false, text: characters.slice(0, COMPLETE_BODY_LIMIT).join(""), characters: characters.length };
 }
+
+/** One narrow change to a draft body: an exact passage of it, and what replaces it. */
+export interface BodyEdit {
+  find: string;
+  replace: string;
+}
+
+/**
+ * Applies narrow changes to one draft body (Phase 5 investigation B). Each `find` must be an
+ * exact passage of this body that occurs in it once; the passages may not overlap. Every
+ * character outside them is kept as it is, so a narrow edit cannot bring back wording that an
+ * earlier revision removed, or drop a line nobody asked about. A passage copied from an older
+ * version, or reworded, is not in the body: then nothing is changed. Line endings are
+ * normalized as draftBodyVersion normalizes them.
+ */
+export function applyBodyEdits(
+  body: string,
+  edits: readonly BodyEdit[],
+): { ok: true; body: string } | { ok: false; message: string } {
+  const lines = (text: string) => text.replace(/\r\n?/g, "\n");
+  const text = lines(body);
+  const spans: Array<{ start: number; end: number; replace: string }> = [];
+  for (const [index, edit] of edits.entries()) {
+    const find = lines(edit.find);
+    const label = edits.length > 1 ? `Edit ${index + 1}: its passage` : "The passage to change";
+    const at = text.indexOf(find);
+    if (at < 0) {
+      return { ok: false, message: `${label} is not in the draft's current body, so nothing was changed. Copy it exactly from the current body.` };
+    }
+    if (text.indexOf(find, at + 1) >= 0) {
+      return { ok: false, message: `${label} appears more than once in the body, so nothing was changed. Include enough of the words around it to make it unique.` };
+    }
+    spans.push({ start: at, end: at + find.length, replace: lines(edit.replace) });
+  }
+  spans.sort((left, right) => left.start - right.start);
+  if (spans.some((span, index) => index > 0 && span.start < spans[index - 1]!.end)) {
+    return { ok: false, message: "Two edits overlap in the body, so nothing was changed. Combine them into one edit." };
+  }
+  let result = "";
+  let cursor = 0;
+  for (const span of spans) {
+    result += text.slice(cursor, span.start) + span.replace;
+    cursor = span.end;
+  }
+  return { ok: true, body: result + text.slice(cursor) };
+}

@@ -25,7 +25,7 @@ import {
   stripSignature,
 } from "../google/mail.js";
 import { dropSelf, toAddressList } from "./draft_reply.js";
-import { revisableBody } from "../draft_body.js";
+import { applyBodyEdits, revisableBody, type BodyEdit } from "../draft_body.js";
 import type { ToolTurn } from "./index.js";
 import { sameConversation } from "../subject_logic.js";
 import { parseAddressList } from "../address_list.js";
@@ -39,7 +39,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "update_draft",
   description:
-    "Revise an existing Gmail draft in place without sending it: replace its subject, To list, Cc list, plain-text body, or any combination. Pass only the fields his request changes; every field you omit stays exactly as it is in Gmail. A revision is not a new email: keep its purpose and every fact in it (people, prices, quantities, dates, deadlines, product names, commitments, and whether something is confirmed or only proposed) unless he asked to change that. Refreshes the existing approval card and keeps the same draft id; the result's changed field lists what actually changed. If the draft belongs to a scheduled email, that email gets the same change; the result's scheduled_email field says what happened and must be passed on to Vishnu. Sending requires separate Telegram approval and is not available to this tool.",
+    "Revise an existing Gmail draft in place without sending it: replace its subject, To list, Cc list, plain-text body, or any combination. Pass only the fields his request changes; every field you omit stays exactly as it is in Gmail. A revision is not a new email: keep its purpose and every fact in it (people, prices, quantities, dates, deadlines, product names, commitments, and whether something is confirmed or only proposed) unless he asked to change that. The current body already carries his earlier instructions for this draft, including anything he asked to remove: keep them in every later edit unless he reverses one now, and never restore wording from an earlier version. To change part of the body, prefer body_edits, which keeps every other line exactly as it is. Refreshes the existing approval card and keeps the same draft id; the result's changed field lists what actually changed. If the draft belongs to a scheduled email, that email gets the same change; the result's scheduled_email field says what happened and must be passed on to Vishnu. Sending requires separate Telegram approval and is not available to this tool.",
   inputSchema: {
     type: "object",
     properties: {
@@ -64,10 +64,23 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
         description:
           "The complete replacement plain-text body, written as Vishnu, revised from the draft's whole current body: what read_draft returned, the active draft's body in context when it is marked complete, or the selected draft you were given. Pass that body's version as base_version. A partial preview is never the body: call read_draft first. A draft whose body read_draft cannot return whole (no body version) cannot have its body replaced here; only its subject, To or Cc can change. Omit body to keep the current body exactly, for example when only the subject, To or Cc change. When he asks for a shorter or differently worded body, cut or reword the current one: keep its purpose and every fact, and add no meeting, request, claim or commitment he did not ask for. Do not add a sign-off or name; Gmail appends the signature.",
       },
+      body_edits: {
+        type: "array",
+        description:
+          "A narrow change to the current body, instead of body: each item replaces one exact passage of the current body (find) with new text (replace, or an empty string to delete it). Everything outside those passages stays exactly as it is in Gmail, so use this when he asks to change part of it (a time, a duration, a sentence, a line to drop or add). Copy each find exactly from the current body; it must appear there once. Pass that body's version as base_version. Use body instead only when he asks to rewrite most of it.",
+        items: {
+          type: "object",
+          properties: {
+            find: { type: "string", description: "An exact passage of the current body, copied as it is." },
+            replace: { type: "string", description: "Its replacement text; an empty string deletes the passage." },
+          },
+          required: ["find", "replace"],
+        },
+      },
       base_version: {
         type: "string",
         description:
-          "Required with body: the body version of the body you revised from, exactly as read_draft, the active draft record (body_version) or the selected draft gave it. The body is replaced only if Gmail still holds that version; if the draft changed since, nothing is written and you must read it again.",
+          "Required with body or body_edits: the body version of the body you revised from, exactly as read_draft, the active draft record (body_version) or the selected draft gave it. The body is replaced only if Gmail still holds that version; if the draft changed since, nothing is written and you must read it again.",
       },
       cc: {
         description:
@@ -81,6 +94,18 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
     required: ["draft_id"],
   },
 };
+
+function bodyEditsFrom(value: unknown): BodyEdit[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length === 0) throw new Error("body_edits must be a non-empty list of {find, replace}.");
+  return value.map((item) => {
+    const edit = item as { find?: unknown; replace?: unknown } | null;
+    if (typeof edit?.find !== "string" || !edit.find.trim() || typeof edit.replace !== "string") {
+      throw new Error("Each body_edits item needs a non-empty find (an exact passage of the current body) and a replace string.");
+    }
+    return { find: edit.find, replace: edit.replace };
+  });
+}
 
 function safeHeader(value: string): string {
   return value.replace(/[\r\n]+/g, " ").trim();
@@ -144,6 +169,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     to?: unknown;
     subject?: unknown;
     base_version?: unknown;
+    body_edits?: unknown;
   };
   if (typeof values.draft_id !== "string" || !values.draft_id.trim()) {
     throw new Error("draft_id must be a non-empty Gmail draft ID.");
@@ -154,8 +180,13 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   ) {
     throw new Error("body must be a non-empty plain-text reply when given.");
   }
+  const bodyEdits = bodyEditsFrom(values.body_edits);
+  if (bodyEdits && values.body !== undefined) {
+    throw new Error("Pass body or body_edits, not both.");
+  }
   if (
     values.body === undefined &&
+    bodyEdits === undefined &&
     values.cc === undefined &&
     values.to === undefined &&
     (typeof values.subject !== "string" || !values.subject.trim())
@@ -203,10 +234,16 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   }
 
   const current = stripSignature(plainTextBody(message.payload ?? {}).trim());
+  // Narrow edits apply to the body Gmail holds now. A failure is reported after the version
+  // check below, and nothing is written.
+  const applied = bodyEdits ? applyBodyEdits(current.body, bodyEdits) : undefined;
+  const edited = applied?.ok && !applied.body.trim()
+    ? { ok: false as const, message: "Those edits would leave the body empty, so nothing was changed." }
+    : applied;
   const body =
     typeof values.body === "string"
       ? stripSignature(values.body).body
-      : current.body;
+      : edited?.ok ? edited.body : current.body;
   if (!body.trim()) {
     throw new Error("The draft has no plain-text body to keep; pass body.");
   }
@@ -261,7 +298,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   const baseVersion = typeof values.base_version === "string" && values.base_version.trim()
     ? values.base_version.trim()
     : undefined;
-  if (typeof values.body === "string") {
+  if (typeof values.body === "string" || bodyEdits) {
     const source = revisableBody(account.id, draftId, current.body);
     const evidence = { draftId, account: account.id, recipient: to };
     if (!source.whole) {
@@ -270,7 +307,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
         "refused", evidence,
       );
     }
-    if ((turn?.modelCalled || baseVersion !== undefined) && baseVersion !== source.version) {
+    if ((turn?.modelCalled || baseVersion !== undefined || bodyEdits) && baseVersion !== source.version) {
       throw new EmailOperationError(
         baseVersion === undefined
           ? "I hadn't read this whole draft yet, so its body was not changed."
@@ -278,6 +315,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
         "body_not_read", evidence,
       );
     }
+    if (edited && !edited.ok) throw new EmailOperationError(edited.message, "body_not_read", evidence);
   }
   const result = await emailProviderWrite(() => gmail.users.drafts.update({
     userId: "me",
@@ -322,13 +360,14 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     values.to !== undefined ||
     values.cc !== undefined ||
     typeof values.body === "string" ||
+    bodyEdits !== undefined ||
     typeof values.subject === "string"
   ) {
     const fields = {
       to: safeHeader(to),
       cc: values.cc === undefined ? undefined : safeHeader(cc),
       subject: safeHeader(subject),
-      body: typeof values.body === "string" ? body : undefined,
+      body: typeof values.body === "string" || bodyEdits ? body : undefined,
     };
     sync = turn?.confirmation
       ? syncDraftRecipient({ chatId: turn.confirmation.chatId, draftId: savedDraftId, ...fields, account: account.id })

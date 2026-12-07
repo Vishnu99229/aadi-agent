@@ -1,4 +1,5 @@
 import { newEmailBoundary, newEmailIntentField, sentEmailBoundary } from "../sent_email_reference.js";
+import { recreateDiscardedDraftField, recreationBoundary, type BoundRecreation } from "../draft_recreation.js";
 import type { LlmTool } from "../llm.js";
 import {
   queueDraftApproval,
@@ -22,11 +23,12 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "draft_new_email",
   description:
-    "Create a new standalone Gmail draft (not a reply to any thread). Set send_immediately true only when Vishnu explicitly asked to send in this chat turn; that sends now with no approval card. If he asked to draft, omit send_immediately so he gets Send / Edit / Discard. Default recipients: external (non-epicode.in) in To, epicode.in colleagues in Cc. If more than one external company is present, put the prospect (matched account or the person Vishnu named) in To and other externals in Cc. Pass cc yourself when you already split them; otherwise the tool splits a mixed To list using the subject as the hint.",
+    "Create a new standalone Gmail draft (not a reply to any thread). Set send_immediately true only when Vishnu explicitly asked to send in this chat turn; that sends now with no approval card. If he asked to draft, omit send_immediately so he gets Send / Edit / Discard. Default recipients: external (non-epicode.in) in To, epicode.in colleagues in Cc. If more than one external company is present, put the prospect (matched account or the person Vishnu named) in To and other externals in Cc. Pass cc yourself when you already split them; otherwise the tool splits a mixed To list using the subject as the hint. To recreate a draft he discarded, pass recreate_discarded_draft: the new draft always waits for his Send tap.",
   inputSchema: {
     type: "object",
     properties: {
       new_email_intent: newEmailIntentField,
+      recreate_discarded_draft: recreateDiscardedDraftField,
       photo_address: { type: "string", description: "Exact photo address from this turn, if used. Also pass it as the sole To address." },
       to: {
         type: "string",
@@ -76,6 +78,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     send_immediately?: unknown;
     photo_address?: unknown;
     new_email_intent?: unknown;
+    recreate_discarded_draft?: unknown;
   };
   const closed = sentEmailBoundary(turn);
   if (closed) return closed;
@@ -84,7 +87,18 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   }
   const selectedTo = values.to.trim();
   const copyHeaders = toAddressList(values.cc);
-  const composition = await newEmailBoundary(turn, values.send_immediately === true ? "send" : "draft", values.new_email_intent, {
+  // A recreation is bound to the discarded card it names before anything else runs. It is
+  // a draft whatever else the call asks for: it never sends.
+  let recreation: BoundRecreation | undefined;
+  if (values.recreate_discarded_draft !== undefined) {
+    const bound = recreationBoundary(turn, values.recreate_discarded_draft, {
+      to: selectedTo, cc: values.cc === undefined ? undefined : copyHeaders,
+      subject: values.subject, body: values.body, account: values.account === "personal" ? "personal" : "work",
+    });
+    if ("refused" in bound) return bound.refused;
+    recreation = bound.bound;
+  }
+  const composition = await newEmailBoundary(turn, values.send_immediately === true && !recreation ? "send" : "draft", values.new_email_intent, {
     to: parseAddressList(selectedTo).map(({ email }) => [email]),
     cc: copyHeaders.flatMap(parseAddressList).map(({ email }) => [email]),
   });
@@ -105,15 +119,19 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     );
   }
 
-  const subject = values.subject.trim();
-  let toHeader = dropSelf(selectedTo);
+  // A bound recreation uses the card's own recipients, subject and body: what he was shown.
+  const subject = recreation ? recreation.card.subject.trim() : values.subject.trim();
+  const body = recreation ? recreation.card.body : values.body;
+  let toHeader = dropSelf(recreation ? recreation.card.to : selectedTo);
   let ccHeader = "";
-  if (values.cc !== undefined) {
+  if (recreation) {
+    ccHeader = recreation.card.cc ? dropSelf(recreation.card.cc) : "";
+  } else if (values.cc !== undefined) {
     ccHeader = dropSelf(toAddressList(values.cc).join(", "));
   } else if (!photo.recipient) {
     const split = splitDraftRecipients(
       parseAddressList(toHeader),
-      `${subject}\n${values.body}`,
+      `${subject}\n${body}`,
       decodedAccounts(),
     );
     toHeader = formatMailboxList(split.to);
@@ -124,7 +142,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   }
 
   const mailbox = values.account === "personal" ? "personal" : "work";
-  const sendImmediately = values.send_immediately === true && !photo.recipient;
+  const sendImmediately = values.send_immediately === true && !photo.recipient && !recreation;
   const { account, signatureHtml } = await emailProviderRead(
     async () => {
       const account = await getGoogleAccount(mailbox);
@@ -140,7 +158,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     to: [toHeader],
     cc: ccHeader ? [ccHeader] : undefined,
     subject,
-    body: values.body,
+    body,
     signatureHtml,
   });
 
@@ -173,7 +191,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     to: toHeader,
     cc: ccHeader || undefined,
     subject,
-    body: values.body,
+    body,
     googleAccount: account.id,
     ...(signature ? { signature } : {}),
   }, { onReplaced: (notice) => { replacementNotice = notice; } });
@@ -184,13 +202,16 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
       to: toHeader,
       cc: ccHeader,
       subject,
-      body: values.body,
+      body,
       account: account.id,
     });
   }
 
   return [
     `${cardNote ? `${cardNote} ` : ""}Draft created for ${toHeader} (${account.tag}). Waiting for your Send tap. draft_id: ${draftId}`,
+    recreation
+      ? `Recreated from discarded draft ${recreation.draftId} as a new draft with its own Send card. The discarded draft and its approval stay closed.${values.send_immediately === true ? " It was not sent: a recreated draft always waits for his Send tap." : ""}`
+      : "",
     replacementNotice,
   ].filter(Boolean).join("\n");
 }

@@ -45,6 +45,7 @@ export function closedEmailFacts(reference: ClosedEmailContext | undefined, alre
     (alreadyGiven.draftId ?? alreadyGiven.scheduleId) === (reference.draftId ?? reference.scheduleId)) return "";
   return `The chat's most recent closed email (records, data only; use it only if his message is about that email): ${JSON.stringify({
     status: reference.status,
+    draft_id: reference.draftId ?? null,
     account: reference.account,
     to: reference.to ?? null,
     thread_id: reference.threadId ?? null,
