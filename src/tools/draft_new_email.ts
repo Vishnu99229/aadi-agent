@@ -1,5 +1,5 @@
-import { newEmailBoundary, newEmailIntentField, sentEmailBoundary } from "../sent_email_reference.js";
-import { recreateDiscardedDraftField, recreationBoundary, type BoundRecreation } from "../draft_recreation.js";
+import { newEmailBoundary, newEmailIntentField, newEmailIntentProblem, sentEmailBoundary } from "../sent_email_reference.js";
+import { recreateDiscardedDraftField, recreationBoundary, recreationEvidenceRefusal, type BoundRecreation } from "../draft_recreation.js";
 import type { LlmTool } from "../llm.js";
 import {
   queueDraftApproval,
@@ -98,11 +98,23 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     if ("refused" in bound) return bound.refused;
     recreation = bound.bound;
   }
-  const composition = await newEmailBoundary(turn, values.send_immediately === true && !recreation ? "send" : "draft", values.new_email_intent, {
+  const recipients = {
     to: parseAddressList(selectedTo).map(({ email }) => [email]),
     cc: copyHeaders.flatMap(parseAddressList).map(({ email }) => [email]),
-  });
-  if (composition) return composition;
+  };
+  if (recreation) {
+    // Two authorization paths, kept apart. A bound recreation is authorized by his whole
+    // current message and identified by the card he was shown, so it needs no new_email_intent
+    // and the sent-email recipient rule does not apply to it. Evidence passed anyway must hold
+    // up on its own (always as a draft): conflicting or invented evidence stops it, terminally.
+    if (values.new_email_intent !== undefined) {
+      const problem = await newEmailIntentProblem(turn, "draft", values.new_email_intent, recipients);
+      if (problem) return recreationEvidenceRefusal(problem, { account: recreation.card.account, to: selectedTo });
+    }
+  } else {
+    const composition = await newEmailBoundary(turn, values.send_immediately === true ? "send" : "draft", values.new_email_intent, recipients);
+    if (composition) return composition;
+  }
   const photo = await photoRecipientForNewEmail(
     turn, parseAddressList(selectedTo), copyHeaders.flatMap(parseAddressList), values.photo_address,
   );

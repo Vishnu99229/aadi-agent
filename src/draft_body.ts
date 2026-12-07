@@ -65,10 +65,12 @@ export interface BodyEdit {
 /**
  * Applies narrow changes to one draft body (Phase 5 investigation B). Each `find` must be an
  * exact passage of this body that occurs in it once; the passages may not overlap. Every
- * character outside them is kept as it is, so a narrow edit cannot bring back wording that an
- * earlier revision removed, or drop a line nobody asked about. A passage copied from an older
- * version, or reworded, is not in the body: then nothing is changed. Line endings are
- * normalized as draftBodyVersion normalizes them.
+ * character outside the selected passages is kept as it is, so the rest of the body (including
+ * what earlier revisions removed or changed) stays as Gmail holds it, and no line nobody asked
+ * about is dropped. What this does not guarantee: the `replace` text is the model's, and
+ * nothing here stops it from reintroducing wording an earlier revision removed. A passage
+ * copied from an older version, or reworded, is not in the body: then nothing is changed.
+ * Line endings are normalized as draftBodyVersion normalizes them.
  */
 export function applyBodyEdits(
   body: string,

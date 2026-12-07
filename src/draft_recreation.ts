@@ -1,13 +1,27 @@
 /**
  * Recreating a discarded draft (Phase 5 investigation A). Four things stay apart:
- *  - Authorization: only his current message authorizes the new draft. `request` must be an
- *    exact excerpt of it. Nothing from history authorizes anything.
+ *  - Authorization: only his current message authorizes the new draft. It has two parts, and
+ *    only the first is enforced here:
+ *      deterministic: `owner_message` must be his whole current message (whitespace aside),
+ *        sent in his own chat and passed in a model call of this turn. An excerpt, an earlier
+ *        message, words he did not write, or a forwarded message is refused.
+ *      model-dependent: whether that whole message asks for a recreation now, and is not a
+ *        negation, a condition, a later correction, a hypothetical or someone else's words
+ *        quoted, is the model's reading. Code does not parse meaning, and matching the whole
+ *        message does not prove that it is affirmative; it only stops a fragment from being
+ *        passed off as the request. A misreading is bounded, not prevented: the result is a
+ *        new draft with its own Send card, nothing is sent, and the old approval stays
+ *        closed. A hard guarantee would need his explicit confirmation (a tap) before the
+ *        draft is written, which this path does not have.
  *  - Reference: the conversation identifies which draft he means: the card he was shown,
  *    named by its draft_id. It is evidence of identity and content, never permission.
  *  - Identity: the records fix who it goes to and from which mailbox: that card's To, Cc and
  *    account, checked against the call. Recipients are not re-chosen or widened here.
  *  - The earlier approval: it stays discarded and is never reused. The result is a new Gmail
  *    draft with its own approval card, and this path never sends.
+ * A bound recreation is a separate authorization path from an ordinary new email: it needs no
+ * new_email_intent, and the sent-email recipient rule (which asks for that evidence) does not
+ * apply to it. new_email_intent passed beside it must still hold up on its own.
  * A reference that cannot be bound safely (unknown, still pending, sent, forgotten, only
  * partly recorded, different people or content) creates nothing and says why. Each refusal
  * carries an explicit terminal reason, so the same write is not retried this turn with
@@ -19,16 +33,17 @@ import { config } from "./config.js";
 import { parseShownDraft, type ShownDraft } from "./conversation_record.js";
 import { emailDeliveryUnsettled, latestDraftAction, latestShownDraftCard } from "./db.js";
 import { EmailOperationError, noteEmailFailure } from "./email_outcomes.js";
+import type { NewEmailIntentProblem } from "./sent_email_reference.js";
 import type { ToolTurn } from "./tools/index.js";
 
 export const recreateDiscardedDraftField = {
   type: "object",
-  description: "Only when his current message asks to recreate (redo, restore, bring back) an email draft he discarded in this chat. It names that draft: pass the To, Cc, account, subject and body exactly as its card last showed them. It is how a recreation shows which draft and which people he means, so do not also pass new_email_intent for those people. The old card authorizes nothing: this makes a new draft with a new Send card and never sends.",
+  description: "Only when his current message, read as a whole, asks you now to recreate (redo, restore, bring back) an email draft he discarded in this chat. Read all of it before deciding: a negation, a condition, a later correction, a hypothetical question, or someone else's words he quotes or forwards is not that request. If it is unclear whether he wants it recreated now, ask him and write nothing. It names the draft: pass the To, Cc, account, subject and body exactly as its card last showed them. It is how a recreation shows which draft and which people he means, so it needs no new_email_intent; evidence passed there as well must hold up on its own, or nothing is drafted. The old card authorizes nothing: this makes a new draft with a new Send card and never sends.",
   properties: {
     draft_id: { type: "string", description: "The discarded draft's draft_id, as recorded with its card in this chat (\"draft <id>\") or in the most recent closed email record." },
-    request: { type: "string", description: "An exact excerpt of his current message asking for the recreation." },
+    owner_message: { type: "string", description: "His whole current message, copied unchanged: every sentence, including any negation, condition or correction. Not an excerpt, not an earlier message, not a forwarded message, and not the earlier message he replied to. Code checks only that this is his whole current message; whether it asks for a recreation now is your reading of all of it." },
   },
-  required: ["draft_id", "request"],
+  required: ["draft_id", "owner_message"],
 } as const;
 
 export interface BoundRecreation {
@@ -44,6 +59,8 @@ const sameSet = (left: string[], right: string[]): boolean =>
   left.length === right.length && left.every((value, index) => value === right[index]);
 const normalBody = (text: string): string => text.replace(/\r\n?/g, "\n").trim();
 const normalLine = (text: string): string => text.replace(/\s+/g, " ").trim();
+/** A whole message, compared as text: Unicode form and whitespace aside, nothing else changes. */
+const wholeMessage = (text: string): string => normalLine(text.normalize("NFC"));
 
 /** Binds a model-selected reference to the discarded card it names, or says why it can't. */
 export function recreationBoundary(
@@ -54,15 +71,18 @@ export function recreationBoundary(
   const refuse = (why: string) => ({
     refused: noteEmailFailure(new EmailOperationError(`Not drafted: ${why}`, "refused", { account: call.account, recipient: call.to })),
   });
-  const values = reference as { draft_id?: unknown; request?: unknown } | null;
+  const values = reference as { draft_id?: unknown; owner_message?: unknown } | null;
   const draftId = typeof values?.draft_id === "string" ? values.draft_id.trim() : "";
-  const request = typeof values?.request === "string" ? values.request.trim() : "";
-  if (!draftId || !request) return refuse("recreate_discarded_draft needs the discarded draft's draft_id and an exact excerpt of his current request.");
+  const message = typeof values?.owner_message === "string" ? wholeMessage(values.owner_message) : "";
+  if (!draftId || !message) return refuse("recreate_discarded_draft needs the discarded draft's draft_id and his whole current message as owner_message.");
 
-  // Authorization: his own message, this turn, in his own words.
+  // Authorization, the deterministic part: his own chat, a model call of this turn, and the
+  // whole of his current message, not a fragment of it. Whether that message asks for this
+  // recreation is the model's reading (see the file comment); nothing here parses meaning.
   const owner = turn.confirmation;
-  if (!owner || owner.chatId !== config.ownerTelegramId || turn.modelCalled !== true || !(turn.userText ?? "").includes(request)) {
-    return refuse("a recreation needs his current message asking for it, quoted exactly. Ask him whether he wants it recreated.");
+  const current = wholeMessage(turn.userText ?? "");
+  if (!owner || owner.chatId !== config.ownerTelegramId || turn.modelCalled !== true || !current || message !== current) {
+    return refuse("owner_message must be his whole current message, copied unchanged. An excerpt, an earlier message or words he did not write are not permission. Read all of his message; if it does not plainly ask for this recreation now, ask him.");
   }
 
   // Reference: a draft he discarded, standalone, with nothing in doubt about its delivery.
@@ -135,4 +155,27 @@ export function recreationBoundary(
     return refuse(`it was already recreated: draft ${waiting.draft_id} with the same recipients, subject and body is waiting for his Send tap. Point him to that card.`);
   }
   return { bound: { draftId, card } };
+}
+
+/**
+ * new_email_intent passed beside a bound recreation. A recreation does not need it, but
+ * evidence that is passed must hold up on its own: a send where a recreation only drafts,
+ * words that are not his, or a person other than that draft's recipients is conflicting or
+ * invented evidence, and nothing is drafted. Terminal, like every recreation refusal.
+ */
+export function recreationEvidenceRefusal(
+  problem: NewEmailIntentProblem,
+  call: { account: "work" | "personal"; to: string },
+): string {
+  const why = problem.kind === "not_in_excerpt"
+    ? `"${problem.mention}" is not in the excerpt of his current words given in new_email_intent`
+    : problem.kind === "ambiguous"
+      ? `"${problem.mention}" in new_email_intent matches more than one contact`
+      : problem.kind === "mismatch"
+        ? "new_email_intent names someone other than that draft's recipients"
+        : "new_email_intent does not match his current message (its action, excerpt or recipients); a recreation is a draft and never a send";
+  return noteEmailFailure(new EmailOperationError(
+    `Not drafted: ${why}. A recreation needs no new_email_intent, and conflicting or invented evidence stops it. Tell him what you understood and ask him to confirm.`,
+    "refused", { account: call.account, recipient: call.to },
+  ));
 }

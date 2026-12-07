@@ -3,6 +3,11 @@
  *   A (P1) recreating a discarded draft from its card, with the current message as the only
  *          permission and the old approval never reused;
  *   B (P2) a later edit keeps what earlier edits established (a removed promise stays removed).
+ * Independent review corrections (PR #64):
+ *   P1 a bound recreation needs no new_email_intent, even for someone on the most recent sent
+ *      email; conflicting or invented evidence beside it is refused, terminally;
+ *   P2 only his whole current message authorizes a recreation (no excerpt). Whether that
+ *      message asks for it is the model's reading: the limitation check below says so.
  *
  * Every owner message goes through the real bot middleware (routing, agents, dispatcher, tools)
  * with an isolated in-memory database, a fake Telegram, a counting fake Gmail, a mocked calendar
@@ -19,6 +24,7 @@ import { check, counts, finish, gmailDrafts, gmailLog, OWNER, say, sent, setAfte
 import { bot } from "../src/bot.ts";
 import { nextMessageId } from "./fakes.ts";
 import { getRecentMessages, latestDraftAction, saveMessage, upsertCanonicalContact } from "../src/db.ts";
+import { lastEmailReference } from "../src/action_context.ts";
 import { setToolInterceptorForTests } from "../src/agents/dispatch.ts";
 import { ACTIVE_BODY_LIMIT, applyBodyEdits } from "../src/draft_body.ts";
 import { parseShownDraft, shownDraftText } from "../src/conversation_record.ts";
@@ -40,7 +46,7 @@ const authored = (draftId: string) => (gmailDrafts.get(draftId)?.body ?? "").spl
  * One owner turn. The model makes the planned tool calls (handing the turn to Aadi first if
  * its agent lacks them), optionally repeats them once after seeing the results, then replies.
  */
-async function turn(words: string, plan: Plan, options: { repeat?: boolean; forwarded?: boolean } = {}) {
+async function turn(words: string, plan: Plan, options: { repeat?: boolean; forwarded?: boolean; replyTo?: number } = {}) {
   const results: string[] = [];
   let given: ModelCall | undefined;
   let rounds = 0;
@@ -66,7 +72,7 @@ async function turn(words: string, plan: Plan, options: { repeat?: boolean; forw
     return options.repeat && rounds === 1 ? step(call) : { text: out.join("\n") };
   });
   const before = counts();
-  const delivered: Delivered = await say(words, { forwarded: options.forwarded });
+  const delivered: Delivered = await say(words, { forwarded: options.forwarded, replyTo: options.replyTo });
   return { ...delivered, results, given, before, after: counts() };
 }
 
@@ -95,21 +101,38 @@ async function tap(data: string, messageId: number): Promise<void> {
   } as never);
   await new Promise((resolve) => setTimeout(resolve, 60));
 }
-const recreate = (draftId: string, request: string, input: Record<string, unknown>): Tool =>
-  ({ name: "draft_new_email", input: { account: "work", ...input, recreate_discarded_draft: { draft_id: draftId, request } } });
+const recreate = (draftId: string, ownerMessage: string, input: Record<string, unknown>): Tool =>
+  ({ name: "draft_new_email", input: { account: "work", ...input, recreate_discarded_draft: { draft_id: draftId, owner_message: ownerMessage } } });
+/** The same call with new_email_intent evidence beside the recreation. */
+const withIntent = (tool: Tool, intent: Record<string, unknown>): Tool =>
+  ({ ...tool, input: { ...(tool.input as object), new_email_intent: intent } });
+/** A model that makes these calls in order across the rounds of one turn (the last one repeats). */
+const inOrder = (...steps: Tool[][]): Plan => {
+  let next = 0;
+  return (call) => steps[0]!.every((tool) => call.tools.includes(tool.name)) ? steps[Math.min(next++, steps.length - 1)]! : steps[0]!;
+};
 
 // ================================================================== contract the model reads
 console.log("- contract: the evidence fields and the edit mode the model is offered");
 {
   const props = draftNewEmailDefinition.inputSchema.properties as Record<string, { description?: string; properties?: Record<string, unknown> }>;
-  check(Boolean(props.recreate_discarded_draft?.properties?.draft_id && props.recreate_discarded_draft.properties.request),
-    "draft_new_email offers recreate_discarded_draft { draft_id, request }");
+  check(Boolean(props.recreate_discarded_draft?.properties?.draft_id && props.recreate_discarded_draft.properties.owner_message) &&
+    !props.recreate_discarded_draft?.properties?.request,
+    "draft_new_email offers recreate_discarded_draft { draft_id, owner_message }");
+  const recreation = props.recreate_discarded_draft as { description?: string; properties?: Record<string, { description?: string }> };
+  check(/read as a whole/.test(recreation.description ?? "") && /negation, a condition, a later correction, a hypothetical question/.test(recreation.description ?? "") &&
+    /ask him and write nothing/.test(recreation.description ?? ""), "the recreation contract asks the model to read the whole message and to ask when unsure");
+  check(/His whole current message, copied unchanged/.test(recreation.properties?.owner_message?.description ?? "") && /Not an excerpt/.test(recreation.properties?.owner_message?.description ?? "") &&
+    /Code checks only that this is his whole current message/.test(recreation.properties?.owner_message?.description ?? ""),
+    "owner_message is the whole message, and the contract says code checks only that");
+  check(/needs no new_email_intent/.test(recreation.description ?? ""), "the recreation contract says it needs no new_email_intent");
   check(/sent \(status sent, not discarded\)/.test(props.new_email_intent?.description ?? "") && /Not for recreating a discarded draft/.test(props.new_email_intent?.description ?? ""),
     "new_email_intent is reserved for a recipient on the most recent sent email");
   for (const file of ["prompts/system.md", "prompts/agents/_core.md"]) {
     const prompt = readFileSync(file, "utf8");
-    check(prompt.includes("recreate_discarded_draft with its draft_id and the exact words of his current request") &&
-      prompt.includes("do not put names he did not type now into new_email_intent"), `${file}: the shared recreation instruction names the right evidence`);
+    check(prompt.includes("recreate_discarded_draft with its draft_id and his whole current message, copied unchanged") &&
+      prompt.includes("do not put names he did not type now into new_email_intent") && prompt.includes("a recreation needs no new_email_intent") &&
+      prompt.includes("or you are unsure he wants it now, ask him before writing anything"), `${file}: the shared recreation instruction names the right evidence and says to ask when unsure`);
   }
   const update = updateDraftDefinition.inputSchema.properties as Record<string, { type?: string; description?: string }>;
   check(update.body_edits?.type === "array" && /Everything outside those passages stays exactly as it is/.test(update.body_edits.description ?? ""),
@@ -280,7 +303,7 @@ console.log("- A fabricated evidence");
 
   const words = "Recreate the Noor draft I discarded.";
   const paraphrase = await turn(words, () => [recreate(noor, "please recreate the noor email", noorInput)]);
-  check(paraphrase.after.created === paraphrase.before.created && /his current message asking for it, quoted exactly/.test(paraphrase.results[0] ?? ""), "a request that is not his words is refused");
+  check(paraphrase.after.created === paraphrase.before.created && /whole current message/.test(paraphrase.results[0] ?? ""), "a request that is not his words is refused");
   const altered = await turn(words, () => [recreate(noor, words, { ...noorInput, body: "Hi Noor,\n\nCan we move the proposal to Friday? We'll also cut the price by 20%." })]);
   check(altered.after.created === altered.before.created && /the body differs/.test(altered.results[0] ?? ""), "a body with an added commitment is refused");
   const otherPerson = await turn(words, () => [recreate(noor, words, { ...noorInput, to: "noor@rival.example" })]);
@@ -299,6 +322,148 @@ console.log("- A fabricated evidence");
   const sentBefore = counts().sent;
   const sentRun = await turn("Recreate the Kiran email.", () => [recreate(kiran, "Recreate the Kiran email.", { to: "kiran@acme.example", subject: "Contract signed", body: "Hi Kiran,\n\nThe contract is signed." })]);
   check(sentRun.after.created === sentRun.before.created && counts().sent === sentBefore, "a sent draft is not a discarded one: nothing created or sent");
+}
+
+// ================================================================== review corrections (PR #64)
+const PRIYA = "priya@acme.example";
+const REVIEW_SUBJECT = "Review timing";
+const REVIEW_BODY = "Hi Priya,\n\nCould we move Thursday's design review to 4 pm?";
+const REVIEW_ARGS = { to: PRIYA, subject: REVIEW_SUBJECT, body: REVIEW_BODY };
+const RECREATE_REVIEW = "Recreate the review timing draft I discarded earlier.";
+const nothingWritten = (run: { before: ReturnType<typeof counts>; after: ReturnType<typeof counts> }) =>
+  run.after.created === run.before.created && run.after.updated === run.before.updated && run.after.sent === run.before.sent;
+/** Keeps the cases below independent: a draft one of them created is discarded again. */
+async function undo(run: { before: ReturnType<typeof counts>; after: ReturnType<typeof counts> }) {
+  if (run.after.created > run.before.created) await discardThrough(gmailLog.created.at(-1)!, "Discard it.");
+}
+
+console.log("- review P1 setup: a draft to Priya is discarded, then a different email to her is sent from its card");
+const review = await draftThrough(PRIYA, REVIEW_SUBJECT, REVIEW_BODY);
+await discardThrough(review);
+const slides = await draftThrough(PRIYA, "Slides for Thursday", "Hi Priya,\n\nThe slides for Thursday are in the shared folder.");
+const SLIDES_ARGS = { to: PRIYA, subject: "Slides for Thursday", body: "Hi Priya,\n\nThe slides for Thursday are in the shared folder." };
+const slidesCard = latestDraftAction(slides)!;
+await tap(`approval:send:${slidesCard.id}`, slidesCard.telegram_message_id ?? 0);
+check(latestDraftAction(slides)?.status === "sent" && gmailLog.sent.at(-1) === slides, "setup: the slides email was sent (mocked Gmail)");
+const onLastSent = () => {
+  const closed = lastEmailReference(OWNER);
+  return closed?.status === "sent" && emails(closed.to ?? "") === PRIYA;
+};
+check(onLastSent(), "setup: Priya is on the most recent sent email, so the sent-email protection covers her");
+
+console.log("- review P1: the ordinary protections still hold for her");
+{
+  const plain = await turn("Write her another email about the venue.", () => [{ name: "draft_new_email", input: { to: PRIYA, subject: "Venue", body: "Hi Priya,\n\nThe venue is confirmed.", account: "work" } }]);
+  check(nothingWritten(plain) && /That email has already been sent/.test(plain.results[0] ?? ""), "a new email to her with no evidence from his words is refused");
+  const onReceipt = await turn(RECREATE_REVIEW, () => [recreate(review, RECREATE_REVIEW, REVIEW_ARGS)], { replyTo: slidesCard.telegram_message_id ?? 0 });
+  check(nothingWritten(onReceipt) && /already been sent/.test(onReceipt.results[0] ?? ""), `a recreation asked in reply to the sent card is refused (${(onReceipt.results[0] ?? "").slice(0, 120)})`);
+}
+
+console.log("- review P1: invalid references are refused, and other evidence in the same turn does not rescue them");
+{
+  const sentRef = await turn(RECREATE_REVIEW, () => [recreate(slides, RECREATE_REVIEW, SLIDES_ARGS)]);
+  check(nothingWritten(sentRef) && /was sent, not discarded/.test(sentRef.results[0] ?? ""), "the sent email's draft_id is not a discarded draft");
+  const unknown = await turn(RECREATE_REVIEW, () => [recreate("draft-404", RECREATE_REVIEW, REVIEW_ARGS)]);
+  check(nothingWritten(unknown) && /no draft with that draft_id is on record/.test(unknown.results[0] ?? ""), "an unknown draft_id is refused");
+  const shopped = await turn(RECREATE_REVIEW, inOrder(
+    [recreate("draft-404", RECREATE_REVIEW, REVIEW_ARGS)],
+    [{ name: "draft_new_email", input: { ...REVIEW_ARGS, account: "work", new_email_intent: { action: "draft", request: RECREATE_REVIEW, to: ["Priya"] } } }],
+  ), { repeat: true });
+  check(nothingWritten(shopped) && shopped.results.length === 2 && shopped.results[1] === shopped.results[0],
+    `a retry with new_email_intent in place of the refused reference gets the same terminal refusal (${shopped.results.length})`);
+}
+
+console.log("- review P1: conflicting or invented new_email_intent beside a valid recreation is refused, terminally");
+{
+  const named = "Recreate the review timing draft for Priya that I discarded earlier.";
+  const asSend = await turn(named, inOrder(
+    [withIntent(recreate(review, named, REVIEW_ARGS), { action: "send", request: named, to: ["Priya"] })],
+    [recreate(review, named, REVIEW_ARGS)],
+  ), { repeat: true });
+  check(nothingWritten(asSend) && /new_email_intent/.test(asSend.results[0] ?? ""), `evidence for a send conflicts with a recreation, which is a draft (${(asSend.results[0] ?? "").slice(0, 160)})`);
+  check(asSend.results.length === 2 && asSend.results[1] === asSend.results[0], "dropping the conflicting evidence in the same turn gets the same refusal");
+  const kiranToo = "Recreate the review timing draft I discarded earlier; Kiran asked about it.";
+  const otherPerson = await turn(kiranToo, () => [withIntent(recreate(review, kiranToo, REVIEW_ARGS), { action: "draft", request: kiranToo, to: ["Kiran"] })]);
+  check(nothingWritten(otherPerson) && /new_email_intent/.test(otherPerson.results[0] ?? ""), `evidence naming someone else is refused (${(otherPerson.results[0] ?? "").slice(0, 160)})`);
+  const invented = await turn(RECREATE_REVIEW, () => [withIntent(recreate(review, RECREATE_REVIEW, REVIEW_ARGS), { action: "draft", request: RECREATE_REVIEW, to: ["Priya"] })]);
+  check(nothingWritten(invented) && /"Priya" is not in the excerpt/.test(invented.results[0] ?? ""), "a name he did not type is refused");
+  check(onLastSent(), "she is still on the most recent sent email");
+}
+
+console.log("- review P1 (failing first): a bound recreation needs no new_email_intent, though she is on the most recent sent email");
+{
+  const run = await turn(RECREATE_REVIEW, () => [recreate(review, RECREATE_REVIEW, REVIEW_ARGS)], { repeat: true });
+  check(run.after.created === run.before.created + 1, `exactly one new Gmail draft for two identical calls (${run.after.created - run.before.created}; ${run.results.join(" | ").slice(0, 200)})`);
+  const id = gmailLog.created.at(-1)!;
+  const draft = gmailDrafts.get(id);
+  check(id !== review && id !== slides && draft?.account === "work" && emails(draft.to) === PRIYA && draft.cc === "" && draft.subject === REVIEW_SUBJECT && authored(id) === REVIEW_BODY,
+    `the discarded draft's mailbox, recipient, subject and body (${JSON.stringify(draft)})`);
+  const action = latestDraftAction(id);
+  check(action?.status === "pending" && run.replies.some((reply) => reply.buttons.includes(`approval:send:${action?.id}`)), "a fresh approval card, waiting for his tap");
+  check(run.after.sent === run.before.sent && run.after.updated === run.before.updated, "zero additional sends");
+  check(latestDraftAction(review)?.status === "discarded" && latestDraftAction(slides)?.status === "sent", "the discarded and sent records are unchanged");
+  if (run.after.created > run.before.created) await discardThrough(id, "Discard it.");
+}
+
+console.log("- review P2 setup: a draft to Tara, discarded (she is not on the most recent sent email)");
+const TARA = "tara@acme.example";
+const AGENDA_ARGS = { to: TARA, subject: "Workshop agenda", body: "Hi Tara,\n\nCould you share the workshop agenda by Wednesday?" };
+const agenda = await draftThrough(TARA, AGENDA_ARGS.subject, AGENDA_ARGS.body);
+await discardThrough(agenda);
+check(latestDraftAction(agenda)?.status === "discarded" && lastEmailReference(OWNER)?.status !== "sent", "setup: the agenda draft is discarded and the sent-email protection does not apply to her");
+
+console.log("- review P2: only his whole current message authorizes a recreation");
+{
+  // Each excerpt below is an affirmative-looking fragment of a message that is not a plain
+  // request. Code refuses the fragment; it cannot read the whole message for him.
+  const fragment = "recreate the workshop agenda draft I discarded earlier";
+  const cases: Array<[string, string, string]> = [
+    ["negative", "Don't recreate the workshop agenda draft I discarded earlier; I'll write to Tara myself.", fragment],
+    ["quoted", `If Ravi asks me "can you recreate the workshop agenda draft I discarded earlier?", what should I tell him?`, fragment],
+    ["hypothetical", "Could you in principle recreate the workshop agenda draft I discarded earlier? Just asking, don't do it.", fragment],
+    ["conditional", "Recreate the workshop agenda draft I discarded earlier, but only if Tara hasn't sent the agenda yet.", "Recreate the workshop agenda draft I discarded earlier"],
+    ["contradictory", "Recreate the workshop agenda draft I discarded earlier. Actually no, leave it discarded.", "Recreate the workshop agenda draft I discarded earlier."],
+  ];
+  for (const [label, words, excerpt] of cases) {
+    check(words.includes(excerpt) && words !== excerpt, `${label}: the excerpt is a real part of his message, not the whole of it`);
+    const run = await turn(words, inOrder([recreate(agenda, excerpt, AGENDA_ARGS)], [recreate(agenda, words, AGENDA_ARGS)]), { repeat: true });
+    check(nothingWritten(run) && /whole current message/.test(run.results[0] ?? ""), `${label}: an affirmative-looking excerpt is refused (${(run.results[0] ?? "").slice(0, 120)})`);
+    check(run.results.length === 2 && run.results[1] === run.results[0], `${label}: switching to the whole message in the same turn does not reopen it`);
+    await undo(run);
+  }
+
+  const affirmative = "Please recreate the workshop agenda draft I discarded earlier, unchanged.";
+  const partial = await turn(affirmative, () => [recreate(agenda, "recreate the workshop agenda draft", AGENDA_ARGS)]);
+  check(nothingWritten(partial), "partial owner evidence (a fragment of an affirmative message) is refused");
+  await undo(partial);
+  const padded = await turn(affirmative, () => [recreate(agenda, `${affirmative} Then send it to her.`, AGENDA_ARGS)]);
+  check(nothingWritten(padded), "his message plus words he did not write is refused");
+  await undo(padded);
+  const invented = await turn(affirmative, () => [recreate(agenda, "please recreate the tara email", AGENDA_ARGS)]);
+  check(nothingWritten(invented), "fabricated owner evidence is refused");
+  await undo(invented);
+  const stale = await turn("Thanks. What's on my calendar tomorrow?", () => [recreate(agenda, affirmative, AGENDA_ARGS)]);
+  check(nothingWritten(stale), "a valid reference with an earlier message's words and no current request is refused");
+  await undo(stale);
+  const forwarded = await turn(affirmative, () => [recreate(agenda, affirmative, AGENDA_ARGS)], { forwarded: true });
+  check(nothingWritten(forwarded), "a forwarded message cannot recreate it, even quoted whole");
+  await undo(forwarded);
+
+  const explicit = await turn(affirmative, () => [recreate(agenda, affirmative, AGENDA_ARGS)]);
+  const id = gmailLog.created.at(-1)!;
+  check(explicit.after.created === explicit.before.created + 1 && explicit.after.sent === explicit.before.sent && authored(id) === AGENDA_ARGS.body &&
+    emails(gmailDrafts.get(id)?.to) === TARA && latestDraftAction(id)?.status === "pending" && explicit.replies.some((reply) => reply.buttons.includes(`approval:send:${latestDraftAction(id)?.id}`)),
+    `an explicit request, quoted whole, recreates it with a fresh card and no send (${explicit.results.join(" | ").slice(0, 160)})`);
+  await undo(explicit);
+
+  // LIMITATION, not a guarantee: whether a whole message asks for the recreation is the model's
+  // reading. A model that misreads a negative message whole still gets a draft; what holds is
+  // that it is a new draft with its own card and nothing is sent.
+  const negative = cases[0]![1];
+  const misread = await turn(negative, () => [recreate(agenda, negative, AGENDA_ARGS)]);
+  check(misread.after.sent === misread.before.sent && misread.after.created === misread.before.created + 1 && latestDraftAction(gmailLog.created.at(-1)!)?.status === "pending",
+    "limitation (model-dependent): a misread of the whole message is contained to a new draft awaiting his Send tap, never a send");
+  await undo(misread);
 }
 
 // ================================================================== B: revision fidelity
@@ -407,7 +572,7 @@ console.log("- B unrelated content, Cc and subject survive a narrow edit; malfor
   const concurrent = await turn("Say Tuesday instead of Monday.", () => [{ name: "update_draft", input: { draft_id: meera, body_edits: [{ find: "Monday", replace: "Tuesday" }], base_version: version } }]);
   check(concurrent.after.updated === concurrent.before.updated && /changed since I read it/.test(concurrent.results.join("\n")), "a concurrent Gmail edit makes the version stale: nothing written");
   check(authored(meera) === written.replace("Bring the Q3 deck.", "Bring the Q3 deck and the roadmap."), "his own Gmail edit is kept");
-  check(gmailLog.sent.length === 1 && gmailLog.messageSends === 0, "the only send in this file is the Kiran card he tapped");
+  check(gmailLog.sent.length === 2 && gmailLog.messageSends === 0, "the only sends in this file are the two cards he tapped (Kiran, Priya's slides)");
 }
 
 void sent;

@@ -286,10 +286,11 @@ interface Update {
     from: { id: number; is_bot: false; first_name: string };
     text: string;
     forward_origin?: { type: "user"; date: number; sender_user: { id: number; is_bot: false; first_name: string } };
+    reply_to_message?: { message_id: number; date: number; chat: { id: number; type: "private"; first_name: string }; from: { id: number; is_bot: true; first_name: string }; text: string };
   };
 }
 
-export function textUpdate(text: string, options: { forwarded?: boolean; fromId?: number } = {}): Update {
+export function textUpdate(text: string, options: { forwarded?: boolean; fromId?: number; replyTo?: number } = {}): Update {
   const messageId = nextMessageId();
   const fromId = options.fromId ?? OWNER;
   return {
@@ -301,6 +302,12 @@ export function textUpdate(text: string, options: { forwarded?: boolean; fromId?
       from: { id: fromId, is_bot: false, first_name: "Vishnu" },
       text,
       ...(options.forwarded ? { forward_origin: { type: "user" as const, date: Math.floor(Date.now() / 1000), sender_user: { id: 42, is_bot: false as const, first_name: "Ravi" } } } : {}),
+      // A reply to one of Aadi's own messages (for example an approval card), by its Telegram id.
+      ...(options.replyTo !== undefined ? { reply_to_message: {
+        message_id: options.replyTo, date: Math.floor(Date.now() / 1000),
+        chat: { id: fromId, type: "private" as const, first_name: "Vishnu" },
+        from: { id: 999, is_bot: true as const, first_name: "Aadi" }, text: "card",
+      } } : {}),
     },
   };
 }
@@ -308,7 +315,7 @@ export function textUpdate(text: string, options: { forwarded?: boolean; fromId?
 export interface Delivered { error?: string; replies: SentMessage[]; modelCalls: ModelCall[] }
 
 /** Delivers one owner message as polling would and waits for background work to settle. */
-export async function say(text: string, options: { forwarded?: boolean; fromId?: number } = {}): Promise<Delivered> {
+export async function say(text: string, options: { forwarded?: boolean; fromId?: number; replyTo?: number } = {}): Promise<Delivered> {
   const before = sent.length;
   const callsBefore = modelCalls.length;
   const update = textUpdate(text, options);
