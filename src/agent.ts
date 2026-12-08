@@ -36,6 +36,7 @@ import { issueGrant, revokeGrant, type AuthGrant } from "./agents/auth.js";
 import {
   closeTurnContext,
   dispatchTool,
+  isOwnChatTurn,
   newTurnContext,
   type TurnContext,
 } from "./agents/dispatch.js";
@@ -295,7 +296,10 @@ async function runTool(
   state: ToolScope,
 ): Promise<AgentToolResult> {
   if (state.retryToolAllowed && (state.meta.has(call.name) || !state.retryToolAllowed(call.name))) {
-    return { role: "tool", toolCallId: call.id, content: "Not done: only read tools are available while the reply is being corrected.", isError: true };
+    const content = state.turnContext.draftRecovery && !state.turnContext.draftRecovery.used
+      ? "Not done: while the reply is being corrected, only read tools and one draft change are available."
+      : "Not done: only read tools are available while the reply is being corrected.";
+    return { role: "tool", toolCallId: call.id, content, isError: true };
   }
   const meta = state.meta.get(call.name);
   if (meta) {
@@ -1221,6 +1225,11 @@ async function runAgentLoop(
         widened = false;
         await widenToAadi();
       }
+      // The recovery's one draft write was attempted: the rest of the turn is offered reads
+      // only. dispatchTool refuses any further write either way (draftRecovery.used).
+      if (checkRetry === "draft_once" && turnContext.draftRecovery?.used) {
+        allowedTools.retryToolAllowed = (name) => toolOwnership(name)?.effect === "read";
+      }
       if (toolResults.some((result) => result.isError)) {
         toolFailed = true;
       }
@@ -1351,27 +1360,36 @@ async function runAgentLoop(
             checkRetry = "tools";
             recordCheck(result, "retry_tools");
           } else {
-            // unsupported_claim / hides_failure: default stays read-only. One
-            // exception — authorized draft create/revise with zero draft writes
-            // this turn — recovers once through a draft-capable agent.
+            // unsupported_claim / hides_failure: the retry is read-only. One exception, from
+            // records and his grant only (draft_claim_recovery.ts): an unsupported claim on his
+            // own chat turn, while an email is open in this chat, with nothing failed and no
+            // draft or external write attempted, may also make one draft change, enforced in
+            // dispatchTool. Whether his message asks for it is the model's reading on this same
+            // retry; no words are parsed here.
+            const open = options.sendConfirmation
+              ? activeEditableEmail(getChatPendingAction(options.sendConfirmation.chatId))
+              : undefined;
             const recovery = draftClaimRecovery({
-              ownerText: guardText,
-              chatId: options.sendConfirmation?.chatId ?? askChatId,
+              verdict: result.verdict,
+              ownTurn: isOwnChatTurn(turnContext, options.sendConfirmation),
               tools: checkedTools,
-              uncertainTurn: turnContext.emailTurn.uncertain,
+              emailUnsettled: journal.uncertain || journal.inFlight > 0,
+              emailOpen: open !== undefined,
             });
-            if (recovery.kind === "draft_once") {
-              if (!agentCanDraft(turnContext.allowed)) {
-                await widenToAadi();
-              }
-              if (agentCanDraft(turnContext.allowed)) {
-                checkRetry = "draft_once";
-                recordCheck(result, "retry_tools");
-                allowedTools.retryToolAllowed = (name) => isDraftRecoveryTool(name);
-                messages.push({ role: "assistant", textParts: response.textParts, toolCalls: [] });
-                messages.push({ role: "user", content: checkRetryPrompt(result, input, { draftRecovery: true }) });
-                continue;
-              }
+            if (recovery.kind === "draft_once" && !agentCanDraft(turnContext.allowed)) {
+              await widenToAadi();
+            }
+            if (recovery.kind === "draft_once" && agentCanDraft(turnContext.allowed)) {
+              turnContext.draftRecovery = { openDraftId: open?.draftId, used: false };
+              checkRetry = "draft_once";
+              recordCheck(result, "retry_draft_once");
+              allowedTools.retryToolAllowed = (name) => isDraftRecoveryTool(name);
+              messages.push({ role: "assistant", textParts: response.textParts, toolCalls: [] });
+              messages.push({ role: "user", content: checkRetryPrompt(result, input, { draftRecovery: { openDraftId: open?.draftId } }) });
+              continue;
+            }
+            if (recovery.kind === "none") {
+              console.log(`reply check: no draft recovery (${recovery.reason})`);
             }
             checkRetry = "read_only";
             recordCheck(result, "retry_read_only");

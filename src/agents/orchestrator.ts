@@ -117,39 +117,10 @@ export function pickRoute(
     }
     candidates.add(owner);
   }
-  const fromCommand = new Set(candidates);
   for (const id of listAgentIds()) {
     if (routingHints(id)?.patterns.some((pattern) => pattern.test(text))) {
       candidates.add(id);
     }
-  }
-  // Do-not-send names an email constraint. Pair it with pattern-only calendar words
-  // ("meeting duration", "calendar invite" sentence) so those become several domains
-  // → Aadi, not Calendar alone. Genuine calendar *commands* still win when they are
-  // the only domain and he did not also name a draft/email object.
-  if (/\b(?:do not send|don'?t send|without sending)\b/i.test(text)) {
-    candidates.add("email");
-  }
-  // The open draft is the operational object when his words name that email (or its
-  // text). Add email so calendar cannot win alone on isolated words inside a revision.
-  // Genuine calendar commands with no email/draft cue stay calendar even while a draft
-  // is pending. Cross-domain asks already yield several domains.
-  const liveDraft = options.chatId !== undefined
-    ? activeEditableEmail(getPendingAction(options.chatId))
-    : undefined;
-  if (
-    liveDraft?.draftId &&
-    /\b(?:drafts?|e-?mails?|mails?|subject|body|sentence|paragraph)\b/i.test(text)
-  ) {
-    candidates.add("email");
-  }
-  if (
-    liveDraft?.draftId &&
-    candidates.size === 1 &&
-    candidates.has("calendar") &&
-    !fromCommand.has("calendar")
-  ) {
-    return { kind: "aadi", reason: "active email draft; calendar words only" };
   }
   // Lookup phrasing ("find my notes on X", "what did Munil say") only places a
   // message that no command and no other domain placed: those still win.
@@ -172,6 +143,17 @@ export function pickRoute(
   const specialist = localSpecialists().find((agent) => agent.definition.id === agentId);
   if (!specialist || specialist.definition.noGoal) {
     return { kind: "aadi", reason: "agent has no model loop" };
+  }
+  // An email open in this chat (a draft or scheduled email he can still change, from records)
+  // is what a message may be about, whatever its words. The words above only guess the
+  // domain. A specialist that cannot change that email does not take the turn alone: Aadi
+  // reads the message, with every tool, the specialist's included. No wording is parsed here.
+  if (
+    options.chatId !== undefined &&
+    !specialist.definition.tools.some((tool) => tool.name === "update_draft") &&
+    activeEditableEmail(getPendingAction(options.chatId)) !== undefined
+  ) {
+    return { kind: "aadi", reason: "an email is open in this chat" };
   }
   return { kind: "specialist", agentId };
 }

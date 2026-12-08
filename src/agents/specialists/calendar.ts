@@ -76,12 +76,8 @@ export const calendarAgent: SpecialistDefinition = {
     "resume_item",
   ],
   routing: {
-    // Operational calendar objects and availability. "calendar invite" is email
-    // wording (negative lookahead), not a calendar ask; create/move/remove meeting
-    // commands still come from commandIntents. An open draft plus email cues in
-    // orchestrator.pickRoute keeps draft revisions from landing here alone.
     patterns: [
-      /\b(?:calendar(?!\s+invites?\b)|schedule|meetings?|events?|availability|available|free\s+(?:at|on|today|tomorrow|this|next)|reschedul\w*|standup)\b/i,
+      /\b(?:calendar|schedule|meetings?|events?|invites?|availability|available|free\s+(?:at|on|today|tomorrow|this|next)|reschedul\w*|standup)\b/i,
     ],
     commandKinds: ["calendar"],
   },
