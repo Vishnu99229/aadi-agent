@@ -51,6 +51,11 @@ import {
   withEmailTurn,
 } from "./email_outcomes.js";
 import {
+  agentCanDraft,
+  draftClaimRecovery,
+  isDraftRecoveryTool,
+} from "./draft_claim_recovery.js";
+import {
   changeLines,
   checkReply,
   failureLines,
@@ -923,9 +928,10 @@ async function runAgentLoop(
   let toolFailed = false;
   /**
    * One retry per turn after a failed reply check: read tools only after a claim
-   * the records don't support, the normal tools when the reply was incomplete.
+   * the records don't support; draft tools once when an authorized draft write was
+   * never attempted; the normal tools when the reply was incomplete.
    */
-  let checkRetry: "none" | "read_only" | "tools" = "none";
+  let checkRetry: "none" | "read_only" | "draft_once" | "tools" = "none";
   let formatRetryUsed = false;
   const receipts: ToolReceipt[] = [];
   /** This turn's tools as the reply checker sees them: records only, no bodies. */
@@ -1341,9 +1347,34 @@ async function runAgentLoop(
       }
       if (result.verdict !== "ok") {
         if (checkRetry === "none") {
-          checkRetry = result.verdict === "incomplete" ? "tools" : "read_only";
-          recordCheck(result, checkRetry === "tools" ? "retry_tools" : "retry_read_only");
-          if (checkRetry === "read_only") {
+          if (result.verdict === "incomplete") {
+            checkRetry = "tools";
+            recordCheck(result, "retry_tools");
+          } else {
+            // unsupported_claim / hides_failure: default stays read-only. One
+            // exception — authorized draft create/revise with zero draft writes
+            // this turn — recovers once through a draft-capable agent.
+            const recovery = draftClaimRecovery({
+              ownerText: guardText,
+              chatId: options.sendConfirmation?.chatId ?? askChatId,
+              tools: checkedTools,
+              uncertainTurn: turnContext.emailTurn.uncertain,
+            });
+            if (recovery.kind === "draft_once") {
+              if (!agentCanDraft(turnContext.allowed)) {
+                await widenToAadi();
+              }
+              if (agentCanDraft(turnContext.allowed)) {
+                checkRetry = "draft_once";
+                recordCheck(result, "retry_tools");
+                allowedTools.retryToolAllowed = (name) => isDraftRecoveryTool(name);
+                messages.push({ role: "assistant", textParts: response.textParts, toolCalls: [] });
+                messages.push({ role: "user", content: checkRetryPrompt(result, input, { draftRecovery: true }) });
+                continue;
+              }
+            }
+            checkRetry = "read_only";
+            recordCheck(result, "retry_read_only");
             allowedTools.retryToolAllowed = (name) => toolOwnership(name)?.effect === "read";
           }
           messages.push({ role: "assistant", textParts: response.textParts, toolCalls: [] });

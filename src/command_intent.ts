@@ -39,9 +39,12 @@ const CREATE_EVENT = new RegExp(
   "i",
 );
 const CHANGE_EVENT = new RegExp(
-  `\\b(?:delete|cancel|remove|move|reschedule|shift|push|postpone|prepone)\\b[^.?!\\n]{0,40}?\\b(?:meeting|call|event|appointment|invite|demo|sync)\\b${NOT_THE_EVENT}`,
+  `\\b(?:delete|cancel|remove|move|reschedule|shift|push|postpone|prepone)\\b[^.?!\\n]{0,40}?\\b(?:meeting|call|event|appointment|demo|sync)\\b${NOT_THE_EVENT}`,
   "i",
 );
+/** Direct cancel/remove of an invite — not "remove the sentence about a calendar invite". */
+const CHANGE_INVITE =
+  /\b(?:delete|cancel|remove)\s+(?:the\s+|that\s+|this\s+|my\s+|an?\s+|our\s+)?(?:calendar\s+)?invites?\b/i;
 const BLOCK_CALENDAR = /\bblock\s+(?:my\s+|the\s+)?calendar\b|\b(?:to|on|in)\s+my\s+calendar\b/i;
 /** "What meetings do I have", "when is my call": asking, not telling. */
 const CALENDAR_QUESTION =
@@ -200,7 +203,11 @@ export function commandIntents(ownWords: string): CommandKind[] {
     found.add("draft_discard");
   }
   if (
-    (MAKE_EVENT.test(text) || CREATE_EVENT.test(text) || CHANGE_EVENT.test(text) || BLOCK_CALENDAR.test(text)) &&
+    (MAKE_EVENT.test(text) ||
+      CREATE_EVENT.test(text) ||
+      CHANGE_EVENT.test(text) ||
+      CHANGE_INVITE.test(text) ||
+      BLOCK_CALENDAR.test(text)) &&
     !notAnEventCommand(text) &&
     !CALENDAR_QUESTION.test(text)
   ) {

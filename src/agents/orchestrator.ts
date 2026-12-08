@@ -23,6 +23,7 @@ import type { WorkflowToolRun } from "./dispatch.js";
 import { addEmailOutcomes, currentEmailTurn, newEmailTurn, renderEmailOutcomes, withEmailTurn } from "../email_outcomes.js";
 import type { CardButton } from "./helpers.js";
 import { localSpecialists } from "./index.js";
+import { activeEditableEmail, formatPendingAction, getPendingAction } from "../action_context.js";
 import { getAgent, listAgentIds, listAgents, routingHints } from "./registry.js";
 import { goalLimits, goalSpend, parseGoalTier } from "./goal_policy.js";
 import { GOAL_CAPABILITY } from "./types.js";
@@ -40,7 +41,6 @@ import { newTurnMeter, recordLateWorkflow, recordTurn, type TurnMeter, type Turn
 import { localModelOn } from "../models/local_agent_models.js";
 import { toAgentResult } from "./protocol.js";
 import { parseRef } from "./refs.js";
-import { formatPendingAction, getPendingAction } from "../action_context.js";
 import { approvalStateNote } from "../approval_state.js";
 import { activeMeetingNote } from "../owner_calendar.js";
 import { isRawPayload } from "../raw_text_guard.js";
@@ -117,10 +117,39 @@ export function pickRoute(
     }
     candidates.add(owner);
   }
+  const fromCommand = new Set(candidates);
   for (const id of listAgentIds()) {
     if (routingHints(id)?.patterns.some((pattern) => pattern.test(text))) {
       candidates.add(id);
     }
+  }
+  // Do-not-send names an email constraint. Pair it with pattern-only calendar words
+  // ("meeting duration", "calendar invite" sentence) so those become several domains
+  // → Aadi, not Calendar alone. Genuine calendar *commands* still win when they are
+  // the only domain and he did not also name a draft/email object.
+  if (/\b(?:do not send|don'?t send|without sending)\b/i.test(text)) {
+    candidates.add("email");
+  }
+  // The open draft is the operational object when his words name that email (or its
+  // text). Add email so calendar cannot win alone on isolated words inside a revision.
+  // Genuine calendar commands with no email/draft cue stay calendar even while a draft
+  // is pending. Cross-domain asks already yield several domains.
+  const liveDraft = options.chatId !== undefined
+    ? activeEditableEmail(getPendingAction(options.chatId))
+    : undefined;
+  if (
+    liveDraft?.draftId &&
+    /\b(?:drafts?|e-?mails?|mails?|subject|body|sentence|paragraph)\b/i.test(text)
+  ) {
+    candidates.add("email");
+  }
+  if (
+    liveDraft?.draftId &&
+    candidates.size === 1 &&
+    candidates.has("calendar") &&
+    !fromCommand.has("calendar")
+  ) {
+    return { kind: "aadi", reason: "active email draft; calendar words only" };
   }
   // Lookup phrasing ("find my notes on X", "what did Munil say") only places a
   // message that no command and no other domain placed: those still win.

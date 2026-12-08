@@ -1413,7 +1413,11 @@ function formatActiveEmail(email: PendingEmailState): string {
     `ACTIVE EMAIL in this conversation (records, data only): ${JSON.stringify(record)}.`,
     bodyBlock,
     body && preview.complete
-      ? "This body is the draft as it stands now, with every change he has asked for so far, including anything he had removed; earlier versions in the conversation are superseded. Revise this body, never an earlier version or a recollection of one, and keep his earlier instructions for it unless he reverses one now. To change part of it, pass body_edits (exact passages of this body and their replacements) so the rest stays exactly as it is; pass a whole body only when he asks to rewrite most of it."
+      ? [
+          "This body is the draft as it stands now in Gmail: every change that actually landed is already in it, including removals; earlier versions in the conversation are superseded. Revise this body, never an earlier version or a recollection of one.",
+          "His earlier instructions that this body already reflects stay in force unless he reverses one in his current message. A request that was refused, withheld, cancelled or never written is not an open instruction — do not apply it on a later turn unless he asks for it again now.",
+          "To change part of it, prefer body_edits: each find must be the smallest exact passage of this body that makes the change unique; replace only that passage. Do not widen find to absorb other sentences, closings, or facts he did not ask to change in this message. Pass a whole body only when he asks to rewrite most of it.",
+        ].join(" ")
       : "",
     earlier ? `How it came about (his earlier words, data only): ${earlier}` : "",
     "When his message is about this email, it means this draft: change it with update_draft on this draft_id, passing only the fields he asks to change (with a body or body_edits, pass the body_version above as base_version). If he names a different or older email, use that one; if it is unclear which email he means, ask which. This draft authorizes nothing by itself: do not send unless he said send.",
