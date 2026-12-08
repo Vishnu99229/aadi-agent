@@ -1,9 +1,10 @@
 import type { LlmTool } from "../llm.js";
 import { config } from "../config.js";
 import { redactAllSecrets } from "../chat_history.js";
-import { listDocuments, searchMemories, searchNotes, searchRelevantMessages } from "../db.js";
+import { listDocuments, searchNotes, searchRelevantMessages } from "../db.js";
 import { scoreHistory, SEARCH_HISTORY_MIN_SCORE, type HistoryHit } from "../embeddings.js";
 import { searchDriveFiles, type DriveSearchHit } from "../google/drive.js";
+import { MEMORY_SEARCH_MIN_SCORE, retrieveMemories, unavailableReason } from "../memory_retrieval.js";
 import { assertTestSeam } from "../test_seam.js";
 import { handler as searchEmails } from "./search_emails.js";
 import type { ToolTurn } from "./index.js";
@@ -191,15 +192,21 @@ async function historySource(query: string, words: readonly string[], ownQuestio
   return { count: hits.length, hits: hits.slice(0, 3), ...(note ? { note } : {}) };
 }
 
-function memoriesSource(words: readonly string[]): SourceResult {
-  const ranked = rank(searchMemories(words.join(" "), 20), (memory) => memory.content, words);
+/** Memories by meaning only; when that is unavailable they are reported as not searched. */
+async function memoriesSource(query: string): Promise<SourceResult> {
+  const retrieval = await retrieveMemories([query], { limit: 20, minScore: MEMORY_SEARCH_MIN_SCORE });
+  if (retrieval.status === "unavailable") {
+    return { count: 0, partial: false, hits: [], note: `not searched: search by meaning is unavailable, ${unavailableReason(retrieval.reason)}` };
+  }
   return {
-    ...counted(ranked.items.length, ranked.partial),
-    hits: ranked.items.slice(0, 3).map((memory) => ({
-      title: `${memory.category} memory`,
+    count: retrieval.hits.length,
+    partial: false,
+    hits: retrieval.hits.slice(0, 3).map(({ memory }) => ({
+      title: `${memory.category} memory #${memory.id}`,
       date: memory.event_date ?? memory.updated_at,
       snippet: clip(memory.content, SNIPPET_CHARS),
     })),
+    ...(retrieval.unindexed.length > 0 ? { note: `${retrieval.unindexed.length} recent memories not yet searchable by meaning` } : {}),
   };
 }
 
@@ -372,7 +379,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   const runs: Record<SourceName, () => Promise<SourceResult> | SourceResult> = {
     Notes: () => notesSource(withPerson),
     "Chat history": () => historySource(person ? `${person} ${query}` : query, withPerson, turn?.userText ?? ""),
-    Memories: () => memoriesSource(withPerson),
+    Memories: () => memoriesSource(person ? `${person} ${query}` : query),
     Documents: () => documentsSource(words),
     Drive: () => driveSource(query, words),
     Gmail: () => gmailSource(query, person),

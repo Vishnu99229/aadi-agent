@@ -500,6 +500,29 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_memory_history_memory
     ON memory_history (memory_id, id DESC);
 
+  -- One embedding per memory, for search by meaning. model and scheme name the vector space:
+  -- search compares only rows from the current model and scheme. content_hash is the hash of
+  -- the redacted text that was embedded, checked again at search time. The triggers drop the
+  -- row the moment its memory is deleted or its text changes, so a stale vector can never
+  -- find a forgotten or replaced fact. Earlier versions (memory_history) are never embedded.
+  CREATE TABLE IF NOT EXISTS memory_embeddings (
+    memory_id INTEGER PRIMARY KEY,
+    content_hash TEXT NOT NULL,
+    model TEXT NOT NULL,
+    scheme TEXT NOT NULL,
+    dims INTEGER NOT NULL,
+    vector BLOB NOT NULL,
+    embedded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TRIGGER IF NOT EXISTS memories_embedding_ad AFTER DELETE ON memories BEGIN
+    DELETE FROM memory_embeddings WHERE memory_id = old.id;
+  END;
+
+  CREATE TRIGGER IF NOT EXISTS memories_embedding_au AFTER UPDATE OF content ON memories BEGIN
+    DELETE FROM memory_embeddings WHERE memory_id = new.id;
+  END;
+
   CREATE TABLE IF NOT EXISTS pending_memory_confirms (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     content TEXT NOT NULL,
@@ -4386,7 +4409,24 @@ export function createMemory(input: MemoryInput): MemoryRecord {
   console.log(
     `Memory ${Number(result.lastInsertRowid)}: created category=${input.category} tag=${input.tag} source=${input.source}`,
   );
+  memoryWritten();
   return getMemory(Number(result.lastInsertRowid))!;
+}
+
+let memoryWriteListener: (() => void) | undefined;
+
+/** Called after a memory is created or its text changes (embeddings.ts embeds it soon after).
+ *  A listener's failure never reaches the write. */
+export function onMemoryWrite(listener: (() => void) | undefined): void {
+  memoryWriteListener = listener;
+}
+
+function memoryWritten(): void {
+  try {
+    memoryWriteListener?.();
+  } catch (error) {
+    console.error(`Memory write listener failed (${error instanceof Error ? error.name : "UnknownError"}).`);
+  }
 }
 
 export function getMemory(id: number): MemoryRecord | undefined {
@@ -4462,6 +4502,7 @@ export function updateMemory(
     return undefined;
   }
   console.log(`Memory ${id}: updated`);
+  memoryWritten();
   return getMemory(id);
 }
 
@@ -4507,6 +4548,7 @@ export function deleteMemory(id: number): boolean {
 
 export function deleteAllMemories(): number {
   const result = db.transaction(() => {
+    db.prepare(`DELETE FROM memory_embeddings`).run();
     db.prepare(`DELETE FROM memory_history`).run();
     return db.prepare(`DELETE FROM memories`).run();
   })();
@@ -4514,6 +4556,110 @@ export function deleteAllMemories(): number {
   return result.changes;
 }
 
+export interface MemoryAwaitingEmbedding {
+  id: number;
+  content: string;
+}
+
+/** Memories the current model and scheme haven't embedded: new ones first, then a re-index. */
+export function listMemoriesAwaitingEmbedding(
+  limit: number,
+  current: { model: string; scheme: string },
+): MemoryAwaitingEmbedding[] {
+  return db
+    .prepare(
+      `SELECT m.id, m.content
+       FROM memories m
+       LEFT JOIN memory_embeddings e ON e.memory_id = m.id
+       WHERE e.memory_id IS NULL OR e.model <> ? OR e.scheme <> ?
+       ORDER BY (e.memory_id IS NOT NULL) ASC, m.id ASC
+       LIMIT ?`,
+    )
+    .all(current.model, current.scheme, Math.max(0, Math.floor(limit))) as MemoryAwaitingEmbedding[];
+}
+
+/** Stores a vector only while the memory still holds the text that was embedded: a memory
+ *  deleted or changed during the embedding call is not given a stale vector. */
+export function upsertMemoryEmbedding(row: {
+  memoryId: number;
+  content: string;
+  contentHash: string;
+  model: string;
+  scheme: string;
+  dims: number;
+  vector: Buffer;
+}): boolean {
+  return db
+    .prepare(
+      `INSERT INTO memory_embeddings (memory_id, content_hash, model, scheme, dims, vector)
+       SELECT ?, ?, ?, ?, ?, ?
+       WHERE EXISTS (SELECT 1 FROM memories WHERE id = ? AND content = ?)
+       ON CONFLICT(memory_id) DO UPDATE SET
+         content_hash = excluded.content_hash, model = excluded.model, scheme = excluded.scheme,
+         dims = excluded.dims, vector = excluded.vector, embedded_at = CURRENT_TIMESTAMP`,
+    )
+    .run(row.memoryId, row.contentHash, row.model, row.scheme, row.dims, row.vector, row.memoryId, row.content)
+    .changes === 1;
+}
+
+export interface SearchableMemory extends MemoryRecord {
+  content_hash: string;
+  dims: number;
+  vector: Buffer;
+}
+
+/** Live memories with a vector from this model and scheme, most recently updated first, bounded. */
+export function listSearchableMemories(model: string, scheme: string, limit: number): SearchableMemory[] {
+  return db
+    .prepare(
+      `SELECT ${MEMORY_COLUMNS_M}, e.content_hash, e.dims, e.vector
+       FROM memory_embeddings e
+       JOIN memories m ON m.id = e.memory_id
+       WHERE e.model = ? AND e.scheme = ?
+       ORDER BY m.updated_at DESC, m.id DESC
+       LIMIT ?`,
+    )
+    .all(model, scheme, Math.max(0, Math.floor(limit))) as SearchableMemory[];
+}
+
+/** Memories with no vector from this model and scheme yet, newest first, bounded. */
+export function listUnindexedMemories(current: { model: string; scheme: string }, limit: number): MemoryRecord[] {
+  return db
+    .prepare(
+      `SELECT ${MEMORY_COLUMNS_M}
+       FROM memories m
+       LEFT JOIN memory_embeddings e ON e.memory_id = m.id AND e.model = ? AND e.scheme = ?
+       WHERE e.memory_id IS NULL
+       ORDER BY m.updated_at DESC, m.id DESC
+       LIMIT ?`,
+    )
+    .all(current.model, current.scheme, Math.max(0, Math.floor(limit))) as MemoryRecord[];
+}
+
+export function memoryEmbeddingCounts(current: { model: string; scheme: string }): { done: number; total: number } {
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS total,
+              COALESCE(SUM(CASE WHEN e.model = ? AND e.scheme = ? THEN 1 ELSE 0 END), 0) AS done
+       FROM memories m
+       LEFT JOIN memory_embeddings e ON e.memory_id = m.id`,
+    )
+    .get(current.model, current.scheme) as { total: number; done: number };
+  return { done: row.done, total: row.total };
+}
+
+/** The most recently updated memories: bounded recent context, not a relevance ranking. */
+export function listRecentMemories(limit: number): MemoryRecord[] {
+  return db
+    .prepare(`SELECT ${MEMORY_COLUMNS} FROM memories ORDER BY updated_at DESC, id DESC LIMIT ?`)
+    .all(Math.max(0, Math.floor(limit))) as MemoryRecord[];
+}
+
+/**
+ * Entity lookup: memories that contain the words of a name, company or address. For
+ * deterministic lookups of a known entity only; conversational retrieval is by meaning
+ * (memory_retrieval.ts).
+ */
 export function searchMemories(query: string, limit = 15): MemoryRecord[] {
   const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
   const trimmed = query.trim();
@@ -7305,6 +7451,8 @@ export interface ScheduledCopyChange {
   subject?: string;
   /** The finished body. It is sent as it is, with no rewrite at send time. */
   body?: string;
+  /** Who the greeting addresses, as the model passed them; checked when the email is written. */
+  recipientNameClaims?: readonly { email: string; name: string }[];
 }
 
 export type ScheduledCopyResult =
@@ -7349,6 +7497,9 @@ export function writeScheduledCopy(id: number, change: ScheduledCopyChange): Sch
       }
       request.subject = subject;
       request.finalSubject = subject;
+    }
+    if (change.recipientNameClaims && change.recipientNameClaims.length > 0) {
+      request.recipientNameClaims = change.recipientNameClaims;
     }
     if (typeof change.body === "string" && change.body.trim()) {
       request.finalBody = change.body;

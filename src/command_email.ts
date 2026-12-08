@@ -25,7 +25,7 @@ import { knownRecipients, markRecipientsKnown } from "./known_recipients.js";
 import { cardReason, decideSendAction, recentSendLine, type RecentSend, type SendVerdict } from "./security/send_decision.js";
 import { choiceCardKey, postConfirmCard } from "./confirm_cards.js";
 import { recordSequenceSend } from "./sequences.js";
-import { mailDomainRefusal } from "./email_grounding.js";
+import { mailDomainRefusal, parseRecipientNameClaims, type RecipientNameClaim } from "./email_grounding.js";
 import { config } from "./config.js";
 import {
   closeCommandChoice,
@@ -140,6 +140,11 @@ export interface CommandRequest {
   account: GoogleAccountId;
   kind?: "email" | "meeting";
   meeting?: { title?: string; startIso: string; endIso: string };
+  /** Who the greeting addresses (the model's recipient_names), checked against each
+   *  address when the email is written. */
+  recipientNameClaims?: RecipientNameClaim[];
+  /** The opening he asked for, copied from his message. */
+  requestedGreeting?: string;
   /** Present on a scheduled email. */
   sendAt?: string;
   subject?: string;
@@ -582,6 +587,8 @@ export async function writeAndSend(
       instruction: request.instruction,
       recipientNames: [...request.to, ...request.cc].map((slot) => slot.mailbox!.name || slot.query),
       recipientAddresses: [...to, ...cc].map((item) => item.email),
+      ...(request.recipientNameClaims ? { recipientNameClaims: request.recipientNameClaims } : {}),
+      ...(request.requestedGreeting ? { requestedGreeting: request.requestedGreeting } : {}),
       threadId: request.threadId,
       now,
     });
@@ -1313,6 +1320,8 @@ export async function sendEmailFromTool(
     draft_id?: unknown;
     photo_address?: unknown;
     new_email_intent?: unknown;
+    recipient_names?: unknown;
+    requested_greeting?: unknown;
   };
   const closed = sentEmailBoundary(turn);
   if (closed) return closed;
@@ -1408,6 +1417,12 @@ export async function sendEmailFromTool(
     instruction,
     ownWords,
     ownTurn: turn.ownTurn === true,
+    ...(parseRecipientNameClaims(values.recipient_names).length > 0
+      ? { recipientNameClaims: parseRecipientNameClaims(values.recipient_names) }
+      : {}),
+    ...(typeof values.requested_greeting === "string" && values.requested_greeting.trim()
+      ? { requestedGreeting: values.requested_greeting.trim() }
+      : {}),
     account: values.account === "personal" ? "personal" : "work",
     ...(when ? { sendAt: when } : {}),
     ...(typeof values.subject === "string" && values.subject.trim()

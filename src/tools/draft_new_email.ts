@@ -17,7 +17,8 @@ import { linkPublishedDraft } from "../action_context.js";
 import { photoRecipientForNewEmail } from "../email_references.js";
 import { dropSelf, toAddressList } from "./draft_reply.js";
 import type { ToolTurn } from "./index.js";
-import { emailProviderRead, EmailOperationError, noteEmailFailure, noteEmailTarget } from "../email_outcomes.js";
+import { emailProviderRead, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget } from "../email_outcomes.js";
+import { enforceGreeting, parseRecipientNameClaims, recipientNamesField, requestedGreetingField } from "../email_grounding.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -63,6 +64,8 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
         description:
           "True only when Vishnu explicitly asked to send this email in this chat turn (for example 'send an email to X' or 'email X saying Y'). Omit or false when he asked to draft it first.",
       },
+      recipient_names: recipientNamesField,
+      requested_greeting: requestedGreetingField,
     },
     required: ["to", "subject", "body"],
   },
@@ -79,6 +82,8 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     photo_address?: unknown;
     new_email_intent?: unknown;
     recreate_discarded_draft?: unknown;
+    recipient_names?: unknown;
+    requested_greeting?: unknown;
   };
   const closed = sentEmailBoundary(turn);
   if (closed) return closed;
@@ -133,7 +138,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
 
   // A bound recreation uses the card's own recipients, subject and body: what he was shown.
   const subject = recreation ? recreation.card.subject.trim() : values.subject.trim();
-  const body = recreation ? recreation.card.body : values.body;
+  let body = recreation ? recreation.card.body : values.body;
   let toHeader = dropSelf(recreation ? recreation.card.to : selectedTo);
   let ccHeader = "";
   if (recreation) {
@@ -151,6 +156,21 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   }
   if (!toHeader) {
     throw new Error("to has no remaining recipient after dropping Vishnu's own addresses.");
+  }
+  // A recreation is the card he was shown, exactly; any other new email greets only
+  // recipients verified for these addresses.
+  let greetingNote = "";
+  if (!recreation) {
+    const grounded = enforceGreeting(body, {
+      to: parseAddressList(toHeader).map((box) => box.email),
+      cc: parseAddressList(ccHeader).map((box) => box.email),
+      ownWords: turn.userText ?? "",
+      claims: parseRecipientNameClaims(values.recipient_names),
+      ...(typeof values.requested_greeting === "string" ? { requestedGreeting: values.requested_greeting } : {}),
+    });
+    body = grounded.body;
+    greetingNote = grounded.note ?? "";
+    noteEmailNotice(greetingNote);
   }
 
   const mailbox = values.account === "personal" ? "personal" : "work";
@@ -225,5 +245,6 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
       ? `Recreated from discarded draft ${recreation.draftId} as a new draft with its own Send card. The discarded draft and its approval stay closed.${values.send_immediately === true ? " It was not sent: a recreated draft always waits for his Send tap." : ""}`
       : "",
     replacementNotice,
+    greetingNote,
   ].filter(Boolean).join("\n");
 }

@@ -19,7 +19,7 @@ import {
 } from "./db.js";
 import { complete } from "./llm.js";
 import type { UsageTask } from "./usage.js";
-import { memoryContextLine } from "./memory.js";
+import { memoryContextBlock } from "./memory.js";
 import { recentUploadLine } from "./recent_upload.js";
 import {
   SPECIALIST_ONLY_TOOLS,
@@ -772,7 +772,15 @@ async function runAgentLoop(
   }
   const basePrompt = specialist ? await specialist.prompt() : await readAadiPrompt();
   const recentUpload = recentUploadLine();
-  const memories = memoryContextLine(userText);
+  // Read before this turn is saved, so the recent turns are the ones before his message;
+  // the query embedding overlaps loading history and never fails the turn.
+  const memoriesPending = memoryContextBlock(
+    userText,
+    getRecentMessages(6).filter((message) => !message.tool_name),
+  ).catch((error: unknown) => {
+    console.error(`memory-retrieval: failed (${error instanceof Error ? error.name : "UnknownError"}).`);
+    return "Memory search failed for this message, so saved memories weren't searched. If he asks about something saved, say memory search is degraded.";
+  });
   // A specialist's own turn gets the same bounded recent window whatever the request
   // says, with earlier tool output as references. Aadi keeps its full folded window.
   let history: { summary: string; messages: StoredMessage[] };
@@ -801,6 +809,7 @@ async function runAgentLoop(
   const handOffWindow = !specialist && historyLoaded && options.metaTools?.some((tool) => tool.definition.name === HAND_OFF_TOOL)
     ? specialistWindow()
     : undefined;
+  const memories = await memoriesPending;
   saveTurnOpening(userText, saveUserMessage, saveAssistantMessage);
   const dynamicContext = (summary: string, refs: readonly string[], agent = specialist): string => [
       `Current date and time in ${TIME_ZONE}: ${formatCurrentTime()}`,

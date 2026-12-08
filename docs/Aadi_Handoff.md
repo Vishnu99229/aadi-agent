@@ -418,6 +418,7 @@ Live file: phone `aadi.db`. Created/migrated in `src/db.ts`.
 | `notes` | Wrap-up / call notes (`meeting_json`) |
 | `attachment_alerts` | Work-inbox contract/RFP pings |
 | `memories` | Long-term facts; `memories_fts` FTS5 |
+| `memory_embeddings` | One vector per memory (model, scheme, content hash); search by meaning |
 | `pending_memory_confirms` | Unused-style confirm rows for memory updates |
 | `usage_log` | Token/cost rows (ids, not bodies) |
 | `bills` | Upcoming / paid / ignored renewals |

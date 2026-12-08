@@ -17,41 +17,6 @@ const CATEGORIES = new Set<MemoryCategory>([
   "other",
 ]);
 
-const UPDATE_STOPWORDS = new Set([
-  "that",
-  "this",
-  "with",
-  "from",
-  "have",
-  "will",
-  "been",
-  "were",
-  "they",
-  "them",
-  "then",
-  "than",
-  "also",
-  "just",
-  "into",
-  "over",
-  "after",
-  "before",
-  "about",
-  "there",
-  "their",
-  "would",
-  "could",
-  "should",
-  "meeting",
-  "moved",
-  "going",
-  "today",
-  "tomorrow",
-  "next",
-  "week",
-  "month",
-]);
-
 export interface ExtractedFact {
   content: string;
   category: MemoryCategory;
@@ -217,47 +182,8 @@ export function isPastEventDate(ymd: string | null, today = kolkataYmd()): boole
   return ymd < today;
 }
 
-function significantTokens(text: string): Set<string> {
-  return new Set(
-    (text.toLowerCase().match(/[a-z0-9]{4,}/g) ?? []).filter(
-      (token) => !UPDATE_STOPWORDS.has(token),
-    ),
-  );
-}
-
-/** Shared-word overlap between two texts, 0 to 1. For ranking candidates only:
- *  it never decides whether a fact is new or an update. */
-export function memoryOverlap(left: string, right: string): number {
-  const a = significantTokens(left);
-  const b = significantTokens(right);
-  if (a.size === 0 || b.size === 0) {
-    return 0;
-  }
-  let shared = 0;
-  for (const token of a) {
-    if (b.has(token)) {
-      shared += 1;
-    }
-  }
-  return shared / new Set([...a, ...b]).size;
-}
-
 /** At most this many saved memories are shown with a new fact as possible updates. */
 export const MEMORY_CANDIDATE_LIMIT = 5;
-
-/** The saved memories closest to a text, best first, for the model to judge. */
-export function rankMemoryCandidates(
-  text: string,
-  pool: readonly MemoryRecord[],
-  limit = MEMORY_CANDIDATE_LIMIT,
-): MemoryRecord[] {
-  return pool
-    .map((memory) => ({ memory, score: memoryOverlap(memory.content, text) }))
-    .filter((entry) => entry.score > 0)
-    .sort((left, right) => right.score - left.score || right.memory.id - left.memory.id)
-    .slice(0, limit)
-    .map((entry) => entry.memory);
-}
 
 /** The one structural duplicate test: the same text once case, spacing and a
  *  closing full stop are set aside. */
@@ -296,19 +222,25 @@ export function formatMemoryLine(
   return `#${memory.id} [${memory.category}, ${memory.tag}]${past} ${memory.content}${date}`;
 }
 
+/** How the memories in the turn's context were chosen; degraded retrieval is always said. */
+export type MemoryContextRetrieval =
+  | { kind: "semantic"; unindexed?: MemoryRecord[] }
+  | { kind: "unavailable"; reason: string };
+
 export function formatMemoryContextBlock(
   relevant: MemoryRecord[],
   upcoming: MemoryRecord[],
   today = kolkataYmd(),
+  retrieval: MemoryContextRetrieval = { kind: "semantic" },
 ): string {
   const byId = new Map<number, MemoryRecord>();
   for (const item of [...relevant, ...upcoming]) {
     byId.set(item.id, item);
   }
   const rows = [...byId.values()];
-  if (rows.length === 0) {
-    return "";
-  }
+  const unindexed = retrieval.kind === "semantic"
+    ? (retrieval.unindexed ?? []).filter((item) => !byId.has(item.id))
+    : [];
   const upcomingIds = new Set(upcoming.map((item) => item.id));
   const lines = rows.map((item) => {
     const when = upcomingIds.has(item.id) && !isPastEventDate(item.event_date, today)
@@ -316,7 +248,23 @@ export function formatMemoryContextBlock(
       : "";
     return formatMemoryLine(item, today) + when;
   });
-  return `Long-term memories (use these; dated items marked [past] are not upcoming):\n${lines.join("\n")}`;
+  const sections: string[] = [];
+  if (retrieval.kind === "unavailable") {
+    sections.push(
+      `Memory search by meaning is unavailable (${retrieval.reason}). The memories below are only the most recent and the upcoming ones, not the ones relevant to this message. If he asks about something not shown, say memory search is degraded rather than that nothing is saved.`,
+    );
+  }
+  if (lines.length > 0) {
+    sections.push(
+      `Long-term memories (saved facts${retrieval.kind === "semantic" ? " found by meaning for this message and the recent conversation" : ""}; a saved fact can be out of date, and current records such as calendar events, drafts, scheduled emails and settings win over it; dated items marked [past] are not upcoming):\n${lines.join("\n")}`,
+    );
+  }
+  if (unindexed.length > 0) {
+    sections.push(
+      `Saved too recently to be searched by meaning yet (most recent first, not ranked for this message):\n${unindexed.map((item) => formatMemoryLine(item, today)).join("\n")}`,
+    );
+  }
+  return sections.join("\n\n");
 }
 
 export function groupedMemoryText(

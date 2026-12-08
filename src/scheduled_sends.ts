@@ -52,6 +52,7 @@ import { addressIn } from "./command_logic.js";
 
 const TYPED_ADDRESS = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
 import { sameConversation } from "./subject_logic.js";
+import { greetingNames, greetingRefusal, type RecipientNameClaim } from "./email_grounding.js";
 
 const TICK_INTERVAL_MS = 60 * 1000;
 const TICK_TIMEOUT_MS = 5 * 60 * 1000;
@@ -461,7 +462,14 @@ export function cancelScheduledSendFromTool(
  * Confirm at send time. Nothing is sent here.
  */
 export function editScheduledSendFromTool(
-  input: { target?: string; subject?: string; body?: string; to?: readonly string[]; cc?: readonly string[] },
+  input: {
+    target?: string;
+    subject?: string;
+    body?: string;
+    to?: readonly string[];
+    cc?: readonly string[];
+    recipientNames?: readonly RecipientNameClaim[];
+  },
   turn: Pick<ToolTurn, "confirmation" | "userText">,
 ): string {
   allowOwnerChatCancelScheduledSend(turn.confirmation);
@@ -515,7 +523,42 @@ export function editScheduledSendFromTool(
   if (typeof to === "string") return toolOutcome("refused", to);
   if (typeof cc === "string") return toolOutcome("refused", cc);
   if (to && to.length === 0) return toolOutcome("refused", "Nothing changed: a scheduled email needs at least one recipient.");
-  const sync = applyToSchedule(row.id, { subject, body, ...(to ? { to } : {}), ...(cc ? { cc } : {}) });
+  // A finished copy goes out as written, so its greeting is checked here, when what it
+  // depends on changes: the recipients, or the greeting line itself.
+  const saved = request as CommandRequest & { finalBody?: unknown };
+  const previous = typeof saved.finalBody === "string" ? saved.finalBody : "";
+  const finished = body ?? previous;
+  if (finished) {
+    const emails = (slots: readonly RecipientSlot[] | undefined) => (slots ?? []).flatMap((slot) => slot.mailbox?.email ? [slot.mailbox.email.toLowerCase()] : []);
+    const beforeTo = emails(request.to);
+    const beforeCc = emails(request.cc);
+    const nextTo = to ? to.map((person) => person.email) : beforeTo;
+    const nextCc = cc ? cc.map((person) => person.email) : beforeCc;
+    const same = (left: readonly string[], right: readonly string[]) => [...left].sort().join(",") === [...right].sort().join(",");
+    const recipientsChanged = !same(beforeTo, nextTo) || !same(beforeCc, nextCc);
+    const firstLine = (text: string) => text.split(/\r?\n/).find((line) => line.trim())?.trim() ?? "";
+    if (recipientsChanged || firstLine(finished) !== firstLine(previous)) {
+      const slotClaims = [...(request.to ?? []), ...(request.cc ?? [])].flatMap((slot) =>
+        slot.mailbox?.email && slot.mailbox.name && !slot.mailbox.name.includes("@")
+          ? [{ email: slot.mailbox.email.toLowerCase(), name: slot.mailbox.name }]
+          : []);
+      const refusal = greetingRefusal(finished, {
+        to: nextTo,
+        cc: nextCc,
+        ownWords: `${request.ownWords ?? ""}\n${turn.userText ?? ""}`,
+        claims: [...(input.recipientNames ?? []), ...(request.recipientNameClaims ?? []), ...slotClaims],
+        keptNames: recipientsChanged ? [] : greetingNames(previous),
+      });
+      if (refusal) return toolOutcome("refused", refusal);
+    }
+  }
+  const sync = applyToSchedule(row.id, {
+    subject,
+    body,
+    ...(to ? { to } : {}),
+    ...(cc ? { cc } : {}),
+    ...(input.recipientNames && input.recipientNames.length > 0 ? { recipientNameClaims: input.recipientNames } : {}),
+  });
   if (sync.kind !== "synced") {
     return toolOutcome(sync.kind === "none" ? "no_op" : "failed", scheduleSyncNotice(sync) || "Nothing changed: that scheduled email has already gone out or ended.");
   }

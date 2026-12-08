@@ -138,8 +138,9 @@ rememberContactChoice("Jeff", { name: "Jeff Comstock", emails: ["jeff@example.co
 }
 
 {
+  // The model names the recipient; code checks the name is one he typed for this address.
   const sent = await sendEmailFromTool(
-    { to: ["priya@example.com"], instruction: "the deck is ready" },
+    { to: ["priya@example.com"], instruction: "the deck is ready", recipient_names: [{ email: "priya@example.com", name: "Priya" }] },
     {
       userText: "Tell Priya at priya@example.com that the deck is ready",
       confirmation: { chatId: 1, messageId: 3 }, ownTurn: true,
@@ -148,6 +149,20 @@ rememberContactChoice("Jeff", { name: "Jeff Comstock", emails: ["jeff@example.co
   assert.match(sent, /Sent to/i);
   assert.match(lastBody, /^Hi Priya,/);
   assert.doesNotMatch(lastBody, /Hi Nithish/);
+}
+
+{
+  // A name only from the topic, claimed for the address: rejected, and the greeting is neutral.
+  const sent = await sendEmailFromTool(
+    { to: ["priya@example.com"], instruction: "the deck is ready", recipient_names: [{ email: "priya@example.com", name: "Nithish" }] },
+    {
+      userText: "Tell priya@example.com that the deck is ready",
+      confirmation: { chatId: 1, messageId: 40 }, ownTurn: true,
+    },
+  );
+  assert.match(sent, /Sent to/i);
+  assert.doesNotMatch(lastBody, /Hi Nithish/);
+  assert.doesNotMatch(lastBody, /Hi Priya/);
 }
 
 createDocument("card.jpg", "work", "contact@sargvision.com\nSARGVISION INTELLIGENCE PVT. LTD.", null);

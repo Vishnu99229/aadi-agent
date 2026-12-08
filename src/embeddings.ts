@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { config } from "./config.js";
 import { EMBEDDINGS_ROLE, getRoleModel } from "./model_settings.js";
 import { registryRatesForModelId } from "./models/registry.js";
@@ -14,6 +15,10 @@ import {
   listSearchableEmbeddings,
   getSetting,
   setSetting,
+  listMemoriesAwaitingEmbedding,
+  memoryEmbeddingCounts,
+  onMemoryWrite,
+  upsertMemoryEmbedding,
   type AwaitingEmbedMessage,
 } from "./db.js";
 import { everyMs, type IntervalJob } from "./scheduler.js";
@@ -155,6 +160,141 @@ export async function searchHistory(query: string, limit: number): Promise<strin
   return matched
     .map((hit) => `${kolkataStamp(hit.createdAt)} · ${hit.role}\n${hit.snippet}`)
     .join("\n\n");
+}
+
+/** The one text a memory is embedded as: redacted (secrets, keys, one-time codes), capped,
+ *  with the document prefix. Its hash is stored beside the vector and checked at search. */
+export function memoryEmbedText(content: string): string {
+  return documentEmbedText(redactForEmbed(content));
+}
+
+export function memoryContentHash(content: string): string {
+  return createHash("sha256").update(memoryEmbedText(content)).digest("hex");
+}
+
+export type QueryEmbedUnavailable = "empty" | "no_model" | "no_key" | "daily_cap" | "http" | "timeout";
+
+export type QueryEmbed =
+  | { ok: true; vectors: number[][]; model: string; scheme: string }
+  | { ok: false; reason: QueryEmbedUnavailable };
+
+/**
+ * Query vectors for search by meaning, in one provider call, on the embeddings role's model:
+ * the same provider, key, redaction and daily token cap as message search. Never throws; a
+ * slow provider costs at most timeoutMs, and the caller reports degraded retrieval.
+ */
+export async function embedSearchQueries(queries: readonly string[], options: { timeoutMs: number; now?: Date }): Promise<QueryEmbed> {
+  const now = options.now ?? new Date();
+  const texts = queries.map((query) => redactForEmbed(query.trim())).filter(Boolean).map(queryEmbedText);
+  if (texts.length === 0) return { ok: false, reason: "empty" };
+  const model = embedModel();
+  if (!model) return { ok: false, reason: "no_model" };
+  if (!config.geminiApiKey && !batchEmbedForTests) return { ok: false, reason: "no_key" };
+  if (tokensUsedToday(now) + texts.reduce((sum, text) => sum + estimateTokens(text), 0) > config.embedDailyTokenCap) {
+    return { ok: false, reason: "daily_cap" };
+  }
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const batch = await Promise.race([
+      batchEmbed(texts, model),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(Object.assign(new Error("embed_timeout"), { name: "EmbedTimeout" })), options.timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+    if (batch.vectors.length !== texts.length) return { ok: false, reason: "http" };
+    addTokensToday(now, batch.tokens);
+    logLlmUsage({
+      task: "embedding",
+      model,
+      inputTokens: batch.tokens,
+      cacheWriteTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      costUsd: (batch.tokens * (registryRatesForModelId(model)?.inputCostPerMillion ?? 0)) / 1_000_000,
+    });
+    return { ok: true, vectors: batch.vectors, model, scheme: embedScheme(model) };
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error && error.name === "EmbedTimeout" ? "timeout" : "http" };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function cosineSimilarity(a: readonly number[], b: readonly number[]): number {
+  return a.length === b.length && a.length > 0 ? cosine(a, b) : 0;
+}
+
+export interface MemoryEmbedResult {
+  embedded: number;
+  tokens: number;
+  status: "ok" | "no_key" | "no_model" | "daily_cap" | "http";
+  ms: number;
+}
+
+/**
+ * One backfill batch: memories with no vector from the current model and scheme (new, changed
+ * or from an earlier model). Idempotent and resumable: the table itself is the progress, and
+ * a failed batch writes nothing and is tried again on the next run. The memory is stored
+ * whether or not this ever succeeds.
+ */
+export async function runMemoryEmbed(now = new Date()): Promise<MemoryEmbedResult> {
+  const started = Date.now();
+  const model = embedModel();
+  const done = (result: Omit<MemoryEmbedResult, "ms">): MemoryEmbedResult => {
+    const ms = Date.now() - started;
+    if (result.status !== "ok" || result.embedded > 0) {
+      const counts = model ? memoryEmbeddingCounts({ model, scheme: embedScheme(model) }) : undefined;
+      console.log(`memory-embed: status=${result.status} embedded=${result.embedded} tokens=${result.tokens} ms=${ms}${counts ? ` indexed=${counts.done}/${counts.total}` : ""}`);
+    }
+    return { ...result, ms };
+  };
+  if (!model) return done({ embedded: 0, tokens: 0, status: "no_model" });
+  const scheme = embedScheme(model);
+  const rows = listMemoriesAwaitingEmbedding(EMBED_BATCH_LIMIT, { model, scheme });
+  if (rows.length === 0) return done({ embedded: 0, tokens: 0, status: "ok" });
+  if (!config.geminiApiKey && !batchEmbedForTests) return done({ embedded: 0, tokens: 0, status: "no_key" });
+  const used = tokensUsedToday(now);
+  const chosen: Array<{ id: number; content: string; text: string }> = [];
+  let estimate = 0;
+  for (const row of rows) {
+    const text = memoryEmbedText(row.content);
+    const tokens = estimateTokens(text);
+    if (used + estimate + tokens > config.embedDailyTokenCap) break;
+    chosen.push({ ...row, text });
+    estimate += tokens;
+  }
+  if (chosen.length === 0) return done({ embedded: 0, tokens: 0, status: "daily_cap" });
+  let batch: EmbedBatch;
+  try {
+    batch = await batchEmbed(chosen.map((item) => item.text), model);
+  } catch {
+    return done({ embedded: 0, tokens: 0, status: "http" });
+  }
+  let embedded = 0;
+  chosen.forEach((item, index) => {
+    const stored = upsertMemoryEmbedding({
+      memoryId: item.id,
+      content: item.content,
+      contentHash: createHash("sha256").update(item.text).digest("hex"),
+      model,
+      scheme,
+      dims: EMBED_DIMS,
+      vector: floatsToBlob(batch.vectors[index]!),
+    });
+    if (stored) embedded += 1;
+  });
+  addTokensToday(now, batch.tokens);
+  logLlmUsage({
+    task: "embedding",
+    model,
+    inputTokens: batch.tokens,
+    cacheWriteTokens: 0,
+    cacheReadTokens: 0,
+    outputTokens: 0,
+    costUsd: (batch.tokens * (registryRatesForModelId(model)?.inputCostPerMillion ?? 0)) / 1_000_000,
+  });
+  return done({ embedded, tokens: batch.tokens, status: "ok" });
 }
 
 export interface MessageEmbedResult {
@@ -397,20 +537,31 @@ export function embeddingProgressLine(): string | undefined {
   if (progress.stale > 0) {
     return `Re-index: ${progress.done} of ${progress.total} re-indexed. Search uses only ${progress.model} vectors meanwhile.`;
   }
-  return progress.done < progress.total
+  const memories = memoryEmbeddingCounts({ model: progress.model, scheme: embedScheme(progress.model) });
+  const memoryLine = memories.total === 0 ? "" : memories.done < memories.total
+    ? ` Memories: ${memories.done} of ${memories.total} embedded.`
+    : ` Memories: all ${memories.total} embedded.`;
+  return (progress.done < progress.total
     ? `Index: ${progress.done} of ${progress.total} messages embedded.`
-    : `Index: all ${progress.total} messages embedded.`;
+    : `Index: all ${progress.total} messages embedded.`) + memoryLine;
 }
 
 let jobRegistered = false;
 let inFlight: Promise<void> | undefined;
 
-/** One job run: batches until caught up, at most EMBED_PASSES_PER_RUN; never two at once. */
+/** One job run: batches until caught up, at most EMBED_PASSES_PER_RUN; never two at once.
+ *  Memories are embedded in the same run, after messages, under the same daily cap. */
 function embedPass(): Promise<void> {
   inFlight ??= (async () => {
     try {
       for (let pass = 0; pass < EMBED_PASSES_PER_RUN; pass += 1) {
         const result = await runMessageEmbed();
+        if (result.status !== "ok" || result.embedded < EMBED_BATCH_LIMIT) {
+          break;
+        }
+      }
+      for (let pass = 0; pass < EMBED_PASSES_PER_RUN; pass += 1) {
+        const result = await runMemoryEmbed();
         if (result.status !== "ok" || result.embedded < EMBED_BATCH_LIMIT) {
           break;
         }
@@ -440,8 +591,25 @@ export function requestEmbeddingReindex(): void {
   });
 }
 
+/** A memory just saved or changed is embedded within seconds, not at the next tick. */
+const MEMORY_EMBED_DELAY_MS = 2000;
+let memoryEmbedTimer: NodeJS.Timeout | undefined;
+
+function memoryEmbedSoon(): void {
+  if (!jobRegistered || memoryEmbedTimer) return;
+  memoryEmbedTimer = setTimeout(() => {
+    memoryEmbedTimer = undefined;
+    // After any pass already running, so this memory isn't left for the next tick.
+    void (inFlight ?? Promise.resolve()).then(() => embedPass()).catch((error: unknown) => {
+      console.error(`memory-embed: pass failed (${error instanceof Error ? error.name : "UnknownError"}).`);
+    });
+  }, MEMORY_EMBED_DELAY_MS);
+  memoryEmbedTimer.unref?.();
+}
+
 export function registerMessageEmbed(): IntervalJob {
   jobRegistered = true;
+  onMemoryWrite(memoryEmbedSoon);
   return everyMs("message-embed", EMBED_INTERVAL_MS, async () => {
     await embedPass();
   }, { runImmediately: true });

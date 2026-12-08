@@ -29,6 +29,7 @@ import { applyBodyEdits, revisableBody, type BodyEdit } from "../draft_body.js";
 import type { ToolTurn } from "./index.js";
 import { sameConversation } from "../subject_logic.js";
 import { parseAddressList } from "../address_list.js";
+import { greetingNames, greetingRefusal, parseRecipientNameClaims, recipientNamesField, requestedGreetingField } from "../email_grounding.js";
 import { photoOnlyRecipients } from "../email_references.js";
 import {
   emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget,
@@ -90,6 +91,11 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
           { type: "array", items: { type: "string" } },
         ],
       },
+      recipient_names: {
+        ...recipientNamesField,
+        description: `${recipientNamesField.description} Needed when To or Cc change and the greeting names someone, or when the greeting line itself changes to a new name.`,
+      },
+      requested_greeting: requestedGreetingField,
     },
     required: ["draft_id"],
   },
@@ -158,6 +164,8 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     subject?: unknown;
     base_version?: unknown;
     body_edits?: unknown;
+    recipient_names?: unknown;
+    requested_greeting?: unknown;
   };
   if (typeof values.draft_id !== "string" || !values.draft_id.trim()) {
     throw new Error("draft_id must be a non-empty Gmail draft ID.");
@@ -304,6 +312,22 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
       );
     }
     if (edited && !edited.ok) throw new EmailOperationError(edited.message, "body_not_read", evidence);
+  }
+  // The greeting is checked only when what it depends on changes: the recipients, or the
+  // greeting line itself. A greeting he or an earlier check settled stays as it is through
+  // unrelated edits, and code never rewrites it here: an unverified one is refused.
+  const firstLine = (text: string) => text.split(/\r?\n/).find((line) => line.trim())?.trim() ?? "";
+  const recipientsChanged = addressSet(header(headers, "To")) !== addressSet(to) || addressSet(header(headers, "Cc")) !== addressSet(cc);
+  if (recipientsChanged || firstLine(body) !== firstLine(current.body)) {
+    const refusal = greetingRefusal(body, {
+      to: parseAddressList(to).map((box) => box.email),
+      cc: parseAddressList(cc).map((box) => box.email),
+      ownWords: turn?.userText ?? "",
+      claims: parseRecipientNameClaims(values.recipient_names),
+      keptNames: recipientsChanged ? [] : greetingNames(current.body),
+      ...(typeof values.requested_greeting === "string" ? { requestedGreeting: values.requested_greeting } : {}),
+    });
+    if (refusal) throw new EmailOperationError(refusal, "refused", { draftId, account: account.id, recipient: to });
   }
   const result = await emailProviderWrite(() => gmail.users.drafts.update({
     userId: "me",

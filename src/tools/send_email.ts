@@ -1,5 +1,6 @@
 import { sendEmailFromTool } from "../command_email.js";
 import { newEmailIntentField } from "../sent_email_reference.js";
+import { recipientNamesField, requestedGreetingField } from "../email_grounding.js";
 import type { LlmTool } from "../llm.js";
 import type { ToolTurn } from "./index.js";
 
@@ -27,6 +28,8 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
         type: "string",
         description: "What the email should say, from what he told you.",
       },
+      recipient_names: recipientNamesField,
+      requested_greeting: requestedGreetingField,
       thread_id: {
         type: "string",
         description: "The Gmail thread, when he wants a reply or a follow-up. Find it with search_emails first. Omit for a new email.",
