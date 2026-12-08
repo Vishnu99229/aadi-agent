@@ -7,12 +7,13 @@ function assert(condition: boolean, message: string): void {
   }
 }
 
-assert(START_GREETING === "Hi Vishnu, Aadi here.", "start greeting text");
+assert(START_GREETING.startsWith("Hi Vishnu, Aadi here."), "start greeting text");
+assert(!/(^|\s)\/[a-z]+/.test(START_GREETING), "the greeting names no slash command");
 
 const botSource = await readFile(new URL("../src/bot.ts", import.meta.url), "utf8");
 assert(
-  botSource.includes("await ctx.reply(START_GREETING)"),
-  "/start replies with START_GREETING",
+  botSource.includes("greeting: (ctx) => sendPlainText(ctx, START_GREETING)"),
+  "show_panel greeting replies with START_GREETING",
 );
 assert(
   !botSource.includes("How can I help?"),

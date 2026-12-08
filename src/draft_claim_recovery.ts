@@ -4,63 +4,75 @@
  * Without recovery the model may only rewrite its reply from reads. With it, the same retry
  * (no extra model call) may also make one draft change, when his message asks for it.
  *
- * Authorization has a deterministic part and a model-dependent part, as for a recreated
- * draft (draft_recreation.ts). Code parses no meaning from his words and grants nothing on
- * wording: no keyword, no command pattern.
- *  - deterministic, when (draftClaimRecovery): only after an "unsupported_claim" verdict, on
- *    his own chat turn (the owner_chat grant with his confirmation, at the top level of a chat
- *    turn: isOwnChatTurn), while an email he can still change is open in this chat (records:
- *    the operational object a claimed draft change is about). With no email open, the reply is
- *    corrected from reads only, exactly as before. A forwarded, background, delegated or
- *    remote turn never recovers. A hidden failure ("hides_failure") is reported, never covered
- *    by a new write. If anything this turn failed, was refused or is uncertain, or a draft or
- *    external write was already attempted, or an email write is in flight or unconfirmed, the
- *    claim may be about that call, so the reply is corrected from reads only.
- *  - deterministic, what (admitRecoveryCall, at the execution boundary in dispatchTool, for
- *    the rest of the turn): reads, plus one draft write attempt. update_draft only on the
- *    email that was open in this chat when the recovery began; draft_new_email only with the
- *    structured evidence the tool already checks against his current words (new_email_intent
- *    with action "draft", or recreate_discarded_draft). Never send_immediately (checked on the
- *    call's own arguments), and never any other write, send, discard or meta tool: those are
- *    refused outright. The first update_draft or draft_new_email attempt takes the one slot,
- *    admitted or refused, including calls made in parallel and on later iterations.
- *  - model-dependent: whether his whole current message asks for that draft change now, and
- *    is not a question, a read-only request, a negation, a condition, a hypothetical, or
- *    someone else's words he quotes or forwards, is the model's reading on that retry. A
- *    misreading is bounded, not prevented: at most one draft write, with its own Send card,
- *    and nothing is sent. A hard guarantee would need his explicit confirmation first.
+ * Code parses no meaning from his words and grants nothing on wording. What it reads is
+ * records and the checker's structured output (unsupported_claims, an enum list).
+ *  - deterministic, when (draftClaimRecovery): only after an "unsupported_claim" verdict
+ *    whose claim kinds are all draft claims (draft_created / draft_changed). A claim of a
+ *    send, or of anything else, is corrected from reads only, so an unrelated claim can't
+ *    open a draft write. Only on his own chat turn (isOwnChatTurn). A hidden failure
+ *    ("hides_failure") is reported, never covered by a new write. If anything this turn
+ *    failed, was refused or is uncertain, or a draft or external write was already
+ *    attempted, or an email write is in flight or unconfirmed, the reply is corrected from
+ *    reads only.
+ *  - deterministic, which write: update_draft only for a draft_changed claim, only on the
+ *    email open in this chat when the recovery began, and never on an email that is or is
+ *    bound to a scheduled send (emailIsScheduled): a scheduled email can't be silently
+ *    changed and then go out at its time. draft_new_email only for a draft_created claim,
+ *    whether or not any email is open, and only with the structured evidence the tool already
+ *    checks against his current words (new_email_intent with action "draft", or
+ *    recreate_discarded_draft).
+ *  - deterministic, how many (admitRecoveryCall, at the execution boundary in dispatchTool,
+ *    for the rest of the turn): reads, plus one draft write attempt. Never send_immediately
+ *    (checked on the call's own arguments), and never any other write, send, discard or meta
+ *    tool. The first update_draft or draft_new_email attempt takes the one slot, admitted or
+ *    refused, including calls made in parallel and on later iterations.
+ *  - model-dependent, documented limits: whether his whole current message asks for that
+ *    draft change now, and is not a question, a read-only request, a negation, a condition, a
+ *    hypothetical, or someone else's words he quotes or forwards, is the model's reading on
+ *    that retry; and the claim kinds are the checker model's reading of the reply. A
+ *    misreading is bounded, not prevented: at most one draft write, never on a scheduled
+ *    email, with its own Send card, and nothing is sent. A hard guarantee would need his
+ *    explicit confirmation first.
  * The reply check still checks the corrected reply, and a second failure is withheld.
  */
 import { toolOwnership } from "./agents/registry.js";
-import type { CheckVerdict, CheckedTool } from "./reply_checker.js";
+import type { CheckVerdict, CheckedTool, ClaimKind } from "./reply_checker.js";
 
 /** The draft writes a recovery may make: revise the open email, or create a new draft. */
 export const RECOVERY_WRITE_TOOLS: ReadonlySet<string> = new Set(["update_draft", "draft_new_email"]);
 
 export type DraftClaimRecovery =
   | { kind: "none"; reason: string }
-  | { kind: "draft_once" };
+  /** update: the open email's draft id that may be changed; create: a new draft may be made. */
+  | { kind: "draft_once"; updateDraftId?: string; allowCreate: boolean };
+
+const DRAFT_CLAIMS: ReadonlySet<ClaimKind> = new Set(["draft_created", "draft_changed"]);
 
 /** Whether a failed reply check may offer the one draft-only recovery. From records only. */
 export function draftClaimRecovery(input: {
   verdict: CheckVerdict;
+  /** The checker's structured claim kinds for this verdict. */
+  claims: readonly ClaimKind[];
   /** isOwnChatTurn for this loop's turn context and confirmation. */
   ownTurn: boolean;
   /** This turn's tools as the reply checker saw them. */
   tools: readonly CheckedTool[];
   /** An email write is in flight or unconfirmed this turn. */
   emailUnsettled: boolean;
-  /** An email he can still change is open in this chat (activeEditableEmail, from records). */
-  emailOpen: boolean;
+  /** The email open in this chat (activeEditableEmail, from records), if any. */
+  openEmail?: { draftId?: string; scheduled: boolean };
 }): DraftClaimRecovery {
   if (input.verdict !== "unsupported_claim") {
     return { kind: "none", reason: `verdict ${input.verdict} is corrected, not recovered` };
   }
+  if (input.claims.length === 0) {
+    return { kind: "none", reason: "the checker named no claim kind" };
+  }
+  if (input.claims.some((claim) => !DRAFT_CLAIMS.has(claim))) {
+    return { kind: "none", reason: `a claim that is not a draft claim (${input.claims.join(", ")})` };
+  }
   if (!input.ownTurn) {
     return { kind: "none", reason: "not his own chat turn" };
-  }
-  if (!input.emailOpen) {
-    return { kind: "none", reason: "no email is open in this chat" };
   }
   if (input.emailUnsettled) {
     return { kind: "none", reason: "an email write is in flight or unconfirmed" };
@@ -71,7 +83,18 @@ export function draftClaimRecovery(input: {
   if (input.tools.some((tool) => tool.effect === "draft" || tool.effect === "external" || tool.effect === "unknown")) {
     return { kind: "none", reason: "a draft or external write already ran this turn" };
   }
-  return { kind: "draft_once" };
+  const open = input.openEmail;
+  const updateDraftId = input.claims.includes("draft_changed") && open?.draftId && !open.scheduled
+    ? open.draftId
+    : undefined;
+  const allowCreate = input.claims.includes("draft_created");
+  if (!updateDraftId && !allowCreate) {
+    return {
+      kind: "none",
+      reason: open?.scheduled ? "the open email is scheduled to send" : "no email is open in this chat to change",
+    };
+  }
+  return { kind: "draft_once", ...(updateDraftId ? { updateDraftId } : {}), allowCreate };
 }
 
 /** What the model is offered on the recovery retry: reads and the two draft writes. */
@@ -87,8 +110,11 @@ export function agentCanDraft(allowed: ReadonlySet<string> | undefined): boolean
 
 /** The execution boundary for one recovery, kept on the turn context for the rest of the turn. */
 export interface DraftRecoveryBoundary {
-  /** The email open in this chat when the recovery began: the only one update_draft may change. */
+  /** The email open in this chat when the recovery began, unscheduled, and only for a
+   *  draft_changed claim: the only one update_draft may change. */
   readonly openDraftId?: string;
+  /** A draft_created claim: draft_new_email may make the one write. */
+  readonly allowCreate: boolean;
   /** Set by the first draft write attempt. Every later write is refused. */
   used: boolean;
 }
@@ -124,12 +150,15 @@ export function admitRecoveryCall(
   if (call.name === "update_draft") {
     const draftId = typeof input.draft_id === "string" ? input.draft_id.trim() : "";
     if (!boundary.openDraftId) {
-      return "Not done: no email is open in this chat, so this correction cannot change a draft.";
+      return "Not done: this correction cannot change a draft (none open that can change, or the open one is scheduled to send).";
     }
     if (draftId !== boundary.openDraftId) {
       return `Not done: this correction can change only the email open in this chat (draft ${boundary.openDraftId}).`;
     }
     return undefined;
+  }
+  if (!boundary.allowCreate) {
+    return "Not done: this correction cannot create a new draft; the reply did not claim one.";
   }
   const intent = input.new_email_intent;
   const recreation = input.recreate_discarded_draft;

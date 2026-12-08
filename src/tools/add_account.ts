@@ -1,7 +1,7 @@
 import type { LlmTool } from "../llm.js";
 import { createAccount } from "../db.js";
 import {
-  accountFromOwnerWords,
+  accountRelationshipAndStage,
   findAccountByName,
   parseStringList,
   parseWaitingOn,
@@ -96,7 +96,7 @@ export function handler(input: unknown, turn?: ToolTurn): string {
     values.waiting_on === undefined || values.waiting_on === ""
       ? "nobody"
       : parseWaitingOn(values.waiting_on);
-  const fromWords = accountFromOwnerWords(turn?.userText ?? "", {
+  const fromWords = accountRelationshipAndStage({
     relationship: values.relationship,
     stage: values.stage,
   });

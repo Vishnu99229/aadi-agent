@@ -41,22 +41,6 @@ export const operationsAgent: SpecialistDefinition = {
     "ignore_item",
     "resume_item",
   ],
-  routing: {
-    patterns: [
-      /\b(?:remind(?:er|ers)?|tasks?|to-?dos?|bills?|renewals?|birthdays?|anniversar(?:y|ies)|subscriptions?|promise[ds]?|ignored items)\b/i,
-    ],
-    commandKinds: [
-      "reminder",
-      "task_add",
-      "task",
-      "bill",
-      "date_add",
-      "date",
-      "ignore",
-      "resume",
-      "ignore_list",
-    ],
-  },
   capabilities: [
     {
       name: "track_bill_with_reminder",

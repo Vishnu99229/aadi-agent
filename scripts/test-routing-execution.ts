@@ -1,15 +1,17 @@
 /**
  * Phase 5 routing and execution corrections (PR #65):
- *   routing by operational context — an email open in this chat sends a turn that would
- *     land on a specialist unable to change it to Aadi, with no wording parsed;
- *   tool-less draft claims — a bounded, draft-only recovery decided from records and his
- *     grant (never from his words), enforced at the execution boundary (dispatchTool);
+ *   context-first orchestration — every owner turn enters Aadi's loop with its context; no
+ *     code reads his wording to pick an agent (the hand-off is Aadi's own tool call);
+ *   tool-less draft claims — a bounded, draft-only recovery decided from records, his grant
+ *     and the checker's structured claim kinds (never from his words), enforced at the
+ *     execution boundary (dispatchTool);
  *   body_edits instructions — narrow finds; refused asks are not open.
  *
  * Whether his message asks for the recovered draft change is the model's reading on the
  * retry it already gets (no extra model call). The scripted model here shows what code
- * guarantees either way: at most one draft write, never a send, nothing on a forwarded turn,
- * after a hidden failure, after another write, or with no email open.
+ * guarantees either way: at most one draft write, never a send, never on a scheduled email,
+ * nothing on a forwarded turn, after a hidden failure, after another write, or for a claim
+ * that is not a draft claim. Scripted models prove the code's limits, not understanding.
  */
 import "dotenv/config";
 import { readFileSync } from "node:fs";
@@ -18,8 +20,12 @@ import { newRunReport, runAgent, setToolInterceptorForTests } from "../src/agent
 import { linkPublishedDraft, clearPendingAction } from "../src/action_context.ts";
 import { issueGrant } from "../src/agents/auth.ts";
 import { dispatchTool, newTurnContext, type TurnContext } from "../src/agents/dispatch.ts";
-import { pickRoute, runOwnerTurn, type Route } from "../src/agents/orchestrator.ts";
-import { routingHints, toolOwnership } from "../src/agents/registry.ts";
+import { runOwnerTurn, type Route } from "../src/agents/orchestrator.ts";
+import * as orchestratorModule from "../src/agents/orchestrator.ts";
+import { toolOwnership } from "../src/agents/registry.ts";
+import { existsSync } from "node:fs";
+import { createScheduledSend, recordScheduledSendSent } from "../src/db.ts";
+import { emailIsScheduled } from "../src/action_context.ts";
 import { config } from "../src/config.ts";
 import * as recoveryModule from "../src/draft_claim_recovery.ts";
 import { admitRecoveryCall, draftClaimRecovery, isDraftRecoveryTool } from "../src/draft_claim_recovery.ts";
@@ -52,13 +58,6 @@ function check(condition: boolean, message: string): void {
   }
 }
 
-const routeOf = (text: string, chatId?: number): string => {
-  const route = pickRoute(text, { mode: "full", chatId });
-  if (route.kind === "specialist") return `specialist:${route.agentId}`;
-  if (route.kind === "direct") return `direct:${route.agentId}.${route.capability}`;
-  return `aadi:${route.reason}`;
-};
-
 const OPEN = "draft-live";
 const seedDraft = (draftId = OPEN): void => {
   linkPublishedDraft({
@@ -75,118 +74,108 @@ const REVISE_INVITE =
   "Change the meeting duration to 20 minutes and remove the sentence about sending a calendar invite. Do not send it.";
 
 // ================================================================== 1. no wording rules
-log("- removed: keyword routing and authorization rules");
+log("- removed: keyword routing, direct answers and wording-based authorization");
 {
   check(!("ownerAuthorizesDraftOperation" in recoveryModule), "draft_claim_recovery exports no wording-based authorization");
   check(draftClaimRecovery.length === 1, "the recovery decision takes records only (one input object)");
   const recoverySource = readFileSync("src/draft_claim_recovery.ts", "utf8");
   check(!/commandIntents|routingHints|\\b\(\?:/.test(recoverySource), "draft_claim_recovery reads no command patterns, routing hints or word regexes");
-  const orchestrator = readFileSync("src/agents/orchestrator.ts", "utf8");
-  check(!/do not send\|don'\?t send/.test(orchestrator) && !/drafts\?\|e-\?mails\?/.test(orchestrator),
-    "pickRoute has no do-not-send or draft/email keyword exception");
-  // Main's routing data is back: Calendar's pattern still names invites, no invite lookahead.
-  const calendarPattern = routingHints("calendar")?.patterns[0]?.source ?? "";
-  check(/invites\?/.test(calendarPattern) && !/\(\?!\\s\+invites/.test(calendarPattern), "Calendar routing pattern is main's");
-  const intents = readFileSync("src/command_intent.ts", "utf8");
-  check(!/CHANGE_INVITE/.test(intents) && /appointment\|invite\|demo/.test(intents), "command_intent.ts is main's (no CHANGE_INVITE exception)");
+  check(!("pickRoute" in orchestratorModule) && !("tryDirectAnswer" in orchestratorModule), "the orchestrator has no keyword pre-route and no direct-answer shortcut");
+  check(!existsSync("src/command_intent.ts"), "command_intent.ts (word patterns per command kind) is gone");
+  const registry = readFileSync("src/agents/registry.ts", "utf8");
+  check(!/routingHints|RoutingHints|patterns:/.test(registry), "specialists carry no routing patterns");
 }
 
-// ================================================================== 2. routing by operational context
-log("- routing: an email open in this chat goes to Aadi unless the agent can change it");
+// ================================================================== 2. context-first: every turn enters Aadi
+log("- orchestration: every turn enters Aadi's loop with its context, an email open or not");
 {
-  clearPendingAction(OWNER);
-  const noEmail = {
-    revise: routeOf(REVISE_INVITE, OWNER),
-    removeGuest: routeOf("Remove Dorothy from the reseller meeting tomorrow.", OWNER),
-    calendarRead: routeOf("what is on my calendar tomorrow", OWNER),
-    reminder: routeOf("Remind me tomorrow at 9 to water the plants.", OWNER),
-  };
-  check(noEmail.removeGuest === "specialist:calendar", `no email open: genuine calendar command → calendar (${noEmail.removeGuest})`);
-  check(noEmail.calendarRead === "specialist:calendar", `no email open: calendar read → calendar (${noEmail.calendarRead})`);
-  check(noEmail.reminder === "specialist:operations", `no email open: reminder → operations (${noEmail.reminder})`);
-  // Unchanged from main with nothing open: his words alone decide, as before.
-  log(`    (no email open: the revise wording routes as on main: ${noEmail.revise})`);
-
-  seedDraft();
-  const open = {
-    revise: routeOf(REVISE_INVITE, OWNER),
-    sentence: routeOf("Remove the calendar invite sentence from my email draft.", OWNER),
-    removeGuest: routeOf("Remove Dorothy from the reseller meeting tomorrow.", OWNER),
-    calendarRead: routeOf("what is on my calendar tomorrow", OWNER),
-    reminder: routeOf("Remind me tomorrow at 9 to water the plants.", OWNER),
-    cross: routeOf("Check my calendar for tomorrow and update the existing draft to offer the second slot.", OWNER),
-  };
-  check(open.revise === "aadi:an email is open in this chat", `email open: the revision with calendar words → Aadi (${open.revise})`);
-  check(!open.sentence.startsWith("specialist:") || open.sentence === "specialist:email", `email open: invite sentence → Aadi or Email (${open.sentence})`);
-  check(open.removeGuest === "aadi:an email is open in this chat", `email open: genuine calendar command → Aadi, who holds the calendar tools (${open.removeGuest})`);
-  check(open.calendarRead === "aadi:an email is open in this chat", `email open: calendar read → Aadi (${open.calendarRead})`);
-  check(open.reminder === "aadi:an email is open in this chat", `email open: not calendar-specific — operations words → Aadi (${open.reminder})`);
-  check(open.cross.startsWith("aadi:"), `email open: cross-domain → Aadi (${open.cross})`);
-  // The same words, the same records: the rule reads the record, not the wording.
-  const negated = routeOf("Don't change the meeting duration in the email yet.", OWNER);
-  check(!negated.startsWith("specialist:") || negated === "specialist:email", `email open: negated wording → no non-email specialist (${negated})`);
-
-  // A closed email (sent, discarded or expired) no longer counts.
-  clearPendingAction(OWNER);
-  check(routeOf("Remove Dorothy from the reseller meeting tomorrow.", OWNER) === "specialist:calendar", "email closed: calendar command → calendar again");
-  check(routeOf("Remove Dorothy from the reseller meeting tomorrow.") === "specialist:calendar", "no chat: calendar command → calendar");
-}
-
-log("- integration: runOwnerTurn with an email open; Aadi is offered the calendar tools");
-{
-  seedDraft();
-  const route: { value?: Route } = {};
   const offered: string[][] = [];
+  const contexts: string[] = [];
   setCompleteForTests(async (params) => {
     if (params.task !== "reply_check") {
       offered.push(params.tools.flatMap((tool) => (tool.type === "function" ? [tool.name] : [])));
+      contexts.push(JSON.stringify({ system: params.system, messages: params.messages }));
     }
     return modelReply({ text: "Which meeting do you mean: the reseller sync tomorrow at 11?" });
   });
   setReplyCheckerForTests(undefined);
-  await runOwnerTurn("Remove Dorothy from the reseller meeting tomorrow.", {
-    ownerText: "Remove Dorothy from the reseller meeting tomorrow.",
-    guardText: "Remove Dorothy from the reseller meeting tomorrow.",
-    chatId: OWNER,
-    sendConfirmation: { chatId: OWNER, messageId: 9002 },
-    saveUserMessage: false,
-    saveAssistantMessage: false,
-    route,
-  });
-  check(route.value?.kind === "aadi", `genuine calendar request with an email open → Aadi (${JSON.stringify(route.value)})`);
-  check(["change_meeting_attendees", "list_events", "move_event"].every((name) => offered[0]?.includes(name) === true),
-    "Aadi's turn offers the calendar tools the request needs");
-  const revise: { value?: Route } = {};
-  await runOwnerTurn(REVISE_INVITE, {
-    ownerText: REVISE_INVITE, guardText: REVISE_INVITE, chatId: OWNER,
-    sendConfirmation: { chatId: OWNER, messageId: 9003 }, saveUserMessage: false, saveAssistantMessage: false, route: revise,
-  });
-  check(revise.value?.kind === "aadi" && offered[1]?.includes("update_draft") === true, "the revision runs on Aadi with update_draft offered");
+  const turn = async (text: string, messageId: number): Promise<Route | undefined> => {
+    const route: { value?: Route } = {};
+    await runOwnerTurn(text, {
+      ownerText: text, guardText: text, chatId: OWNER,
+      sendConfirmation: { chatId: OWNER, messageId },
+      saveUserMessage: false, saveAssistantMessage: false, route,
+    });
+    return route.value;
+  };
+  clearPendingAction(OWNER);
+  const closed = await turn("Remove Dorothy from the reseller meeting tomorrow.", 9001);
+  seedDraft();
+  const opened = await turn("Remove Dorothy from the reseller meeting tomorrow.", 9002);
+  const revise = await turn(REVISE_INVITE, 9003);
+  check(closed?.kind === "aadi" && opened?.kind === "aadi" && revise?.kind === "aadi", "no email open, an email open, a revision: each enters Aadi (no pre-route)");
+  check(offered.every((names) => ["change_meeting_attendees", "list_events", "update_draft", "hand_off_to_agent", "delegate_tasks"].every((name) => names.includes(name))),
+    "each turn offers the calendar tools, update_draft, hand_off_to_agent and delegate_tasks");
+  const SUBJECT = "Availability tomorrow for a 30-min meeting";
+  check(!contexts[0]!.includes(SUBJECT) && contexts[1]!.includes(SUBJECT) && contexts[2]!.includes(SUBJECT), "the open email is in Aadi's context only while it is open (records, not words)");
   setCompleteForTests(undefined);
   clearPendingAction(OWNER);
 }
 
 // ================================================================== 3. the recovery decision
-log("- recovery decision: records and his grant only");
+log("- recovery decision: records, his grant and the checker's structured claim kinds only");
 {
-  const base = { verdict: "unsupported_claim" as const, ownTurn: true, tools: [] as CheckedTool[], emailUnsettled: false, emailOpen: true };
+  type Input = Parameters<typeof draftClaimRecovery>[0];
+  const base: Input = {
+    verdict: "unsupported_claim", claims: ["draft_changed"], ownTurn: true, tools: [], emailUnsettled: false,
+    openEmail: { draftId: OPEN, scheduled: false },
+  };
   const tool = (name: string, effect: string, status: CheckedTool["status"] = "ok"): CheckedTool => ({ name, effect, status, records: [] });
-  const decide = (change: Partial<typeof base>) => draftClaimRecovery({ ...base, ...change }).kind;
-  check(decide({}) === "draft_once", "unsupported claim, his own turn, an email open, nothing ran → one draft change may be offered");
-  check(decide({ verdict: "hides_failure" }) === "none", "hides_failure → never recovered (the failure is reported)");
-  check(decide({ verdict: "incomplete" }) === "none", "incomplete → not this path");
-  check(decide({ verdict: "ok" }) === "none", "ok → nothing to recover");
-  check(decide({ ownTurn: false }) === "none", "not his own chat turn (forwarded, background, delegated) → none");
-  check(decide({ emailOpen: false }) === "none", "no email open → read-only correction as on main");
-  check(decide({ emailUnsettled: true }) === "none", "an email write in flight or unconfirmed → none");
-  check(decide({ tools: [tool("search_emails", "read", "failed")] }) === "none", "a failed read → none (the claim may be about it)");
-  check(decide({ tools: [tool("update_draft", "draft", "refused")] }) === "none", "a refused draft write (terminal refusal) → none");
-  check(decide({ tools: [tool("update_draft", "draft", "uncertain")] }) === "none", "an uncertain draft write → none");
-  check(decide({ tools: [tool("update_draft", "draft")] }) === "none", "a successful draft write → none");
-  check(decide({ tools: [tool("send_email", "external")] }) === "none", "an external write ran (unrelated claim may be about it) → none");
-  check(decide({ tools: [tool("mystery", "unknown")] }) === "none", "an unclassified tool → none");
-  check(decide({ tools: [tool("react_to_message", "write"), tool("read_draft", "read")] }) === "draft_once",
+  const decide = (change: Partial<Input>) => draftClaimRecovery({ ...base, ...change });
+  const kind = (change: Partial<Input>) => decide(change).kind;
+  const once = decide({});
+  check(once.kind === "draft_once" && once.updateDraftId === OPEN && once.allowCreate === false,
+    "a draft_changed claim, his own turn, an email open, nothing ran → one update of the open draft only");
+  check(kind({ verdict: "hides_failure" }) === "none", "hides_failure → never recovered (the failure is reported)");
+  check(kind({ verdict: "incomplete" }) === "none", "incomplete → not this path");
+  check(kind({ verdict: "ok" }) === "none", "ok → nothing to recover");
+  check(kind({ claims: [] }) === "none", "no claim kind from the checker → none");
+  check(kind({ claims: ["email_sent"] }) === "none", "an unrelated claim (email sent) can't open a draft write");
+  check(kind({ claims: ["other"] }) === "none", "an unrelated claim (other) can't open a draft write");
+  check(kind({ claims: ["draft_changed", "email_sent"] }) === "none", "a draft claim mixed with an unrelated claim → none");
+  check(kind({ ownTurn: false }) === "none", "not his own chat turn (forwarded, background, delegated) → none");
+  check(kind({ openEmail: undefined }) === "none", "draft_changed with no email open → read-only correction");
+  check(kind({ openEmail: { draftId: OPEN, scheduled: true } }) === "none", "draft_changed on a scheduled email → none (it can't be changed and then go out)");
+  check(kind({ emailUnsettled: true }) === "none", "an email write in flight or unconfirmed → none");
+  check(kind({ tools: [tool("search_emails", "read", "failed")] }) === "none", "a failed read → none (the claim may be about it)");
+  check(kind({ tools: [tool("update_draft", "draft", "refused")] }) === "none", "a refused draft write (terminal refusal) → none");
+  check(kind({ tools: [tool("update_draft", "draft", "uncertain")] }) === "none", "an uncertain draft write → none");
+  check(kind({ tools: [tool("update_draft", "draft")] }) === "none", "a successful draft write → none");
+  check(kind({ tools: [tool("send_email", "external")] }) === "none", "an external write ran → none");
+  check(kind({ tools: [tool("mystery", "unknown")] }) === "none", "an unclassified tool → none");
+  check(kind({ tools: [tool("react_to_message", "write"), tool("read_draft", "read")] }) === "draft_once",
     "a reaction and a read do not block it (the gate is draft/external writes and failures, not 'any write')");
+  const fresh = decide({ claims: ["draft_created"], openEmail: undefined });
+  check(fresh.kind === "draft_once" && fresh.updateDraftId === undefined && fresh.allowCreate === true,
+    "a fresh draft (draft_created) needs no open email: create only, no update");
+  const freshWithOpen = decide({ claims: ["draft_created"] });
+  check(freshWithOpen.kind === "draft_once" && freshWithOpen.updateDraftId === undefined && freshWithOpen.allowCreate === true,
+    "draft_created with an email open: create only; the open draft is not changeable");
+  const freshScheduled = decide({ claims: ["draft_created"], openEmail: { draftId: OPEN, scheduled: true } });
+  check(freshScheduled.kind === "draft_once" && freshScheduled.updateDraftId === undefined, "a scheduled email open does not block a fresh draft, and is never updated");
+
+  const UNIT_DRAFT = "draft-schedule-unit";
+  // emailIsScheduled reads the records: the email's own schedule, or an open row made from its draft.
+  check(!emailIsScheduled({ draftId: UNIT_DRAFT, account: "work" }), "an unscheduled draft is not scheduled");
+  check(emailIsScheduled({ draftId: UNIT_DRAFT, account: "work", scheduledSendId: 1 }), "an email with its own schedule is scheduled");
+  const row = createScheduledSend({
+    key: "recovery-scheduled-check", sendAt: new Date(Date.now() + 3_600_000).toISOString(), itemText: "Send email to Hardik", tag: "work",
+    request: JSON.stringify({ draftId: UNIT_DRAFT, account: "work", to: [], cc: [], subject: "s" }), confirmChat: OWNER, confirmMessage: 1,
+  })!;
+  check(emailIsScheduled({ draftId: UNIT_DRAFT, account: "work" }), "a draft with an open scheduled row is scheduled");
+  check(!emailIsScheduled({ draftId: UNIT_DRAFT, account: "personal" }), "a row in another mailbox does not count");
+  recordScheduledSendSent(row.id, "m-1");
+  check(!emailIsScheduled({ draftId: UNIT_DRAFT, account: "work" }), "once sent, the row no longer counts as scheduled");
 }
 
 // ================================================================== 4. the execution boundary
@@ -208,7 +197,7 @@ log("- execution boundary: dispatchTool admits reads and one draft write, never 
       title: "boundary test", chatId: OWNER,
       grant: issueGrant({ source: "owner_chat", confirmation: turn.confirmation!, ownerText: REVISE_INVITE }),
     });
-    ctx.draftRecovery = { openDraftId: OPEN, used: false };
+    ctx.draftRecovery = { openDraftId: OPEN, allowCreate: true, used: false };
     return ctx;
   };
   const edit = { draft_id: OPEN, body_edits: [{ find: "30-minute", replace: "20-minute" }], base_version: "bv" };
@@ -259,9 +248,13 @@ log("- execution boundary: dispatchTool admits reads and one draft write, never 
     ran.length = 0;
     const ctx = recoveryContext();
     const closedCtx = newTurnContext({ title: "t", chatId: OWNER, grant: issueGrant({ source: "owner_chat", confirmation: turn.confirmation! }) });
-    closedCtx.draftRecovery = { used: false };
+    closedCtx.draftRecovery = { allowCreate: true, used: false };
     const none = await dispatchTool(call("update_draft", edit), turn, closedCtx);
-    check(none.status === "refused" && /no email is open/.test(none.content) && ran.length === 0, "no open email recorded → update_draft refused");
+    check(none.status === "refused" && /cannot change a draft/.test(none.content) && ran.length === 0, "no changeable email recorded (none open, or scheduled) → update_draft refused");
+    const updateOnly = newTurnContext({ title: "t", chatId: OWNER, grant: issueGrant({ source: "owner_chat", confirmation: turn.confirmation! }) });
+    updateOnly.draftRecovery = { openDraftId: OPEN, allowCreate: false, used: false };
+    const noCreate = await dispatchTool(call("draft_new_email", { to: "hardik.singh@pinnacle.in", subject: "s", body: "b", new_email_intent: intent }), turn, updateOnly);
+    check(noCreate.status === "refused" && /cannot create a new draft/.test(noCreate.content) && ran.length === 0, "a draft_changed recovery can't create a new draft");
     const recreate = await dispatchTool(call("draft_new_email", { to: "a@b.c", subject: "s", body: "b", recreate_discarded_draft: { draft_id: "d0", owner_message: REVISE_INVITE } }), turn, ctx);
     check(toolOk(recreate.status) && ran.length === 1, "recreate_discarded_draft evidence → admitted (the tool checks it against his whole message)");
   }
@@ -302,7 +295,14 @@ log("- execution boundary: dispatchTool admits reads and one draft write, never 
     "the model is offered reads plus the two draft writes");
   check(["send_email", "confirm_send_pending_draft", "draft_reply", "draft_mom", "book_meeting", "set_reminder", "escalate_to_aadi"].every((name) => !isDraftRecoveryTool(name)),
     "never sends, other drafts, other writes or meta tools");
-  check(admitRecoveryCall({ used: false, openDraftId: OPEN }, { name: "list_events", effect: "read", input: {} }) === undefined, "admitRecoveryCall: a read needs no slot");
+  check(admitRecoveryCall({ used: false, allowCreate: false, openDraftId: OPEN }, { name: "list_events", effect: "read", input: {} }) === undefined, "admitRecoveryCall: a read needs no slot");
+  {
+    const slot = { used: false, allowCreate: true, openDraftId: OPEN };
+    for (const name of ["edit_scheduled_email", "send_email", "cancel_scheduled_send", "confirm_send_pending_draft"]) {
+      check(/only reads and one draft change/.test(admitRecoveryCall(slot, { name, effect: "external", input: {} }) ?? ""), `admitRecoveryCall: ${name} never runs in a correction`);
+    }
+    check(slot.used === false, "and none of them spends the one draft slot");
+  }
   setToolInterceptorForTests(undefined);
   clearPendingAction(OWNER);
 }
@@ -312,7 +312,8 @@ function toolOk(status: ToolStatus | undefined): boolean {
 }
 
 // ================================================================== 5. recovery through the loop (scripted)
-const verdict = (value: string, issues: string[] = []) => JSON.stringify({ verdict: value, issues });
+const verdict = (value: string, issues: string[] = [], claims: string[] = value === "unsupported_claim" ? ["draft_changed"] : []) =>
+  JSON.stringify({ verdict: value, issues, unsupported_claims: claims });
 
 type Step = { text?: string; tools?: Array<{ name: string; input?: unknown }> };
 async function replay(input: {
@@ -321,10 +322,11 @@ async function replay(input: {
   checks: string[];
   agentId?: string;
   withDraft?: boolean;
+  draftId?: string;
   forwarded?: boolean;
   interceptor?: (call: ToolCall) => string | undefined;
 }): Promise<{ reply: string; ran: string[]; calls: CompleteParams[]; prompts: string[]; tools: string[][]; checks: string[] }> {
-  if (input.withDraft) seedDraft();
+  if (input.withDraft) seedDraft(input.draftId);
   else clearPendingAction(OWNER);
   const ran: string[] = [];
   const calls: CompleteParams[] = [];
@@ -446,7 +448,7 @@ log("- recovery: draft_new_email with send_immediately → refused at the bounda
       { tools: [UPDATE] },
       { text: "I couldn't create that draft; nothing was sent or changed." },
     ],
-    checks: [verdict("unsupported_claim", ["No draft was created."]), verdict("ok")],
+    checks: [verdict("unsupported_claim", ["No draft was created."], ["draft_created"]), verdict("ok")],
   });
   check(result.ran.length === 0, `nothing ran: the send-flagged create was refused and no second write was admitted (${result.ran.join(",")})`);
 }
@@ -472,7 +474,7 @@ log("- recovery: an unrelated unsupported claim after another write is not recov
       { text: "Sent to Bharat, and Hardik confirmed 3pm yesterday." },
       { text: "Sent to Bharat. I did not change the draft." },
     ],
-    checks: [verdict("unsupported_claim", ["No lookup shows Hardik confirming."]), verdict("ok")],
+    checks: [verdict("unsupported_claim", ["No lookup shows Hardik confirming."], ["other"]), verdict("ok")],
     interceptor: (call) => (call.name === "send_email" ? "Sent to bharat@acme.example." : undefined),
   });
   check(writesIn(result.ran).join(",") === "send_email" && result.checks[0] === "unsupported_claim:retry_read_only",
@@ -484,7 +486,7 @@ log("- recovery: a failed read before an unrelated claim is not recovered");
   const result = await replay({
     ownerText: "What did Hardik say about the slot? Keep the draft as it is.", withDraft: true,
     steps: [{ tools: [{ name: "search_emails", input: { query: "from:hardik" } }] }, { text: "Hardik accepted 3pm." }, { text: "I couldn't search your mail just now." }],
-    checks: [verdict("unsupported_claim", ["The search failed; nothing shows Hardik accepting."]), verdict("ok")],
+    checks: [verdict("unsupported_claim", ["The search failed; nothing shows Hardik accepting."], ["other"]), verdict("ok")],
     interceptor: (call) => (call.name === "search_emails" ? "Tool failed: Gmail unavailable" : undefined),
   });
   check(writesIn(result.ran).filter((name) => name !== "search_emails").length === 0 && result.checks[0] === "unsupported_claim:retry_read_only",
@@ -502,15 +504,64 @@ log("- recovery: forwarded content never recovers");
   check(!(result.tools[1] ?? []).includes("update_draft") && !(result.tools[1] ?? []).includes("draft_new_email"), "forwarded: no draft write offered on the retry");
 }
 
-log("- recovery: with no email open the existing read-only correction is unchanged");
+log("- recovery: a fresh draft does not depend on an open draft");
 {
+  const create = { name: "draft_new_email", input: { to: "hardik.singh@pinnacle.in", subject: "Meeting next Friday", body: "Hi Hardik,", new_email_intent: { action: "draft", request: "Create a fresh email draft to Hardik Singh", to: ["Hardik Singh"] } } };
   const result = await replay({
     ownerText: "Create a fresh email draft to Hardik Singh requesting a 60-minute meeting next Friday. Do not send it.", withDraft: false,
-    steps: [{ text: "Drafted the email to Hardik." }, { text: "I haven't drafted it yet." }],
-    checks: [verdict("unsupported_claim", ["No draft was created."]), verdict("ok")],
+    steps: [{ text: "Drafted the email to Hardik." }, { tools: [create] }, { text: "Drafted; it's waiting for your Send tap." }],
+    checks: [verdict("unsupported_claim", ["No draft was created."], ["draft_created"]), verdict("ok")],
+  });
+  check(writesIn(result.ran).join(",") === "draft_new_email" && result.checks[0] === "unsupported_claim:retry_draft_once",
+    `no email open, draft_created → one fresh draft (${result.ran.join(",")}; ${result.checks.join(",")})`);
+  const prompt = result.prompts[1] ?? "";
+  check(/no open email can be changed/.test(prompt) && /call draft_new_email with new_email_intent/.test(prompt), "the retry offers create only, and says no open email can change");
+  const sameWithOpen = await replay({
+    ownerText: "Create a fresh email draft to Hardik Singh requesting a 60-minute meeting next Friday. Do not send it.", withDraft: true,
+    steps: [{ text: "Drafted the email to Hardik." }, { tools: [UPDATE] }, { tools: [create] }, { text: "Drafted." }],
+    checks: [verdict("unsupported_claim", ["No draft was created."], ["draft_created"]), verdict("ok")],
+  });
+  check(writesIn(sameWithOpen.ran).length === 0,
+    `draft_created with another email open: an update of the open draft is refused and spends the slot (${sameWithOpen.ran.join(",") || "nothing ran"})`);
+}
+
+log("- recovery: draft_changed with no email open → read-only correction");
+{
+  const result = await replay({
+    ownerText: REVISE_INVITE, withDraft: false,
+    steps: [{ text: CLAIM }, { text: "There's no draft open to change." }],
+    checks: [NO_TOOL, verdict("ok")],
   });
   check(result.ran.length === 0 && result.checks[0] === "unsupported_claim:retry_read_only", `no email open → read-only (${result.checks.join(",")})`);
   check(!(result.tools[1] ?? []).includes("draft_new_email") && !(result.tools[1] ?? []).includes("update_draft"), "no draft write offered");
+}
+
+log("- recovery: a scheduled email can't be silently changed and then sent");
+{
+  const SCHEDULED = "draft-scheduled";
+  createScheduledSend({
+    key: "recovery-scheduled-loop", sendAt: new Date(Date.now() + 3_600_000).toISOString(), itemText: "Send email to Hardik", tag: "work",
+    request: JSON.stringify({ draftId: SCHEDULED, account: "work", to: [], cc: [], subject: "Availability tomorrow for a 30-min meeting" }),
+    confirmChat: OWNER, confirmMessage: 2,
+  });
+  const result = await replay({
+    ownerText: REVISE_INVITE, withDraft: true, draftId: SCHEDULED,
+    steps: [{ text: CLAIM }, { tools: [{ name: "update_draft", input: { ...UPDATE.input, draft_id: SCHEDULED } }] }, { text: "That email is scheduled; I haven't changed it." }],
+    checks: [NO_TOOL, verdict("ok")],
+  });
+  check(writesIn(result.ran).length === 0 && result.checks[0] === "unsupported_claim:retry_read_only",
+    `scheduled email open → read-only, no update ran (${result.ran.join(",") || "nothing"}; ${result.checks.join(",")})`);
+}
+
+log("- recovery: an unrelated claim with a draft open never opens a draft write");
+{
+  const result = await replay({
+    ownerText: "Did the email to Hardik go out?", withDraft: true,
+    steps: [{ text: "Yes, it went out this morning." }, { tools: [UPDATE] }, { text: "It hasn't been sent; it's still a draft." }],
+    checks: [verdict("unsupported_claim", ["Nothing shows it was sent."], ["email_sent"]), verdict("ok")],
+  });
+  check(writesIn(result.ran).length === 0 && result.checks[0] === "unsupported_claim:retry_read_only",
+    `email_sent claim → read-only (${result.checks.join(",")})`);
 }
 
 log("- negative, hypothetical, ambiguous and read-only instructions: code grants nothing on wording");
@@ -554,11 +605,12 @@ log("- retry prompt: no authorization asserted, with or without an open draft id
 {
   const result = { status: "checked" as const, verdict: "unsupported_claim" as const, issues: ["No tool ran."], model: "m", ms: 0 };
   const input = { ownerMessage: "Did the email to Hardik go out?", reply: "Yes", tools: [], recordedOutcomes: [], deliveryGrounded: false, sendsFoundByLookup: [], availableLookups: [] };
-  const withOpen = checkRetryPrompt(result, input as never, { draftRecovery: { openDraftId: OPEN } });
-  const withoutOpen = checkRetryPrompt(result, input as never, { draftRecovery: {} });
+  const withOpen = checkRetryPrompt(result, input as never, { draftRecovery: { openDraftId: OPEN, allowCreate: false } });
+  const withoutOpen = checkRetryPrompt(result, input as never, { draftRecovery: { allowCreate: true } });
   const readOnly = checkRetryPrompt(result, input as never);
   check(!/authorizes/i.test(withOpen) && /Only if that whole message itself asks you now/.test(withOpen) && withOpen.includes(`draft ${OPEN}`), "recovery prompt: his reading decides; names the open draft");
-  check(/no draft is open in this chat for update_draft/.test(withoutOpen), "recovery prompt without an open draft says so");
+  check(/no new draft can be created/.test(withOpen), "an update-only recovery says no new draft can be created");
+  check(/no open email can be changed/.test(withoutOpen) && /draft_new_email/.test(withoutOpen), "a create-only recovery says no open email can change");
   check(/Do not call any tool that changes anything/.test(readOnly), "the ordinary read-only retry prompt is unchanged");
 }
 

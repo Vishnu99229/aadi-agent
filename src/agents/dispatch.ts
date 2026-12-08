@@ -33,7 +33,6 @@ import {
 } from "./store.js";
 import { CORE_OWNER } from "./types.js";
 import { cacheBypassed, cacheGet, cachePut, invalidateOwner, isCacheable } from "./cache.js";
-import { CACHE_POLICIES, ownerWantsFresh, VOLATILE } from "./cache_policy.js";
 import { contactQuestionAsked, contactQuestionMark } from "../contact_questions.js";
 import { notePresentedFromTool } from "../referents.js";
 import { acquire } from "../governor.js";
@@ -362,11 +361,10 @@ async function runCall(
 ): Promise<ToolOutcome> {
   const tool = toolRegistry[call.name]!;
   // The shared cache, behind every check above: only a caller allowed this tool
-  // under its own grant ever sees a cached result for it. Data that changes
-  // with his day is fetched again when his words ask for the current state.
+  // under its own grant ever sees a cached result for it. Whether he wants the current
+  // state rather than a cached copy is the model's reading, passed as `fresh`.
   const cacheable = repeatable && isCacheable(call.name, input);
-  const policy = CACHE_POLICIES[call.name];
-  const wantsFresh = fresh || (policy !== undefined && VOLATILE.has(policy.freshness) && ownerWantsFresh(turn.userText ?? ctx.grant?.ownerText));
+  const wantsFresh = fresh;
   if (cacheable && wantsFresh) {
     cacheBypassed(call.name, ctx.actor);
   } else if (cacheable) {

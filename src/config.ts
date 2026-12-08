@@ -369,17 +369,19 @@ export interface ModelCostRates {
   cacheReadCostPerMillion: number;
 }
 
-export type AgentRouting = "off" | "fast" | "full";
+export type AgentRouting = "off" | "full";
 
 /**
- * How much of a chat turn goes to the specialist agents:
+ * Whether Aadi may hand chat work to the specialist agents. Every chat turn starts
+ * with Aadi's own loop either way; nothing routes a turn by its wording.
  * off  = Aadi's own loop handles every turn (tools still run through their owners);
- * fast = plus direct answers that need no model call;
- * full = plus single-domain turns to that specialist, and delegated workflows.
+ * full = Aadi may also hand a whole turn to one specialist (hand_off_to_agent) or a
+ *        multi-step job to the agents (delegate_tasks), from its own reading.
+ * The former "fast" value (direct answers by phrase) no longer exists and reads as off.
  */
 function readAgentRouting(): AgentRouting {
   const raw = process.env.AGENT_ROUTING?.trim().toLowerCase();
-  return raw === "off" || raw === "fast" ? raw : "full";
+  return raw === "off" || raw === "fast" ? "off" : "full";
 }
 
 export type GoalTier = "light" | "standard" | "deep";
@@ -591,7 +593,7 @@ export const config = {
   geminiApiKey: process.env.GEMINI_API_KEY?.trim() ?? "",
   deepseekApiKey: process.env.DEEPSEEK_API_KEY?.trim() ?? "",
   sarvamApiKey: process.env.SARVAM_API_KEY?.trim() ?? "",
-  /** Default for spoken replies after owner voice notes; /voice on|off overrides. */
+  /** Default for spoken replies after owner voice notes; change_setting voice_replies overrides. */
   voiceRepliesEnabled: parseBool(process.env.VOICE_REPLIES_ENABLED, false),
   /** Shadow-only Ollama fold summaries, on the local role's model. Never used for replies or tools. */
   localModelEnabled: parseBool(process.env.LOCAL_MODEL_ENABLED, false),

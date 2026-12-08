@@ -149,18 +149,6 @@ export function changedFields(
   return changed;
 }
 
-/** What Vishnu must hear about a scheduled email after an update_draft call: a refusal,
- *  or a scheduled copy that was stopped or was already going out. Undefined when it matches. */
-export function draftUpdateNotice(result: string): string | undefined {
-  try {
-    const parsed = JSON.parse(result) as { schedule?: ScheduleSync["kind"]; scheduled_email?: string; replacement_notice?: string };
-    const schedule = parsed.schedule === "stopped" || parsed.schedule === "too_late" ? parsed.scheduled_email : undefined;
-    return [schedule, parsed.replacement_notice].filter(Boolean).join("\n") || undefined;
-  } catch {
-    return result;
-  }
-}
-
 export async function handler(input: unknown, turn?: ToolTurn): Promise<string> {
   const values = (input ?? {}) as {
     draft_id?: unknown;

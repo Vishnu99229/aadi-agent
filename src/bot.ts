@@ -9,35 +9,29 @@ import { Bot, InlineKeyboard, Keyboard, type Api, type Context } from "grammy";
 import { isShuttingDown, runOwnerTurn as runTrackedTurn } from "./lifecycle.js";
 import { inTestRun } from "./test_seam.js";
 import { isDraftCardOnly } from "./draft_confirm.js";
-import { defaultToolNames, runAgent, type RunReport } from "./agent.js";
-import { issueGrant, revokeGrant } from "./agents/auth.js";
+import { defaultToolNames, runAgent, type MetaTool, type RunReport } from "./agent.js";
 import { listWorkflows } from "./agents/store.js";
 import type { CardButton } from "./agents/helpers.js";
 import {
-  answerContactQuestion,
   contactQuestionAsked,
   contactQuestionMark,
   dropContactQuestion,
-  hasOpenContactQuestion,
   pickContactOption,
   type ContactAnswer,
 } from "./contact_questions.js";
-import { runCapability, runOwnerTurn, tryDirectAnswer, type Route } from "./agents/orchestrator.js";
-import { parseSettingPhrase } from "./settings_logic.js";
+import { runCapability, runOwnerTurn, type Route } from "./agents/orchestrator.js";
+import { withOwnerChat } from "./owner_chat.js";
+import { registerOwnerSurface, replyWithButtonsIn } from "./owner_panels.js";
+import { formatCostReport } from "./usage.js";
+import { formatMeetingsReport } from "./meeting_book.js";
 import {
-  applyOwnerContextTurn,
-  pendingMeetingRemoval,
-  continuePendingAction,
   focusSelectedDraft,
-  getPendingAction,
-  lastEmailReference,
+  recordOwnerSuppliedContacts,
   reconcileOpenEmail,
-  savePendingAction,
 } from "./action_context.js";
 import { bindPhotoForTurn, bindRepliedMessageForTurn, recordOwnerTypedEmailAddresses, repliedDraftForTurn } from "./email_references.js";
-import { attendeesForEmailDraft, attendeesForNewMeeting, bookedMeetingNamed, noteCalendarReference } from "./owner_calendar.js";
 import { noteRepliedPeople } from "./recipient_facts.js";
-import { closedDraftMiss, draftReadMiss, linkedDraftWriteInProgress, publishReadyDraft, tryReviseLinkedDraft } from "./context_draft.js";
+import { draftReadMiss, linkedDraftWriteInProgress } from "./context_draft.js";
 import { routeMiss, type PreRouteResult } from "./pre_route.js";
 import {
   currentEmailTurn, EmailOperationError, newEmailTurn, noteEmailNotice, outcomeShownByCard, renderEmailOutcomes,
@@ -45,26 +39,21 @@ import {
 } from "./email_outcomes.js";
 import { parseAddressList } from "./address_list.js";
 import { toolOwnership } from "./agents/registry.js";
-import { draftUpdateNotice, handler as updateDraft } from "./tools/update_draft.js";
 import { recordingOwnerTurn, recordOwnerTurn } from "./conversation_record.js";
-import { bookPendingMeetingAt, handleCommandSendCallback } from "./command_email.js";
+import { handleCommandSendCallback } from "./command_email.js";
 import { handleScheduledSendCallback, handleScheduledSendsCommand } from "./scheduled_sends.js";
 import { FORWARDED_TOOLS } from "./tools/index.js";
-import { handleSequenceCallback, handleSequenceCommand } from "./sequences.js";
+import { handleSequenceCallback } from "./sequences.js";
 import {
   handleSequencesCommand,
   handleSequenceStopCallback,
   sequencesPanel,
 } from "./sequence_runner.js";
-import { reactToSimpleGratitude } from "./gratitude.js";
 import {
   createReactionSession,
   startContextualReaction,
   type ReactionSession,
 } from "./contextual_react.js";
-import { findAccountByName } from "./account_logic.js";
-import { decodedAccounts } from "./accounts.js";
-import type { ModelTask } from "./agent.js";
 import { JOB, NoModelError } from "./model_settings.js";
 import {
   consumeDraftEdit,
@@ -83,7 +72,6 @@ import {
   wrapForwardedContent,
 } from "./security/owner_lock.js";
 import {
-  getRecentMessages,
   isMeetingNotification,
   telegramMessageParticipants,
   claimTelegramMessage,
@@ -94,10 +82,7 @@ import {
   saveMessage,
   setSetting,
 } from "./db.js";
-import { answerPendingIgnore } from "./ignore_pending.js";
-import { formatCostReport } from "./usage.js";
 import { handler as listBills } from "./tools/list_bills.js";
-import { handler as ignoreItem } from "./tools/ignore_item.js";
 import { handler as listTasks } from "./tools/list_tasks.js";
 import {
   handleBillCallback,
@@ -111,7 +96,7 @@ import {
 } from "./ignore_panel.js";
 import { formatAgentsReport } from "./metrics.js";
 import { runWithPriority } from "./governor.js";
-import { noteOwnerMessage, noteRetryTap } from "./feedback.js";
+import { noteRetryTap } from "./feedback.js";
 import { computeRecommendations, decideRecommendation, formatRecommendations } from "./models/evaluation.js";
 import { resolveAgentModel } from "./models/agent_models.js";
 import { modelLabel } from "./models/registry.js";
@@ -119,9 +104,7 @@ import {
   consumeBuildFollowup,
   formatRecentBuilds,
   handleBuildCallback,
-  handleBuildVoice,
   notSetupMessage,
-  promptBuild,
   sendBuildsPanel,
   submitBuildFollowup,
 } from "./builds.js";
@@ -145,19 +128,12 @@ import {
 } from "./google/drive.js";
 import { deliverWrapUp, handleNoteCallback } from "./notes.js";
 import { START_GREETING } from "./start_greeting.js";
-import {
-  nudgeJobWorker,
-  handleJobChatCommand,
-  jobsListText,
-  tryStartBigJob,
-} from "./job_worker.js";
-import { isWrapUpText, stripWrapUpPrefix } from "./wrapup_triggers.js";
+import { jobsListText } from "./job_worker.js";
 import { transcribeTelegramVoice } from "./voice.js";
 import {
   deliverVoiceTurn,
   setVoiceRepliesEnabled,
   voiceRepliesEnabled,
-  wantsItInWriting,
 } from "./voice_reply.js";
 import { collectVoiceCards, postCard, type VoiceCard } from "./voice_cards.js";
 import {
@@ -171,11 +147,7 @@ import { handleAccountUpdateCallback } from "./accounts.js";
 import { sendDatabaseBackup } from "./backup.js";
 import { handleAttachmentAlertCallback } from "./attachment_alerts.js";
 import { formatHealthReport } from "./scheduler.js";
-import {
-  formatMeetingsReport,
-  handleMeetingBookCallback,
-  tryHandleMeetingChat,
-} from "./meeting_book.js";
+import { handleMeetingBookCallback } from "./meeting_book.js";
 import { meetingFromBrief } from "./mom.js";
 import {
   captureFromUserMessage,
@@ -333,8 +305,9 @@ async function completeChatReply(
     forwarded?: boolean;
     retryText?: string;
     retry?: boolean;
-    /** Non-forwarded owner voice note: also synthesize a spoken reply. */
-    voiceReply?: boolean;
+    /** Non-forwarded owner voice note: also synthesize a spoken reply. A function is
+     *  read once the work is done (the model may have decided he wants it in writing). */
+    voiceReply?: boolean | (() => boolean);
     /** Language detection source (usually the voice transcript). */
     voiceSourceText?: string;
     /** Buttons for a typed reply, read once the work is done. */
@@ -352,6 +325,7 @@ async function completeChatReply(
   const stopTyping = startTyping(ctx);
   // A spoken turn keeps the cards its tools make, to put their buttons on the voice note.
   const held = options.voiceReply ? collectVoiceCards() : undefined;
+  const speak = (): boolean => (typeof options.voiceReply === "function" ? options.voiceReply() : options.voiceReply === true);
   try {
     trace("response.generate");
     const execute = () => withEmailTurn(journal, () => held ? held.run(work) : work());
@@ -399,7 +373,7 @@ async function completeChatReply(
       closeTurn(gate, "ok", startedAt);
       return;
     }
-    if (options.voiceReply && ctx.chat) {
+    if (speak() && ctx.chat) {
       const chatId = ctx.chat.id;
       const cards = held?.close() ?? [];
       try {
@@ -465,23 +439,6 @@ async function postUnpostedCards(ctx: Context, cards: readonly VoiceCard[]): Pro
   }
 }
 
-/** A short fixed reply, spoken on a spoken turn and typed otherwise. */
-async function replyInKind(ctx: Context, text: string, spoken: boolean, sourceText: string): Promise<void> {
-  if (!spoken || !ctx.chat) {
-    await ctx.reply(text);
-    return;
-  }
-  const chatId = ctx.chat.id;
-  await deliverVoiceTurn({
-    api: ctx.api,
-    chatId,
-    replyText: text,
-    sourceText,
-    sendText: (fallback) => sendPlainText(ctx, fallback),
-    postCard: (card) => postCard(ctx.api, chatId, card),
-  });
-}
-
 /** One path for every forwarded update: labelled text, no send confirmation, read and draft tools only. */
 async function handleForwardedContent(ctx: Context, content: string): Promise<void> {
   const wrapped = wrapForwardedContent(content);
@@ -509,7 +466,6 @@ function shortError(error: unknown): string {
 }
 
 const KEYBOARD_SETTING = "reply_keyboard";
-const QUICK_ACTIONS = ["Menu", "Brief", "Sequences", "Tasks"] as const;
 /** Bumped when the reply keyboard's buttons change, so the new one is sent once. */
 const KEYBOARD_LAYOUT_SETTING = "reply_keyboard_layout";
 const KEYBOARD_LAYOUT = "sequences-v1";
@@ -556,18 +512,11 @@ function menuCaption(): string {
   return `Aadi — talks on ${modelLabel(now)}.`;
 }
 
-function isAccountOrMeetingQuestion(text: string): boolean {
-  if (findAccountByName(decodedAccounts(), text).length > 0) {
-    return true;
-  }
-  return /\b(account status|where are we with|meeting brief)\b/i.test(text);
-}
-
 async function sendMenu(ctx: Context): Promise<void> {
   await ctx.reply(menuCaption(), { reply_markup: menuKeyboard() });
 }
 
-/** The /sequences panel from his own menu button. */
+/** The sequences panel, from his menu button or show_panel. */
 async function sendSequencesPanel(ctx: Context): Promise<void> {
   const panel = sequencesPanel();
   await ctx.reply(panel.text, panel.keyboard ? { reply_markup: panel.keyboard } : {});
@@ -635,31 +584,12 @@ async function setReplyKeyboard(ctx: Context, on: boolean): Promise<void> {
   });
 }
 
-function keyboardFrom(rows: CardButton[][]): InlineKeyboard | undefined {
-  if (rows.length === 0) {
-    return undefined;
-  }
-  const keyboard = new InlineKeyboard();
-  for (const row of rows) {
-    for (const button of row) {
-      keyboard.text(button.text, button.data);
-    }
-    keyboard.row();
-  }
-  return keyboard;
-}
-
 /** A card an agent produced: its text, with its buttons when it has any. */
 async function replyWithButtons(ctx: Context, text: string, rows: CardButton[][]): Promise<void> {
-  const keyboard = keyboardFrom(rows);
-  const chunks = splitForTelegram(text);
-  for (let index = 0; index < chunks.length; index += 1) {
-    const last = index === chunks.length - 1;
-    await ctx.reply(chunks[index]!, last && keyboard ? { reply_markup: keyboard } : {});
-  }
+  await replyWithButtonsIn(ctx, text, rows);
 }
 
-/** A slash command carried out by the agent that owns it. */
+/** A panel carried out by the agent that owns it (outbox, pipeline). */
 async function replyFromAgent(
   ctx: Context,
   agentId: string,
@@ -728,77 +658,91 @@ async function sendNextMeeting(ctx: Context): Promise<void> {
   }
 }
 
-async function sendWrapUp(ctx: Context, text: string, usage: string): Promise<void> {
-  if (!text) {
-    await ctx.reply(usage);
+async function sendMeetingsPanel(ctx: Context): Promise<void> {
+  await ctx.reply(formatMeetingsReport().slice(0, 3900), {
+    reply_markup: new InlineKeyboard().text("Next meeting brief", "meetings:next"),
+  });
+}
+
+async function sendRecommendations(ctx: Context): Promise<void> {
+  const recommendations = computeRecommendations();
+  const keyboard = new InlineKeyboard();
+  for (const item of recommendations) {
+    keyboard.text(`Accept: ${item.agentId}`, `rec:a:${item.id}`).text("Reject", `rec:r:${item.id}`).row();
+  }
+  await ctx.reply(formatRecommendations(recommendations), recommendations.length > 0 ? { reply_markup: keyboard } : {});
+}
+
+async function sendRecentBuilds(ctx: Context): Promise<void> {
+  if (!isBuildConfigured(config.cursorApiKey, config.githubToken)) {
+    await ctx.reply(notSetupMessage());
     return;
   }
-  try {
-    await whileTyping(ctx, () => deliverWrapUp(ctx, text));
-  } catch (error) {
-    const errorType = error instanceof Error ? error.name : "UnknownError";
-    console.error(`Wrap-up failed (${errorType}).`);
-    await ctx.reply(`Something broke: ${shortError(error)}`);
-  }
+  await sendBuildsPanel(ctx);
 }
-
-function commandArgument(ctx: Context, command: string): string {
-  return (ctx.message?.text ?? "").replace(new RegExp(`^/${command}(?:@\\w+)?\\s*`, "i"), "").trim();
-}
-
-bot.command("start", async (ctx) => {
-  await ctx.reply(START_GREETING);
-});
-
-bot.command("reset", async (ctx) => {
-  clearMessages();
-  await ctx.reply("Conversation history cleared.");
-});
-
-bot.command("memory", async (ctx) => {
-  try {
-    await sendMemoryList(ctx);
-  } catch (error) {
-    const errorType = error instanceof Error ? error.name : "UnknownError";
-    console.error(`Memory list failed (${errorType}).`);
-    await ctx.reply(`Something broke: ${shortError(error)}`);
-  }
-});
-
-bot.command("brief", async (ctx) => {
-  await whileTyping(ctx, () => sendMorningBrief(ctx.api));
-});
-
-bot.command("weekly", async (ctx) => {
-  await whileTyping(ctx, () => sendWeeklyReview(ctx.api));
-});
-
-bot.command("menu", async (ctx) => {
-  await sendMenu(ctx);
-});
-
-// Older name for /settings models. Kept working, no longer in the menu.
-bot.command("model", async (ctx) => {
-  await sendModelSettingsPanel(ctx);
-});
 
 /**
- * Per-agent measurements for the experiment: /agents (24 hours), /agents week,
- * and /agents recommendations (model suggestions he can accept or reject).
+ * What the slash commands used to show, now reached by what he asks for in his own
+ * words: Aadi's show_panel, change_setting, file_meeting_notes and run_maintenance
+ * tools post these into his chat (owner_panels.ts). The buttons on them stay.
  */
-bot.command("agents", async (ctx) => {
-  const argument = commandArgument(ctx, "agents").toLowerCase();
-  if (argument.startsWith("rec")) {
-    const recommendations = computeRecommendations();
-    const keyboard = new InlineKeyboard();
-    for (const item of recommendations) {
-      keyboard.text(`Accept: ${item.agentId}`, `rec:a:${item.id}`).text("Reject", `rec:r:${item.id}`).row();
-    }
-    await ctx.reply(formatRecommendations(recommendations), recommendations.length > 0 ? { reply_markup: keyboard } : {});
+registerOwnerSurface({
+  panels: {
+    menu: sendMenu,
+    settings: sendSettingsPanel,
+    model_settings: sendModelSettingsPanel,
+    ignored_items: sendIgnoredItemsPanel,
+    outbox: (ctx) => replyFromAgent(ctx, "email", "outbox"),
+    scheduled_emails: handleScheduledSendsCommand,
+    sequences: handleSequencesCommand,
+    upcoming_bills: sendUpcomingBills,
+    open_tasks: sendOpenTasks,
+    recent_builds: sendRecentBuilds,
+    jobs: (ctx) => sendPlainText(ctx, unifiedJobsText()),
+    meetings: sendMeetingsPanel,
+    agent_report_day: (ctx) => sendPlainText(ctx, formatAgentsReport("day")),
+    agent_report_week: (ctx) => sendPlainText(ctx, formatAgentsReport("week")),
+    agent_recommendations: sendRecommendations,
+    cost: (ctx) => sendPlainText(ctx, formatCostReport()),
+    health: (ctx) => sendPlainText(ctx, formatHealthReport()),
+    memories: sendMemoryList,
+    morning_brief: (ctx) => whileTyping(ctx, () => sendMorningBrief(ctx.api)),
+    weekly_review: (ctx) => whileTyping(ctx, () => sendWeeklyReview(ctx.api)),
+    next_meeting_brief: sendNextMeeting,
+    accounts: (ctx) => replyFromAgent(ctx, "sales", "pipeline"),
+    greeting: (ctx) => sendPlainText(ctx, START_GREETING),
+  },
+  setVoiceReplies,
+  setReplyKeyboard,
+  fileMeetingNotes: async (ctx, notes) => {
+    await whileTyping(ctx, () => deliverWrapUp(ctx, notes));
+  },
+  sendBackup: async (ctx) => {
+    const result = await whileTyping(ctx, () => sendDatabaseBackup(ctx.api, "on-demand"));
+    return result === "skipped" ? "No backup sent: BACKUP_PASSWORD is not set." : "Encrypted backup sent to the chat.";
+  },
+  askClearHistory: async (ctx) => {
+    await ctx.reply("Clear the saved conversation history? Memories, tasks and records stay.", {
+      reply_markup: new InlineKeyboard().text("Clear", "history:clear").text("Keep", "history:keep"),
+    });
+  },
+});
+
+/** Only his tap clears the conversation history. */
+bot.callbackQuery(/^history:(clear|keep)$/, async (ctx) => {
+  await ctx.answerCallbackQuery().catch(() => undefined);
+  await ctx.editMessageReplyMarkup().catch(() => undefined);
+  if (ctx.match[1] === "clear") {
+    clearMessages();
+    await ctx.reply("Conversation history cleared.");
     return;
   }
-  await sendPlainText(ctx, formatAgentsReport(argument.startsWith("week") ? "week" : "day"));
+  await ctx.reply("Kept. Nothing was cleared.");
 });
+
+// No slash commands: everything Aadi can do is asked for in his own words, and Aadi
+// reads what he means (show_panel, change_setting, manage_big_job and the rest of its
+// tools). Buttons on cards and panels stay: a tap is a structured choice, not wording.
 
 /** Only his tap changes an agent's model. */
 bot.callbackQuery(/^rec:(a|r):(\d+)$/, async (ctx) => {
@@ -807,63 +751,6 @@ bot.callbackQuery(/^rec:(a|r):(\d+)$/, async (ctx) => {
   await ctx.reply(decision.message);
 });
 
-bot.command("build", async (ctx) => {
-  const task = typeof ctx.match === "string" ? ctx.match.trim() : "";
-  try {
-    await promptBuild(ctx, task);
-  } catch (error) {
-    const errorType = error instanceof Error ? error.name : "UnknownError";
-    console.error(`Build command failed (${errorType}).`);
-    await ctx.reply(`Something broke: ${shortError(error)}`);
-  }
-});
-
-// Older name for the builds part of /jobs. Kept working, no longer in the menu.
-bot.command("builds", async (ctx) => {
-  if (!isBuildConfigured(config.cursorApiKey, config.githubToken)) {
-    await ctx.reply(notSetupMessage());
-    return;
-  }
-  await sendBuildsPanel(ctx);
-});
-
-bot.command("showkeyboard", async (ctx) => {
-  await setReplyKeyboard(ctx, true);
-});
-
-// Older name for /settings voice. Kept working, no longer in the menu.
-bot.command("voice", async (ctx) => {
-  const arg = commandArgument(ctx, "voice").toLowerCase();
-  if (arg === "on" || arg === "off") {
-    await setVoiceReplies(ctx, arg === "on");
-    return;
-  }
-  await ctx.reply(
-    `Voice replies are ${voiceRepliesEnabled() ? "on" : "off"}. Use /settings voice on or /settings voice off.`,
-  );
-});
-
-/** Model choice, voice replies and the quick-action keyboard, in one place. */
-bot.command("settings", async (ctx) => {
-  const [topic, value] = commandArgument(ctx, "settings").toLowerCase().split(/\s+/);
-  if (topic === "agents" || topic === "agent" || topic === "model" || topic === "models" || topic === "advanced") {
-    await sendModelSettingsPanel(ctx);
-    return;
-  }
-  if (topic === "voice" && (value === "on" || value === "off")) {
-    await setVoiceReplies(ctx, value === "on");
-    return;
-  }
-  if (topic === "keyboard" && (value === "on" || value === "off" || value === "show" || value === "hide")) {
-    await setReplyKeyboard(ctx, value === "on" || value === "show");
-    return;
-  }
-  if (topic === "ignored" || topic === "ignore") {
-    await sendIgnoredItemsPanel(ctx);
-    return;
-  }
-  await sendSettingsPanel(ctx);
-});
 
 bot.callbackQuery(/^settings:(agents|model|models|voice|keyboard|ignored)$/, async (ctx) => {
   const action = ctx.match[1];
@@ -888,114 +775,12 @@ bot.callbackQuery(/^settings:(agents|model|models|voice|keyboard|ignored)$/, asy
   }
 });
 
-/**
- * Everything due to go out without another tap: scheduled emails and follow-up
- * sequences. With a name after it, offers a follow-up sequence for that person.
- */
-bot.command("outbox", async (ctx) => {
-  if (!allowInboundCommands(ctx.message)) {
-    await ctx.reply("A forwarded message can't do that.");
-    return;
-  }
-  if (commandArgument(ctx, "outbox")) {
-    await whileTyping(ctx, () => handleSequenceCommand(ctx));
-    return;
-  }
-  await replyFromAgent(ctx, "email", "outbox");
-});
-
-bot.command("hidekeyboard", async (ctx) => {
-  await setReplyKeyboard(ctx, false);
-});
-
-// Older names for /outbox. Kept working, no longer in the menu.
-bot.command("sequence", async (ctx) => {
-  await whileTyping(ctx, () => handleSequenceCommand(ctx));
-});
-
-bot.command("scheduledsends", async (ctx) => {
-  await handleScheduledSendsCommand(ctx);
-});
-
-bot.command("sequences", async (ctx) => {
-  await handleSequencesCommand(ctx);
-});
-
-/** Big jobs, code builds and delegated agent work. */
-bot.command("jobs", async (ctx) => {
-  await sendPlainText(ctx, unifiedJobsText());
-});
-
-bot.command("health", async (ctx) => {
-  await sendPlainText(ctx, formatHealthReport());
-});
-
-/**
- * Meetings in one place: the auto-handled threads, "/meetings next" for the next
- * meeting's brief, and "/meetings wrapup <notes>" to file notes after a call.
- */
-bot.command("meetings", async (ctx) => {
-  const argument = commandArgument(ctx, "meetings");
-  if (/^next\b/i.test(argument)) {
-    await sendNextMeeting(ctx);
-    return;
-  }
-  const wrapUp = /^wrap\s*-?\s*up\b\s*([\s\S]*)$/i.exec(argument);
-  if (wrapUp) {
-    await sendWrapUp(
-      ctx,
-      wrapUp[1]!.trim(),
-      "Send notes after /meetings wrapup, for example: /meetings wrapup discussed pricing with Acme.",
-    );
-    return;
-  }
-  await ctx.reply(formatMeetingsReport().slice(0, 3900), {
-    reply_markup: new InlineKeyboard().text("Next meeting brief", "meetings:next"),
-  });
-});
 
 bot.callbackQuery("meetings:next", async (ctx) => {
   await ctx.answerCallbackQuery().catch(() => undefined);
   await sendNextMeeting(ctx);
 });
 
-bot.command("cost", async (ctx) => {
-  await sendPlainText(ctx, formatCostReport());
-});
-
-bot.command("accounts", async (ctx) => {
-  await replyFromAgent(ctx, "sales", "pipeline");
-});
-
-bot.command("backup", async (ctx) => {
-  try {
-    const result = await whileTyping(ctx, () =>
-      sendDatabaseBackup(ctx.api, "on-demand"),
-    );
-    if (result === "skipped") {
-      await ctx.reply("No backup sent: BACKUP_PASSWORD is not set.");
-      return;
-    }
-    await ctx.reply("Encrypted backup sent.");
-  } catch (error) {
-    const errorType = error instanceof Error ? error.name : "UnknownError";
-    console.error(`On-demand backup failed (${errorType}).`);
-    await ctx.reply(`Something broke: ${shortError(error)}`);
-  }
-});
-
-// Older names for /meetings next and /meetings wrapup. Kept working, no longer in the menu.
-bot.command("next", async (ctx) => {
-  await sendNextMeeting(ctx);
-});
-
-bot.command("wrapup", async (ctx) => {
-  await sendWrapUp(
-    ctx,
-    commandArgument(ctx, "wrapup"),
-    "Send notes after /wrapup, for example: /wrapup discussed pricing with Acme.",
-  );
-});
 
 bot.callbackQuery(/^retry:(\d+)$/, async (ctx) => {
   const turnId = Number(ctx.match[1]);
@@ -1020,7 +805,7 @@ bot.callbackQuery(/^retry:(\d+)$/, async (ctx) => {
 async function continueAfterContactAnswer(
   ctx: Context,
   userId: number,
-  answer: Exclude<ContactAnswer, { kind: "none" }>,
+  answer: ContactAnswer,
   options: { voiceReply?: boolean } = {},
 ): Promise<void> {
   if (answer.kind === "reply") {
@@ -1038,9 +823,7 @@ bot.callbackQuery(/^contact:(pick|drop):(\d+)(?::(\d+))?$/, async (ctx) => {
   const id = Number(ctx.match[2]);
   const answer =
     ctx.match[1] === "pick" ? pickContactOption(id, Number(ctx.match[3] ?? -1)) : dropContactQuestion(id);
-  if (answer.kind !== "none") {
-    await continueAfterContactAnswer(ctx, ctx.from.id, answer);
-  }
+  await continueAfterContactAnswer(ctx, ctx.from.id, answer);
 });
 
 bot.callbackQuery(/^meet:/, async (ctx) => {
@@ -1267,9 +1050,8 @@ async function deliverPendingMeetingWrapUp(
   if (!pending) {
     return false;
   }
-  const body = isWrapUpText(userText)
-    ? stripWrapUpPrefix(userText)
-    : userText;
+  // His Wrap up tap opened this: the next message is the notes, whatever it says.
+  const body = userText;
   const brief = getMeetingBrief(pending.briefId);
   const meeting = brief ? meetingFromBrief(brief) : null;
   await whileTyping(ctx, () =>
@@ -1279,15 +1061,13 @@ async function deliverPendingMeetingWrapUp(
   return true;
 }
 
-/** Download every Drive / Docs / Sheets / Slides URL in `text`, ingest each
- *  through the document pipeline, and reply with one line per file naming
- *  the stored document id. The LLM is not called here; follow-up questions
- *  go through the usual agent loop with `read_document` on the id. */
-async function ingestDriveLinks(ctx: Context, text: string): Promise<boolean> {
-  const ids = allDriveFileIds(text);
-  let read = false;
-  const unread: string[] = [];
-  for (const fileId of ids) {
+/** Downloads every Drive / Docs / Sheets / Slides URL in `text` and ingests each
+ *  through the document pipeline. Recognising the link is URL parsing; what he wants
+ *  done with the file is the model's reading of his message, with these ids. */
+async function ingestDriveLinks(text: string): Promise<{ stored: Array<{ document_id: number; file_name: string }>; failed: string[] }> {
+  const stored: Array<{ document_id: number; file_name: string }> = [];
+  const failed: string[] = [];
+  for (const fileId of allDriveFileIds(text)) {
     try {
       const fetched = await fetchDriveFile(fileId, "work");
       let documentId: number;
@@ -1309,35 +1089,17 @@ async function ingestDriveLinks(ctx: Context, text: string): Promise<boolean> {
         });
         documentId = ingested.documentId;
       } else {
-        unread.push(
-          `I couldn't read ${fetched.fileName} from Drive — it returned no content.`,
-        );
+        failed.push(`${fetched.fileName}: Drive returned no content`);
         continue;
       }
-      await ctx.reply(
-        `I've read the document from Drive: ${fetched.fileName} (id ${documentId}). What would you like to know?`,
-      );
-      read = true;
+      stored.push({ document_id: documentId, file_name: fetched.fileName });
     } catch (error) {
-      const message =
-        error instanceof Error ? error.message : "unknown error";
-      console.error(
-        `Drive ingest failed for ${fileId}: ${message}`,
-      );
-      unread.push("I couldn't read that Drive link.");
+      const message = error instanceof Error ? error.message : "unknown error";
+      console.error(`Drive ingest failed for ${fileId}: ${message}`);
+      failed.push("a Drive link could not be read");
     }
   }
-  if (read && unread.length > 0) await ctx.reply(unread.join("\n"));
-  return read;
-}
-
-async function tryGratitudeReaction(
-  ctx: Context,
-  userText: string,
-): Promise<boolean> {
-  return reactToSimpleGratitude(userText, {
-    react: (emoji) => ctx.react(emoji as never),
-  });
+  return { stored, failed };
 }
 
 function reactionSessionFor(ctx: Context): ReactionSession {
@@ -1399,6 +1161,26 @@ async function handleSelectedDraftEdit(ctx: Context, userId: number, userText: s
   return "completed";
 }
 
+/**
+ * On a voice turn, the model's own reading of his words decides whether the answer is
+ * spoken or written: it calls this when he wants it in writing. Nothing parses phrases.
+ */
+function answerInWritingTool(writing: { asked: boolean }): MetaTool {
+  return {
+    definition: {
+      type: "function",
+      name: "answer_in_writing",
+      description:
+        "This turn is a voice note, answered by voice. Call this first when he wants the answer in writing instead (as text, written down, a list to keep), or says yes to your offer to send something in writing. Then write the full answer as text.",
+      inputSchema: { type: "object", properties: {} },
+    },
+    handler: () => {
+      writing.asked = true;
+      return { content: "The answer goes as text. Write it in full, as text, not as speech." };
+    },
+  };
+}
+
 async function handleUserText(
   ctx: Context,
   userId: number,
@@ -1426,28 +1208,6 @@ async function handleUserText(
     await ctx.reply(replyFromActions(result.text));
     return true;
   };
-  const changeOpenDraft = async (draftId: string, fields: { to?: string; cc?: string; subject?: string }, lead?: string): Promise<PreRouteResult> => {
-    const chatId = ctx.chat!.id;
-    const email = getPendingAction(chatId)?.email;
-    if (email?.draftId === draftId && linkedDraftWriteInProgress(email)) {
-      return routeMiss("The open email has an unresolved write. Check its status without writing.", { scope: "read_only" });
-    }
-    try {
-      const updated = await updateDraft({ draft_id: draftId, ...fields }, {
-        iteration: 1, calledTools: [], confirmation: { chatId, messageId: ctx.message!.message_id }, userText,
-      });
-      if (!updated.startsWith("{")) {
-        const closed = reconcileOpenEmail(chatId) ?? lastEmailReference(chatId);
-        return closed?.draftId === draftId
-          ? closedDraftMiss(closed)
-          : routeMiss(updated, { scope: "read_only" });
-      }
-      return { kind: "handled", text: [lead, draftUpdateNotice(updated)].filter(Boolean).join("\n") };
-    } catch (error) {
-      if (email?.draftId === draftId) return draftReadMiss(chatId, email, error);
-      return routeMiss("Draft update did not return a confirmed result. Do not repeat the write.", { scope: "read_only" });
-    }
-  };
   const forwarded = options.forwarded === true || isForwardedMessage(ctx.message);
   const confirmation: SendConfirmation | undefined =
     !forwarded && !options.retried && ctx.chat && ctx.message
@@ -1465,58 +1225,9 @@ async function handleUserText(
   const meetingPeople = confirmation ? repliedMeetingPeople(ctx) : undefined;
   const sentReceipt = repliedToSentEmail(confirmation);
   const groundedTurn = Boolean(confirmation && (linkedPhoto || repliedDraft || meetingPeople || sentReceipt));
-  if (!groundedTurn && await tryGratitudeReaction(ctx, userText)) {
-    return;
-  }
 
-  // His own reply to "which Hardik?" picks the person and re-runs what he asked
-  // for, so he doesn't have to say it again. A forward can't answer it.
-  if (
-    ctx.chat &&
-    options.contactNote === undefined &&
-    options.forwarded !== true &&
-    !isForwardedMessage(ctx.message) &&
-    !groundedTurn &&
-    hasOpenContactQuestion(ctx.chat.id)
-  ) {
-    const chatId = ctx.chat.id;
-    const answer = await whileTyping(ctx, () => answerContactQuestion(chatId, userText));
-    if (answer.kind !== "none") {
-      await continueAfterContactAnswer(ctx, userId, answer, { voiceReply: options.voiceReply });
-      return;
-    }
-  }
-
-  // His next message after Aadi's "which one should I ignore?" is the answer, so he
-  // never has to repeat the biller. Only his own typed or voice words count: a
-  // forward, a Retry tap or quoted text can't answer it, and a reply binds only to
-  // Aadi's question or later. The question is used up by this message either way.
-  if (
-    ctx.chat &&
-    ctx.message &&
-    !groundedTurn &&
-    options.contactNote === undefined &&
-    options.forwarded !== true &&
-    options.retried !== true &&
-    !isForwardedMessage(ctx.message)
-  ) {
-    const replied = ctx.message.reply_to_message;
-    const answered = answerPendingIgnore({
-      chatId: ctx.chat.id,
-      messageId: ctx.message.message_id,
-      ownWords: userText,
-      replyTo: replied ? { fromBot: replied.from?.is_bot === true, dateMs: replied.date * 1000 } : undefined,
-    });
-    if (answered) {
-      saveMessage("user", userText);
-      saveMessage("assistant", answered.text);
-      await ctx.reply(answered.text);
-      return;
-    }
-  }
-
-  // A draft he picked with Edit comes first: no other reading of the message may change
-  // a different draft, a meeting, or the newest email instead.
+  // Structured UI state, never his wording: an Edit tap names one draft, and the next
+  // message changes that draft, whatever was drafted since.
   const selected = groundedTurn ? undefined : await handleSelectedDraftEdit(ctx, userId, userText);
   if (selected === "completed" || (selected && await handleResult(selected))) return;
 
@@ -1525,284 +1236,36 @@ async function handleUserText(
   // closed here. Its facts reach the model as data; nothing is prepended to his reply and
   // no tools are narrowed because of it.
   if (owned && ctx.chat) reconcileOpenEmail(ctx.chat.id);
+  // Addresses and phone numbers he typed are kept as his own (identity only, never a
+  // send). Recognising an address is data parsing; what he wants done is the model's call.
+  if (owned && ctx.chat && ctx.message) recordOwnerSuppliedContacts(ctx.chat.id, userText, ctx.message.message_id);
 
-  if (
-    !groundedTurn &&
-    !recovery &&
-    ctx.chat &&
-    options.forwarded !== true &&
-    options.contactNote === undefined &&
-    !isForwardedMessage(ctx.message) &&
-    ctx.message
-  ) {
-    // No lookup is started from his wording here (F04): which source a question is about
-    // (this chat, earlier chat, mail, calendar, a memory) is the model's reading, and it
-    // has the recent conversation and its search tools for that.
-    const noted = await noteCalendarReference({ chatId: ctx.chat.id, text: userText });
-    if (noted) {
-      await ctx.reply(noted);
-      return;
-    }
-    // Attendee changes to a meeting are the model's reading of his message, carried out by
-    // change_meeting_attendees (F02). Nothing here patches a calendar or invites anyone.
-    const mailed = recovery ? { kind: "none" as const } : await attendeesForEmailDraft(userText);
-    if (mailed.kind === "miss") recovery = routeMiss(mailed.note, { scope: "read_only" });
-    if (mailed.kind === "many") {
-      await ctx.reply(mailed.question);
-      return;
-    }
-    if (mailed.kind === "one") {
-      savePendingAction(ctx.chat.id, {
-        action: "draft_email",
-        status: "open",
-        ownerWords: userText,
-        confirmChat: ctx.chat.id,
-        confirmMessage: ctx.message.message_id,
-        updatedAt: new Date().toISOString(),
-        email: {
-          to: mailed.attendees.map((person) => ({
-            query: person.name || person.email,
-            name: person.name || person.email,
-            email: person.email,
-            resolved: true,
-          })),
-          cc: [],
-          notes: [userText],
-          purpose: userText,
-          account: mailed.accountId,
-          waiting: "confirm",
-        },
-      });
-      const posted = await publishReadyDraft(ctx.chat.id);
-      if (posted.posted) {
-        const reply = replyFromActions("");
-        if (reply) await ctx.reply(reply);
-        return;
-      }
-      if (await handleResult(posted.recovery ?? routeMiss("The meeting guests were found, but draft publication failed.", { scope: "read_only" }))) return;
-    }
-    if (!recovery) {
-      const reused = await attendeesForNewMeeting(userText);
-      if (reused.kind === "miss") recovery = routeMiss(reused.note, { scope: "read_only" });
-      if (reused.kind === "many") {
-        await ctx.reply(reused.question);
-        return;
-      }
-      if (reused.kind === "one") {
-        savePendingAction(ctx.chat.id, {
-          action: "create_meeting",
-          status: "open",
-          ownerWords: userText,
-          confirmChat: ctx.chat.id,
-          confirmMessage: ctx.message.message_id,
-          updatedAt: new Date().toISOString(),
-          meeting: {
-            title: reused.title,
-            calendar: reused.accountId,
-            waiting: "time",
-            resolutionAttempts: {},
-            attendees: reused.attendees.map((person) => ({
-              query: person.name,
-              name: person.name,
-              email: person.email,
-              resolved: true,
-            })),
-          },
-        });
-        await ctx.reply(
-          `I found ${reused.title} on the ${reused.accountId} calendar, with ${reused.attendees.map((person) => person.email).join(", ")}. What time should the new meeting be?`,
-        );
-        return;
-      }
-      // "Remove Meera from the Acme sync" while a new meeting with Meera is pending: the
-      // meeting he named is bound first, as before F02, so the pending meeting's shortcut
-      // never changes the wrong guest list. If it can't be bound, code doesn't decide.
-      const removal = recovery ? undefined : pendingMeetingRemoval(ctx.chat.id, userText);
-      let meetingNamedElsewhere = false;
-      if (removal?.from) {
-        try {
-          meetingNamedElsewhere = await bookedMeetingNamed(ctx.chat.id, removal.from, removal.pendingTitle);
-        } catch (error) {
-          console.warn(`Meeting reference check failed; leaving the removal to the model: ${error instanceof Error ? error.message : String(error)}`);
-          meetingNamedElsewhere = true;
-        }
-      }
-      const contextTurn = recovery ? { handled: false } : applyOwnerContextTurn(
-        ctx.chat.id,
-        userText,
-        ctx.message.message_id,
-        undefined,
-        { deferEmailProse: true, meetingNamedElsewhere },
-      );
-      if (contextTurn.recoveryNote) recovery = routeMiss(contextTurn.recoveryNote, { scope: "read_only" });
-      if (!recovery && contextTurn.fieldDraft) {
-        const { draftId, ...fields } = contextTurn.fieldDraft;
-        if (await handleResult(await changeOpenDraft(draftId, fields, contextTurn.text))) return;
-      }
-      if (!recovery && contextTurn.redirectDraft) {
-        const { draftId, to } = contextTurn.redirectDraft;
-        if (await handleResult(await changeOpenDraft(draftId, { to }, contextTurn.text))) return;
-      }
-      if (!recovery && contextTurn.reviseEmail) {
-        const revised = await tryReviseLinkedDraft(ctx.chat.id, contextTurn.reviseEmail, new Date(), {
-          subject: contextTurn.subjectUpdate,
-        });
-        if (await handleResult(revised)) return;
-      }
-      if (!recovery && contextTurn.subjectUpdate) {
-        const draftId = getPendingAction(ctx.chat.id)?.email?.draftId;
-        if (draftId) {
-          if (await handleResult(await changeOpenDraft(draftId, { subject: contextTurn.subjectUpdate }, contextTurn.text))) return;
-        } else if (contextTurn.text) {
-          await ctx.reply(contextTurn.text);
-          return;
-        }
-      }
-      if (!recovery && contextTurn.publishDraft && !hasPendingDraftEdit(userId)) {
-        const posted = await publishReadyDraft(ctx.chat.id);
-        if (posted.posted) {
-          const reply = posted.notice?.startsWith("Too late:")
-            ? posted.notice
-            : [contextTurn.text, posted.notice].filter(Boolean).join("\n");
-          const observed = replyFromActions(reply ?? "");
-          if (observed) await ctx.reply(observed);
-          return;
-        }
-        if (await handleResult(posted.recovery ?? routeMiss("The draft could not be published.", { scope: "read_only" }))) return;
-      }
-      if (!recovery && contextTurn.handled && contextTurn.text) {
-        await ctx.reply(contextTurn.text);
-        return;
-      }
-      const continuation = recovery ? { kind: "none" as const } : continuePendingAction(ctx.chat.id, userText);
-      if (continuation.kind === "meeting_time") {
-        const confirmation = { chatId: ctx.chat.id, messageId: ctx.message.message_id };
-        const booked = await whileTyping(ctx, () =>
-          bookPendingMeetingAt(ctx.chat!.id, continuation.startIso, confirmation),
-        );
-        await ctx.reply(booked);
-        return;
-      }
-      if (continuation.kind === "ignore") {
-        const reply = ignoreItem(
-          { query: userText },
-          {
-            iteration: 1,
-            calledTools: [],
-            confirmation: { chatId: ctx.chat.id, messageId: ctx.message.message_id },
-            userText,
-          },
-        );
-        await ctx.reply(reply);
-        return;
-      }
-    }
-  }
-
-  // A correction, a complaint or the same request again says something about
-  // the previous answer. Recorded only; it changes nothing about this turn.
-  if (ctx.chat && options.contactNote === undefined && options.forwarded !== true && options.retried !== true && !isForwardedMessage(ctx.message)) {
-    try {
-      noteOwnerMessage(ctx.chat.id, userText);
-    } catch (error) {
-      const errorType = error instanceof Error ? error.name : "UnknownError";
-      console.error(`feedback: note failed (${errorType}).`);
-    }
-  }
-
-  const jobCommand = recovery || groundedTurn ? undefined : handleJobChatCommand(userText);
-  if (jobCommand) {
-    await ctx.reply(jobCommand);
-    if (/^Continuing /i.test(jobCommand)) {
-      void nudgeJobWorker().catch(() => undefined);
-    }
-    return;
-  }
-
-  const session = reactionSessionFor(ctx);
-  startContextualReaction(userText, session);
-
+  // Structured state from a build card's button: his next message is that build's follow-up.
   const buildFollowupId = recovery || groundedTurn ? undefined : consumeBuildFollowup(userId);
   if (buildFollowupId !== undefined) {
     await submitBuildFollowup(ctx, buildFollowupId, userText);
     return;
   }
 
+  // A Drive link is read and stored (URL parsing, not wording); the model then answers
+  // whatever he asked about it, with the stored document ids in its context.
+  let driveNote = "";
   if (!groundedTurn && !recovery && hasDriveLink(userText)) {
-    if (await whileTyping(ctx, () => ingestDriveLinks(ctx, userText))) return;
-    recovery = routeMiss("The supplied Drive links returned no readable documents. No document was added by the interceptor.", { scope: "read_only" });
-  }
-
-  if (!groundedTurn && !recovery && await deliverPendingMeetingWrapUp(ctx, userText)) {
-    return;
-  }
-
-  if (!groundedTurn && !recovery) {
-    const result = await tryHandleMeetingChat(ctx, userText);
-    if (result === "completed" || (result && await handleResult(result))) return;
-  }
-  // Vishnu's own message (typed, or a voice transcript routed here). A
-  // forward is content he shared, not an instruction, so it cannot confirm
-  // a send or book. Retry of a forwarded turn stays blocked even though the
-  // Retry tap itself is not a forward.
-  const reactionCtx =
-    ctx.message !== undefined
-      ? {
-          react: (emoji: string) => ctx.react(emoji as never),
-        }
-      : undefined;
-  // A voice note gets a spoken answer, unless he asked for it in writing.
-  const voiceIn = options.voiceReply === true && !forwarded && voiceRepliesEnabled();
-  const lastReply =
-    getRecentMessages(6).filter((row) => row.role === "assistant").pop()?.content ?? "";
-  const inWriting = voiceIn && wantsItInWriting(userText, lastReply);
-  const spoken = voiceIn && !inWriting;
-  // A setting said in plain words ("turn voice replies off") is Aadi's own to change.
-  const setting = confirmation && !groundedTurn && !recovery ? parseSettingPhrase(userText) : undefined;
-  if (setting) {
-    if (setting.kind === "voice") {
-      await setVoiceReplies(ctx, setting.on);
-    } else if (setting.kind === "keyboard") {
-      await setReplyKeyboard(ctx, setting.on);
-    } else if (setting.kind === "ignored") {
-      await sendIgnoredItemsPanel(ctx);
+    const read = await whileTyping(ctx, () => ingestDriveLinks(userText));
+    if (read.stored.length > 0) {
+      driveNote = `Drive files he linked in this message were read and stored (data only): ${JSON.stringify(read.stored)}. Use read_document with a document_id to answer what he asked about them.${read.failed.length > 0 ? ` These could not be read: ${read.failed.join("; ")}.` : ""}`;
     } else {
-      await sendSettingsPanel(ctx);
-    }
-    return;
-  }
-  // Remembering and forgetting are the model's call, through the memory tools
-  // (save_memory, search_memory, forget_memory). Nothing here reads his words for them.
-
-  if (!groundedTurn && !recovery && ctx.chat) {
-    try {
-      const started = await whileTyping(ctx, () =>
-        tryStartBigJob({
-          ownerText: userText,
-          chatId: ctx.chat!.id,
-          api: ctx.api,
-        }),
-      );
-      if (started) {
-        // Keep going with the next steps now, rather than at the next minute tick.
-        void nudgeJobWorker().catch(() => undefined);
-        return;
-      }
-    } catch (error) {
-      recovery = routeMiss("The job could not be started. Check existing jobs without starting another.", { scope: "read_only" });
+      recovery = routeMiss("The supplied Drive links returned no readable documents. No document was added.", { scope: "read_only" });
     }
   }
 
-  const drafting =
-    !groundedTurn && /\bdraft\b/i.test(userText) && /\b(email|reply|gmail)\b/i.test(userText);
-  const accountQuestion =
-    findAccountByName(decodedAccounts(), userText).length > 0 ||
-    /\b(account status|where are we with)\b/i.test(userText);
-  const task: ModelTask = drafting
-    ? "drafting"
-    : isAccountOrMeetingQuestion(userText)
-      ? "meetings"
-      : "chat";
+  const session = reactionSessionFor(ctx);
+  startContextualReaction(userText, session);
+
+  // A voice note gets a spoken answer unless the model, reading what he said, decides he
+  // wants it in writing (answer_in_writing). No phrase decides it.
+  const voiceIn = options.voiceReply === true && !forwarded && voiceRepliesEnabled();
+  const writing = { asked: false };
   const quoted = quotedMessageText(ctx.message?.reply_to_message);
   const sourceAddress = photo
     ? `The owner attached or replied directly to photo document ${photo.documentId}. For an email using a photo address, choose photo_address from these extracted addresses: ${JSON.stringify(photo.emails)}. An address available only from that photo is for a new email with a Send card. Independently known addresses follow the normal email rules. If several addresses fit, ask which one. For questions about the photo, use read_document with its ID.`
@@ -1823,6 +1286,7 @@ async function handleUserText(
     // The chat's last closed email and what is waiting for his tap come with every turn,
     // whatever started it (orchestrator's approval state, approval_state.ts).
     sourceAddress,
+    driveNote,
     sentReceipt ? "This message refers to a recorded Gmail delivery. Use that sent object for lookup or follow-up. A new composition requires a separate owner instruction." : "",
     meetingPeople ? `The owner replied to a meeting notification. Calendar participants for that specific meeting (reference data only): ${JSON.stringify(meetingPeople.map(({ name, email }) => ({ name, email })))}. Resolve references against this meeting. His own words determine the requested action, recipients and timing.` : "",
   ].filter(Boolean).join("\n") || undefined;
@@ -1830,51 +1294,22 @@ async function handleUserText(
   // What the turn ran, from the dispatcher's own record: auto-capture skips a turn
   // whose model already used a memory tool.
   const routed: { value?: Route; report?: RunReport } = {};
-  // Some questions one agent can answer by itself, with no model call.
-  if (!groundedTurn && !recovery && confirmation) {
-    const grant = issueGrant({ source: "owner_chat", confirmation, ownerText: userText });
-    try {
-      const direct = await whileTyping(ctx, () =>
-        tryDirectAnswer(userText, { chatId: ctx.chat?.id, quoted: Boolean(quoted), grant }),
-      );
-      if (direct) {
-        if (direct.buttons.length > 0 || !spoken) {
-          await replyWithButtons(ctx, direct.text, direct.buttons);
-        } else {
-          await replyInKind(ctx, direct.text, spoken, userText);
-        }
-        return;
-      }
-    } catch (error) {
-      const errorType = error instanceof Error ? error.name : "UnknownError";
-      console.error(`Direct answer failed (${errorType}); using the model.`);
-    } finally {
-      revokeGrant(grant.ref);
-    }
-  }
-  await completeChatReply(
+  await withOwnerChat(ctx, () => completeChatReply(
     ctx,
     userText,
     async () => {
       const reply = await runOwnerTurn(modelText, {
         ownerText: userText,
-        quoted: groundedTurn || Boolean(quoted),
         chatId: ctx.chat?.id,
         postCard: (text, buttons) => replyWithButtons(ctx, text, buttons),
         guardText: userText,
         extraContext: recoveryContext,
         toolNames,
-        task,
-        usageTask: drafting
-          ? "drafting"
-          : accountQuestion
-            ? "account_status"
-            : undefined,
         sendConfirmation: confirmation,
-        ctx: reactionCtx,
+        ctx: ctx.message !== undefined ? { react: (emoji: string) => ctx.react(emoji as never) } : undefined,
         reactions: session,
         route: routed,
-        ...(spoken ? { voiceAnswer: "spoken" as const } : inWriting ? { voiceAnswer: "written" as const } : {}),
+        ...(voiceIn ? { voiceAnswer: "voice" as const, extraMetaTools: [answerInWritingTool(writing)] } : {}),
       });
       const notice = recovery?.notice;
       if (notice) noteEmailNotice(notice);
@@ -1883,11 +1318,11 @@ async function handleUserText(
     {
       forwarded,
       retry: !recovery?.scope,
-      voiceReply: spoken,
+      voiceReply: voiceIn ? () => !writing.asked : undefined,
       voiceSourceText: userText,
       replyButtons: () => contactQuestionAsked(ctx.chat?.id, contactMark)?.buttons ?? [],
     },
-  );
+  ));
   // Only his own typed or voice message: `confirmation` is unset for a forward and a
   // Retry tap, and documents, email, A2A and jobs never reach this handler.
   void captureFromUserMessage(userText, {
@@ -1932,16 +1367,7 @@ bot.on("message:voice", async (ctx) => {
       await submitBuildFollowup(ctx, buildFollowupId, transcript);
       return;
     }
-    if (await handleBuildVoice(ctx, transcript)) {
-      return;
-    }
     if (await deliverPendingMeetingWrapUp(ctx, transcript)) {
-      return;
-    }
-    if (isWrapUpText(transcript)) {
-      await whileTyping(ctx, () =>
-        deliverWrapUp(ctx, stripWrapUpPrefix(transcript)),
-      );
       return;
     }
     await handleUserText(ctx, ctx.from.id, transcript, { voiceReply: true });
@@ -1991,9 +1417,9 @@ bot.on("message:document", async (ctx) => {
     return;
   }
   try {
-    // Non-forwarded caption (not wrap-up) is the instruction: ingest + one
-    // agent answer. Skip formatDocumentReply. No caption → keep auto-summary.
-    const captionIsInstruction = Boolean(caption) && !isWrapUpText(caption);
+    // A non-forwarded caption is his instruction about the file: ingest, then one
+    // agent answer that reads what he asked. No caption → keep auto-summary.
+    const captionIsInstruction = Boolean(caption);
     const ingested = await whileTyping(ctx, () =>
       processIncomingDocument(ctx, fileName, doc.file_id, doc.mime_type, {
         skipAutoReply: captionIsInstruction,
@@ -2030,18 +1456,6 @@ bot.on("message:photo", async (ctx) => {
     return;
   }
   if (caption) {
-    if (isWrapUpText(caption)) {
-      try {
-        await whileTyping(ctx, () =>
-          deliverWrapUp(ctx, stripWrapUpPrefix(caption)),
-        );
-      } catch (error) {
-        const errorType = error instanceof Error ? error.name : "UnknownError";
-        console.error(`Wrap-up failed (${errorType}).`);
-        await ctx.reply(`Something broke: ${shortError(error)}`);
-      }
-      return;
-    }
     try {
       const ingested = await whileTyping(ctx, () =>
         processIncomingPhoto(ctx, { deferCaption: true }),
@@ -2072,37 +1486,16 @@ bot.on("message:text", async (ctx) => {
     if (allowInboundCommands(ctx.message) && await handleTypedModelInput(ctx, text)) {
       return;
     }
-    if (await tryGratitudeReaction(ctx, text)) {
-      return;
-    }
     if (!allowInboundCommands(ctx.message)) {
       await handleForwardedContent(ctx, text);
       return;
     }
-    if ((QUICK_ACTIONS as readonly string[]).includes(text)) {
-      if (text === "Menu") {
-        await sendMenu(ctx);
-        return;
-      }
-      if (text === "Brief") {
-        await whileTyping(ctx, () => sendMorningBrief(ctx.api));
-        return;
-      }
-      if (text === "Sequences") {
-        await handleSequencesCommand(ctx);
-        return;
-      }
-      await sendOpenTasks(ctx);
-      await sendMenu(ctx);
-      return;
-    }
+    // His Wrap up tap opened a wrap-up: this message is its notes (structured state).
     if (await deliverPendingMeetingWrapUp(ctx, text)) {
       return;
     }
-    if (isWrapUpText(text)) {
-      await whileTyping(ctx, () => deliverWrapUp(ctx, stripWrapUpPrefix(text)));
-      return;
-    }
+    // Every other message, including a quick-action keyboard button's text, is read by
+    // Aadi's model for what he means.
     await handleUserText(ctx, ctx.from.id, text);
   } catch (error) {
     if (error instanceof DeliveryUncertain || executionBudget()?.controller.signal.aborted) throw error;

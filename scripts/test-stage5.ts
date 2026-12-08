@@ -7,12 +7,7 @@ import {
   deleteExpiredDocuments,
   db,
 } from "../src/db.ts";
-import { isWrapUpText, stripWrapUpPrefix } from "../src/wrapup_triggers.ts";
 import { handler as reactToMessage } from "../src/tools/react_to_message.ts";
-import {
-  isSimpleGratitude,
-  reactToSimpleGratitude,
-} from "../src/gratitude.ts";
 import { normalizeReactionEmoji } from "../src/telegram_react.ts";
 import { PDFDocument } from "pdf-lib";
 
@@ -43,15 +38,6 @@ async function testPdfTrim(): Promise<void> {
   const loaded = await PDFDocument.load(trimmed);
   assert(totalPages === 3, "source page count");
   assert(loaded.getPageCount() === 2, "expected 2 pages");
-}
-
-function testWrapUpTriggers(): void {
-  assert(isWrapUpText("call notes: spoke with Acme"), "call notes trigger");
-  assert(isWrapUpText("Meeting notes - pricing"), "meeting notes trigger");
-  assert(
-    stripWrapUpPrefix("wrap up: discussed launch") === "discussed launch",
-    "strip prefix",
-  );
 }
 
 function testDocumentPersistence(): void {
@@ -132,56 +118,12 @@ async function testReactToMessage(): Promise<void> {
   assert(missing.startsWith("Not reacted:"), "no ctx does not claim a reaction");
 }
 
-async function testGratitudeIntercept(): Promise<void> {
-  const reacts: string[] = [];
-  const replies: string[] = [];
-  const ctx = {
-    react: async (emoji: string) => {
-      reacts.push(emoji);
-    },
-    reply: async (text: string) => {
-      replies.push(text);
-    },
-  };
-  const handled = await reactToSimpleGratitude("thanks aadi", ctx);
-  assert(handled, "thanks aadi is simple gratitude");
-  assert(reacts.join(",") === "❤", "gratitude interceptor reacts with ❤");
-  assert(replies.length === 0, "no text reply is sent");
-
-  reacts.length = 0;
-  assert(
-    await reactToSimpleGratitude("thanks a lot", ctx),
-    "thanks a lot is simple gratitude",
-  );
-  assert(
-    await reactToSimpleGratitude("good work, thanks aadi", ctx),
-    "good work, thanks aadi is simple gratitude",
-  );
-  assert(
-    await reactToSimpleGratitude("Good work aadi, thanks", ctx),
-    "Good work aadi, thanks is simple gratitude",
-  );
-  assert(isSimpleGratitude("Thanks"), "Thanks matches");
-  assert(isSimpleGratitude("good work"), "good work matches");
-  assert(
-    !isSimpleGratitude("thanks, can you check my calendar"),
-    "thanks plus a request is not intercepted",
-  );
-  assert(
-    !isSimpleGratitude("Thanks aadi for sending the details of RFP"),
-    "thanks plus a real sentence is not intercepted",
-  );
-  assert(normalizeReactionEmoji("❤️") === "❤", "❤️ normalises to ❤");
-}
-
 async function main(): Promise<void> {
-  testWrapUpTriggers();
   await testPdfTrim();
   testDocumentPersistence();
   testNotesSearch();
   testDocumentExpiry();
   await testReactToMessage();
-  await testGratitudeIntercept();
   console.log("Stage 5 automated checks passed.");
 }
 

@@ -2,12 +2,12 @@
 // Fake Gmail, fake Telegram, stub models, an in-memory database. Nothing real is sent.
 import type { Api, Context } from "grammy";
 import type { gmail_v1 } from "googleapis";
-import { applyOwnerContextTurn, focusSelectedDraft, getPendingAction } from "../src/action_context.ts";
+import { applyToSchedule, focusSelectedDraft, getPendingAction } from "../src/action_context.ts";
 import { handleApprovalCallback, queueDraftApproval, setApprovalsTestHooks } from "../src/approvals.ts";
 import { sendEmailFromTool, setCommandEmailTestHooks } from "../src/command_email.ts";
 import { config } from "../src/config.ts";
 import { checkUnresolvedWrites } from "../src/release_check.ts";
-import { publishReadyDraft, reviseLinkedDraft } from "../src/context_draft.ts";
+import { handler as editScheduledEmail } from "../src/tools/edit_scheduled_email.ts";
 import {
   createScheduledSend,
   db,
@@ -384,7 +384,8 @@ const turnIn = (chatId: number, userText: string) => ({
   // Dispatch marks his own chat turn; these direct calls stand in for it.
   ownTurn: true,
 });
-const say = (chatId: number, text: string) => applyOwnerContextTurn(chatId, text, ++messageId);
+// What he says is the model's to read; these cases call the tool the model would choose
+// (update_draft for a draft-bound schedule, edit_scheduled_email for a schedule-only one).
 // C: the emails scheduled straight from his words (no draft card first) are to people he
 // has emailed before; these cases are about edits reaching the schedule, not new addresses.
 for (const email of ["priya@example.com", "gita@example.com", "jaya@example.com", "alice@example.com"]) {
@@ -451,16 +452,16 @@ async function tapConfirmFor(id: number, data = latestConfirm(id)): Promise<stri
   const address = "raghavendra.kv@tenxpipe.com";
   const { draftId, row } = await draftThenSchedule(chat, address, "Proposal");
 
-  const retitled = say(chat, "Change the subject to Proposal timeline");
-  assert(retitled.subjectUpdate === "Proposal timeline", "a subject change is recognised");
-  await updateDraft({ draft_id: draftId, subject: retitled.subjectUpdate }, turnIn(chat, "Change the subject to Proposal timeline"));
+  await updateDraft({ draft_id: draftId, subject: "Proposal timeline" }, turnIn(chat, "Change the subject to Proposal timeline"));
   assert(requestOf(row.id).subject === "Proposal timeline", "the scheduled subject changes");
   assert(drafts.get(draftId)!.subject === "Proposal timeline", "and the draft's");
 
-  const friday = say(chat, "Also mention that the proposal will be shared Friday");
-  assert(friday.reviseEmail, "a content correction becomes a rewrite");
-  const revised = await reviseLinkedDraft(chat, friday.reviseEmail);
-  assert(revised === "Updated the draft. The scheduled copy matches it.", `the rewrite reaches the schedule, got ${revised}`);
+  // "Also mention that the proposal will be shared Friday": the model's revision of the body.
+  const revised = await updateDraft(
+    { draft_id: draftId, body: "Hi,\n\nA first note about the proposal. The proposal will be shared Friday." },
+    turnIn(chat, "Also mention that the proposal will be shared Friday"),
+  );
+  assert(JSON.parse(revised).schedule === "synced", `the revision reaches the schedule, got ${revised}`);
   let stored = requestOf(row.id);
   assert(stored.finalSubject === "Proposal timeline" && /shared Friday/.test(stored.finalBody ?? ""), "the finalized copy has both revisions");
 
@@ -493,8 +494,8 @@ async function tapConfirmFor(id: number, data = latestConfirm(id)): Promise<stri
 {
   const chat = 2;
   const { draftId, row } = await draftThenSchedule(chat, "bob@example.com", "Invoice");
-  await reviseLinkedDraft(chat, "mention that the invoice is due Friday");
-  assert(typeof requestOf(row.id).finalBody === "string", "a contextual rewrite finalized the copy");
+  await updateDraft({ draft_id: draftId, body: "Hi,\n\nA first note about the proposal. The invoice is due Friday." }, turnIn(chat, "mention that the invoice is due Friday"));
+  assert(typeof requestOf(row.id).finalBody === "string", "a revision finalized the copy");
 
   // An Edit tap runs update_draft without a chat confirmation.
   const tapBody = "Hi Carol,\n\nThe invoice is due on the 30th.";
@@ -562,15 +563,19 @@ async function tapConfirmFor(id: number, data = latestConfirm(id)): Promise<stri
   const row = listOpenScheduledSends().sort((left, right) => right.id - left.id)[0]!;
   assert(!requestOf(row.id).draftId && getPendingAction(chat)?.email?.scheduledSendId === row.id, "no draft, linked by chat");
 
-  const retitled = say(chat, "Change the subject to Roadmap review");
-  assert(retitled.handled && /subject is now "Roadmap review"/.test(retitled.text ?? ""), `he is told, got ${retitled.text}`);
-  assert(requestOf(row.id).subject === "Roadmap review", "the scheduled subject changes without a draft");
+  const retitled = editScheduledEmail({ subject: "Roadmap review" }, turnIn(chat, "Change the subject to Roadmap review"));
+  assert(/^Updated the scheduled email/.test(retitled) && /Roadmap review/.test(retitled), `he is told, got ${retitled}`);
+  assert(requestOf(row.id).subject === "Roadmap review" || requestOf(row.id).finalSubject === "Roadmap review", "the scheduled subject changes without a draft");
 
-  const both = say(chat, "Change the subject to Roadmap and pricing and mention that the proposal will be shared Friday");
-  assert(both.subjectUpdate === "Roadmap and pricing", `the subject is split from the rewrite, got ${both.subjectUpdate}`);
-  assert(both.reviseEmail === "mention that the proposal will be shared Friday", `and the rest is a rewrite, got ${both.reviseEmail}`);
-  const revised = await reviseLinkedDraft(chat, both.reviseEmail, new Date(), { subject: both.subjectUpdate });
-  assert(revised === "Updated the scheduled email.", `got ${revised}`);
+  // Subject and content together: one call, both land or neither.
+  const both = editScheduledEmail(
+    { subject: "Roadmap and pricing", body: "Hi Priya,\n\nSharing the roadmap for your feedback. The proposal will be shared Friday." },
+    turnIn(chat, "Change the subject to Roadmap and pricing and mention that the proposal will be shared Friday"),
+  );
+  assert(/^Updated the scheduled email/.test(both), `got ${both}`);
+  // A schedule-only edit names no address he did not type, and a draft-bound schedule is refused here.
+  const untyped = editScheduledEmail({ to: ["mallory@example.com"] }, turnIn(chat, "send it to her instead"));
+  assert(/not an address Vishnu typed/.test(untyped) && !requestOf(row.id).to.some((slot) => slot.mailbox.email === "mallory@example.com"), `an address he did not type is refused, got ${untyped}`);
 
   const before = sends.length;
   await fire();
@@ -587,9 +592,12 @@ async function tapConfirmFor(id: number, data = latestConfirm(id)): Promise<stri
   const { draftId, row } = await draftThenSchedule(chat, "erin@example.com", "Kickoff");
   await updateDraft({ draft_id: draftId, body: "Hi Erin,\n\nKickoff is Monday." }, turnIn(chat, "edit"));
   duringPrepare = () => {
-    const turn = say(chat, "Send it to frank@example.com instead");
-    assert(/frank@example.com/.test(turn.text ?? ""), `the correction lands mid-prepare, got ${turn.text}`);
-    assert(!/Too late/.test(turn.text ?? ""), "it is not too late while preparing");
+    // "Send it to frank@example.com instead" mid-prepare: the scheduled copy takes it (as
+    // update_draft would sync it); the draft-bound path is refused by edit_scheduled_email.
+    const refused = editScheduledEmail({ to: ["frank@example.com"] }, turnIn(chat, "Send it to frank@example.com instead"));
+    assert(/update_draft/.test(refused), `a draft-bound schedule changes through update_draft, got ${refused}`);
+    const sync = applyToSchedule(row.id, { to: [{ name: "frank@example.com", email: "frank@example.com" }] });
+    assert(sync.kind === "synced", `the correction lands mid-prepare, got ${sync.kind}`);
   };
   const before = sends.length;
   await fire();
@@ -620,8 +628,8 @@ async function tapConfirmFor(id: number, data = latestConfirm(id)): Promise<stri
   );
   const row = listOpenScheduledSends().sort((left, right) => right.id - left.id)[0]!;
   duringWrite = () => {
-    const turn = say(chat, "Change the subject to Revised plan");
-    assert(turn.handled && !/Too late/.test(turn.text ?? ""), "a subject change while writing is accepted");
+    const turn = editScheduledEmail({ subject: "Revised plan" }, turnIn(chat, "Change the subject to Revised plan"));
+    assert(/^Updated the scheduled email/.test(turn) && !/Too late/.test(turn), `a subject change while writing is accepted, got ${turn}`);
   };
   const writes = writerCalls.length;
   const before = sends.length;
@@ -685,14 +693,13 @@ async function tapConfirmFor(id: number, data = latestConfirm(id)): Promise<stri
     assert(getScheduledSend(row.id)!.status === "sending", "Gmail is called only after the claim");
     const draftBefore = { ...drafts.get(draftId)! };
     const requestBefore = getScheduledSend(row.id)!.request;
-    replies.push(say(chat, "Change the subject to Contract v2").text ?? "");
-    replies.push(say(chat, "Also mention the signing deadline is Monday").text ?? "");
-    replies.push(say(chat, "Send it to ivy@example.com instead").text ?? "");
+    replies.push(await updateDraft({ draft_id: draftId, subject: "Contract v2" }, turnIn(chat, "Change the subject to Contract v2")));
+    replies.push(await updateDraft({ draft_id: draftId, body: `${approved}\nThe signing deadline is Monday.` }, turnIn(chat, "Also mention the signing deadline is Monday")));
+    replies.push(await updateDraft({ draft_id: draftId, to: "ivy@example.com" }, turnIn(chat, "Send it to ivy@example.com instead")));
     replies.push(await updateDraft({ draft_id: draftId, body: "late body" }, turnIn(chat, "late edit")));
     replies.push(await updateDraft({ draft_id: draftId, subject: "late subject" }));
-    // F01: "don't send that email" is the model's reading now; both tools it could pick
-    // refuse while the claim holds, and say why. The pre-route no longer acts on it.
-    assert(applyOwnerContextTurn(chat, "Don't send that email", ++messageId, new Date(), { deferEmailProse: true }).handled === false, "the pre-route leaves it to the model");
+    // F01: "don't send that email" is the model's reading; both tools it could pick refuse
+    // while the claim holds, and say why.
     replies.push(cancelScheduledSendFromTool("Hari", turnIn(chat, "Don't send that email")));
     // Scheduling retired the draft's card, so a discard can't even pick it: a refusal too.
     lateDiscard = await discardPendingDraft({ draft_id: draftId }, turnIn(chat, "Don't send that email"));
@@ -702,6 +709,8 @@ async function tapConfirmFor(id: number, data = latestConfirm(id)): Promise<stri
   const before = sends.length;
   await fire();
   assert(replies.length === 6, "every correction was tried after the claim");
+  const lateSchedule = editScheduledEmail({ target: "Hari", subject: "Contract v3" }, turnIn(chat, "Change the subject to Contract v3"));
+  assert(/Too late|update_draft|Nothing changed/.test(lateSchedule) && !/^Updated/.test(lateSchedule), `edit_scheduled_email changes nothing after the claim, got ${lateSchedule}`);
   for (const reply of replies) {
     assert(/^Too late/.test(reply), `a late correction is refused, got ${reply}`);
     assert(!/Updated|Using|now says|Cancelled/.test(reply), `and never acknowledged, got ${reply}`);
@@ -778,12 +787,11 @@ const newestOpen = () => listOpenScheduledSends().sort((left, right) => right.id
   assert(!JSON.parse(edited).schedule, `editing the work draft reports no schedule, got ${edited}`);
   assert(getScheduledSend(personal.id)!.request === personalRequest, "and the personal email is unchanged");
 
-  // Focused on the work draft, "cancel that email" retires that draft only. The pre-route
-  // leaves it to the model (F01); the model's discard of the draft in focus does the rest.
+  // Focused on the work draft, "cancel that email" retires that draft only: the model's
+  // discard of the draft in focus (F01). Focusing it deletes nothing.
   const draft = drafts.get(workDraft)!;
   focusSelectedDraft(chat, { draftId: workDraft, to: draft.to, subject: draft.subject, body: draft.body, account: "work" });
-  assert(applyOwnerContextTurn(chat, "cancel that email", ++messageId, new Date(), { deferEmailProse: true }).handled === false, "the pre-route leaves it to the model");
-  assert(drafts.has(workDraft), "and deletes nothing itself");
+  assert(drafts.has(workDraft), "focusing deletes nothing");
   // As production dispatches it: his own chat (the owner's id), a message after the card.
   const cancelled = await discardPendingDraft(
     { draft_id: workDraft },
@@ -931,8 +939,7 @@ const newestOpen = () => listOpenScheduledSends().sort((left, right) => right.id
   const late = await updateDraft({ draft_id: draftId, body: "Hi Farah,\n\nA changed agenda." }, turnIn(chat, "change it"));
   assert(/already went out/.test(late) && /stays as it was sent/.test(late) && /draft a new email/.test(late), `an edit after sending is refused and offers a new draft, got ${late}`);
   assert(JSON.stringify(drafts.get(draftId)) === draftBefore, "the draft is untouched");
-  const shorter = say(chat, "make it shorter");
-  assert(!shorter.reviseEmail && !getPendingAction(chat)?.email && getClosedEmailContext(chat)?.status === "sent", "a contextual rewrite cannot reopen the delivered draft");
+  assert(!getPendingAction(chat)?.email && getClosedEmailContext(chat)?.status === "sent", "the delivered draft is closed in chat; nothing can reopen it");
   const after = getScheduledSend(row.id)!;
   assert(after.request === sentRow.request && after.sent_message_id === sentRow.sent_message_id && after.status === "sent", "the sent record never changes");
 
@@ -943,59 +950,17 @@ const newestOpen = () => listOpenScheduledSends().sort((left, right) => right.id
   assert(!getPendingAction(chat)?.email?.scheduledSendId, "it is not tied to the sent email");
   const edited = await updateDraft({ draft_id: followUp, body: "Hi Farah,\n\nOne more item, and a question." }, turnIn(chat, "edit"));
   assert(edited.startsWith("{") && !JSON.parse(edited).schedule, `the new draft can be edited freely, got ${edited}`);
-  const revised = await reviseLinkedDraft(chat, "mention that the proposal will be shared Friday");
-  assert(revised === "Updated the draft.", `and rewritten, got ${revised}`);
+  const revised = await updateDraft({ draft_id: followUp, body: "Hi Farah,\n\nOne more item. The proposal will be shared Friday." }, turnIn(chat, "mention that the proposal will be shared Friday"));
+  assert(revised.startsWith("{") && !JSON.parse(revised).schedule, `and rewritten, got ${revised}`);
   assert(getScheduledSend(row.id)!.request === sentRow.request, "the sent record still never changes");
   await runScheduledSendTick(new Date(FIRE.getTime() + 60_000));
   assert(sends.length === sentCount, "nothing is resent");
 }
 
-// 14. A generated draft is the email from creation on: each revision starts from the draft
-//     Gmail holds, so "make it shorter" keeps the KYC requirements.
-{
-  const chat = 14;
-  const before = draftCounter;
-  say(chat, "Draft an email to Raghavendra.");
-  say(chat, "raghavendra.kv@tenxpipe.com");
-  const ready = say(chat, "Raghavendra wants dialer integration and automated KYC flows.");
-  assert(ready.publishDraft, "the context is ready to draft");
-  const posted = await publishReadyDraft(chat);
-  assert(posted.posted && posted.draftId && draftCounter === before + 1, "one draft is created");
-  const draftId = posted.draftId;
-  assert(drafts.get(draftId)!.body.startsWith(KYC_DRAFT), "Gmail holds the generated email");
-  let email = getPendingAction(chat)?.email;
-  assert(email?.draftId === draftId && email.account === "work", "the chat's email is that draft, in the work mailbox");
-  assert(email.to[0]?.email === "raghavendra.kv@tenxpipe.com", "to Raghavendra");
-  assert(email.notes.some((note) => note === `Current draft:\n${KYC_DRAFT}`), "the generated body survives creation");
-  assert(email.notes.some((note) => /automated KYC flows/.test(note)), "and so do the facts he gave");
-
-  const shorter = say(chat, "Make it shorter");
-  assert(shorter.reviseEmail, "make it shorter is a revision");
-  assert((await reviseLinkedDraft(chat, shorter.reviseEmail)) === "Updated the draft.", "it is revised");
-  assert(agentFacts.at(-1)!.includes(KYC_DRAFT), "the Email Agent saw the whole current draft");
-  const short = drafts.get(draftId)!.body;
-  assert(/KYC requirements: document capture and identity verification/.test(short), `the KYC requirements stay, got ${short}`);
-  assert(!/two-week pilot/.test(short), "and it is shorter");
-
-  const added = say(chat, "Add this point: pricing is per verified customer");
-  await reviseLinkedDraft(chat, added.reviseEmail!);
-  assert(agentFacts.at(-1)!.includes("Current body:\nHi Raghavendra,\n\nEpicode can integrate with your dialer.\nWe will automate the KYC requirements"), "the next revision starts from the shortened draft");
-  assert(/KYC requirements/.test(drafts.get(draftId)!.body) && /pricing is per verified customer/.test(drafts.get(draftId)!.body), "both the requirements and the new point are there");
-
-  // An Edit-tap edit outside this chat: Gmail's copy is still what the next revision reads,
-  // and its To line is not put back to an older one.
-  const outside = "Hi Raghavendra,\n\nWe will automate the KYC requirements for your branches.";
-  await updateDraft({ draft_id: draftId, body: outside, to: "Raghavendra KV <raghu@tenxpipe.com>" });
-  const formal = say(chat, "Change the wording to be more formal");
-  await reviseLinkedDraft(chat, formal.reviseEmail!);
-  assert(agentFacts.at(-1)!.includes(`Current body:\n${outside}`), "the revision reads the draft as saved, not the chat's older copy");
-  const now = drafts.get(draftId)!;
-  assert(now.body.startsWith("Dear Raghavendra,\n\nWe will automate the KYC requirements for your branches."), `the saved draft is the one revised, got ${now.body}`);
-  assert(now.to.includes("raghu@tenxpipe.com") && !now.to.includes("raghavendra.kv@"), `the draft's To line stays as saved, got ${now.to}`);
-  email = getPendingAction(chat)?.email;
-  assert(email?.to[0]?.email === "raghu@tenxpipe.com" && email.draftId === draftId, "the chat follows the saved draft's people and id");
-  assert(draftCounter === before + 1, "every revision updated the same draft");
-}
+// 14 (removed): drafting from chat context by the pre-route (applyOwnerContextTurn,
+//     publishReadyDraft, reviseLinkedDraft) is gone; the model drafts with draft_new_email and
+//     revises with update_draft body_edits against the current Gmail body (version-checked;
+//     see test-phase5-corrections and test-draft-fidelity).
 
 // 15. Scheduled replies: an unchanged subject stays "Re:" in the thread; a subject he changes
 //     goes out exactly, as a new conversation, and the card, record and email all agree.
@@ -1052,8 +1017,8 @@ const newestOpen = () => listOpenScheduledSends().sort((left, right) => right.id
   {
     const chat = 152;
     const row = await scheduleReply(chat);
-    const changed = say(chat, "Change the subject to Dialer and KYC Automation Proposal");
-    assert(/subject is now "Dialer and KYC Automation Proposal"/.test(changed.text ?? "") && /new conversation/.test(changed.text ?? ""), `he is told it starts a new conversation, got ${changed.text}`);
+    const changed = editScheduledEmail({ subject: "Dialer and KYC Automation Proposal" }, turnIn(chat, "Change the subject to Dialer and KYC Automation Proposal"));
+    assert(/Dialer and KYC Automation Proposal/.test(changed) && /new conversation/.test(changed), `he is told it starts a new conversation, got ${changed}`);
     assert(itemSubject(row) === "Dialer and KYC Automation Proposal", "the scheduled item shows the new subject");
     assert(getTask(row.task_id)!.text === getScheduledSend(row.id)!.item_text, "and so does the task");
     const before = sends.length;

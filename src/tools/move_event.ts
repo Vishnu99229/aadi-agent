@@ -1,4 +1,3 @@
-import { notAnEventCommand } from "../command_logic.js";
 import { config } from "../config.js";
 import type { LlmTool } from "../llm.js";
 import { moveOwnerCalendarEvent } from "../owner_calendar.js";
@@ -8,7 +7,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "move_event",
   description:
-    "Move a calendar event to a new time now, with no card, when he tells you to. Searches both calendars by title. One match moves it, keeping its length unless he gave an end, and tells any attendees. Several matches lists them so you can ask him.",
+    "Move a calendar event to a new time now, with no card, when he tells you to. Searches both calendars by title. One match moves it, keeping its length unless he gave an end, and tells any attendees. Several matches lists them so you can ask him. Call it only when, reading his message and the conversation, he wants this done now: not when he says not to, asks whether he should, describes his own plan, asks to be reminded, or asks to propose or park it.",
   inputSchema: {
     type: "object",
     properties: {
@@ -27,10 +26,6 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   if (!config.sendOnCommandEnabled) {
     return "Not moved: this is switched off.";
-  }
-  const reason = notAnEventCommand(turn.userText ?? "");
-  if (reason) {
-    return `Not moved: ${reason}. Ask him if he wants it moved now.`;
   }
   const values = (input ?? {}) as Record<string, unknown>;
   const text = (key: string) => (typeof values[key] === "string" ? (values[key] as string) : undefined);

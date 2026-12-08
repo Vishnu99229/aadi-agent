@@ -5,7 +5,6 @@ import type { gmail_v1 } from "googleapis";
 import { setApprovalsTestHooks } from "../src/approvals.ts";
 import { sendEmailFromTool, setCommandEmailTestHooks } from "../src/command_email.ts";
 import { writeCommandEmail } from "../src/command_writer.ts";
-import { composeWithEmailAgent } from "../src/context_draft.ts";
 import { createDocument, createMemory, listOpenScheduledSends, recordKnownRecipient } from "../src/db.ts";
 import {
   fromNameForAddress,
@@ -184,19 +183,6 @@ createDocument("card.jpg", "work", "contact@sargvision.com\nSARGVISION INTELLIGE
   );
   assert.match(sent, /Sent to/i);
   assert.equal(sends, before + 1);
-}
-
-{
-  const draft = await composeWithEmailAgent(
-    "Write one email. To: contact@sargvision.com\nInstruction: we met at the Bangalore tech event",
-    {
-      ownWords: "Draft an email to contact@sargvision.com saying we met at the Bangalore tech event",
-      toEmail: "contact@sargvision.com",
-    },
-  );
-  assert.match(draft.body, /^Hi Sargvision team,/);
-  assert.doesNotMatch(draft.body, /Hi Nithish/);
-  assert.match(lastPrompt, /RECIPIENT NAME: none, use a neutral greeting/);
 }
 
 assert.equal(fromNameForAddress(["Jeff Comstock <jeff@acme.com>", "Other Person <other@acme.com>"], "jeff@acme.com"), "Jeff Comstock");

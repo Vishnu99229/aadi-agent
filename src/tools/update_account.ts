@@ -1,7 +1,7 @@
 import type { LlmTool } from "../llm.js";
 import { getAccount, updateAccount } from "../db.js";
 import {
-  accountFromOwnerWords,
+  accountRelationshipAndStage,
   findAccountByName,
   parseRelationship,
   parseStringList,
@@ -121,7 +121,7 @@ export function handler(input: unknown, turn?: ToolTurn): string {
   } else if (values.via_partner === null || values.via_partner === "") {
     viaPartnerId = null;
   }
-  const fromWords = accountFromOwnerWords(turn?.userText ?? "", {
+  const fromWords = accountRelationshipAndStage({
     relationship: values.relationship,
     stage: values.stage,
   });

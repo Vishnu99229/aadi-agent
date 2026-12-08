@@ -1,4 +1,3 @@
-import { RELEASE_QUESTION } from "../../release_logic.js";
 import { extractFields } from "../helpers.js";
 import { JOB } from "../../model_settings.js";
 import type { SpecialistDefinition, Stoppable } from "../specialist.js";
@@ -46,23 +45,6 @@ export const knowledgeAgent: SpecialistDefinition = {
     "ignore_item",
     "resume_item",
   ],
-  routing: {
-    patterns: [
-      /\b(?:documents?|docs?|pdfs?|drive|sheets?|spreadsheets?|rfps?|questionnaires?|q\s*&\s*a|memor(?:y|ies)|attachments?|uploads?|uploaded|files?|scans?|scanned|photos?|screenshots?|call\s+notes|meeting\s+notes|search\s+the\s+web|google\s+it)\b/i,
-      // "What's the latest version of X?" is a lookup, whether or not he says "search".
-      RELEASE_QUESTION,
-    ],
-    commandKinds: ["memory", "qa_bank"],
-    // Lookups: "find my notes on the Shriram BRD", "what did Munil say about pricing",
-    // "where is the SOW doc". They decide only when no command and no other domain did.
-    lookupPatterns: [
-      /\bnotes?\b/i,
-      /\b(?:brds?|prds?|sows?|specs?|proposals?|docs?|documents?)\b/i,
-      /\bwhat\s+did\s+[\p{L}][\p{L}'’.-]*(?:\s+[\p{L}][\p{L}'’.-]*)?\s+(?:say|mention|write|tell)\b/iu,
-      /\bdid\s+[\p{L}][\p{L}'’.-]*(?:\s+[\p{L}][\p{L}'’.-]*)?\s+(?:say|mention)\b/iu,
-      /\b(?:find|look\s*up|search(?:\s+for)?)\s+(?:my|the)\b/i,
-    ],
-  },
   capabilities: [
     {
       name: "extract_bill",

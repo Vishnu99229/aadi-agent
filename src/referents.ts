@@ -21,29 +21,6 @@ export interface ReferentEntity {
 
 export type PendingKind = "ignore_which" | "list" | "contact_which" | "meeting_time";
 
-export type ReferentResolution =
-  | { kind: "none" }
-  | { kind: "singular"; entity: ReferentEntity }
-  | { kind: "collection"; entities: ReferentEntity[] }
-  | { kind: "indexes"; entities: ReferentEntity[] }
-  | { kind: "yes" }
-  | { kind: "no" };
-
-const ORDINALS: Record<string, number> = {
-  first: 0,
-  "1st": 0,
-  second: 1,
-  "2nd": 1,
-  third: 2,
-  "3rd": 2,
-  fourth: 3,
-  "4th": 3,
-  fifth: 4,
-  "5th": 4,
-  sixth: 5,
-  "6th": 5,
-};
-
 function fresh(updatedAt: string, now: Date): boolean {
   return now.getTime() - Date.parse(updatedAt) <= REFERENT_TTL_MS;
 }
@@ -83,73 +60,48 @@ export function lastPresentedEntities(
   }
 }
 
-export function countWord(count: number): string | undefined {
-  const words = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
-  return words[count - 1];
+/** At most this many shown items go into a turn's context. */
+const PRESENTED_CONTEXT_LIMIT = 20;
+
+/**
+ * The items a list tool last showed him (bills, tasks, reminders), as data for the next
+ * turn, so "ignore them", "the second one" or "all three" are read by the model against
+ * what was on screen. Tools take these as type:id and check them against this record.
+ */
+export function presentedItemsContext(chatId: number | undefined, now = new Date()): string {
+  if (chatId === undefined) {
+    return "";
+  }
+  const { entities } = lastPresentedEntities(chatId, now);
+  if (entities.length === 0) {
+    return "";
+  }
+  const shown = entities.slice(0, PRESENTED_CONTEXT_LIMIT);
+  return [
+    `Items a list tool last showed him, in order (state from the last ${Math.round(REFERENT_TTL_MS / 60_000)} minutes, not his words). Refer to them as type:id, e.g. in ignore_item's presented_items:`,
+    ...shown.map((entity, index) => `${index + 1}. ${entity.type}:${entity.id} ${entity.label.slice(0, 100)}`),
+    entities.length > shown.length ? `(and ${entities.length - shown.length} more)` : "",
+  ].filter(Boolean).join("\n");
 }
 
-/** Deterministic "it / them / all three / the second one / yes". */
-export function resolveReferentPhrase(
-  text: string,
+/** The shown items named by type:id, exactly; unknown references come back separately. */
+export function presentedByRef(
   chatId: number | undefined,
+  refs: readonly string[],
   now = new Date(),
-): ReferentResolution {
-  if (chatId === undefined) {
-    return { kind: "none" };
-  }
-  const clean = text.trim();
-  if (!clean) {
-    return { kind: "none" };
-  }
-  if (/^(?:yes|yeah|yep|yup|that(?:'s| is) (?:him|her|it)|that one)\.?$/i.test(clean)) {
-    return { kind: "yes" };
-  }
-  if (/^(?:no|nope|not that|neither)\.?$/i.test(clean)) {
-    return { kind: "no" };
-  }
-  const { entities, pendingKind } = lastPresentedEntities(chatId, now);
-  if (entities.length === 0) {
-    return { kind: "none" };
-  }
-  if (
-    /^(?:(?:ignore|resume)\s+)?(?:it|that|this)\.?$/i.test(clean) ||
-    /\b(?:ignore|resume)\s+(?:it|that|this)\b/i.test(clean)
-  ) {
-    return { kind: "singular", entity: entities[0]! };
-  }
-  const allCount = new RegExp(
-    `\\ball\\s+(?:of\\s+)?(?:them|those|these)(?:\\s+${countWord(entities.length)})?\\b|\\ball\\s+${countWord(entities.length)}\\b|\\ball\\s+${entities.length}\\b`,
-    "i",
-  );
-  if (
-    allCount.test(clean) ||
-    /^(?:(?:ignore|resume)\s+)?(?:them|those|these)\.?$/i.test(clean)
-  ) {
-    return { kind: "collection", entities };
-  }
-  const ordinal =
-    /\b(?:the\s+)?(first|second|third|fourth|fifth|sixth|1st|2nd|3rd|4th|5th|6th)\b/i.exec(clean);
-  if (ordinal) {
-    const index = ORDINALS[ordinal[1]!.toLowerCase()];
-    if (index !== undefined && entities[index]) {
-      return { kind: "indexes", entities: [entities[index]!] };
+): { found: ReferentEntity[]; unknown: string[] } {
+  const { entities } = chatId === undefined ? { entities: [] as ReferentEntity[] } : lastPresentedEntities(chatId, now);
+  const found: ReferentEntity[] = [];
+  const unknown: string[] = [];
+  for (const ref of refs) {
+    const entity = entities.find((item) => `${item.type}:${item.id}` === ref.trim());
+    if (entity) {
+      if (!found.includes(entity)) found.push(entity);
+    } else {
+      unknown.push(ref);
     }
   }
-  const numbers = [...clean.matchAll(/\b(\d{1,2})\b/g)]
-    .map((match) => Number(match[1]) - 1)
-    .filter((index) => index >= 0 && index < entities.length);
-  if (
-    numbers.length > 0 &&
-    numbers.length <= entities.length &&
-    !/\b(?:ignore|resume)\b/i.test(clean) &&
-    pendingKind === "ignore_which"
-  ) {
-    return {
-      kind: "indexes",
-      entities: [...new Set(numbers)].map((index) => entities[index]!),
-    };
-  }
-  return { kind: "none" };
+  return { found, unknown };
 }
 
 function asBill(value: unknown): ReferentEntity | undefined {
@@ -189,7 +141,7 @@ function asTasks(content: string): ReferentEntity[] {
   return entities;
 }
 
-/** Pulls the entities a list tool just showed, so later "it" / "them" can resolve. */
+/** Pulls the entities a list tool just showed (parsing the tool's own output format), so the next turn's context can list them. */
 export function entitiesFromToolResult(tool: string, content: string): ReferentEntity[] {
   if (tool === "list_bills") {
     try {

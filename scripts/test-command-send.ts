@@ -17,10 +17,8 @@ import {
   isAutomatedAddress,
   namedInOwnWords,
   nameTokens,
-  notAnEventCommand,
   referencesAttachment,
 } from "../src/command_logic.ts";
-import { commandIntents } from "../src/command_intent.ts";
 import { rememberContactChoice } from "../src/contacts.ts";
 import { commandWriterInput, COMMAND_WRITER_SYSTEM } from "../src/command_writer.ts";
 import { execFileSync } from "node:child_process";
@@ -446,13 +444,6 @@ function tap(data: string, messageId = 500): { edited: string[]; replied: string
   };
 }
 
-{
-  const draft = commandIntents("Draft an email to qa@example.com with subject Hi but don't send it");
-  assert(draft.includes("draft") && !draft.includes("send"), `draft-not-send intents: ${draft.join(",")}`);
-  const event = commandIntents("Create an event tomorrow at 6pm without attendees");
-  assert(event.includes("calendar"), `create without attendees is a calendar command: ${event.join(",")}`);
-  assert(!commandIntents("do not delete the event").includes("calendar"), "don't delete is not a calendar command");
-}
 assert(namedInOwnWords("Selvaraj", "send Selvaraj's team a note"), "a possessive still names him");
 assert(!namedInOwnWords("Raj", "send Rajan a note"), "a part of a name isn't the name");
 assert(namedInOwnWords("Selvaraj at Yespanchi", "email selvaraj from yespanchi"), "name and company");
@@ -1103,21 +1094,6 @@ const run = (name: string, input: object, userText: string, confirmation: object
   for (const name of ["delete_calendar_event", "add_calendar_attendee", "create_meeting"]) {
     assert(!(FORWARDED_TOOLS as readonly string[]).includes(name), `forwarded can't reach ${name}`);
   }
-}
-for (const phrase of [
-  "block my calendar on Friday",
-  "book a meeting with Selvaraj",
-  "don't forget to book Selvaraj",
-  "cancel that event",
-  "move that event to 4pm",
-  'Create a 15-minute event on my work calendar tomorrow at 6:00 PM IST. Title it "Aadi Calendar Test". Do not add any attendees or send invitations',
-  "Create an event tomorrow at 6pm without attendees",
-  'Move my "Aadi Calendar Test" event on Saturday from 6:00 PM to 6:30 PM IST. Keep the duration at 15 minutes. Do not add attendees.',
-]) {
-  assert(notAnEventCommand(phrase) === undefined, `"${phrase}" is a command`);
-}
-for (const phrase of ["don't book anything with Selvaraj", "should I block my calendar?", "did you create the event?", "remind me to book Selvaraj", "I need to cancel that", "propose a meeting with Selvaraj", "I'll block Friday", "do not delete the event", "don't invite Priya to the meeting"]) {
-  assert(notAnEventCommand(phrase) !== undefined, `"${phrase}" isn't a command`);
 }
 {
   const gate = (over: object) => {
@@ -2520,7 +2496,7 @@ await expectCancelled("delete_task", async (row) => {
       };
       try {
         for (const ownerText of ["What's still waiting for me?", "Any drafts waiting for my tap?"]) {
-          await runOwnerTurn(ownerText, { ownerText, guardText: ownerText, chatId: 1, quoted: true, skipHistory: true });
+          await runOwnerTurn(ownerText, { ownerText, guardText: ownerText, chatId: 1, skipHistory: true });
         }
       } finally {
         chatScript = undefined;
@@ -4433,7 +4409,7 @@ await expectCancelled("delete_task", async (row) => {
     const confirmation = { chatId: config.ownerTelegramId, messageId: 250_000 + nextTurn() };
     return withEmailTurn(journal, () => runOwnerTurn(ownerText, {
       ownerText, guardText: ownerText, chatId: confirmation.chatId, sendConfirmation: confirmation,
-      quoted: true, skipHistory: true,
+      skipHistory: true,
     }));
   };
   const delegateDrafts = (...drafts: Array<{ to: string; subject: string; body: string; retry_of?: string }>) => modelReply({

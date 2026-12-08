@@ -342,7 +342,7 @@ At most 2 facts. Prefer one. Content under 140 characters.`,
 
 /**
  * Background capture after one of his chat turns. Silent: it saves at most two
- * facts and never messages Vishnu; a wrong one is undone from /memory or by
+ * facts and never messages Vishnu; a wrong one is undone from the memories panel or by
  * asking Aadi to forget it. It runs only on his own message, skips by structure
  * alone (autoCaptureSkip), and makes no model call while memory_autosave is unset.
  */

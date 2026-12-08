@@ -7,7 +7,6 @@ import { tools as toolRegistry, type ToolTurn } from "../tools/index.js";
 import { authorize } from "./auth.js";
 import { dispatchTool, newTurnContext, type TurnContext } from "./dispatch.js";
 import type { AgentHandle, ExecutionEnv, ReconcileVerdict } from "./handle.js";
-import type { RoutingHints } from "./registry.js";
 import { validateSchema } from "./schema.js";
 import { capsForTask, goalLimits, goalMeter } from "./goal_policy.js";
 import { recordGoalRun } from "./store.js";
@@ -64,11 +63,6 @@ export interface LocalCapability {
   inputSchema: JsonSchema;
   outputSchema?: JsonSchema;
   examples?: readonly string[];
-  /**
-   * Whole messages this capability answers on its own, with no model call. Only
-   * for reads that take no input: Aadi runs it and sends the result as it is.
-   */
-  triggers?: readonly RegExp[];
   /** May be offered to other agents over A2A. Only ever true for reads. */
   remoteExposed?: boolean;
   handler(input: Record<string, unknown>, ctx: CapabilityContext): Promise<CapabilityReturn>;
@@ -100,7 +94,6 @@ export interface SpecialistDefinition {
   /** Tools owned by Aadi that this agent may also call. */
   sharedTools?: readonly string[];
   capabilities: readonly LocalCapability[];
-  routing: RoutingHints;
   /** An agent with no model tools of its own has no goal loop. */
   noGoal?: boolean;
   /** The scheduled work this agent owns. Started once, when Aadi starts. */
@@ -160,7 +153,7 @@ async function runGoal(
     .map((turn) => `You asked: ${turn.question}\nVishnu answered: ${turn.answer}`)
     .join("\n");
   const report = newRunReport();
-  const caps = capsForTask(ctx.grant?.ownerText, ctx.budgetUsd);
+  const caps = capsForTask(ctx.budgetUsd);
   // The minimal task context: the typed message (goal, refs, constraints,
   // compact results of earlier steps), never the chat. Built in code.
   const compressStarted = Date.now();
@@ -532,9 +525,6 @@ export class LocalSpecialist implements AgentHandle {
     for (const capability of definition.capabilities) {
       if (this.capabilities.has(capability.name) || this.toolEffects.has(capability.name)) {
         throw new Error(`Agent ${definition.id} defines ${capability.name} twice.`);
-      }
-      if (capability.triggers && capability.effect !== "read") {
-        throw new Error(`Agent ${definition.id}: only a read can answer without a model call (${capability.name}).`);
       }
       if (capability.remoteExposed && capability.effect !== "read") {
         throw new Error(

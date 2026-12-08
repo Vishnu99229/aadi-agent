@@ -1,20 +1,20 @@
 /**
- * Who handles what: tool ownership, routing, the specialist loop and its
- * hand-back, authorization at the dispatcher, and the command menu.
+ * Who handles what: tool ownership, Aadi's hand-off to a specialist's own loop and
+ * its hand-back, authorization at the dispatcher, and goal-text provenance. Which
+ * agent takes a turn is Aadi's reading (hand_off_to_agent), scripted here; no code
+ * routes by his words.
  */
 import "dotenv/config";
 import { readFileSync } from "node:fs";
-import { runAgent, setToolInterceptorForTests } from "../src/agent.ts";
+import { runAgent, setToolInterceptorForTests, type RunReport } from "../src/agent.ts";
 import { issueGrant } from "../src/agents/auth.ts";
 import { setGoalLimitsForTests } from "../src/agents/goal_policy.ts";
 import { dispatchTool, newTurnContext } from "../src/agents/dispatch.ts";
 import { delegate } from "../src/agents/engine.ts";
 import { localSpecialists, SPECIALISTS, specialistFor } from "../src/agents/index.ts";
-import { pickRoute, runOwnerTurn, tryDirectAnswer, type Route } from "../src/agents/orchestrator.ts";
+import { runOwnerTurn, type Route } from "../src/agents/orchestrator.ts";
 import { allToolOwnership, listAgents } from "../src/agents/registry.ts";
-import { db } from "../src/db.ts";
 import { setCompleteForTests, type CompleteParams, type ToolCall } from "../src/llm.ts";
-import { parseSettingPhrase } from "../src/settings_logic.ts";
 import { FORWARDED_TOOLS, TOOL_ORDER, tools } from "../src/tools/index.ts";
 import { modelReply, nextMessageId } from "./fakes.ts";
 
@@ -45,7 +45,11 @@ for (const entry of ownership) {
 }
 assert(Object.keys(tools).every((name) => owners.get(name)?.length === 1), "every registered tool has one owner");
 assert(ownership.length === Object.keys(tools).length, "and nothing is owned that isn't a registered tool");
-assert(TOOL_ORDER.at(-1) === "list_documents", "the cached tool order is unchanged");
+const ADDED = ["show_panel", "change_setting", "manage_big_job", "file_meeting_notes", "run_maintenance", "answer_contact_question", "propose_meeting_slots", "edit_scheduled_email"];
+assert(
+  TOOL_ORDER.slice(TOOL_ORDER.indexOf("list_documents") + 1).join(",") === ADDED.join(","),
+  `the cached tool order is unchanged up to list_documents; the tools that replaced slash commands are appended after it (${TOOL_ORDER.slice(-8).join(",")})`,
+);
 assert(SPECIALISTS.map((item) => item.id).join(",") === "email,calendar,sales,knowledge,operations,build", "six specialists");
 const ownerOf = (tool: string) => owners.get(tool)![0]!;
 const expectOwner: Record<string, string> = {
@@ -84,53 +88,7 @@ for (const tool of ["send_email", "confirm_send_pending_draft", "book_meeting", 
 assert(ownership.filter((entry) => entry.effect === "external").every((entry) => entry.retry === "never"), "nothing that sends, books or deletes is ever retried automatically");
 passed.push(`ownership: ${ownership.length} tools, one owner each; all send/draft/sequence tools under Email; external tools never auto-retried`);
 
-// ---- routing: no model call ----
-const routes: Array<[string, Route["kind"], string?]> = [
-  ["Show my scheduled emails.", "direct", "email.outbox"],
-  ["what's in my outbox?", "direct", "email.outbox"],
-  ["What's my next meeting?", "direct", "calendar.next_meeting"],
-  ["Show my latest Cursor build.", "direct", "build.build_status"],
-  ["show my builds", "direct", "build.list_builds"],
-  ["Show my accounts", "direct", "sales.pipeline"],
-  ["Start a follow-up sequence for Rahul.", "specialist", "email"],
-  ["what's on my calendar tomorrow", "specialist", "calendar"],
-  ["remind me to call mom at 5pm", "specialist", "operations"],
-  ["add a task to renew the domain", "specialist", "operations"],
-  ["search the web for the latest on the A2A protocol", "specialist", "knowledge"],
-  ["Check if Armaan replied about the meeting and book it if he confirmed a time", "aadi"],
-  ["What did Munil say about pricing and is he free Thursday?", "aadi"],
-  ["ok thanks", "aadi"],
-  ["how are you doing today my friend", "aadi"],
-  ["change the brief so it lists bills first and deploy it", "aadi"],
-];
-for (const [text, kind, target] of routes) {
-  const route = pickRoute(text, { mode: "full" });
-  const got = route.kind === "direct" ? `${route.agentId}.${route.capability}` : route.kind === "specialist" ? route.agentId : undefined;
-  assert(route.kind === kind && (target === undefined || got === target), `"${text}" -> ${kind}${target ? ` ${target}` : ""} (got ${route.kind} ${got ?? ""})`);
-}
-assert(pickRoute("Start a follow-up sequence for Rahul.", { mode: "off" }).kind === "aadi", "routing off: everything goes to Aadi");
-assert(pickRoute("Start a follow-up sequence for Rahul.", { mode: "fast" }).kind === "aadi", "fast mode: no specialist loops");
-assert(pickRoute("Show my scheduled emails.", { mode: "fast" }).kind === "direct", "fast mode keeps direct answers");
-const dictatedEmail =
-  'Draft an email to priya@acme.com with the subject "Hello" and the message "See you Monday." Show me the draft for review. Do not send it.';
-const dictatedRoute = pickRoute(dictatedEmail, { mode: "full" });
-assert(
-  dictatedRoute.kind === "specialist" && dictatedRoute.agentId === "email",
-  `a dictated email goes to the Email Agent (${dictatedRoute.kind === "specialist" ? dictatedRoute.agentId : dictatedRoute.kind})`,
-);
-assert(pickRoute("What's my next meeting?", { mode: "full", quoted: true }).kind === "aadi", "a reply to an earlier message stays with Aadi");
-assert(pickRoute(`remind me ${"very ".repeat(200)}soon`, { mode: "full" }).kind === "aadi", "a long message stays with Aadi");
-passed.push(`routing: ${routes.length} phrases routed by registry data alone (direct / specialist / Aadi), plus off, fast, quoted and long`);
-
-// ---- natural-language equivalents of the commands ----
-assert(JSON.stringify(parseSettingPhrase("Turn voice replies off.")) === JSON.stringify({ kind: "voice", on: false }), "voice off");
-assert(JSON.stringify(parseSettingPhrase("turn on voice replies")) === JSON.stringify({ kind: "voice", on: true }), "voice on");
-assert(JSON.stringify(parseSettingPhrase("hide the keyboard")) === JSON.stringify({ kind: "keyboard", on: false }), "hide keyboard");
-assert(parseSettingPhrase("show my settings")?.kind === "panel", "settings panel");
-assert(parseSettingPhrase("turn off the voice replies for the Acme email") === undefined, "a longer sentence is left to the model");
-assert(parseSettingPhrase("should I turn voice replies off?") === undefined, "a question is left to the model");
-
-// ---- direct answers cost no model call ----
+// ---- the scripted model and tools ----
 let modelCalls: CompleteParams[] = [];
 let script: Array<{ text?: string; tools?: Array<{ name: string; input?: unknown }> }> = [];
 setCompleteForTests(async (params) => {
@@ -153,63 +111,57 @@ const iso = (at: Date) => `${new Date(at.getTime() + 330 * 60_000).toISOString()
 handlers = {
   list_events: () => `1. [work] Acme renewal call\nStart: ${iso(soon)}\nEnd: ${iso(new Date(soon.getTime() + 1800_000))}\nAttendees: priya@acme.com`,
 };
-const next = await tryDirectAnswer("What's my next meeting?", { chatId: 1 });
-assert(next !== undefined && /Acme renewal call/.test(next.text) && /priya@acme\.com/.test(next.text), `next meeting answered (${next?.text})`);
-assert(modelCalls.length === 0 && toolCalls.join(",") === "list_events", "with one calendar read and no model call");
-const outbox = await tryDirectAnswer("Show my scheduled emails.", { chatId: 1 });
-assert(outbox !== undefined && /scheduled/i.test(outbox.text) && /sequence/i.test(outbox.text), `the outbox shows scheduled sends and sequences together (${outbox?.text.slice(0, 80)})`);
-const latestBuild = await tryDirectAnswer("Show my latest Cursor build.", { chatId: 1 });
-assert(latestBuild !== undefined && modelCalls.length === 0, "latest build answered with no model call");
-assert((await tryDirectAnswer("Start a follow-up sequence for Rahul.", { chatId: 1 })) === undefined, "anything else goes on to a model");
-const directRows = db.prepare(`SELECT COUNT(*) AS n FROM agent_workflows WHERE origin = 'fast_path'`).get() as { n: number };
-assert(directRows.n === 3, "each direct answer is recorded as a task");
-passed.push("natural language: scheduled emails, next meeting, latest build and settings are answered with 0 model calls");
-
-// ---- one-domain turn: the specialist's own loop ----
+// ---- one-domain turn: Aadi hands it to the specialist's own loop ----
 const confirmation = () => ({ chatId: 1, messageId: nextMessageId() });
 const ask = async (text: string, extra: Record<string, unknown> = {}) => {
   modelCalls = [];
   toolCalls = [];
-  const route: { value?: Route; report?: { llmCalls: number; widened: boolean } } = {};
+  const route: { value?: Route; report?: RunReport } = {};
   const reply = await runOwnerTurn(text, { ownerText: text, guardText: text, chatId: 1, sendConfirmation: confirmation(), route, ...extra });
   return { reply, route };
 };
 const toolNames = (params: CompleteParams) => params.tools.map((tool) => ("name" in tool ? tool.name : "?"));
 handlers = { start_sequence: (input) => `Sequence card posted for ${String(input.prospect)}.` };
-script = [{ tools: [{ name: "start_sequence", input: { prospect: "Rahul" } }] }, { text: "I've put up a sequence card for Rahul." }];
+const handOff = (agent: string) => ({ tools: [{ name: "hand_off_to_agent", input: { agent, reason: "one domain" } }] });
+script = [handOff("email"), { tools: [{ name: "start_sequence", input: { prospect: "Rahul" } }] }, { text: "I've put up a sequence card for Rahul." }];
 const sequence = await ask("Start a follow-up sequence for Rahul.");
+assert(toolNames(modelCalls[0]!).includes("hand_off_to_agent") && toolNames(modelCalls[0]!).includes("start_sequence"), "Aadi read the turn first, with every tool and hand_off_to_agent");
 assert(sequence.reply === "I've put up a sequence card for Rahul." && toolCalls.join(",") === "start_sequence", `the Email Agent handled it (${sequence.reply})`);
-assert(sequence.route.value?.kind === "specialist" && sequence.route.report?.llmCalls === 2 && sequence.route.report.widened === false, "in its own loop, without handing back");
-const emailTools = toolNames(modelCalls[0]!);
+assert(sequence.route.value?.kind === "specialist" && sequence.route.report?.llmCalls === 3 && sequence.route.report.widened === false, `in its own loop, without handing back (${JSON.stringify(sequence.route)})`);
+const emailTools = toolNames(modelCalls[1]!);
 const email = specialistFor("email")!;
 assert(emailTools.every((name) => email.toolNames().includes(name) || name === "escalate_to_aadi"), `it is offered only the Email Agent's tools (${emailTools.length})`);
 assert(!emailTools.includes("book_meeting") && !emailTools.includes("set_reminder") && !emailTools.includes("delegate_tasks"), "no calendar, reminder or delegation tools");
 const fullCount = Object.keys(tools).length;
 assert(emailTools.length < fullCount / 2, `${emailTools.length} tools instead of ${fullCount}`);
-const emailPrompt = JSON.stringify(modelCalls[0]!.system);
+const emailPrompt = JSON.stringify(modelCalls[1]!.system);
 const aadiPrompt = readFileSync("prompts/system.md", "utf8");
 assert(emailPrompt.length < aadiPrompt.length * 0.75, `a smaller prompt (${emailPrompt.length} vs ${aadiPrompt.length} chars)`);
-passed.push(`specialist loop: Email Agent ran the turn with ${emailTools.length} tools (Aadi has ${fullCount}) and a ${emailPrompt.length}-char prompt (Aadi ${aadiPrompt.length})`);
+passed.push(`hand-off: Aadi read the turn and handed it to the Email Agent, which ran it with ${emailTools.length} tools (Aadi has ${fullCount}) and a ${emailPrompt.length}-char prompt (Aadi ${aadiPrompt.length}); one hand-off call, no separate classifier`);
 
 // ---- a specialist that needs another domain hands the turn back ----
 handlers = { list_events: () => "No events found.", set_reminder: () => "Reminder set for 5pm." };
 script = [
+  handOff("calendar"),
   { tools: [{ name: "list_events", input: { start_date: "2026-11-14", end_date: "2026-11-14" } }, { name: "set_reminder", input: { text: "prep", remind_at: iso(soon), tag: "work" } }] },
   { tools: [{ name: "escalate_to_aadi", input: { reason: "needs a reminder" } }] },
   { tools: [{ name: "set_reminder", input: { text: "prep", remind_at: iso(soon), tag: "work" } }] },
   { text: "You're free tomorrow, and I've set the nudge." },
 ];
 const handed = await ask("what's on my calendar tomorrow afternoon? nudge me before the first one");
-assert(handed.route.value?.kind === "specialist" && handed.route.report?.widened === true, "the Calendar Agent handed the turn back to Aadi");
-assert(toolCalls.join(",") === "list_events,set_reminder", `the reminder tool was refused to the Calendar Agent and ran once Aadi had the turn (${toolCalls.join(",")})`);
-const refused = JSON.stringify(modelCalls[1]!.messages.at(-1));
-assert(/belongs to another agent/.test(refused), "the refusal tells the agent to hand back");
-const widenedTools = toolNames(modelCalls[2]!);
 assert(
-  widenedTools.length > toolNames(modelCalls[0]!).length * 2 && ["set_reminder", "search_emails", "list_events", "web_search"].every((name) => widenedTools.includes(name)),
+  handed.route.value?.kind === "aadi" && /handed to calendar and back/.test(handed.route.value.reason) && handed.route.report?.widened === true && handed.route.report.handedOffTo === "calendar",
+  `Aadi handed the turn to the Calendar Agent, which handed it back (${JSON.stringify(handed.route.value)})`,
+);
+assert(toolCalls.join(",") === "list_events,set_reminder", `the reminder tool was refused to the Calendar Agent and ran once Aadi had the turn (${toolCalls.join(",")})`);
+const refused = JSON.stringify(modelCalls[2]!.messages.at(-1));
+assert(/belongs to another agent/.test(refused), "the refusal tells the agent to hand back");
+const widenedTools = toolNames(modelCalls[3]!);
+assert(
+  widenedTools.length > toolNames(modelCalls[1]!).length * 2 && ["set_reminder", "search_emails", "list_events", "web_search"].every((name) => widenedTools.includes(name)),
   `after the hand-back, Aadi's full tool list is available (${widenedTools.length} of ${fullCount})`,
 );
-assert(!toolNames(modelCalls[2]!).includes("escalate_to_aadi"), "and there is nothing further to escalate to");
+assert(!widenedTools.includes("escalate_to_aadi") && !widenedTools.includes("hand_off_to_agent"), "and there is nothing further to escalate or hand off to");
 passed.push("hand-back: a tool outside the agent's domain is refused, escalate_to_aadi widens to every tool in the same turn");
 
 // ---- authorization at the dispatcher, whichever loop asks ----
@@ -290,21 +242,11 @@ assert(!seenUserText.includes("carol"), "so a recipient named only in the goal i
 passed.push("delegated goal: the goal text is never treated as Vishnu's words or approval");
 setGoalLimitsForTests(undefined);
 
-// ---- commands ----
+// ---- no slash commands ----
 const indexSource = readFileSync("src/index.ts", "utf8");
-const menu = [...(/const MENU_COMMANDS = \[([\s\S]*?)\] as const;/.exec(indexSource)?.[1] ?? "").matchAll(/command: "(\w+)"/g)].map((match) => match[1]);
-assert(
-  menu.join(",") === "start,menu,brief,weekly,meetings,accounts,outbox,memory,settings,agents,jobs,build,cost,health,backup,reset",
-  `the menu is the 16 canonical commands (${menu.join(",")})`,
-);
 const botSource = readFileSync("src/bot.ts", "utf8");
-const registered = [...botSource.matchAll(/bot\.command\("(\w+)"/g)].map((match) => match[1]!);
-assert(menu.every((command) => registered.includes(command!)), "every menu command has a handler");
-const aliases = ["sequence", "sequences", "scheduledsends", "next", "wrapup", "model", "voice", "showkeyboard", "hidekeyboard", "builds"];
-assert(aliases.every((command) => registered.includes(command)), "every old command still works");
-assert(aliases.every((command) => !menu.includes(command)), "and none of them is in the menu");
-assert(new Set(registered).size === registered.length, "no command is registered twice");
-passed.push(`commands: 16 in the menu, ${aliases.length} old names kept as hidden aliases`);
+assert(!/MENU_COMMANDS|setMyCommands/.test(indexSource) && !/bot\.command\(/.test(botSource), "no command menu and no command handlers");
+passed.push("commands: none registered; every capability is reached in conversation (see test-context-first)");
 
 // ---- prompts ----
 for (const agent of localSpecialists()) {

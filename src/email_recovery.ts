@@ -268,7 +268,7 @@ function commandRecord(account: GoogleAccountId, turn: ToolTurn) {
     } | undefined;
 }
 
-/** Existing plain replies are still consumed by pre-routing and the receipt check. */
+/** Reads the fixed wording of tools that still return plain replies, never the owner's words. */
 function legacyFailure(message: string): EmailFailureReason | undefined {
   if (/^(?:\{|Sent (?:to|the draft)|Draft created|Draft saved|Scheduled:|Start card sent|Started |Enrolled )/i.test(message)) return undefined;
   if (/only Vishnu|only your own|didn't come straight|forwarded|can't confirm a send|only allowed after.*approval/i.test(message)) return "not_authorized";

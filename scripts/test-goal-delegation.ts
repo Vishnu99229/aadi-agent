@@ -7,7 +7,7 @@
 import { issueGrant } from "../src/agents/auth.ts";
 import { delegate } from "../src/agents/engine.ts";
 import { goalLimits, goalSpend, setGoalLimitsForTests, type GoalDelegationConfig } from "../src/agents/goal_policy.ts";
-import { runOwnerTurn, setLateNotifier, tryDirectAnswer } from "../src/agents/orchestrator.ts";
+import { runOwnerTurn, setLateNotifier } from "../src/agents/orchestrator.ts";
 import { listGoalRuns } from "../src/agents/store.ts";
 import { db } from "../src/db.ts";
 import { setCompleteForTests, type CompleteParams, type CompleteResult } from "../src/llm.ts";
@@ -47,6 +47,8 @@ type Mode =
   | "spend";
 
 let mode: Mode = "delegate";
+/** The budget the scripted model gives delegate_tasks: its reading of whether he asked for a large job. */
+let spendBudget: "standard" | "large" | undefined;
 let goalInFlight = 0;
 let goalMaxInFlight = 0;
 let releaseOverlap: (() => void) | undefined;
@@ -140,6 +142,19 @@ const PLAN = {
   ],
 };
 
+/** A workflow result as Aadi would put it; any other tool result unchanged. */
+function inWords(content: string): string {
+  try {
+    const parsed = JSON.parse(content) as { workflow?: string; tasks?: Array<{ key: string; state: string; result?: string; error?: string; note?: string }> };
+    if (parsed && Array.isArray(parsed.tasks)) {
+      return [`Workflow ${parsed.workflow ?? "done"}.`, ...parsed.tasks.map((task) => `${task.key}: ${task.state}. ${task.result ?? task.error ?? ""} ${task.note ?? ""}`.trim())].join("\n");
+    }
+  } catch {
+    // not JSON
+  }
+  return content;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -149,7 +164,8 @@ setCompleteForTests(async (params) => {
   if (!isGoal(params)) {
     const last = params.messages.at(-1);
     if (last?.role === "tool") {
-      return priced({ text: last.content }, 0);
+      // Aadi reports the workflow in words: a raw JSON reply is stopped by the raw-text guard.
+      return priced({ text: inWords(last.content) }, 0);
     }
     if (mode === "flag-off") {
       return priced({ tools: [{ name: "delegate_tasks", input: PLAN }] }, 0);
@@ -168,7 +184,7 @@ setCompleteForTests(async (params) => {
       return priced({ tools: [{ name: "start_sequence", input: { prospect: "Rahul" } }] }, 0);
     }
     if (mode === "spend") {
-      return priced({ tools: [{ name: "delegate_tasks", input: SPEND_PLAN }] }, 0);
+      return priced({ tools: [{ name: "delegate_tasks", input: { ...SPEND_PLAN, ...(spendBudget ? { budget: spendBudget } : {}) } }] }, 0);
     }
     return priced({ tools: [{ name: "delegate_tasks", input: PLAN }] }, 0);
   }
@@ -282,10 +298,10 @@ if (process.argv.includes("--deferred")) {
 }
 
 assert(goalLimits().enabled === false, "goal delegation defaults off");
-assert(goalSpend("What's the latest release?").workflowUsd === 0.05, "an ordinary request keeps the small workflow cap");
-assert(goalSpend("What's the latest release?").goalUsd === 0.02, "an ordinary request keeps the small goal cap");
-assert(goalSpend("Do a thorough research job on the protocol.").workflowUsd === 0.5, "a large job he asked for gets the higher cap");
-assert(goalSpend("Do a thorough research job on the protocol.").goalUsd === 0.2, "a large job raises the per-goal cap too");
+assert(goalSpend(false).workflowUsd === 0.05, "an ordinary job keeps the small workflow cap");
+assert(goalSpend(false).goalUsd === 0.02, "an ordinary job keeps the small goal cap");
+assert(goalSpend(true).workflowUsd === 0.5, "a large job gets the higher cap");
+assert(goalSpend(true).goalUsd === 0.2, "a large job raises the per-goal cap too");
 
 mode = "spend";
 setGoalLimitsForTests({ enabled: true });
@@ -293,10 +309,17 @@ const ordinarySpend = await ask("Decide whether the latest A2A release is a brea
 assert(/knowledge done/.test(ordinarySpend.reply) && /sales done/.test(ordinarySpend.reply), "ordinary judgments still run");
 const ordinaryBudgets = db.prepare(`SELECT budget_usd FROM agent_tasks WHERE capability = 'goal'`).all() as Array<{ budget_usd: number }>;
 assert(ordinaryBudgets.length === 2 && ordinaryBudgets.every((row) => row.budget_usd === 0.02), `the goal text cannot raise the cap (${ordinaryBudgets.map((row) => row.budget_usd).join(",")})`);
-const largeSpend = await ask("Do a thorough research job, then decide whether the latest A2A release is a breaking change and whether an account named Northwind is worth a conversation.");
+// The same words with no large-job reading from the model leave the cap where it is.
+spendBudget = "standard";
+await ask("Do a thorough research job, then decide whether the latest A2A release is a breaking change and whether an account named Northwind is worth a conversation.");
+const standardBudgets = db.prepare(`SELECT budget_usd FROM agent_tasks WHERE capability = 'goal' ORDER BY rowid`).all() as Array<{ budget_usd: number }>;
+assert(standardBudgets.length === 4 && standardBudgets.every((row) => row.budget_usd === 0.02), `wording alone raises nothing (${standardBudgets.map((row) => row.budget_usd).join(",")})`);
+spendBudget = "large";
+await ask("Take your time on this one and dig deep: is the latest A2A release a breaking change, and is Northwind worth a conversation?");
 const largeBudgets = db.prepare(`SELECT budget_usd FROM agent_tasks WHERE capability = 'goal' ORDER BY rowid`).all() as Array<{ budget_usd: number }>;
-assert(largeBudgets.slice(2).every((row) => row.budget_usd === 0.2), `his own large-job request raises the cap (${largeBudgets.map((row) => row.budget_usd).join(",")})`);
-passed.push("ordinary goals stay at $0.02, and only his own large-job wording raises them");
+assert(largeBudgets.length === 6 && largeBudgets.slice(4).every((row) => row.budget_usd === 0.2), `the model's large-job reading raises the cap, to the configured ceiling only (${largeBudgets.map((row) => row.budget_usd).join(",")})`);
+spendBudget = undefined;
+passed.push("budget: ordinary goals stay at $0.02; only the model's structured budget \"large\" raises them, to the configured $0.20 ceiling; goal text cannot raise them");
 setGoalLimitsForTests(undefined);
 
 // Models are each agent's own setting (Agent Models), not a goal-only table.
@@ -359,16 +382,13 @@ mode = "fast";
 const beforeFast = runs().length;
 const fastModel: CompleteParams[] = [];
 const seen = modelCalls.length;
-const direct = await tryDirectAnswer("What's my next meeting?", { chatId: 7 });
-fastModel.push(...modelCalls.slice(seen));
-assert(direct !== undefined && fastModel.length === 0, "a direct answer makes no model call");
 const sequence = await ask("Start a follow-up sequence for Rahul.");
-assert(sequence.calls.length > 0 && sequence.calls.every((call) => !isGoal(call)), "a one-domain turn uses that agent's existing loop only");
-assert(!sequence.calls.some((call) => namesOf(call).includes("delegate_tasks")), "a one-domain turn is not offered delegation");
+fastModel.push(...modelCalls.slice(seen));
+assert(sequence.calls.length > 0 && sequence.calls.every((call) => !isGoal(call)), "a one-domain turn Aadi handles itself runs no goal loop");
 assert(runs().length === beforeFast, "simple turns created no goal record");
 const complexGoalCalls = goalCalls.length;
 passed.push(
-  `fast path: direct answer 0 model calls, one-domain turn ${sequence.calls.length} model calls and 0 goal loops; the complex job added ${complexGoalCalls} specialist calls`,
+  `simple path: a one-domain turn took ${sequence.calls.length} model calls and 0 goal loops (no extra classifier call); the complex job added ${complexGoalCalls} specialist calls`,
 );
 
 // ---- the flag stops goals and leaves named capabilities ----
@@ -449,7 +469,8 @@ setCompleteForTests(async (params) => {
   if (!isGoal(params)) {
     const last = params.messages.at(-1);
     if (last?.role === "tool") {
-      return priced({ text: last.content }, 0);
+      // Aadi reports the workflow in words: a raw JSON reply is stopped by the raw-text guard.
+      return priced({ text: inWords(last.content) }, 0);
     }
     return priced({ tools: [{ name: "delegate_tasks", input: parallelPlan }] }, 0);
   }
@@ -489,7 +510,8 @@ setCompleteForTests(async (params) => {
   if (!isGoal(params)) {
     const last = params.messages.at(-1);
     if (last?.role === "tool") {
-      return priced({ text: last.content }, 0);
+      // Aadi reports the workflow in words: a raw JSON reply is stopped by the raw-text guard.
+      return priced({ text: inWords(last.content) }, 0);
     }
     return priced({ tools: [{ name: "delegate_tasks", input: parallelPlan }] }, 0);
   }

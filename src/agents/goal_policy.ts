@@ -23,13 +23,14 @@ export function setGoalLimitsForTests(next: Partial<GoalDelegationConfig> | unde
   workflowCaps.clear();
 }
 
-/** His own words, not a goal's text. "A thorough research job" is the large cap. */
-const LARGE_JOB =
-  /\b(?:thorough|full)\s+(?:research|investigation|analysis|review)\b|\b(?:large|big)\s+job\b|\bdeep dive\b|\bspend more\b/i;
-
-export function goalSpend(ownerText: string | undefined): { workflowUsd: number; goalUsd: number; large: boolean } {
+/**
+ * The spend caps for a workflow's goals. Which tier is the model's reading of his request
+ * (delegate_tasks budget "large"); no words are matched. Both tiers are configured caps that
+ * code enforces per goal and per workflow (goalMeter), so a misread tier is bounded by
+ * LARGE_*_BUDGET_USD.
+ */
+export function goalSpend(large: boolean): { workflowUsd: number; goalUsd: number; large: boolean } {
   const limits = goalLimits();
-  const large = typeof ownerText === "string" && LARGE_JOB.test(ownerText);
   return {
     large,
     workflowUsd: large ? limits.largeWorkflowBudgetUsd : limits.workflowBudgetUsd,
@@ -41,12 +42,9 @@ export function goalSpend(ownerText: string | undefined): { workflowUsd: number;
  * The budget recorded on the task wins over a missing grant, so a restart
  * doesn't shrink a large job he already authorized back to the ordinary cap.
  */
-export function capsForTask(
-  ownerText: string | undefined,
-  taskBudgetUsd?: number,
-): { goalUsd: number; workflowUsd: number } {
+export function capsForTask(taskBudgetUsd?: number): { goalUsd: number; workflowUsd: number } {
   const limits = goalLimits();
-  const spend = goalSpend(ownerText);
+  const spend = goalSpend(false);
   const goalUsd = taskBudgetUsd ?? spend.goalUsd;
   const workflowUsd = goalUsd > limits.goalBudgetUsd + 1e-9 ? limits.largeWorkflowBudgetUsd : spend.workflowUsd;
   return { goalUsd, workflowUsd };

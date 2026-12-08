@@ -7373,7 +7373,7 @@ export function writeScheduledCopy(id: number, change: ScheduledCopyChange): Sch
       )
       .run(next, id, row.request).changes === 1;
     if (written && subject && subject !== before) {
-      // The task list and /scheduledsends show the subject that will go out.
+      // The task list and the scheduled-emails panel show the subject that will go out.
       const parts = row.item_text.split(" — ");
       if (parts.length >= 3) {
         parts[1] = subject;

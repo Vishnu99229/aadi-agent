@@ -5,14 +5,8 @@
 import "dotenv/config";
 import assert from "node:assert/strict";
 import type { calendar_v3, gmail_v1 } from "googleapis";
-import {
-  continuePendingAction,
-  getPendingAction,
-} from "../src/action_context.ts";
-import {
-  bookMeetingFromTool,
-  bookPendingMeetingAt,
-} from "../src/command_email.ts";
+import { getPendingAction } from "../src/action_context.ts";
+import { bookMeetingFromTool } from "../src/command_email.ts";
 import {
   clearContactCacheForTests,
   resolveContact,
@@ -235,19 +229,15 @@ setOwnerMeetingTestHooks({
 }
 
 {
-  assert.equal(continuePendingAction(CHAT, "Show my 3 open tasks", NOW).kind, "none");
-  assert.equal(continuePendingAction(CHAT, "Don't book it at 3:50 pm", NOW).kind, "none");
-  const continuation = continuePendingAction(CHAT, "3:50 pm today", NOW);
-  assert.equal(continuation.kind, "meeting_time");
-  const second =
-    continuation.kind === "meeting_time"
-      ? await bookPendingMeetingAt(
-          CHAT,
-          continuation.startIso,
-          { chatId: CHAT, messageId: 201 },
-          NOW,
-        )
-      : "no continuation";
+  // "3:50 pm today" answers the meeting waiting for a time: the model reads it and calls
+  // book_meeting with the start time only; the attendees come from the pending state.
+  // ("Show my 3 open tasks" or "Don't book it at 3:50 pm" are the model's to leave alone.)
+  assert.ok(getPendingAction(CHAT, NOW)?.meeting, "a meeting is waiting for a time");
+  const second = await bookMeetingFromTool(
+    { start_time: START },
+    { confirmation: { chatId: CHAT, messageId: 201 }, userText: "3:50 pm today", ownTurn: true },
+    NOW,
+  );
   assert.match(second, /^Booked:/, second);
   assert.equal(booked.length, 1);
   const emails = booked[0]!.attendees.map((item) => item.email).sort();
@@ -285,7 +275,8 @@ setOwnerMeetingTestHooks({
   ];
   const listed = listBills({ filter: "overdue" });
   notePresentedFromTool("list_bills", listed, CHAT);
-  const result = ignoreItem({ query: "all of them" }, owner("Ignore all of them."));
+  // "Ignore all of them": the model passes the shown items by type:id, never the words.
+  const result = ignoreItem({ presented_items: bills.map((bill) => `bill:${bill.id}`) }, owner("Ignore all of them."));
   assert.match(result, /stop tracking|Already ignoring/i, result);
   const rules = listActiveIgnoreRules().filter((rule) =>
     bills.some((bill) => rule.entity_id === String(bill.id)),
@@ -309,7 +300,11 @@ setOwnerMeetingTestHooks({
       tag: "personal",
     })),
   );
-  const result = ignoreItem({ query: "all of them" }, owner("Ignore all of them until tomorrow."));
+  // "until tomorrow" is the model's expires_at, not parsed from his words.
+  const result = ignoreItem(
+    { presented_items: tempBills.map((bill) => `bill:${bill.id}`), expires_at: new Date(Date.now() + 24 * 3600_000).toISOString() },
+    owner("Ignore all of them until tomorrow."),
+  );
   assert.match(result, /until 2026-11-17|until tomorrow|stop tracking/i, result);
   const rules = listActiveIgnoreRules().filter((rule) =>
     tempBills.some((bill) => rule.entity_id === String(bill.id)),
@@ -322,7 +317,7 @@ setOwnerMeetingTestHooks({
   const task = createTask("Pay the electricity bill", "personal", null);
   const listed = listTasks({ status: "open", tag: "personal" });
   notePresentedFromTool("list_tasks", listed, CHAT);
-  const result = ignoreItem({ query: "it" }, owner("Ignore it."));
+  const result = ignoreItem({ presented_items: [`task:${task.id}`] }, owner("Ignore it."));
   assert.match(result, /stop tracking|Already ignoring|task/i, result);
   assert.ok(
     listActiveIgnoreRules().some(
@@ -349,7 +344,7 @@ setOwnerMeetingTestHooks({
     })),
     "ignore_which",
   );
-  const result = ignoreItem({ query: "all three" }, owner("All three."));
+  const result = ignoreItem({ presented_items: linkedin.map((bill) => `bill:${bill.id}`) }, owner("All three."));
   assert.match(result, /stop tracking|Already ignoring|LinkedIn/i, result);
   const ignored = listActiveIgnoreRules().filter((rule) =>
     linkedin.some((bill) => rule.entity_id === String(bill.id)),

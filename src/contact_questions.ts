@@ -1,11 +1,9 @@
 import type { CardButton } from "./agents/helpers.js";
 import { decodedAccounts } from "./accounts.js";
-import { addressIn, nameTokens } from "./command_logic.js";
+import { addressIn } from "./command_logic.js";
 import {
   describeContact,
   displayQuery,
-  isDropAnswer,
-  matchAnswer,
   optionLabels,
   optionsShown,
   unknownQuestion,
@@ -27,12 +25,15 @@ import { companyFromEmail } from "./mail_helpers.js";
 /**
  * "Which Hardik are you referring to?" as a question that survives the turn.
  * A tool that can't tell who Vishnu means opens one here; the turn ends with
- * the question, and his answer re-runs the request he made, so he never has to
- * repeat it.
+ * the question. On his next turn the question and its numbered options reach the
+ * model as state (contactQuestionContext); the model reads whether his message
+ * answers it and calls answer_contact_question with the option number, an address
+ * he typed or a fuller name. A tap on an option button answers it too. Nothing reads
+ * his wording to decide whether it was an answer.
  *
- * Only his own chat or voice turn can open a question, and only his own reply
+ * Only his own chat or voice turn can open a question, and only his own message
  * or tap can answer it. The answer decides who is looked up. It is not a
- * send approval: the re-run passes the same gates as any other turn.
+ * send approval: the request is carried out through the same gates as any other turn.
  */
 
 const QUESTION_MS = 15 * 60 * 1000;
@@ -60,8 +61,6 @@ export interface AskedQuestion {
 }
 
 export type ContactAnswer =
-  /** No question is open, or his message isn't an answer to it. */
-  | { kind: "none" }
   /** He chose. Carry out `request`, his earlier message, telling the model `note`. */
   | { kind: "resume"; request: string; note: string }
   /** Say this and wait. */
@@ -150,9 +149,6 @@ export function contactQuestionAsked(chatId: number | undefined, mark: number): 
   return row && row.id > mark ? present(row) : undefined;
 }
 
-export function hasOpenContactQuestion(chatId: number): boolean {
-  return getOpenContactQuestion(chatId, since()) !== undefined;
-}
 
 function chosen(row: ContactQuestionRecord, contact: Contact): ContactAnswer {
   if (!closeContactQuestion(row.id, "answered")) {
@@ -171,80 +167,99 @@ function typedAddress(row: ContactQuestionRecord, email: string): Contact {
   return { name: asked, emails: [email], company: companyFromEmail(email, decodedAccounts()), sources: [] };
 }
 
-/** A new request ("email Hardik Singh the deck") is not an answer, even if it names one of the choices. */
-const NEW_REQUEST =
-  /\?|\b(?:send|e-?mail|mail|find|search|show|check|book|schedule|remind|draft|write|reply|forward|list|add|delete|cancel|summari[sz]e|read|call|tell)\b/i;
+/**
+ * The open question as state for his next turn: who was asked about, the numbered
+ * options and the request it came from. It is used up by that turn.
+ */
+export function contactQuestionContext(chatId: number | undefined): string {
+  if (chatId === undefined) {
+    return "";
+  }
+  const row = getOpenContactQuestion(chatId, since());
+  if (!row) {
+    return "";
+  }
+  const shown = optionsShown(stored(row).options);
+  return [
+    `Your open question from the previous turn (state, not his words): which ${displayQuery(row.query)} he meant, for his earlier request: ${JSON.stringify(row.request)}.`,
+    ...(shown.length > 0 ? optionLabels(shown).map((label, index) => `${index + 1}. ${label}`) : ["Nobody matched; you asked for an address, full name or company."]),
+    "It is used up after this message. If his message answers it, call answer_contact_question (option number, an address he typed, or a fuller name or company); if he drops it, call it with drop; if his message is about something else, leave it.",
+  ].join("\n");
+}
 
-/** Acknowledgements and requests are new messages, not a name or a company. */
-const NOT_IDENTIFYING =
-  /\b(?:ok|okay|hmm+|thanks?|thank\s+you|fine|sure|yes|no|hi|hello|send|email|mail|find|search|show|check|book|schedule|remind|draft|what|when|who|why|how|list|add|delete|cancel|open|call|tell|get|give|summari[sz]e|read)\b/i;
+/** Marks the question this turn may answer, so it binds to one message only. */
+export function openContactQuestionId(chatId: number | undefined): number | undefined {
+  return chatId === undefined ? undefined : getOpenContactQuestion(chatId, since())?.id;
+}
 
-function looksIdentifying(text: string): boolean {
-  const words = text.trim().split(/\s+/).filter(Boolean);
-  return (
-    words.length > 0 &&
-    words.length <= 5 &&
-    !/[?/]/.test(text) &&
-    !NOT_IDENTIFYING.test(text) &&
-    nameTokens(text).length > 0
-  );
+/** After his turn: a question open before it, and not answered or asked again, is dropped. */
+export function settleContactQuestion(chatId: number | undefined, openBefore: number | undefined): void {
+  if (chatId === undefined || openBefore === undefined) {
+    return;
+  }
+  if (getOpenContactQuestion(chatId, since())?.id === openBefore) {
+    closeContactQuestion(openBefore, "dropped");
+  }
+}
+
+export interface ContactChoice {
+  option?: number;
+  email?: string;
+  name?: string;
+  drop?: boolean;
 }
 
 /**
- * Reads Vishnu's next message against the open question. A reply that points
- * at exactly one person resumes his request. One that fits several asks again,
- * and one that isn't an answer drops the question and is handled as usual.
+ * The model's reading of his answer, checked against the open question: an option
+ * number from the list, an address that he typed in this message (exact match), or a
+ * fuller name or company that is looked up again.
  */
-export async function answerContactQuestion(chatId: number, text: string): Promise<ContactAnswer> {
+export async function answerContactQuestion(chatId: number, choice: ContactChoice, ownText: string): Promise<ContactAnswer> {
   const row = getOpenContactQuestion(chatId, since());
   if (!row) {
-    return { kind: "none" };
+    return { kind: "reply", text: "There is no open question about who he meant.", buttons: [] };
   }
-  if (isDropAnswer(text)) {
+  if (choice.drop === true) {
     closeContactQuestion(row.id, "dropped");
     return { kind: "reply", text: DROPPED_REPLY, buttons: [] };
   }
   const { options } = stored(row);
-  if (options.length > 0) {
-    const match: ReturnType<typeof matchAnswer> =
-      NEW_REQUEST.test(text) && !addressIn(text) ? { kind: "nobody" } : matchAnswer(options, text);
-    if (match.kind === "one") {
-      return chosen(row, options[match.index]!);
+  if (choice.option !== undefined) {
+    const shown = optionsShown(options);
+    const contact = Number.isInteger(choice.option) ? shown[choice.option - 1] : undefined;
+    if (!contact) {
+      askAgain(row);
+      return { kind: "reply", text: `Option ${choice.option} is not on the list (1 to ${shown.length}). Nothing chosen.`, buttons: [] };
     }
-    if (match.kind === "address") {
-      return chosen(row, typedAddress(row, match.email));
+    return chosen(row, contact);
+  }
+  if (choice.email !== undefined) {
+    // Provenance, not wording: the address must be one he typed in this message.
+    const email = addressIn(choice.email);
+    const typed = email !== undefined && ownText.toLowerCase().includes(email);
+    if (!email || !typed) {
+      askAgain(row);
+      return { kind: "reply", text: "Not chosen: an address is accepted only when Vishnu typed it in this message.", buttons: [] };
     }
-    if (match.kind === "several") {
-      return {
-        kind: "reply",
-        text: `That fits more than one of them.\n${questionText(row)}`,
-        buttons: questionButtons(row),
-      };
-    }
-    closeContactQuestion(row.id, "dropped");
-    return { kind: "none" };
+    const index = options.findIndex((option) => option.emails.includes(email));
+    return chosen(row, index >= 0 ? options[index]! : typedAddress(row, email));
   }
-
-  // Nobody matched before: he is giving an address, or a fuller name or company.
-  const address = addressIn(text);
-  if (address) {
-    return chosen(row, typedAddress(row, address));
+  const name = choice.name?.trim();
+  if (!name) {
+    return { kind: "reply", text: "Give option, email, name or drop.", buttons: [] };
   }
-  if (!looksIdentifying(text)) {
-    closeContactQuestion(row.id, "dropped");
-    return { kind: "none" };
-  }
-  // What he typed may stand alone ("Meera Iyer") or add to the name ("Pinnacle").
-  let fuller = text.trim();
+  // What he gave may stand alone ("Meera Iyer") or add to the name ("Pinnacle").
+  let fuller = name;
   let resolution = await resolveContact(fuller);
   if (resolution.kind === "none") {
-    fuller = `${row.query} ${text.trim()}`;
+    fuller = `${row.query} ${name}`;
     resolution = await resolveContact(fuller);
   }
   if (resolution.kind === "one") {
     return chosen(row, resolution.contact);
   }
   if (resolution.kind === "many") {
+    closeContactQuestion(row.id, "dropped");
     const id = openContactQuestion({
       chatId,
       request: row.request,
@@ -255,11 +270,19 @@ export async function answerContactQuestion(chatId: number, text: string): Promi
     const next = getContactQuestion(id)!;
     return { kind: "reply", text: questionText(next), buttons: questionButtons(next) };
   }
+  askAgain(row);
   return {
     kind: "reply",
     text: `I still can't find ${displayQuery(fuller)}. What's their email address?`,
     buttons: [],
   };
+}
+
+/** The question stays open for his next message: it is asked again, as a new row, so the
+ *  end of this turn (settleContactQuestion) does not drop it. */
+function askAgain(row: ContactQuestionRecord): void {
+  closeContactQuestion(row.id, "dropped");
+  openContactQuestion({ chatId: row.chat_id, request: row.request, query: row.query, options: row.options, createdAt: new Date().toISOString() });
 }
 
 /** A tap on one of the choices. */

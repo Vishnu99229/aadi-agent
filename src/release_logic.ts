@@ -367,23 +367,6 @@ export function parseRepo(input: string): { owner: string; name: string } | unde
   return { owner, name };
 }
 
-/**
- * Plainly asking which version or release is the latest. Strict, because the
- * Knowledge Agent takes a message on this alone.
- */
-export const RELEASE_QUESTION =
-  /\b(?:latest|newest|current|most\s+recent)\b[^.?!\n]{0,60}\b(?:versions?|releases?)\b|\b(?:versions?|releases?)\b[^.?!\n]{0,40}\b(?:latest|newest|current|most\s+recent)\b|\bwh(?:at|ich)(?:'s|\s+is|\s+was)?\s+(?:the\s+)?version\s+(?:of|is)\b|\b(?:changelog|release\s+notes)\b/i;
-
-/** Looser wording that is still about a release: "new release", "is 2.1 out yet". */
-const ABOUT_A_RELEASE =
-  /\b(?:last|recent|new)\b[^.?!\n]{0,40}\b(?:versions?|releases?)\b|\b(?:versions?|releases?)\b[^.?!\n]{0,40}\b(?:out\s+yet|is\s+out|came\s+out)\b|\b(?:v\d+|\d+\.\d+(?:\.\d+)*|version\s+\d+)\b[^.?!\n]{0,30}\b(?:released|out|available|shipped)\b/i;
-const NOT_SOFTWARE = /\b(?:press|news|media)\s+releases?\b/i;
-
-/** "What's the latest version of X?", "has X 2.0 been released?", "latest X release". */
-export function isReleaseQuestion(text: string): boolean {
-  return (RELEASE_QUESTION.test(text) || ABOUT_A_RELEASE.test(text)) && !NOT_SOFTWARE.test(text);
-}
-
 /** GitHub repositories that appear in a set of URLs, most-mentioned first. */
 export function reposInUrls(urls: readonly string[]): string[] {
   const counts = new Map<string, number>();

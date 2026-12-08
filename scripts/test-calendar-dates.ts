@@ -1,9 +1,8 @@
-// "Last Monday's meeting" means a meeting on that date. The date phrase is parsed into
-// IST days and never searched for as a title word; he is asked only when several
-// meetings really match. Fake calendar, nothing is changed in a real account.
+// "Last Monday's meeting" means a meeting on that date. The meeting reference the model
+// passes (change_meeting_attendees' meeting argument) has its date phrase parsed into IST
+// days, never searched for as a title word; he is asked only when several meetings really
+// match. Fake calendar, nothing is changed in a real account.
 import {
-  attendeesForNewMeeting,
-  noteCalendarReference,
   resetOwnerCalendarTestHooks,
   changeMeetingAttendees,
   setOwnerCalendarTestHooks,
@@ -73,12 +72,12 @@ setOwnerCalendarTestHooks({
 
 let chat = 100;
 /** A guest removal as change_meeting_attendees passes it: the person and the meeting as he named them. */
-const edit = async (person: string, meeting: string, ownerText: string): Promise<string> => {
+const edit = async (person: string, meeting: string, _ownerText: string): Promise<string> => {
   const result = await changeMeetingAttendees({
     chatId: ++chat,
     edit: { op: "remove", name: person },
     meeting,
-    ownerText,
+    notify: "default",
     confirmation: { chatId: chat, messageId: 1 },
     now: NOW,
   });
@@ -135,18 +134,9 @@ const noWeekdayOrMonthSearched = (from: number) =>
   assert(/^Updated Friday demo/.test(reply ?? "") && patched.at(-1) === "demo-18", `the Friday demo is found by title, got ${reply}`);
 }
 
-// 6. Naming a past meeting by its day.
-{
-  const reply = await noteCalendarReference({ chatId: ++chat, text: "Which meeting did I have last Thursday?", now: NOW });
-  assert(/^That's Planning on 12 Nov 2026/.test(reply ?? ""), `last Thursday's meeting is named, got ${reply}`);
-}
-
-// 7. Reusing guests from a meeting on a named day.
-{
-  const reused = await attendeesForNewMeeting("Book another meeting with the same people from last Monday's Acme meeting", NOW);
-  assert(reused.kind === "one", `one Acme meeting on that Monday, got ${JSON.stringify(reused)}`);
-  assert(reused.attendees.map((person) => person.email).join(",") === "rita@acme.example", "with that day's guests, not the earlier Acme's");
-}
+// "Which meeting did I have last Thursday?" and "book another with the same people" are
+// no longer answered by code reading his words: the model reads them and uses list_events,
+// get_event and book_meeting.
 
 resetOwnerCalendarTestHooks();
 console.log = log;

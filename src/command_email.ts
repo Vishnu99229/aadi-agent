@@ -6,14 +6,12 @@ import {
   isAutomatedAddress,
   mailboxMatches,
   nameTokens,
-  notAnEventCommand,
 } from "./command_logic.js";
 import {
   authorizationWords,
   clearPendingAction,
   getPendingAction,
   linkPublishedDraft,
-  matchOwnerSupplied,
   pendingResolvedEmails,
   rememberBookedMeeting,
   rememberScheduledSend,
@@ -28,7 +26,6 @@ import { cardReason, decideSendAction, recentSendLine, type RecentSend, type Sen
 import { choiceCardKey, postConfirmCard } from "./confirm_cards.js";
 import { recordSequenceSend } from "./sequences.js";
 import { mailDomainRefusal } from "./email_grounding.js";
-import { looksLikeTimeFill } from "./time_parse.js";
 import { config } from "./config.js";
 import {
   closeCommandChoice,
@@ -1476,14 +1473,9 @@ export async function bookMeetingFromTool(
     return "Not booked: only Vishnu's own message can book a meeting.";
   }
   const ownWords = turn.userText?.trim() ?? "";
+  // Whether he wants it booked now is the model's reading; with no attendees named, the
+  // meeting waiting for a time (pending state, shown in context) is the one booked.
   const pending = getPendingAction(confirmation.chatId, now);
-  const continuing =
-    pending?.action === "create_meeting" &&
-    (looksLikeTimeFill(ownWords) || (pending.meeting?.attendees.length ?? 0) > 0);
-  const notCommand = continuing ? undefined : notAnEventCommand(ownWords);
-  if (notCommand) {
-    return `Not booked: ${notCommand}. Use the right tool, or ask him if he wants it booked now.`;
-  }
   const values = (input ?? {}) as {
     attendees?: unknown;
     title?: unknown;
@@ -1624,19 +1616,6 @@ async function resolveAttendeesForPending(
   return attendees;
 }
 
-export async function bookPendingMeetingAt(
-  chatId: number,
-  startIso: string,
-  confirmation: { chatId: number; messageId: number },
-  now = new Date(),
-): Promise<string> {
-  return bookMeetingFromTool(
-    { attendees: [], start_time: startIso },
-    // His own reply with the time (bot.ts only calls this for his own message).
-    { confirmation, userText: startIso, ownTurn: true },
-    now,
-  );
-}
 
 /** add_calendar_attendee while this is on: the invite goes only to an address in his own
  *  words (this message or the open workflow's), one of his confirmed contacts (or his

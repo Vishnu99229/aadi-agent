@@ -75,12 +75,6 @@ export const calendarAgent: SpecialistDefinition = {
     "ignore_item",
     "resume_item",
   ],
-  routing: {
-    patterns: [
-      /\b(?:calendar|schedule|meetings?|events?|invites?|availability|available|free\s+(?:at|on|today|tomorrow|this|next)|reschedul\w*|standup)\b/i,
-    ],
-    commandKinds: ["calendar"],
-  },
   capabilities: [
     {
       name: "next_meeting",
@@ -91,7 +85,6 @@ export const calendarAgent: SpecialistDefinition = {
       usesLlm: false,
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
       examples: ["What's my next meeting?", "When is my next call?"],
-      triggers: [/^(?:what(?:'s|’s| is)|when(?:'s|’s| is)|show(?:\s+me)?)\s+my\s+next\s+(?:meeting|call)[.?!]*$/i],
       handler: async (_input, ctx) => {
         const now = new Date();
         const events = await eventsBetween(ctx, now, new Date(now.getTime() + 7 * 86_400_000));

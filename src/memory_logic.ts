@@ -165,7 +165,7 @@ export interface CaptureTurn {
   memoryToolRan: boolean;
 }
 
-export type CaptureSkip = "not_own_message" | "slash_command" | "short" | "memory_tool_ran";
+export type CaptureSkip = "not_own_message" | "short" | "memory_tool_ran";
 
 /** Why auto-capture leaves a message alone, from structure only: whose message it
  *  is, its shape and what already ran. Nothing here reads the words. */
@@ -173,11 +173,7 @@ export function autoCaptureSkip(text: string, turn: CaptureTurn): CaptureSkip | 
   if (!turn.ownMessage) {
     return "not_own_message";
   }
-  const trimmed = text.trim();
-  if (trimmed.startsWith("/")) {
-    return "slash_command";
-  }
-  if (trimmed.length < AUTO_CAPTURE_MIN_CHARS) {
+  if (text.trim().length < AUTO_CAPTURE_MIN_CHARS) {
     return "short";
   }
   if (turn.memoryToolRan) {

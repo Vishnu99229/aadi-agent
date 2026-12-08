@@ -22,7 +22,7 @@ import { issueGrant } from "../src/agents/auth.ts";
 import { delegate } from "../src/agents/engine.ts";
 import { setGoalLimitsForTests } from "../src/agents/goal_policy.ts";
 import { specialistFor } from "../src/agents/index.ts";
-import { pickRoute, runOwnerTurn, type Route } from "../src/agents/orchestrator.ts";
+import { runOwnerTurn, type Route } from "../src/agents/orchestrator.ts";
 import { getRecentMessages, getSetting, setSetting } from "../src/db.ts";
 import { LOCAL_ROLE, MODEL_ROLES } from "../src/model_settings.ts";
 import { setCompleteForTests, type CompleteParams, type CompleteResult } from "../src/llm.ts";
@@ -329,24 +329,31 @@ await withOllama([{ content: "Jeff prefers mornings." }], async (url, bodies) =>
 });
 passed.push("delegated goal: Knowledge's read goal runs on the laptop with only read and task tools");
 
-// ---------------------------------------------------------------- escalate_to_aadi reruns on cloud
+// ---------------------------------------------------------------- Aadi hands off to local Knowledge; escalate_to_aadi reruns on cloud
 {
   const text = "Search my Drive for the pricing deck";
-  const picked = pickRoute(text);
-  assert(picked.kind === "specialist" && picked.agentId === "knowledge", `the request goes to Knowledge (${JSON.stringify(picked)})`);
   await withOllama([{ tools: [{ name: "escalate_to_aadi", arguments: { reason: "needs email" } }] }], async (url, bodies) => {
     setLocalAgentModelConfigForTests({ model: MODEL, url });
     cloudCalls = [];
     toolLog.length = 0;
+    // Aadi reads the turn first (cloud) and hands it to Knowledge, which is on the laptop.
+    cloudPlay = (params) => (params.route?.agentId === "aadi"
+      ? modelReply({ tools: [{ name: "hand_off_to_agent", input: { agent: "knowledge", reason: "a Drive lookup" } }] })
+      : undefined);
     const out: { value?: Route } = {};
-    const reply = await runOwnerTurn(text, { ownerText: text, guardText: text, chatId: CHAT, route: out });
-    assert(out.value?.kind === "specialist" && out.value.agentId === "knowledge", "a one-domain Knowledge turn");
-    assert(bodies.length === 1 && (bodies[0]?.tools ?? []).some((tool) => tool.function.name === "escalate_to_aadi"), "the laptop was offered escalate_to_aadi and called it");
+    const reply = await runOwnerTurn(text, {
+      ownerText: text, guardText: text, chatId: CHAT, route: out,
+      sendConfirmation: { chatId: CHAT, messageId: 7700 }, saveUserMessage: false, saveAssistantMessage: false,
+    });
+    cloudPlay = undefined;
+    assert(cloudCalls[0]?.agent === "aadi" && cloudCalls[0].tools.includes("hand_off_to_agent"), "Aadi read the turn first, with hand_off_to_agent");
+    assert(out.value?.kind === "specialist" && out.value.agentId === "knowledge", `a one-domain Knowledge turn (${JSON.stringify(out.value)})`);
+    assert(bodies.length === 1 && (bodies[0]?.tools ?? []).some((tool) => tool.function.name === "escalate_to_aadi"), "the hand-off reran the turn on the laptop, which was offered escalate_to_aadi and called it");
     assert(reply === `Cloud answer.\n\n${NOTE.tool}`, `the turn reran on cloud (${JSON.stringify(reply)})`);
-    assert(cloudCalls[0]?.agent === "knowledge" && cloudCalls[0].tools.includes("escalate_to_aadi") && cloudCalls[0].tools.includes("save_memory"), "as Knowledge with its normal tools, which can hand back to Aadi");
+    assert(cloudCalls[1]?.agent === "knowledge" && cloudCalls[1].tools.includes("escalate_to_aadi") && cloudCalls[1].tools.includes("save_memory"), "as Knowledge with its normal tools, which can hand back to Aadi");
   });
 }
-passed.push("escalate_to_aadi from a local run: the turn reruns on Knowledge's cloud model, which can hand back to Aadi");
+passed.push("hand-off to a laptop-model specialist: Aadi's loop stops and the turn reruns as Knowledge on the laptop; escalate_to_aadi reruns it on Knowledge's cloud model");
 
 // ---------------------------------------------------------------- a job with a local step: one line, in code
 {

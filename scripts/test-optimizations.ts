@@ -18,7 +18,8 @@ import { runOwnerTurn } from "../src/agents/orchestrator.ts";
 import { messageBytes, taskMessage, toAgentResult } from "../src/agents/protocol.ts";
 import { canOpen, describeRef, extractRefs, makeRef, parseRef, readerFor } from "../src/agents/refs.ts";
 import { db, saveMessage } from "../src/db.ts";
-import { classifyFeedback, isRepeat, noteOwnerMessage, noteRetryTap } from "../src/feedback.ts";
+import * as feedbackModule from "../src/feedback.ts";
+import { noteRetryTap, recordFeedback } from "../src/feedback.ts";
 import {
   acquire,
   governorSnapshot,
@@ -171,12 +172,16 @@ for (let index = 0; index < 30; index += 1) {
 }
 modelCalls.length = 0;
 const callsBefore = modelCalls.length;
+// Aadi reads the turn first and hands it to Calendar (the model's choice, scripted here).
+const handOffTo = (agent: string) => () => modelReply({ tools: [{ name: "hand_off_to_agent", input: { agent, reason: "one domain" } }] });
+script = [handOffTo("calendar")];
 await say("What's on my calendar on Friday afternoon please");
 const specialistCall = modelCalls.find((params) => params.route?.agentId === "calendar")!;
 
 // Phase 5 (B04): the same bounded recent window whatever the request says; no pronoun gate.
-const windowed = specialistCall?.messages.length ?? 0;
-assert(specialistCall !== undefined && windowed > 1 && windowed <= RECENT_MESSAGES + 1, `a standalone request gives the specialist the bounded recent window (${windowed} messages)`);
+// Earlier conversation only: before this turn's own message (then Aadi's hand-off call and its result).
+const windowed = specialistCall?.messages.findIndex((message) => message.role === "user" && message.content === "What's on my calendar on Friday afternoon please") ?? -1;
+assert(specialistCall !== undefined && windowed > 1 && windowed <= RECENT_MESSAGES, `a standalone request gives the specialist the bounded recent window (${windowed} earlier messages)`);
 const standaloneText = JSON.stringify(specialistCall.messages);
 assert(standaloneText.includes("Earlier answer 29") && !standaloneText.includes("Earlier question 3 "), "the latest exchanges, not the older conversation");
 const standalone = db.prepare(`SELECT ctx_original_tokens, ctx_compressed_tokens FROM metric_agent_runs WHERE agent_id = 'calendar' AND kind = 'turn' ORDER BY id DESC LIMIT 1`).get() as {
@@ -184,13 +189,19 @@ const standalone = db.prepare(`SELECT ctx_original_tokens, ctx_compressed_tokens
   ctx_compressed_tokens: number;
 };
 assert(standalone.ctx_original_tokens > 1000 && standalone.ctx_compressed_tokens <= standalone.ctx_original_tokens && standalone.ctx_compressed_tokens <= RECENT_TOTAL_CHARS / 4 + 700, `the turn records what was avoided, within the window budget (${JSON.stringify(standalone)})`);
-assert(modelCalls.length - callsBefore === 2, "compression needed no model call of its own");
+// Every turn enters Aadi first, so Aadi's own fold of a long unfolded history (tool-less
+// summary calls, saved once) runs before its first call; the specialist's window is cut in code.
+const firstAgentCall = modelCalls.findIndex((params) => params.tools.length > 0);
+assert(firstAgentCall >= 0 && modelCalls.slice(firstAgentCall).every((params) => params.tools.length > 0) && modelCalls.length - callsBefore - firstAgentCall === 2,
+  `the specialist's window needed no model call of its own: Aadi's hand-off and Calendar's answer (${modelCalls.length - callsBefore} calls, ${firstAgentCall} of them Aadi's history fold)`);
 saveMessage("user", "Find Hardik's latest email.");
 saveMessage("tool", '{"id":"18c92abcdef01234","from":"hardik@pinnacle.in","account":"work"} [work]', "search_emails");
 saveMessage("assistant", "Hardik asked for the renewal terms by Friday.");
 modelCalls.length = 0;
+script = [handOffTo("email")];
 await say("Draft a reply to that email saying Thursday works");
 const followCall = modelCalls.find((params) => params.route?.agentId === "email")!;
+assert(modelCalls.filter((params) => params.tools.length === 0).length <= 1, "Aadi's fold was saved: the next turn folds at most one new block, not the whole history again");
 const followText = JSON.stringify(followCall.messages) + JSON.stringify(followCall.system);
 assert(followCall.messages.length >= 2 && followText.includes("Hardik asked for the renewal terms"), "a follow-up gets the previous exchange");
 assert(!followText.includes("Earlier question 3 "), "but not the older conversation");
@@ -245,7 +256,7 @@ assert(!isCacheable("add_task") && !isCacheable("send_email") && !isCacheable("u
 await delegate({ agentId: "sales", capability: "update_account", input: { name: "Pinnacle", stage: "won" }, grant: owner("mark pinnacle won") });
 await delegate({ agentId: "sales", capability: "account_status", input: { name: "Pinnacle" }, grant });
 assert(statusRuns === 2, "after an update the account is read again");
-// Gmail: only address-only searches are reused, and his words can ask for the current state.
+// Gmail: only address-only searches are reused; the model's fresh argument asks for the current state.
 assert(!isCacheable("search_emails", { query: "from:hardik" }) && isCacheable("search_emails", { query: "from:hardik@pinnacle.in" }), "a search that names a person isn't cached; an address is");
 let searchRuns = 0;
 handlers = { search_emails: () => `Found ${(searchRuns += 1)} message(s).` };
@@ -254,7 +265,9 @@ await delegate({ agentId: "email", capability: "search_emails", input: { query: 
 await delegate({ agentId: "email", capability: "search_emails", input: { query: "from:hardik@pinnacle.in" }, grant: mailGrant });
 assert(searchRuns === 1, "the same address search a moment later is reused");
 await delegate({ agentId: "email", capability: "search_emails", input: { query: "from:hardik@pinnacle.in" }, grant: owner("check again for mail from hardik@pinnacle.in") });
-assert(searchRuns === 2, "\"check again\" in his words fetches the current state");
+assert(searchRuns === 1, "his words alone do not decide freshness");
+await delegate({ agentId: "email", capability: "search_emails", input: { query: "from:hardik@pinnacle.in", fresh: true }, grant: owner("check again for mail from hardik@pinnacle.in") });
+assert(searchRuns === 2, "the model's fresh: true (its reading of \"check again\") fetches the current state");
 // The cache never widens permissions: a forwarded message can't reach a tool outside its list through it.
 cachePut("send_email", {}, "should never be stored", "email");
 assert((db.prepare(`SELECT COUNT(*) AS n FROM agent_cache WHERE tool = 'send_email'`).get() as { n: number }).n === 0, "a write result is never stored");
@@ -424,24 +437,17 @@ setCompleteForTests(async (params) => {
 passed.push("circuit breakers: open on failures, rate or latency; route to the fallback; one half-open probe; close on success, reopen on failure");
 
 // ---------------------------------------------------------------- corrections
-assert(classifyFeedback("No, I meant Hardik from Pinnacle.")?.category === "wrong_person", "\"No, I meant…\" is a wrong-person correction");
-assert(classifyFeedback("That is the wrong meeting.")?.category === "wrong_item", "wrong meeting");
-assert(classifyFeedback("Rewrite it, that email is too formal.")?.category === "tone", "tone");
-assert(classifyFeedback("That research is outdated.")?.category === "outdated", "outdated");
-for (const ordinary of ["no thanks", "No, that's all", "and also remind me tomorrow", "thanks!", "What about Friday?", "no problem"]) {
-  assert(classifyFeedback(ordinary) === undefined, `an ordinary follow-up is not a correction: "${ordinary}"`);
-}
-assert(isRepeat("find hardik's latest email", "Find Hardik's latest email!") && !isRepeat("find hardik's latest email", "find priya's latest email"), "the same request again is a repeat");
+// His words are not classified as corrections any more: no phrase decides what he meant.
+assert(!("classifyFeedback" in feedbackModule) && !("noteOwnerMessage" in feedbackModule) && !("isRepeat" in feedbackModule), "feedback.ts classifies no owner words");
 await say("Find Hardik's latest email");
 const lastTurnRow = db.prepare(`SELECT id, agents_json FROM metric_turns WHERE chat_id = ? ORDER BY id DESC LIMIT 1`).get(CHAT) as { id: number; agents_json: string };
-const signal = noteOwnerMessage(CHAT, "No, I meant Hardik from Pinnacle.");
-const feedbackRow = db.prepare(`SELECT * FROM metric_feedback ORDER BY id DESC LIMIT 1`).get() as Record<string, unknown>;
-assert(signal?.kind === "correction" && feedbackRow.turn_id === lastTurnRow.id, "a correction is tied to the previous turn");
-assert(feedbackRow.agent_id === JSON.parse(lastTurnRow.agents_json)[0] && typeof feedbackRow.model === "string" && feedbackRow.category === "wrong_person", `with its agent, model and category (${JSON.stringify(feedbackRow)})`);
-assert(noteOwnerMessage(CHAT, "and also check Priya's") === undefined, "a plain follow-up records nothing");
 noteRetryTap(CHAT);
+const feedbackRow = db.prepare(`SELECT * FROM metric_feedback ORDER BY id DESC LIMIT 1`).get() as Record<string, unknown>;
+assert(feedbackRow.turn_id === lastTurnRow.id, "a signal is tied to the previous turn");
+assert(feedbackRow.agent_id === JSON.parse(lastTurnRow.agents_json)[0] && typeof feedbackRow.model === "string" && feedbackRow.category === "retry", `with its agent, model and category (${JSON.stringify(feedbackRow)})`);
+assert(recordFeedback(CHAT, { kind: "retry", category: "retry" }, Date.now() + 16 * 60_000) === false, "and only within 15 minutes of that turn");
 assert((db.prepare(`SELECT COUNT(*) AS n FROM metric_feedback WHERE kind = 'retry'`).get() as { n: number }).n >= 1, "the Retry button counts as a retry");
-passed.push("corrections: clear corrections, retries and complaints tied to the previous turn's agent, model and tools; follow-ups ignored");
+passed.push("feedback: no phrase classifier; a Retry tap is tied to the previous turn's agent, model and tools, within 15 minutes");
 
 // ---------------------------------------------------------------- recommendations
 resetAgentModelSettings();
@@ -475,10 +481,10 @@ const accepted = decideRecommendation(rec!.id, true);
 const after = getAgentModelSetting("knowledge");
 assert(accepted.ok && after.primary === "gemini:test-model-a" && Array.isArray(after.fallbacks) && after.fallbacks[0] === "kimi:test-model-a", `Accept switches it, keeping Kimi as the fallback (${JSON.stringify(after)})`);
 assert(listRecommendations("accepted").length === 1, "and the decision is recorded");
-// The Telegram buttons go through the same decision, and /agents offers them.
+// The Telegram buttons go through the same decision, and the agent_recommendations panel offers them.
 const botSource = readFileSync("src/bot.ts", "utf8");
 assert(/callbackQuery\(\/\^rec:\(a\|r\)/.test(botSource) && /decideRecommendation\(Number\(ctx\.match\[2\]\), ctx\.match\[1\] === "a"\)/.test(botSource), "the Accept and Reject buttons call the same decision");
-assert(/rec:a:\$\{item\.id\}/.test(botSource) && /argument\.startsWith\("rec"\)/.test(botSource), "/agents recommendations shows one Accept and Reject pair per recommendation");
+assert(/rec:a:\$\{item\.id\}/.test(botSource) && /agent_recommendations: sendRecommendations/.test(botSource), "the agent_recommendations panel (show_panel) shows one Accept and Reject pair per recommendation");
 resetAgentModelSettings();
 passed.push("recommendations: per agent and model from real runs and corrections; never applied without Accept; Reject is remembered");
 

@@ -8,14 +8,15 @@ import type { Api } from "grammy";
 import type { gmail_v1 } from "googleapis";
 import {
   activeEditableEmail,
-  applyOwnerContextTurn,
   clearPendingAction,
   focusSelectedDraft,
   formatPendingAction,
   getPendingAction as getChatAction,
   savePendingAction,
+  recordOwnerSuppliedContacts,
   type PendingAction,
 } from "../src/action_context.ts";
+import * as actionContext from "../src/action_context.ts";
 import { runAgent } from "../src/agent.ts";
 import { runOwnerTurn } from "../src/agents/orchestrator.ts";
 import {
@@ -26,7 +27,7 @@ import {
   sendPendingDraftByText,
   setApprovalsTestHooks,
 } from "../src/approvals.ts";
-import { composeWithEmailAgent, tryReviseLinkedDraft } from "../src/context_draft.ts";
+import * as contextDraft from "../src/context_draft.ts";
 import { DRAFT_CARD_ONLY } from "../src/draft_confirm.ts";
 import { ACTIVE_BODY_LIMIT, COMPLETE_BODY_LIMIT, draftBodyPreview, draftBodyVersion } from "../src/draft_body.ts";
 import { getPendingAction as getApprovalAction } from "../src/db.ts";
@@ -183,23 +184,18 @@ const telegram = {
 } as unknown as Api;
 setApprovalsTestHooks({ telegram, gmailFor: () => gmail });
 
-// ---- scripted models: the draft writer on the draft-revision job, and the chat model ----
+// ---- scripted models: the chat model, and a tripwire for any email written in code ----
+/** A structured draft-revision call: an email composed or rewritten by code, outside the
+ *  model's own tool call. None may happen. */
 const writerCalls: CompleteParams[] = [];
-let writer: (facts: string) => { subject: string; body: string } = (facts) => ({
-  subject: "Writer subject",
-  body: /Current body:\n([\s\S]*?)\n\nVishnu's correction/.exec(facts)?.[1]?.trim() ?? "Hi,",
-});
 let chat: ((params: CompleteParams) => CompleteResult) | undefined;
-/** The writer runs out of room: the provider reports max_tokens. */
-let writerCut = false;
 function contentOf(params: CompleteParams): string {
   return params.messages.map((message) => (typeof message.content === "string" ? message.content : "")).join("\n");
 }
 setCompleteForTests(async (params: CompleteParams): Promise<CompleteResult> => {
   if (params.role === JOB.draftRevision && params.jsonSchema) {
     writerCalls.push(params);
-    const reply = modelReply({ text: JSON.stringify(writer(contentOf(params))) });
-    return writerCut ? { ...reply, stopReason: "max_tokens" } : reply;
+    throw new Error("no email is composed or rewritten in code");
   }
   if (chat && params.tools.length > 0) {
     return chat(params);
@@ -237,8 +233,14 @@ const HISTORY_QUESTION = "Remember the subject line from our discussion last wee
 /** Phase 5 (F04): no lookup is started from his wording before the model, and code never
  *  answers a history question with a "which one?" of its own: the model reads the recent
  *  conversation and the records, and searches (search_history, search_everywhere) itself. */
-const leftToModel = (result: { handled: boolean; text?: string }) =>
-  !result.handled && result.text === undefined && !("historyNote" in result);
+const PRE_ROUTES_GONE = !("applyOwnerContextTurn" in actionContext) && !("tryReviseLinkedDraft" in contextDraft) && !("composeWithEmailAgent" in contextDraft);
+/** All that runs on his own message before the model: his typed addresses are recorded.
+ *  The chat's open email and its draft come out of that unchanged. */
+const leftToModel = (chatId: number, text: string, messageId: number): boolean => {
+  const before = JSON.stringify(getChatAction(chatId)?.email ?? null);
+  recordOwnerSuppliedContacts(chatId, text, messageId);
+  return PRE_ROUTES_GONE && JSON.stringify(getChatAction(chatId)?.email ?? null) === before;
+};
 
 const priyaBody = "Hi Priya,\n\nThe annual plan is INR 4,80,000 for 25 seats, billed quarterly. The 12 March start is confirmed; the onboarding call is only proposed.";
 const priya = await draft("priya@acme.example", "Pricing", priyaBody);
@@ -250,16 +252,13 @@ assert(getChatAction(OWNER)?.email?.draftId === lee.id, "the newer draft is the 
 
 // T01: with a draft open, the turn goes to the model, uninterrupted and with nothing found
 // by its wording attached.
-const grounded = applyOwnerContextTurn(OWNER, INCIDENT, nextMessageId(), undefined, { deferEmailProse: true });
-assert(leftToModel(grounded), `T01 the open draft is not interrupted and nothing is attached: ${JSON.stringify(grounded)}`);
+assert(leftToModel(OWNER, INCIDENT, nextMessageId()), "T01 the open draft is not interrupted and nothing is attached");
 
 // T02: with nothing to be about, it is still the model's to read (and to ask about when
 // unclear), and forwarded text is never his request.
 const unrelatedChat = OWNER + 1;
-const ungrounded = applyOwnerContextTurn(unrelatedChat, INCIDENT, 1, undefined, { deferEmailProse: true });
-assert(leftToModel(ungrounded), `T02 no code-written question: ${JSON.stringify(ungrounded)}`);
-const forwarded = applyOwnerContextTurn(unrelatedChat, INCIDENT, 1, undefined, { forwarded: true });
-assert(leftToModel(forwarded), "T02 forwarded text is never his request");
+assert(leftToModel(unrelatedChat, INCIDENT, 1), "T02 no code-written question");
+// Forwarded text is never his request: bot.ts does not even record it (test-telegram-turn).
 
 // T03: the model sees the active draft by its record (id, mailbox, lifecycle, people,
 // subject, current body), told it authorizes nothing; the send list marks the same draft.
@@ -387,8 +386,7 @@ assert(lineFor(sendList, lee.id).includes("the ACTIVE EMAIL in this conversation
   assert(!activeEditableEmail(detour) && !formatPendingAction(detour!).includes("ACTIVE EMAIL"),
     "T09 during the calendar detour no draft is the active email");
   assert(lineFor(formatPendingDraftContext(confirmation()), kept.id) !== "", "T09 the draft is still reachable by its card");
-  const afterDetour = applyOwnerContextTurn(OWNER, HISTORY_QUESTION, nextMessageId(), undefined, { deferEmailProse: true });
-  assert(leftToModel(afterDetour), `T09 after a task switch the question is the model's: ${JSON.stringify(afterDetour)}`);
+  assert(leftToModel(OWNER, HISTORY_QUESTION, nextMessageId()), "T09 after a task switch the question is the model's");
   const current = stored(kept.id);
   focusSelectedDraft(OWNER, { draftId: kept.id, to: current.to, cc: current.cc, subject: current.subject, body: current.body, account: "work" });
   assert(activeEditableEmail(getChatAction(OWNER))?.draftId === kept.id, "T09 returning to the draft makes it active again");
@@ -447,44 +445,16 @@ const testDraft = await draft("lee@zeta.example", "Test", "This is a test email.
     "T13 an unchanged write is reported as unchanged");
 }
 
-// T14: a contextual rewrite that also sets a subject is one writer call, as a revision: the
-// writer sees the current subject and body, and the new subject only as settled, not as a
-// reason to rewrite. The draft keeps its meaning.
+// T14: a subject change is the model's update_draft with only the subject: the body stays
+// exactly as Gmail holds it. (T15, code composing versus revising, went with the code writer.)
 {
   const linked = await draft("ravi@eta.example", "Test", "This is a test email.");
   assert(getChatAction(OWNER)?.email?.draftId === linked.id, "T14 the new draft is the chat's open email");
-  writer = (facts) => ({
-    subject: "Let's discuss this in our meeting",
-    body: /Current body:\n([\s\S]*?)\n\nVishnu's correction/.exec(facts)?.[1]?.trim() ?? "",
-  });
-  const before = writerCalls.length;
-  const result = await tryReviseLinkedDraft(OWNER, "Make it shorter", new Date(), { subject: "Meeting discussion" });
-  assert(writerCalls.length === before + 1, `T14 one writer call: ${writerCalls.length - before}`);
-  const call = writerCalls.at(-1)!;
-  const facts = contentOf(call);
-  assert(call.system.cacheable.includes("This is a revision, not a new email") &&
-    call.system.cacheable.includes("A new subject line is not a reason to change what the body says"), "T14 the writer is told it is revising");
-  assert(facts.includes("Current subject: Test") &&
-    facts.includes("New subject (already set, not a reason to change the body): Meeting discussion") &&
-    !facts.includes("Current subject: Meeting discussion") && facts.includes("Current body:\nThis is a test email."),
-    `T14 the facts separate the current email from the new subject: ${facts}`);
+  const before = stored(linked.id);
+  const result = JSON.parse(await updateDraft({ draft_id: linked.id, subject: "Meeting discussion" }, turn(INCIDENT))) as { changed: string[] };
   const now = stored(linked.id);
-  assert(result.kind === "handled" && now.subject === "Meeting discussion" && normal(now.body) === "This is a test email.",
-    `T14 the subject changes and the body keeps its meaning: ${JSON.stringify(now)}`);
-}
-
-// T15: composing and revising are distinguished by the caller's records, not by his words:
-// each is one call on the same draft-revision job, with its own rules.
-{
-  writer = () => ({ subject: "S", body: "B" });
-  const before = writerCalls.length;
-  await composeWithEmailAgent("Tell Lee the pilot starts Monday.");
-  await composeWithEmailAgent("Current body:\nThe pilot starts Monday.\n\nVishnu's correction:\nshorter", undefined, "revise");
-  const [composed, revised] = writerCalls.slice(before);
-  assert(writerCalls.length === before + 2 && composed?.role === JOB.draftRevision && revised?.role === JOB.draftRevision,
-    "T15 one call each, on the configured draft-revision job (no model id in code)");
-  assert(!composed!.system.cacheable.includes("This is a revision") && revised!.system.cacheable.includes("This is a revision, not a new email"),
-    "T15 the revision rules apply only to a revision");
+  assert(now.subject === "Meeting discussion" && now.body === before.body && now.to === before.to && JSON.stringify(result.changed) === '["subject"]',
+    `T14 the subject changes and the body is untouched: ${JSON.stringify({ now, changed: result.changed })}`);
 }
 
 // T16: what changed is decided field by field from the records.
@@ -1015,46 +985,8 @@ const tess = await draft("tess@sigma.example", "Agenda", tessBody);
   assert(reply.includes("The draft changed since I read it, so its body was not changed.") && !INTERNAL_MARKS.test(reply), `T35 told plainly: ${reply}`);
 }
 
-// T36: the quick rewrite (tryReviseLinkedDraft) never writes a body it could not see or
-// return whole, or one Gmail no longer holds. (a) A draft too long for the writer goes to the
-// read-and-version path with no writer call and no write. (b) A writer reply cut at its
-// length limit writes nothing. (c) His Gmail edit made during the rewrite is kept.
-{
-  const longNote = ["Hi Uma,", ...longPoints(80), LONG_TAIL].join("\n\n");
-  assert(longNote.length > 6000 && longNote.length <= DRAFT_READ_LIMIT, `the long note fits read_draft but not the writer: ${longNote.length}`);
-  const uma = await draft("uma@tau.example", "Long note", longNote);
-  const calls = writerCalls.length;
-  const handed = await tryReviseLinkedDraft(OWNER, "Make it shorter");
-  assert(handed.kind === "miss" && handed.scope === undefined && handed.note.includes("call read_draft") &&
-    writerCalls.length === calls && normal(stored(uma.id).body) === normal(longNote),
-    `T36a handed over with no writer call and no write: ${JSON.stringify(handed)}`);
-
-  const vicBody = "Hi Vic,\n\nThe visit is on Tuesday at 10.";
-  const vic = await draft("vic@upsilon.example", "Visit", vicBody);
-  writerCut = true;
-  let cut: Awaited<ReturnType<typeof tryReviseLinkedDraft>>;
-  try {
-    cut = await tryReviseLinkedDraft(OWNER, "Make it shorter");
-  } finally {
-    writerCut = false;
-  }
-  assert(cut.kind === "miss" && normal(stored(vic.id).body) === normal(vicBody), `T36b a cut writer reply writes nothing: ${JSON.stringify(cut)}`);
-
-  const defaultWriter = writer;
-  const meanwhile = "Hi Vic,\n\nThe visit moved to Wednesday at 11.";
-  writer = () => {
-    drafts.set(vic.id, { ...stored(vic.id), body: meanwhile });
-    return { subject: "Visit", body: "Hi Vic,\n\nVisit: Tuesday, 10." };
-  };
-  let raced: Awaited<ReturnType<typeof tryReviseLinkedDraft>>;
-  try {
-    raced = await tryReviseLinkedDraft(OWNER, "Make it shorter");
-  } finally {
-    writer = defaultWriter;
-  }
-  assert(raced.kind === "miss" && raced.scope === "read_only" && raced.note === "The draft changed since I read it, so its body was not changed." &&
-    normal(stored(vic.id).body) === normal(meanwhile), `T36c his Gmail edit during the rewrite is kept: ${JSON.stringify(raced)}`);
-}
+// T36 went with the quick rewrite in code: every body change is now update_draft, whose
+// whole-body and version checks T35 and T40 cover.
 
 // ---- Independent review of #53, P2.1: only a real referent demotes history ----
 // The email a turn is about is the chat's open editable email, or the pending draft whose
@@ -1069,8 +1001,7 @@ const tess = await draft("tess@sigma.example", "Agenda", tessBody);
   assert(!activeEditableEmail(getChatAction(OWNER)), "T37 no email is open in the chat");
   const live = formatPendingDraftContext(confirmation());
   assert(lineFor(live, tess.id) !== "", `T37 approval cards are still live: ${live.slice(0, 300)}`);
-  const asked = applyOwnerContextTurn(OWNER, HISTORY_QUESTION, nextMessageId(), undefined, { deferEmailProse: true });
-  assert(leftToModel(asked), `T37 a leftover card does not turn it into a code question: ${JSON.stringify(asked)}`);
+  assert(leftToModel(OWNER, HISTORY_QUESTION, nextMessageId()), "T37 a leftover card does not turn it into a code question");
 }
 
 // T38: a genuine active draft and a history question. The turn is not interrupted, the
@@ -1079,8 +1010,7 @@ const tess = await draft("tess@sigma.example", "Agenda", tessBody);
   const wren = await draft("wren@psi.example", "Workshop dates", "Hi Wren,\n\nThe workshop runs on 9 and 10 May.");
   const before = JSON.stringify(stored(wren.id));
   assert(activeEditableEmail(getChatAction(OWNER))?.draftId === wren.id, "T38 the new draft is the active email");
-  const result = applyOwnerContextTurn(OWNER, HISTORY_QUESTION, nextMessageId(), undefined, { deferEmailProse: true });
-  assert(leftToModel(result), `T38 the history question is the model's: ${JSON.stringify(result)}`);
+  assert(leftToModel(OWNER, HISTORY_QUESTION, nextMessageId()), "T38 the history question is the model's");
   assert(formatPendingAction(getChatAction(OWNER)!).includes(`"draft_id":"${wren.id}"`), "T38 the model's ACTIVE EMAIL is that draft");
   assert(JSON.stringify(stored(wren.id)) === before, "T38 nothing was written");
 }
@@ -1095,10 +1025,8 @@ const tess = await draft("tess@sigma.example", "Agenda", tessBody);
   assert(cardMessage, "T39 the older draft's card is on record");
   const replyId = nextMessageId();
   bindRepliedMessageForTurn(OWNER, replyId, cardMessage);
-  const replied = applyOwnerContextTurn(OWNER, HISTORY_QUESTION, replyId, undefined, { deferEmailProse: true });
-  const notReplied = applyOwnerContextTurn(OWNER, HISTORY_QUESTION, nextMessageId(), undefined, { deferEmailProse: true });
-  assert(leftToModel(replied), `T39 a reply to the card goes to the model: ${JSON.stringify(replied)}`);
-  assert(leftToModel(notReplied), `T39 without the reply, too: ${JSON.stringify(notReplied)}`);
+  assert(leftToModel(OWNER, HISTORY_QUESTION, replyId), "T39 a reply to the card goes to the model");
+  assert(leftToModel(OWNER, HISTORY_QUESTION, nextMessageId()), "T39 without the reply, too");
 }
 
 // ---- Independent review of #53, P2.2: one complete-body rule on every revision path ----
@@ -1216,6 +1144,7 @@ const editTurn = (prompt: string) => runAgent(prompt, {
   assert(readPast.includes("Body version: none") && readPast.includes("[truncated]"), "T41b one character past the limit, read_draft cuts it with no version");
 }
 
+assert(writerCalls.length === 0, `no email was composed or rewritten in code (${writerCalls.length} writer call(s))`);
 setCompleteForTests(undefined);
 console.log = log;
 console.log("draft fidelity checks passed (T01–T41).");

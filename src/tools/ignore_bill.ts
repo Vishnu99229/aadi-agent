@@ -8,21 +8,13 @@ import {
 import {
   applyIgnore,
   confirmationForIgnore,
-  looksLikeIgnoreInstruction,
-  negatesIgnore,
-  negatesSkip,
-  NOTHING_IGNORED,
-  NOTHING_SKIPPED,
   ownerMayChangeIgnore,
-  saysAll,
 } from "../ignore.js";
 import { canonicalBiller, normalizeBillerKey } from "../bill_aliases.js";
 import type { IgnoreCandidate } from "../ignore.js";
 import {
   ignoreCandidates,
   ignoreChosen,
-  leavesSomeOut,
-  parseIgnoreAnswer,
   savePendingIgnoreQuestion,
 } from "../ignore_pending.js";
 import { addOneMonthYmd } from "../bill_cycle.js";
@@ -33,7 +25,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "ignore_bill",
   description:
-    "Stop tracking a biller. Default is permanent: existing and future matching bills stay stored but drop out of reminders, briefs and weekly reviews until he asks to resume. Does not mark the bill paid. Only skip the current cycle (and create next month's row) when he clearly said this month or this cycle.",
+    "Stop tracking a biller. Default is permanent: existing and future matching bills stay stored but drop out of reminders, briefs and weekly reviews until he asks to resume. Does not mark the bill paid. Call it only when, reading his message and the conversation, he wants it done now: not when he says not to, asks what would happen, or quotes or forwards someone else's words. Set skip_cycle only when he means just this month or this cycle.",
   inputSchema: {
     type: "object",
     properties: {
@@ -45,16 +37,21 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       skip_cycle: {
         type: "boolean",
         description:
-          "True only when he asked to skip this month or this cycle, not to ignore the biller going forward.",
+          "True only when he means to skip this month or this cycle, not to ignore the biller going forward.",
       },
       all_matches: {
         type: "boolean",
-        description: "Ignore every biller the query matches in one go. Honoured only when his own words say all, every or both.",
+        description: "True when he means every biller the query matches.",
       },
       bill_ids: {
         type: "array",
         items: { type: "number" },
         description: "Ids from a list you showed him, when he picked some of them: those billers are ignored in one go.",
+      },
+      excluded_bill_ids: {
+        type: "array",
+        items: { type: "number" },
+        description: "With bill_ids: ids of matches he explicitly left out.",
       },
     },
     required: ["query"],
@@ -83,20 +80,9 @@ function billCandidate(bill: BillRecord): IgnoreCandidate {
   };
 }
 
-function wantsCycleSkip(query: string, skipCycle: boolean, userText: string): boolean {
-  if (skipCycle) {
-    return true;
-  }
-  const text = `${userText} ${query}`;
-  return (
-    /\b(?:this month|this cycle|just this(?:\s+one)?|for this month)\b/i.test(text) &&
-    !/\bpermanent(?:ly)?\b/i.test(text)
-  );
-}
-
 export function handler(input: unknown, turn: ToolTurn = { iteration: 1, calledTools: [] }): string {
   try {
-    const values = input as { query?: unknown; skip_cycle?: unknown; all_matches?: unknown; bill_ids?: unknown };
+    const values = input as { query?: unknown; skip_cycle?: unknown; all_matches?: unknown; bill_ids?: unknown; excluded_bill_ids?: unknown };
     if (typeof values.query !== "string" || !values.query.trim()) {
       throw new Error("query must be a non-empty string.");
     }
@@ -105,23 +91,14 @@ export function handler(input: unknown, turn: ToolTurn = { iteration: 1, calledT
     if (!ownerMayChangeIgnore(turn)) {
       return "Ignore preferences can only be changed from Vishnu's own chat or voice message.";
     }
-    if (wantsCycleSkip(query, values.skip_cycle === true, userText)) {
-      // "don't skip netflix this month" skips nothing; "don't ignore it, just skip it" still skips.
-      return negatesSkip(userText) ? toolOutcome("cancelled", NOTHING_SKIPPED) : skipCurrentCycle(query);
+    // Whether he wants it at all, and for one cycle or for good, is the model's reading
+    // of his message, passed as skip_cycle; nothing here reads his wording.
+    if (values.skip_cycle === true) {
+      return skipCurrentCycle(query);
     }
-    if (
-      userText &&
-      !looksLikeIgnoreInstruction(userText) &&
-      !/\b(?:ignore|skip|dismiss|drop|clear)\b/i.test(userText)
-    ) {
-      return "Ignore preferences can only be changed from Vishnu's own instruction in this turn.";
-    }
-    // "don't ignore the netflix bill" changes nothing, single bill or several: the
-    // one shared check, counting a negation only when it governs the verb.
-    if (negatesIgnore(userText)) {
-      return toolOutcome("cancelled", NOTHING_IGNORED);
-    }
-    const ids = Array.isArray(values.bill_ids) ? values.bill_ids.filter((id): id is number => typeof id === "number") : [];
+    const idsOf = (value: unknown) => Array.isArray(value) ? value.filter((id): id is number => typeof id === "number") : [];
+    const ids = idsOf(values.bill_ids);
+    const excludedIds = idsOf(values.excluded_bill_ids);
     const matches = searchUpcomingBills(query);
     if (matches.length > 1) {
       const billers = new Set(matches.map((bill) => normalizeBillerKey(canonicalBiller(bill.biller))));
@@ -149,21 +126,14 @@ export function handler(input: unknown, turn: ToolTurn = { iteration: 1, calledT
             remember();
             return toolOutcome("refused", `None of those ids is in the matching bills. Which one should I ignore?\n${formatMatchList(matches)}`);
           }
-          return choose(picked.map(billCandidate));
+          return choose(
+            picked.map(billCandidate),
+            matches.filter((bill) => excludedIds.includes(bill.id)).map(billCandidate),
+          );
         }
-        // Every matching biller at once, only when his own words say so. "All, not
-        // the LinkedIn one" leaves that one out; if the exception can't be read, ask.
-        if (saysAll(userText)) {
-          if (!leavesSomeOut(userText)) {
-            return ignoreCandidates(shown, userText, authRef, matches.length);
-          }
-          const answer = parseIgnoreAnswer(userText, shown);
-          if (answer.kind === "some") {
-            return choose(
-              answer.indexes.map((index) => shown[index]!),
-              (answer.excluded ?? []).map((index) => shown[index]!),
-            );
-          }
+        // Every matching biller at once, when the model read that he meant all of them.
+        if (values.all_matches === true) {
+          return ignoreCandidates(shown, userText || query, authRef, matches.length);
         }
         // Ask, and remember exactly what was shown: his next message answers it.
         remember();

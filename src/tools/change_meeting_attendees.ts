@@ -42,7 +42,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "change_meeting_attendees",
   description:
-    "Add, remove or replace a guest on an existing meeting when Vishnu asks for that guest change in this message. Use it only when his request is about a meeting's guests; \"add X\" during an email draft is about the email (update_draft), and anything unclear is a question to him, not a call. Pass the person as he wrote them. Pass meeting with the title or day he used; leave it out only when the chat is working on one meeting right now. The tool picks the meeting, never an older remembered one unless he named it; several matches come back as a question. Google sends the guests an update unless he asked for it quietly. Report the result as returned: never say a guest was changed unless it returned \"Updated <meeting>\".",
+    "Add, remove or replace a guest on an existing meeting when Vishnu asks for that guest change in this message. Use it only when his request is about a meeting's guests; \"add X\" during an email draft is about the email (update_draft), and anything unclear is a question to him, not a call. Pass the person as he wrote them. Pass meeting with the title or day he used; leave it out only when the chat is working on one meeting right now. The tool picks the meeting, never an older remembered one unless he named it; several matches come back as a question. Set notify from what he asked: none when he wants it done quietly, external_only for guests outside Google Calendar only, all to tell everyone; otherwise default (a new guest is invited). Report the result as returned: never say a guest was changed unless it returned \"Updated <meeting>\".",
   inputSchema: {
     type: "object",
     properties: {
@@ -62,6 +62,16 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       meeting: {
         type: "string",
         description: "The meeting's title and/or day as he named it, for example \"Acme sync on Friday\". Omit when he did not name one.",
+      },
+      calendar: {
+        type: "string",
+        enum: ["work", "personal"],
+        description: "Only when he named the calendar.",
+      },
+      notify: {
+        type: "string",
+        enum: ["default", "all", "external_only", "none"],
+        description: "Who Google should notify, from what he asked. default when he said nothing about it.",
       },
     },
     required: ["operation", "person"],
@@ -112,7 +122,8 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     chatId: turn.confirmation.chatId,
     edit,
     meeting: typeof values.meeting === "string" ? values.meeting : undefined,
-    ownerText: turn.userText ?? "",
+    notify: values.notify === "all" || values.notify === "external_only" || values.notify === "none" ? values.notify : "default",
+    accountId: values.calendar === "work" || values.calendar === "personal" ? values.calendar : undefined,
     confirmation: turn.confirmation,
   });
   switch (result.kind) {

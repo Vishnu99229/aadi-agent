@@ -25,7 +25,6 @@ import {
   recordSalesPitchScan,
   reproposeDeclinedSalesSequence,
   SALES_SEQUENCE_DECLINED,
-  SALES_SEQUENCE_STEP_COUNT,
   salesSequenceStepCap,
   setSalesSequenceCardMessage,
   setProposedSalesSequenceSettings,
@@ -52,14 +51,13 @@ import {
   allowOwnerChatStartSequence,
   allowOwnTurnSequenceEnrollment,
 } from "./security/send_approval.js";
-import { allowInboundCommands } from "./security/owner_lock.js";
 import { everyMs, type IntervalJob } from "./scheduler.js";
 import { installCaptionEditFallback, installOutgoingTextGuard } from "./telegram_io.js";
 import { assertTestSeam } from "./test_seam.js";
 import { holdForVoiceNote, shortCardText } from "./voice_cards.js";
 import type { ToolTurn } from "./tools/index.js";
 import {
-  emailCardAcknowledgement, emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget, oneLine,
+  emailCardAcknowledgement, emailProviderWrite, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget, oneLine,
   recordEmailOutcome, requireWritableEmailTurn,
 } from "./email_outcomes.js";
 import {
@@ -727,119 +725,6 @@ function revivable(row: SalesSequenceRecord): boolean {
   );
 }
 
-/** An explicit owner request replaces the classifier, never the card: it only
- *  shows a Start card, and every guard is checked again when he taps Start. */
-export async function requestSequenceCard(
-  rawTarget: string,
-  api: Api = telegram,
-): Promise<string> {
-  const target = rawTarget.replace(/["\\]/g, " ").replace(/\s+/g, " ").trim();
-  if (!target) {
-    return "Who should the sequence be for? Give me a name, company or email.";
-  }
-  const { account, assessedThreads } = await emailProviderRead(async () => {
-    const { account, gmail } = await workGmail();
-    const ownAddress = await ownAddressOf(gmail);
-    const selfAddresses = await loadFollowupSelfAddresses();
-    const listed = await gmail.users.messages.list({
-      userId: "me",
-      q: `in:sent newer_than:${EXPLICIT_LOOKBACK_DAYS}d to:"${target}"`,
-      maxResults: 25,
-    });
-    const threadIds = [
-      ...new Set(
-        (listed.data.messages ?? [])
-          .map((message) => message.threadId)
-          .filter((id): id is string => Boolean(id)),
-      ),
-    ].slice(0, EXPLICIT_THREAD_LIMIT);
-
-    const assessedThreads: ThreadAssessment[] = [];
-    for (const threadId of threadIds) {
-      const assessed = await assessLive(gmail, threadId, selfAddresses, ownAddress, {
-        ignoreSequence: (row) => row.thread_id === threadId && revivable(row),
-      });
-      if (assessed) {
-        assessedThreads.push(assessed);
-      }
-    }
-    return { account, assessedThreads };
-  }, "I couldn't read work Sent mail. No sequence was enrolled.", { account: "work", recipient: target });
-  assessedThreads.sort((left, right) => right.sentAt.getTime() - left.sentAt.getTime());
-  if (assessedThreads.length === 0) {
-    return `Not started: I found no email to "${target}" in your work Sent mail from the last ${EXPLICIT_LOOKBACK_DAYS} days.`;
-  }
-
-  const eligible = assessedThreads.filter((item) => !item.exclusion && item.prospect);
-  if (eligible.length === 0) {
-    const newest = assessedThreads[0]!;
-    const who = newest.prospect?.email ?? newest.recipientDomain;
-    return `Not started for ${who} ('${newest.subject}'): ${EXCLUSION_LABELS[newest.exclusion ?? "no_external_recipient"]}.`;
-  }
-
-  const newestByProspect = new Map<string, ThreadAssessment>();
-  for (const item of eligible) {
-    const email = item.prospect!.email;
-    if (!newestByProspect.has(email)) {
-      newestByProspect.set(email, item);
-    }
-  }
-  if (newestByProspect.size > 1) {
-    const options = [...newestByProspect.values()].map(
-      (item) => `- ${prospectDisplay(item.prospect!.name, item.prospect!.email)} ('${item.subject}')`,
-    );
-    return `Not started: more than one person matches "${target}". Which one?\n${options.join("\n")}`;
-  }
-
-  const chosen = eligible[0]!;
-  const prospect = chosen.prospect!;
-  requireWritableEmailTurn();
-  const domain = domainOf(prospect.email);
-  const existing = getSalesSequenceByThread(chosen.threadId);
-  const row = !existing
-    ? createProposedSalesSequence({
-        threadId: chosen.threadId,
-        prospectEmail: prospect.email,
-        prospectDomain: domain,
-        prospectKey: prospectKey(prospect.email),
-        prospectName: prospect.name,
-        prospectCompany: companyFromDomain(domain, PERSONAL_DOMAINS),
-        subject: chosen.subject,
-        originalMessageId: chosen.latestSentId,
-        originalSentAt: chosen.sentAt.toISOString(),
-        manualFollowups: chosen.facts.manualFollowups,
-        classifierConfidence: null,
-        classifierReason: null,
-      })
-    : existing.status === "proposed"
-      ? existing
-      : reproposeDeclinedSalesSequence(existing.id);
-  if (!row) {
-    return `Not started for ${prospect.email}: ${EXCLUSION_LABELS.prospect_in_sequence}.`;
-  }
-  // The standard card shows the standard settings, so the row holds them too, and any
-  // earlier command card for it is out of date.
-  if (row.command_key) {
-    setProposedSalesSequenceSettings(row.id, { totalSteps: SALES_SEQUENCE_STEP_COUNT, stepDays: null, cta: null, commandKey: null });
-  }
-  const carded = getSalesSequence(row.id) ?? row;
-  noteEmailTarget("start_sequence", {
-    account: account.id, to: [carded.prospect_email], cc: [], thread_id: carded.thread_id,
-    email_id: carded.original_message_id, subject: carded.subject, intent: "standard_card",
-  });
-  const posted = await sendPitchCard(api, carded);
-  if (posted === "unconfirmed") return "Telegram didn't confirm the Start card. Check Telegram before requesting another card.";
-  if (posted === "refused") {
-    if (!existing) {
-      deleteProposedSalesSequence(row.id);
-    } else if (existing.status === "stopped") {
-      stopProposedSalesSequence(row.id, SALES_SEQUENCE_DECLINED);
-    }
-    return "Not started: the Start card wasn't posted. No sequence was enrolled.";
-  }
-  return `Start card sent for ${prospectLabel(row)} ('${row.subject}'). Nothing is enrolled unless Vishnu taps Start.`;
-}
-
 type CommandTurn = Pick<ToolTurn, "confirmation" | "userText" | "ownTurn" | "modelCalled">;
 type Mailbox = Pick<ParsedMailbox, "name" | "email">;
 type SendState = "pending" | "failed" | "unconfirmed" | "scheduled" | "sent";
@@ -915,15 +800,13 @@ function sequenceRequest(values: SequenceArguments): SequenceRequest | string {
   };
 }
 
-type SequenceDecision =
-  | { action: "standard_card"; person: string }
-  | {
-      action: "enroll" | "card";
-      via: SequenceRequest["source"];
-      person: string | null;
-      settings: CommandSettings;
-      reasons: string[];
-    };
+type SequenceDecision = {
+  action: "enroll" | "card";
+  via: SequenceRequest["source"];
+  person: string | null;
+  settings: CommandSettings;
+  reasons: string[];
+};
 
 function commandKeyOf(turn: CommandTurn): string | undefined {
   return turn.confirmation ? `msg:${turn.confirmation.chatId}:${turn.confirmation.messageId}` : undefined;
@@ -1124,9 +1007,6 @@ async function recordedThreadFor(
 /** Enrol or post a pre-filled card.
  *  The live exclusion check runs here, for both. */
 async function carryOutSequenceDecision(decision: SequenceDecision, carry: CarryContext): Promise<string> {
-  if (decision.action === "standard_card") {
-    return requestSequenceCard(decision.person, carry.api);
-  }
   const turn = carry.turn;
   const commandKey = carry.commandKey ?? commandKeyOf(turn);
   if (decision.via !== "prospect" && !carry.email) {
@@ -1378,19 +1258,6 @@ export async function offerFollowupsAfterCardSend(
   const request = sequenceRequest(values);
   if (typeof request === "string") return request;
   return runSequenceRequest({ ...request, preview: true }, { turn: {}, api: cardApi(), email: send, commandKey: stored.key }, send.recipient);
-}
-
-export async function handleSequenceCommand(ctx: Context): Promise<void> {
-  if (!allowInboundCommands(ctx.message)) {
-    await ctx.reply("A forwarded message can't start a sequence.");
-    return;
-  }
-  const target = typeof ctx.match === "string" ? ctx.match.trim() : "";
-  if (!target) {
-    await ctx.reply("Usage: /outbox <name, company or email>");
-    return;
-  }
-  await ctx.reply(await carryOutSequenceDecision({ action: "standard_card", person: target }, { turn: {}, api: ctx.api }));
 }
 
 export function registerSequenceDetection(api: Api): IntervalJob | undefined {

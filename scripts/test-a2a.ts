@@ -326,7 +326,6 @@ try {
     promptFile: "email.md",
     tools: [],
     noGoal: true,
-    routing: { patterns: [], commandKinds: [] },
     capabilities: [
       {
         name: "opening_hours",

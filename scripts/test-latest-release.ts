@@ -10,7 +10,7 @@
 import "dotenv/config";
 import { setToolInterceptorForTests } from "../src/agent.ts";
 import { localSpecialists, specialistFor } from "../src/agents/index.ts";
-import { pickRoute, runOwnerTurn, type Route } from "../src/agents/orchestrator.ts";
+import { runOwnerTurn, type Route } from "../src/agents/orchestrator.ts";
 import { allToolOwnership } from "../src/agents/registry.ts";
 import { setCompleteForTests, type CompleteParams } from "../src/llm.ts";
 import { isSuccessfulToolResult } from "../src/receipt.ts";
@@ -18,7 +18,6 @@ import { setReplyCheckerForTests, UNCONFIRMED_TEXT } from "../src/reply_checker.
 import {
   changelogTop,
   compareVersions,
-  isReleaseQuestion,
   kindOf,
   looksLikeSdk,
   parseRepo,
@@ -186,31 +185,8 @@ for (const bad of ["lumen", "https://evil.example/a/b", "a/..", "../../etc/passw
 }
 ok("changelogs in three formats; SDK repositories picked by name and organisation; only owner/name on github.com is accepted as a repository");
 
-// ---------------------------------------------------------------- wording and routing
+// ---------------------------------------------------------------- ownership
 
-for (const text of [
-  "Search the web for the latest A2A protocol release",
-  "What's the latest version of Kubernetes?",
-  "which is the current stable release of Node.js",
-  "what version of React is the newest",
-  "Is Postgres 18.1 out yet?",
-  "has TypeScript 6.0 been released",
-  "show me the changelog for Bun",
-]) {
-  assert(isReleaseQuestion(text), `"${text}" is a release question`);
-}
-for (const text of ["Has the client released the payment?", "draft a press release about the latest funding", "what's the latest on the Acme deal", "who won the match yesterday", "release the hold on my Thursday slot"]) {
-  assert(!isReleaseQuestion(text), `"${text}" is not a release question`);
-}
-const routeOf = (text: string) => {
-  const route = pickRoute(text, { mode: "full" });
-  return route.kind === "specialist" ? route.agentId : route.kind;
-};
-for (const text of ["What's the latest version of Kubernetes?", "which is the current stable release of Node.js", "Search the web for the latest A2A protocol release", "what is the newest release of the MCP spec"]) {
-  assert(routeOf(text) === "knowledge", `"${text}" goes to the Knowledge Agent (got ${routeOf(text)})`);
-}
-assert(routeOf("Has the client released the payment?") !== "knowledge", "a payment being released is not a Knowledge Agent question");
-assert(routeOf("email Priya the latest version of the pricing sheet") !== "knowledge", "a request that also sends stays with Aadi");
 const knowledge = specialistFor("knowledge")!;
 assert(knowledge.toolNames().includes("latest_release") && knowledge.toolNames().includes("web_search"), "the Knowledge Agent has both tools");
 const owner = allToolOwnership().find((entry) => entry.tool === "latest_release");
@@ -222,7 +198,7 @@ assert(
   "it is opened to other agents, as a read",
 );
 assert((FORWARDED_TOOLS as readonly string[]).includes("latest_release") && tools.latest_release !== undefined, "a forwarded message may use it, as it may web_search");
-ok("routing: a question about the latest version or release goes to the Knowledge Agent without the word \"search\"; payments and press releases do not");
+ok("ownership: latest_release is a Knowledge read, open to A2A and to forwarded messages; which questions are release questions is the model's reading (no word list)");
 
 // ---------------------------------------------------------------- the lookup, against a fake GitHub
 
@@ -374,16 +350,16 @@ const news = { title: "Lumen 1.0 launches", url: "https://technews.example/lumen
 const releasesPage = { title: "Releases · lumenproto/lumen", url: "https://github.com/lumenproto/lumen/releases", snippet: "" };
 setSearchProvidersForTests({ deepseek: async () => ({ hits: [blog, news, releasesPage] }) });
 const searchTurn = { iteration: 1, calledTools: ["web_search"] };
-const searched = await tools.web_search!.handler({ query: "latest Lumen protocol release" }, searchTurn);
+const searched = await tools.web_search!.handler({ query: "latest Lumen protocol release", release_lookup: true }, searchTurn);
 assert(searched.indexOf(releasesPage.url) < searched.indexOf(blog.url), "the project's own release page is listed before articles about it");
 assert(/RELEASE QUESTION:.*\n.*Call latest_release/.test(searched) && searched.includes("GitHub repositories in these results: lumenproto/lumen."), "the result says to check the release list and names the repository it saw");
-const viaHisWords = await tools.web_search!.handler({ query: "Lumen protocol" }, { ...searchTurn, userText: "what's the latest version of the Lumen protocol?" });
-assert(viaHisWords.includes("RELEASE QUESTION:"), "his own words make it a release question even when the query does not");
+const wordsAlone = await tools.web_search!.handler({ query: "latest Lumen protocol release" }, { ...searchTurn, userText: "what's the latest version of the Lumen protocol?" });
+assert(!wordsAlone.includes("RELEASE QUESTION:"), "his wording alone does nothing: release_lookup is the model's structured reading");
 const ordinary = await tools.web_search!.handler({ query: "Lumen conference dates" }, searchTurn);
 assert(ordinary === formatSearchToolResult({ ok: true, provider: "deepseek", hits: [blog, news, releasesPage], attempts: [] }), "any other search is returned exactly as before");
 assert(reposInUrls([blog.url, releasesPage.url, "https://github.com/topics/lumen", "https://github.com/lumenproto/lumen/issues/4"]).join(",") === "lumenproto/lumen", "repositories are read from GitHub URLs only");
 assert(releasePagesFirst([blog, { url: "https://github.com/a/b/blob/main/CHANGELOG.md" }, news])[0]!.url.endsWith("CHANGELOG.md"), "a changelog on GitHub counts as the project's own page");
-ok("web search: on a release question the project's own release page leads and the result tells the model to check the release list; other searches are unchanged");
+ok("web search: with release_lookup the project's own release page leads and the result tells the model to check the release list; other searches are unchanged");
 
 // ---------------------------------------------------------------- the whole turn, through the Knowledge Agent
 
@@ -420,18 +396,19 @@ const lastToolResult = (call: CompleteParams) => JSON.stringify(call.messages.at
 
 github(lumen(history));
 script = [
-  { tools: [{ name: "web_search", input: { query: "latest Lumen protocol release" } }] },
+  { tools: [{ name: "hand_off_to_agent", input: { agent: "knowledge", reason: "a release lookup" } }] },
+  { tools: [{ name: "web_search", input: { query: "latest Lumen protocol release", release_lookup: true } }] },
   { tools: [{ name: "latest_release", input: { project: "Lumen protocol", repo: "lumenproto/lumen" } }] },
   { text: "The latest stable release of the Lumen protocol is v1.0.1, published 28 May 2026. It is a patch on the 1.x line; the latest major release is v1.0.0 (12 March 2026)." },
 ];
 const turn = await ask("Search the web for the latest Lumen protocol release");
-assert(turn.route?.kind === "specialist" && turn.route.agentId === "knowledge", "the Knowledge Agent took the turn");
-assert(modelCalls[0]!.tools.some((tool) => "name" in tool && tool.name === "latest_release"), "and was offered latest_release");
-assert(/RELEASE QUESTION/.test(lastToolResult(modelCalls[1]!)) && /lumenproto\/lumen/.test(lastToolResult(modelCalls[1]!)), "after searching it was told to check the release list");
-assert(/Latest stable release: v1\.0\.1, published 28 May 2026/.test(lastToolResult(modelCalls[2]!)), "the release list gave it the answer");
+assert(turn.route?.kind === "specialist" && turn.route.agentId === "knowledge", "Aadi handed the turn to the Knowledge Agent");
+assert(modelCalls[1]!.tools.some((tool) => "name" in tool && tool.name === "latest_release"), "which was offered latest_release");
+assert(/RELEASE QUESTION/.test(lastToolResult(modelCalls[2]!)) && /lumenproto\/lumen/.test(lastToolResult(modelCalls[2]!)), "after searching it was told to check the release list");
+assert(/Latest stable release: v1\.0\.1, published 28 May 2026/.test(lastToolResult(modelCalls[3]!)), "the release list gave it the answer");
 assert(turn.reply.includes("https://github.com/lumenproto/lumen/releases/tag/v1.0.1") && turn.reply.includes("CHANGELOG.md"), `the reply cites the official release page and changelog (${turn.reply.slice(-200)})`);
 assert(!turn.reply.includes(blog.url) && !turn.reply.includes(news.url), "and not the articles it did not use");
-ok("the turn: \"Search the web for the latest … release\" → Knowledge Agent → web_search → latest_release → an answer citing the official release page and changelog, not the articles");
+ok("the turn: \"Search the web for the latest … release\" → Aadi hands off to Knowledge → web_search → latest_release → an answer citing the official release page and changelog, not the articles");
 
 github(lumen(history));
 script = [

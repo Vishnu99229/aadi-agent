@@ -67,7 +67,7 @@ export const CACHEABLE_TOOLS: readonly string[] = Object.keys(CACHE_POLICIES);
 /** The extra argument a cacheable tool takes to skip the cache. */
 export const FRESH_PROPERTY = {
   type: "boolean",
-  description: "Set true only when the latest data matters (something just changed, or Vishnu asked for fresh results). Skips Aadi's shared cache.",
+  description: "Set true when the latest data matters: something just changed, or he wants the current state (checking again, anything new). Skips Aadi's shared cache.",
 } as const;
 
 /** Email write tools take this to clear one prior recovery after a genuine retry. */
@@ -90,16 +90,6 @@ export function ttlSeconds(tool: string): number {
     }
   }
   return policy.ttlSeconds;
-}
-
-/** Data that goes stale when something happens in Vishnu's day. */
-export const VOLATILE: ReadonlySet<Freshness> = new Set(["gmail", "calendar", "contact", "account", "build"]);
-
-/** His own words asking for the current state ("check again", "any new mail now?"). */
-const WANTS_FRESH = /\b(?:again|now|latest|newest|new|just|refresh|re-?check|any updates?|still|yet|right now|currently)\b/i;
-
-export function ownerWantsFresh(ownerText: string | undefined): boolean {
-  return typeof ownerText === "string" && WANTS_FRESH.test(ownerText);
 }
 
 export function cacheEnabled(): boolean {

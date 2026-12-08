@@ -720,8 +720,7 @@ async function captureCalls(
 const own = { ownMessage: true, memoryToolRan: false };
 const longText = `${MARKER} the Shriram pilot kicks off in January with three branches`;
 setRoleModel(JOB.memoryAutosave, "anthropic", "test-model-b", "test");
-assert(autoCaptureSkip("/memory show me everything", own) === "slash_command", "a slash command is skipped");
-assert(await captureCalls("/memory show me everything you have", own) === 0, "no model call on a slash command");
+assert(autoCaptureSkip(`/${longText}`, own) === undefined, "a leading slash is ordinary text: there are no slash commands");
 assert(await captureCalls(wrapForwardedContent(longText), { ownMessage: false, memoryToolRan: false }) === 0, "no model call on a forwarded email");
 assert(ranMemoryTool([{ tool: "list_events" }, { tool: "save_memory" }]), "a turn that saved ran a memory tool");
 assert(!ranMemoryTool([{ tool: "list_events" }]), "a turn without one did not");

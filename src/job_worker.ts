@@ -35,11 +35,7 @@ import {
   matchJob,
   parseDependsOn,
   parseDoneCondition,
-  parseJobCommand,
   parseResultRef,
-  isStandaloneEmailDraft,
-  looksLikeBigJob,
-  referencesDocument,
   withoutDocumentExtraction,
   type PlannedJob,
 } from "./job_logic.js";
@@ -644,22 +640,20 @@ export function persistPlannedJob(
   return job;
 }
 
-export async function tryStartBigJob(input: {
+/**
+ * Starts a multi-step job (read a long document, answer every question, extract,
+ * summarise, draft, create tasks) after the model decided that is what he asked for
+ * (manage_big_job). The planner model writes the steps; nothing here reads his wording.
+ */
+export async function startBigJob(input: {
   ownerText: string;
   chatId: number;
   api: Api;
-  chunkCount?: number;
-}): Promise<string | undefined> {
-  const upload = getRecentUpload();
+  useRecentUpload: boolean;
+}): Promise<string> {
+  const upload = input.useRecentUpload ? getRecentUpload() : undefined;
   const document = upload ? getDocument(upload.documentId) : undefined;
-  const chunks =
-    input.chunkCount ??
-    (document ? documentChunkCount(document.extracted_text) : 0);
-  // A dictated email, including "show me the draft for review", is the Email
-  // Agent's draft. A recent upload he did not mention is not a document to extract.
-  if (isStandaloneEmailDraft(input.ownerText) || !looksLikeBigJob(input.ownerText, referencesDocument(input.ownerText) ? chunks : 0)) {
-    return undefined;
-  }
+  const chunks = document ? documentChunkCount(document.extracted_text) : 0;
   const plan = withoutDocumentExtraction(
     await planJobFromOwnerMessage(input.ownerText, {
       documentId: document?.id,
@@ -669,8 +663,8 @@ export async function tryStartBigJob(input: {
     }),
     Boolean(document),
   );
-  if (plan.steps.length === 0 || plan.steps.every((step) => step.type === "draft")) {
-    return undefined;
+  if (plan.steps.length === 0) {
+    return "Not started: the planner returned no steps for this job. Nothing changed.";
   }
   const job = persistPlannedJob(input.ownerText, plan, { chatId: input.chatId });
   const text = formatPlanMessage(plan);
@@ -684,23 +678,19 @@ export async function tryStartBigJob(input: {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`job plan send failed (${errorType}).`);
   }
-  await processNextJobStep();
-  return text;
+  // Keep going with the steps now, rather than at the next minute tick.
+  void nudgeJobWorker().catch(() => undefined);
+  return `Started job #${job.job_id}. Its plan is now in the chat:\n${text}`;
 }
 
-export function handleJobChatCommand(text: string): string | undefined {
-  const command = parseJobCommand(text);
-  if (!command) {
-    return undefined;
-  }
+/** Cancels or continues a job by id (or the only active one), as the model chose. */
+export function changeBigJob(action: "cancel" | "continue", jobId?: number): string {
   const jobs = listJobs(30);
-  const job = matchJob(jobs, command);
+  const job = matchJob(jobs, { jobId });
   if (!job) {
-    return command.action === "cancel"
-      ? "Which job should I cancel? Use /jobs."
-      : "Which job should I continue? Use /jobs.";
+    return `Which job? ${jobId ? `No job #${jobId}.` : "More than one or no job is active."}\n${formatJobsList(jobs.slice(0, 10))}`;
   }
-  if (command.action === "cancel") {
+  if (action === "cancel") {
     updateJob(job.job_id, { status: "cancelled" });
     for (const step of listJobSteps(job.job_id)) {
       if (step.status === "pending" || step.status === "running") {
@@ -721,6 +711,7 @@ export function handleJobChatCommand(text: string): string | undefined {
     budgetUsd: job.budget_usd + DEFAULT_JOB_BUDGET_USD,
   });
   logJob(job.job_id, "-", "continued");
+  void nudgeJobWorker().catch(() => undefined);
   return `Continuing ${job.title}. Raised the cap by $${DEFAULT_JOB_BUDGET_USD.toFixed(2)}.`;
 }
 

@@ -11,7 +11,6 @@ import { config } from "./config.js";
 import { searchHistory } from "./embeddings.js";
 import { offerRelationshipMemory } from "./memory.js";
 import { buildRelationshipFact } from "./memory_logic.js";
-import { routeMiss, type PreRouteResult } from "./pre_route.js";
 import {
   countMeetingAutoSendsToday,
   createMeetingPendingBooking,
@@ -20,7 +19,6 @@ import {
   deleteMeetingDraftIntent,
   getMeetingCardState,
   getMeetingDraftIntent,
-  getMeetingInbound,
   getMeetingPendingBooking,
   getMeetingProposal,
   getLatestMeetingProposalByThread,
@@ -2346,30 +2344,29 @@ async function cancelSentBooking(ctx: Context, bookingId: number): Promise<void>
   await ctx.reply("Meeting cancelled.");
 }
 
-export async function tryHandleMeetingChat(
-  ctx: Context,
-  text: string,
-): Promise<PreRouteResult | "completed" | undefined> {
-  const propose = text.match(/^propose slots to\s+(\S+@\S+)/i);
-  const find = text.match(
-    /^find\s+(\d+)\s*min(?:utes)?\s+with\s+(\S+@\S+)(?:\s+(.+))?$/i,
-  );
-  if (!propose && !find) {
-    return undefined;
-  }
-  const email = normalizeEmail(propose?.[1] ?? find?.[2] ?? "");
+/**
+ * Posts a meeting card offering time slots to one person, for Vishnu to send with its
+ * buttons (propose_meeting_slots). The model decided he wants this; the address is
+ * checked by the tool, and nothing is emailed until he taps.
+ */
+export async function postMeetingSlotsCard(
+  api: Api,
+  input: { email: string; durationMinutes?: number; windowHint?: string },
+): Promise<string> {
+  const email = normalizeEmail(input.email);
   if (!email) {
-    return routeMiss("The meeting-card command did not contain a usable email address.", { scope: "read_only" });
+    return "Not posted: that is not a usable email address.";
   }
-  const duration = find ? Number(find[1]) : config.meetingDefaultMinutes;
-  const windowHint = find?.[3]?.trim() || "next week";
+  const duration = input.durationMinutes && Number.isFinite(input.durationMinutes) && input.durationMinutes > 0
+    ? Math.round(input.durationMinutes)
+    : config.meetingDefaultMinutes;
   const inbound = insertMeetingInbound({
     messageId: `manual:${randomUUID()}`,
     threadId: `manual:${randomUUID()}`,
     processedAs: "card",
   });
   if (!inbound) {
-    return routeMiss("No meeting card could be created for this request.", { scope: "read_only" });
+    return "Not posted: no meeting card could be created.";
   }
   const card: CardPayload = {
     fromEmail: email,
@@ -2377,8 +2374,8 @@ export async function tryHandleMeetingChat(
     subject: "Time to talk",
     ccEmails: [],
     kind: "asks_availability",
-    windowHint,
-    durationMinutes: Number.isFinite(duration) ? duration : config.meetingDefaultMinutes,
+    windowHint: input.windowHint?.trim() || "next week",
+    durationMinutes: duration,
     senderTimezone: null,
     calendlyUrl: null,
     slotOffset: 0,
@@ -2389,10 +2386,10 @@ export async function tryHandleMeetingChat(
     proposedTimes: [],
   };
   try {
-    await sendMeetingCard(ctx.api, inbound.id, card, "other");
-    return "completed";
+    await sendMeetingCard(api, inbound.id, card, "other");
+    return `Posted a card with ${duration}-minute slots for ${email}. Nothing is emailed until he taps. Stop here.`;
   } catch {
-    return routeMiss("Meeting-card creation was not confirmed. Check its state without starting another.", { scope: "read_only" });
+    return "Meeting-card creation was not confirmed. Check its state without posting another.";
   }
 }
 
