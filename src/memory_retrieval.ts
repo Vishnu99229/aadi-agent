@@ -35,7 +35,7 @@ export const MEMORY_RECENCY_WEIGHT = 0.03;
 const RECENCY_HALF_LIFE_DAYS = 60;
 /** Vectors compared per query, newest first: about 3 KB each, so about 15 MB at the cap. */
 export const MEMORY_SCAN_LIMIT = 5000;
-/** A turn waits at most this long for its query vectors. */
+/** A turn waits at most this long for its query vectors; the request is aborted then. */
 export const MEMORY_QUERY_TIMEOUT_MS = 1500;
 const UNINDEXED_SHOWN = 5;
 
@@ -56,6 +56,7 @@ const UNAVAILABLE_REASON: Record<QueryEmbedUnavailable, string> = {
   daily_cap: "today's embedding limit is used up",
   http: "the search model didn't answer",
   timeout: "the search model was too slow",
+  cancelled: "the request was cancelled",
 };
 
 export function unavailableReason(reason: QueryEmbedUnavailable): string {
@@ -101,11 +102,12 @@ export function rankMemoryHits(
 /** Memories for a set of queries, best first; never throws, never ranks by words. */
 export async function retrieveMemories(
   queries: readonly string[],
-  options: { limit: number; minScore: number; now?: Date; timeoutMs?: number },
+  options: { limit: number; minScore: number; now?: Date; timeoutMs?: number; signal?: AbortSignal },
 ): Promise<MemoryRetrieval> {
   const embedded = await embedSearchQueries(queries, {
     timeoutMs: options.timeoutMs ?? MEMORY_QUERY_TIMEOUT_MS,
     now: options.now,
+    signal: options.signal,
   });
   if (!embedded.ok) {
     return { status: "unavailable", reason: embedded.reason, recent: listRecentMemories(options.limit) };

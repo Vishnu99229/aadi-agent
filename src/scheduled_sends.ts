@@ -469,6 +469,8 @@ export function editScheduledSendFromTool(
     to?: readonly string[];
     cc?: readonly string[];
     recipientNames?: readonly RecipientNameClaim[];
+    /** The greeting he dictated in this message, copied exactly. */
+    requestedGreeting?: string;
   },
   turn: Pick<ToolTurn, "confirmation" | "userText">,
 ): string {
@@ -548,6 +550,7 @@ export function editScheduledSendFromTool(
         ownWords: `${request.ownWords ?? ""}\n${turn.userText ?? ""}`,
         claims: [...(input.recipientNames ?? []), ...(request.recipientNameClaims ?? []), ...slotClaims],
         keptNames: recipientsChanged ? [] : greetingNames(previous),
+        ...(input.requestedGreeting?.trim() ? { requestedGreeting: input.requestedGreeting.trim() } : {}),
       });
       if (refusal) return toolOutcome("refused", refusal);
     }

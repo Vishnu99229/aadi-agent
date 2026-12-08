@@ -138,7 +138,7 @@ rememberContactChoice("Jeff", { name: "Jeff Comstock", emails: ["jeff@example.co
 }
 
 {
-  // The model names the recipient; code checks the name is one he typed for this address.
+  // A name he only typed is not a record of who the address is: the greeting stays neutral.
   const sent = await sendEmailFromTool(
     { to: ["priya@example.com"], instruction: "the deck is ready", recipient_names: [{ email: "priya@example.com", name: "Priya" }] },
     {
@@ -147,8 +147,9 @@ rememberContactChoice("Jeff", { name: "Jeff Comstock", emails: ["jeff@example.co
     },
   );
   assert.match(sent, /Sent to/i);
-  assert.match(lastBody, /^Hi Priya,/);
+  assert.doesNotMatch(lastBody, /Hi Priya/);
   assert.doesNotMatch(lastBody, /Hi Nithish/);
+  assert.match(lastPrompt, /RECIPIENT NAME: none, use a neutral greeting/);
 }
 
 {
@@ -163,6 +164,36 @@ rememberContactChoice("Jeff", { name: "Jeff Comstock", emails: ["jeff@example.co
   assert.match(sent, /Sent to/i);
   assert.doesNotMatch(lastBody, /Hi Nithish/);
   assert.doesNotMatch(lastBody, /Hi Priya/);
+}
+
+recordKnownRecipient("ravi.kumar@example.com", "test");
+// "Confirmed" with a name made from the address itself: still not a record of the person.
+rememberContactChoice("ravi kumar", { name: "ravi kumar", emails: ["ravi.kumar@example.com"], sources: ["known"] });
+{
+  const sent = await sendEmailFromTool(
+    { to: ["ravi.kumar@example.com"], instruction: "the deck is ready", recipient_names: [{ email: "ravi.kumar@example.com", name: "Ravi" }] },
+    {
+      userText: "Tell ravi.kumar@example.com that the deck is ready",
+      confirmation: { chatId: 1, messageId: 41 }, ownTurn: true,
+    },
+  );
+  assert.match(sent, /Sent to/i);
+  assert.doesNotMatch(lastBody, /Hi Ravi/i);
+}
+
+// His confirmed answer to "which Priya?" is a mapping for that address: now she is greeted by name.
+rememberContactChoice("Priya", { name: "Priya Rao", emails: ["priya@example.com"], sources: ["known"] });
+{
+  const sent = await sendEmailFromTool(
+    { to: ["priya@example.com"], instruction: "the deck is ready", recipient_names: [{ email: "priya@example.com", name: "Priya" }] },
+    {
+      userText: "Tell Priya that the deck is ready",
+      confirmation: { chatId: 1, messageId: 42 }, ownTurn: true,
+    },
+  );
+  assert.match(sent, /Sent to/i);
+  assert.match(lastBody, /^Hi Priya,/);
+  assert.doesNotMatch(lastBody, /Hi Nithish/);
 }
 
 createDocument("card.jpg", "work", "contact@sargvision.com\nSARGVISION INTELLIGENCE PVT. LTD.", null);
@@ -217,7 +248,7 @@ assert.equal(neutralGreeting("contact@sargvision.com"), "Hi Sargvision team,");
     threadId: "thread-jeff",
     now: new Date("2026-11-20T08:00:00Z"),
   });
-  assert.match(written.body, /^Hi Jeff Comstock,/);
+  assert.match(written.body, /^Hi Jeff,/);
   assert.doesNotMatch(written.body, /Hi Nithish/);
   assert.match(lastPrompt, /RECIPIENT NAME: Jeff Comstock/);
 }
@@ -237,7 +268,7 @@ assert.equal(neutralGreeting("contact@sargvision.com"), "Hi Sargvision team,");
   );
   gmail.users.drafts.create = previous;
   assert.match(created, /reply-draft/);
-  assert.match(drafted, /^Hi Jeff Comstock,/);
+  assert.match(drafted, /^Hi Jeff,/);
   assert.doesNotMatch(drafted, /Hi Nithish/);
 }
 

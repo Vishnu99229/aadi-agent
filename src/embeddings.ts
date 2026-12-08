@@ -13,8 +13,9 @@ import {
   insertMessageEmbedding,
   listMessagesAwaitingEmbedding,
   listSearchableEmbeddings,
+  adjustSettingCount,
   getSetting,
-  setSetting,
+  reserveSettingCount,
   listMemoriesAwaitingEmbedding,
   memoryEmbeddingCounts,
   onMemoryWrite,
@@ -24,6 +25,7 @@ import {
 import { everyMs, type IntervalJob } from "./scheduler.js";
 import { logLlmUsage } from "./usage.js";
 import { assertTestSeam } from "./test_seam.js";
+import { executionBudget, outsideExecutionBudget } from "./execution_budget.js";
 import { kolkataDateKey } from "./web_search.js";
 
 export const EMBED_DIMS = 768;
@@ -130,8 +132,11 @@ export async function scoreHistory(query: string, limit: number): Promise<Histor
   if (!redacted || !model || (!config.geminiApiKey && !batchEmbedForTests)) {
     return [];
   }
-  const batch = await batchEmbed([queryEmbedText(redacted)], model);
-  const queryVector = batch.vectors[0];
+  const call = await embedRequest([queryEmbedText(redacted)], model, { now: new Date(), deadlineMs: EMBED_LOOKUP_TIMEOUT_MS });
+  if (!call.ok) {
+    throw Object.assign(new Error(`embed_${call.reason}`), { name: "EmbedUnavailable" });
+  }
+  const queryVector = call.vectors[0];
   if (!queryVector) {
     return [];
   }
@@ -172,7 +177,7 @@ export function memoryContentHash(content: string): string {
   return createHash("sha256").update(memoryEmbedText(content)).digest("hex");
 }
 
-export type QueryEmbedUnavailable = "empty" | "no_model" | "no_key" | "daily_cap" | "http" | "timeout";
+export type QueryEmbedUnavailable = "empty" | "no_model" | "no_key" | EmbedFailure;
 
 export type QueryEmbed =
   | { ok: true; vectors: number[][]; model: string; scheme: string }
@@ -180,45 +185,27 @@ export type QueryEmbed =
 
 /**
  * Query vectors for search by meaning, in one provider call, on the embeddings role's model:
- * the same provider, key, redaction and daily token cap as message search. Never throws; a
- * slow provider costs at most timeoutMs, and the caller reports degraded retrieval.
+ * the same provider, key, redaction and daily token cap as message search. Never throws. The
+ * request is aborted at timeoutMs, or when the signal or the caller's execution budget ends,
+ * and the caller reports degraded retrieval.
  */
-export async function embedSearchQueries(queries: readonly string[], options: { timeoutMs: number; now?: Date }): Promise<QueryEmbed> {
-  const now = options.now ?? new Date();
+export async function embedSearchQueries(
+  queries: readonly string[],
+  options: { timeoutMs: number; now?: Date; signal?: AbortSignal },
+): Promise<QueryEmbed> {
   const texts = queries.map((query) => redactForEmbed(query.trim())).filter(Boolean).map(queryEmbedText);
   if (texts.length === 0) return { ok: false, reason: "empty" };
   const model = embedModel();
   if (!model) return { ok: false, reason: "no_model" };
   if (!config.geminiApiKey && !batchEmbedForTests) return { ok: false, reason: "no_key" };
-  if (tokensUsedToday(now) + texts.reduce((sum, text) => sum + estimateTokens(text), 0) > config.embedDailyTokenCap) {
-    return { ok: false, reason: "daily_cap" };
-  }
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    const batch = await Promise.race([
-      batchEmbed(texts, model),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(Object.assign(new Error("embed_timeout"), { name: "EmbedTimeout" })), options.timeoutMs);
-        timer.unref?.();
-      }),
-    ]);
-    if (batch.vectors.length !== texts.length) return { ok: false, reason: "http" };
-    addTokensToday(now, batch.tokens);
-    logLlmUsage({
-      task: "embedding",
-      model,
-      inputTokens: batch.tokens,
-      cacheWriteTokens: 0,
-      cacheReadTokens: 0,
-      outputTokens: 0,
-      costUsd: (batch.tokens * (registryRatesForModelId(model)?.inputCostPerMillion ?? 0)) / 1_000_000,
-    });
-    return { ok: true, vectors: batch.vectors, model, scheme: embedScheme(model) };
-  } catch (error) {
-    return { ok: false, reason: error instanceof Error && error.name === "EmbedTimeout" ? "timeout" : "http" };
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+  const call = await embedRequest(texts, model, {
+    now: options.now ?? new Date(),
+    deadlineMs: options.timeoutMs,
+    signal: options.signal,
+  });
+  return call.ok
+    ? { ok: true, vectors: call.vectors, model, scheme: embedScheme(model) }
+    : { ok: false, reason: call.reason };
 }
 
 export function cosineSimilarity(a: readonly number[], b: readonly number[]): number {
@@ -228,7 +215,7 @@ export function cosineSimilarity(a: readonly number[], b: readonly number[]): nu
 export interface MemoryEmbedResult {
   embedded: number;
   tokens: number;
-  status: "ok" | "no_key" | "no_model" | "daily_cap" | "http";
+  status: "ok" | "no_key" | "no_model" | EmbedFailure;
   ms: number;
 }
 
@@ -238,7 +225,7 @@ export interface MemoryEmbedResult {
  * a failed batch writes nothing and is tried again on the next run. The memory is stored
  * whether or not this ever succeeds.
  */
-export async function runMemoryEmbed(now = new Date()): Promise<MemoryEmbedResult> {
+export async function runMemoryEmbed(now = new Date(), signal?: AbortSignal): Promise<MemoryEmbedResult> {
   const started = Date.now();
   const model = embedModel();
   const done = (result: Omit<MemoryEmbedResult, "ms">): MemoryEmbedResult => {
@@ -265,12 +252,8 @@ export async function runMemoryEmbed(now = new Date()): Promise<MemoryEmbedResul
     estimate += tokens;
   }
   if (chosen.length === 0) return done({ embedded: 0, tokens: 0, status: "daily_cap" });
-  let batch: EmbedBatch;
-  try {
-    batch = await batchEmbed(chosen.map((item) => item.text), model);
-  } catch {
-    return done({ embedded: 0, tokens: 0, status: "http" });
-  }
+  const batch = await embedRequest(chosen.map((item) => item.text), model, { now, deadlineMs: EMBED_REQUEST_TIMEOUT_MS, signal });
+  if (!batch.ok) return done({ embedded: 0, tokens: 0, status: batch.reason });
   let embedded = 0;
   chosen.forEach((item, index) => {
     const stored = upsertMemoryEmbedding({
@@ -284,16 +267,6 @@ export async function runMemoryEmbed(now = new Date()): Promise<MemoryEmbedResul
     });
     if (stored) embedded += 1;
   });
-  addTokensToday(now, batch.tokens);
-  logLlmUsage({
-    task: "embedding",
-    model,
-    inputTokens: batch.tokens,
-    cacheWriteTokens: 0,
-    cacheReadTokens: 0,
-    outputTokens: 0,
-    costUsd: (batch.tokens * (registryRatesForModelId(model)?.inputCostPerMillion ?? 0)) / 1_000_000,
-  });
   return done({ embedded, tokens: batch.tokens, status: "ok" });
 }
 
@@ -301,22 +274,22 @@ export interface MessageEmbedResult {
   embedded: number;
   skippedShort: number;
   tokens: number;
-  status: "ok" | "no_key" | "no_model" | "daily_cap" | "http";
+  status: "ok" | "no_key" | "no_model" | EmbedFailure;
   httpStatus?: number;
   ms: number;
 }
 
+function tokenKey(now: Date): string {
+  return `${TOKEN_SETTING_PREFIX}${kolkataDateKey(now)}`;
+}
+
+/** For choosing how much of a batch may fit; the cap itself is enforced by the reservation. */
 function tokensUsedToday(now: Date): number {
-  const raw = Number(getSetting(`${TOKEN_SETTING_PREFIX}${kolkataDateKey(now)}`) ?? "0");
+  const raw = Number(getSetting(tokenKey(now)) ?? "0");
   if (!Number.isFinite(raw) || raw <= 0) {
     return 0;
   }
   return Math.floor(raw);
-}
-
-function addTokensToday(now: Date, tokens: number): void {
-  const next = tokensUsedToday(now) + Math.max(0, Math.floor(tokens));
-  setSetting(`${TOKEN_SETTING_PREFIX}${kolkataDateKey(now)}`, String(next));
 }
 
 function markSkipped(row: AwaitingEmbedMessage, model: string): void {
@@ -334,9 +307,11 @@ function markSkipped(row: AwaitingEmbedMessage, model: string): void {
 interface EmbedBatch {
   vectors: number[][];
   tokens: number;
+  /** False when the provider returned no token count and tokens is the estimate. */
+  reported?: boolean;
 }
 
-type BatchEmbedFn = (texts: readonly string[], model: string) => Promise<EmbedBatch>;
+type BatchEmbedFn = (texts: readonly string[], model: string, signal?: AbortSignal) => Promise<EmbedBatch>;
 let batchEmbedForTests: BatchEmbedFn | undefined;
 
 export function setBatchEmbedForTests(fn: BatchEmbedFn | undefined): void {
@@ -344,11 +319,12 @@ export function setBatchEmbedForTests(fn: BatchEmbedFn | undefined): void {
   batchEmbedForTests = fn;
 }
 
-async function batchEmbed(texts: readonly string[], model: string): Promise<EmbedBatch> {
+async function batchEmbed(texts: readonly string[], model: string, signal: AbortSignal): Promise<EmbedBatch> {
   if (batchEmbedForTests) {
-    return batchEmbedForTests(texts, model);
+    return batchEmbedForTests(texts, model, signal);
   }
   const response = await fetch(embedUrl(model), {
+    signal,
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -385,11 +361,9 @@ async function batchEmbed(texts: readonly string[], model: string): Promise<Embe
     return values;
   });
   const reported = json.usageMetadata?.promptTokenCount;
-  const tokens =
-    typeof reported === "number" && reported > 0
-      ? reported
-      : texts.reduce((sum, text) => sum + estimateTokens(text), 0);
-  return { vectors, tokens };
+  return typeof reported === "number" && reported > 0
+    ? { vectors, tokens: reported, reported: true }
+    : { vectors, tokens: texts.reduce((sum, text) => sum + estimateTokens(text), 0), reported: false };
 }
 
 function httpStatus(error: unknown): number | undefined {
@@ -404,7 +378,104 @@ function httpStatus(error: unknown): number | undefined {
   return undefined;
 }
 
-export async function runMessageEmbed(now = new Date()): Promise<MessageEmbedResult> {
+/** No embedding request outlives this, whatever deadline its caller allows. */
+export const EMBED_REQUEST_TIMEOUT_MS = 20_000;
+/** A lookup (search_history, a writer's past-chat section) waits at most this for its vector. */
+export const EMBED_LOOKUP_TIMEOUT_MS = 5_000;
+
+export type EmbedFailure = "daily_cap" | "http" | "timeout" | "cancelled";
+
+type EmbedCall =
+  | { ok: true; vectors: number[][]; tokens: number }
+  | { ok: false; reason: EmbedFailure; httpStatus?: number };
+
+/** Rejects as soon as the signal aborts, even if the work ignores the signal. */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  work.catch(() => undefined);
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) return abort();
+    signal.addEventListener("abort", abort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+/**
+ * The one way an embedding request is made. Its estimated tokens are reserved against today's
+ * cap first, atomically, so concurrent requests can't overrun it together; the reservation is
+ * then settled:
+ * - success: to the provider's count (the estimate when it reports none), logged as usage;
+ * - the provider refused it (an HTTP error status): released, as nothing was processed;
+ * - timeout, cancellation, network failure or a malformed answer: kept against the cap, since
+ *   the provider may have processed and billed it, and logged as unconfirmed, not as cost.
+ * The request is aborted at its deadline (at most EMBED_REQUEST_TIMEOUT_MS, never past the
+ * caller's execution budget) or when the caller's signal or budget aborts.
+ */
+async function embedRequest(
+  texts: readonly string[],
+  model: string,
+  options: { now: Date; deadlineMs: number; signal?: AbortSignal },
+): Promise<EmbedCall> {
+  const key = tokenKey(options.now);
+  const estimate = texts.reduce((sum, text) => sum + estimateTokens(text), 0);
+  if (!reserveSettingCount(key, estimate, config.embedDailyTokenCap)) {
+    return { ok: false, reason: "daily_cap" };
+  }
+  const budget = executionBudget();
+  const deadline = Math.min(options.deadlineMs, EMBED_REQUEST_TIMEOUT_MS, budget ? budget.end - Date.now() : Infinity);
+  const controller = new AbortController();
+  let ended: "timeout" | "cancelled" | undefined;
+  const end = (why: "timeout" | "cancelled") => {
+    if (controller.signal.aborted) return;
+    ended = why;
+    controller.abort(Object.assign(new Error(`embed_${why}`), { name: "EmbedAborted" }));
+  };
+  if (deadline <= 0) end("timeout");
+  const timer = setTimeout(() => end("timeout"), Math.max(1, deadline));
+  timer.unref?.();
+  const cancel = () => end("cancelled");
+  const parents = [options.signal, budget?.controller.signal].filter((signal): signal is AbortSignal => Boolean(signal));
+  for (const parent of parents) {
+    if (parent.aborted) cancel();
+    else parent.addEventListener("abort", cancel, { once: true });
+  }
+  try {
+    if (controller.signal.aborted) {
+      adjustSettingCount(key, -estimate);
+      return { ok: false, reason: ended ?? "cancelled" };
+    }
+    const batch = await untilAborted(batchEmbed(texts, model, controller.signal), controller.signal);
+    if (ended) throw controller.signal.reason;
+    adjustSettingCount(key, batch.tokens - estimate);
+    logLlmUsage({
+      task: "embedding",
+      model,
+      inputTokens: batch.tokens,
+      cacheWriteTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      // Unknown (0) until a price is set for this model in Settings.
+      costUsd: (batch.tokens * (registryRatesForModelId(model)?.inputCostPerMillion ?? 0)) / 1_000_000,
+    });
+    if (batch.reported === false) {
+      console.log(`embed-usage: model=${model} tokens=${batch.tokens} estimated (no count reported)`);
+    }
+    return { ok: true, vectors: batch.vectors, tokens: batch.tokens };
+  } catch (error) {
+    const status = ended ? undefined : httpStatus(error);
+    if (status !== undefined) {
+      adjustSettingCount(key, -estimate);
+      return { ok: false, reason: "http", httpStatus: status };
+    }
+    console.log(`embed-usage: model=${model} tokens=${estimate} unconfirmed (${ended ?? "error"}); kept against today's cap`);
+    return { ok: false, reason: ended ?? "http" };
+  } finally {
+    clearTimeout(timer);
+    for (const parent of parents) parent.removeEventListener("abort", cancel);
+  }
+}
+
+export async function runMessageEmbed(now = new Date(), signal?: AbortSignal): Promise<MessageEmbedResult> {
   const started = Date.now();
   const model = embedModel();
   if (!model) {
@@ -474,17 +545,9 @@ export async function runMessageEmbed(now = new Date()): Promise<MessageEmbedRes
     return finish({ embedded: 0, tokens: 0, status: "daily_cap" });
   }
 
-  let batch: EmbedBatch;
-  try {
-    batch = await batchEmbed(chosen.map((item) => item.text), model);
-  } catch (error) {
-    const status = httpStatus(error);
-    return finish({
-      embedded: 0,
-      tokens: 0,
-      status: "http",
-      httpStatus: status,
-    });
+  const batch = await embedRequest(chosen.map((item) => item.text), model, { now, deadlineMs: EMBED_REQUEST_TIMEOUT_MS, signal });
+  if (!batch.ok) {
+    return finish({ embedded: 0, tokens: 0, status: batch.reason, httpStatus: batch.httpStatus });
   }
 
   for (let i = 0; i < chosen.length; i += 1) {
@@ -499,17 +562,6 @@ export async function runMessageEmbed(now = new Date()): Promise<MessageEmbedRes
       skipReason: null,
     });
   }
-  addTokensToday(now, batch.tokens);
-  logLlmUsage({
-    task: "embedding",
-    model,
-    inputTokens: batch.tokens,
-    cacheWriteTokens: 0,
-    cacheReadTokens: 0,
-    outputTokens: 0,
-    // Unknown (0) until a price is set for this model in Settings.
-    costUsd: (batch.tokens * (registryRatesForModelId(model)?.inputCostPerMillion ?? 0)) / 1_000_000,
-  });
   return finish({ embedded: chosen.length, tokens: batch.tokens, status: "ok" });
 }
 
@@ -548,6 +600,8 @@ export function embeddingProgressLine(): string | undefined {
 
 let jobRegistered = false;
 let inFlight: Promise<void> | undefined;
+/** Aborted when the job stops, so a pass started outside a job tick ends with it. */
+let background = new AbortController();
 
 /** One job run: batches until caught up, at most EMBED_PASSES_PER_RUN; never two at once.
  *  Memories are embedded in the same run, after messages, under the same daily cap. */
@@ -555,13 +609,13 @@ function embedPass(): Promise<void> {
   inFlight ??= (async () => {
     try {
       for (let pass = 0; pass < EMBED_PASSES_PER_RUN; pass += 1) {
-        const result = await runMessageEmbed();
+        const result = await runMessageEmbed(new Date(), background.signal);
         if (result.status !== "ok" || result.embedded < EMBED_BATCH_LIMIT) {
           break;
         }
       }
       for (let pass = 0; pass < EMBED_PASSES_PER_RUN; pass += 1) {
-        const result = await runMemoryEmbed();
+        const result = await runMemoryEmbed(new Date(), background.signal);
         if (result.status !== "ok" || result.embedded < EMBED_BATCH_LIMIT) {
           break;
         }
@@ -586,7 +640,8 @@ export function requestEmbeddingReindex(): void {
   if (!jobRegistered) {
     return;
   }
-  void embedPass().catch((error: unknown) => {
+  // Detached from the turn that changed the model, which ends long before a re-index.
+  void outsideExecutionBudget(() => embedPass()).catch((error: unknown) => {
     console.error(`message-embed: re-index pass failed (${error instanceof Error ? error.name : "UnknownError"}).`);
   });
 }
@@ -597,20 +652,33 @@ let memoryEmbedTimer: NodeJS.Timeout | undefined;
 
 function memoryEmbedSoon(): void {
   if (!jobRegistered || memoryEmbedTimer) return;
-  memoryEmbedTimer = setTimeout(() => {
+  // Set outside the saving turn's budget: the pass outlives that turn.
+  memoryEmbedTimer = outsideExecutionBudget(() => setTimeout(() => {
     memoryEmbedTimer = undefined;
     // After any pass already running, so this memory isn't left for the next tick.
     void (inFlight ?? Promise.resolve()).then(() => embedPass()).catch((error: unknown) => {
       console.error(`memory-embed: pass failed (${error instanceof Error ? error.name : "UnknownError"}).`);
     });
-  }, MEMORY_EMBED_DELAY_MS);
+  }, MEMORY_EMBED_DELAY_MS));
   memoryEmbedTimer.unref?.();
 }
 
 export function registerMessageEmbed(): IntervalJob {
   jobRegistered = true;
+  background = new AbortController();
   onMemoryWrite(memoryEmbedSoon);
-  return everyMs("message-embed", EMBED_INTERVAL_MS, async () => {
+  const job = everyMs("message-embed", EMBED_INTERVAL_MS, async () => {
     await embedPass();
   }, { runImmediately: true });
+  return {
+    ...job,
+    stop() {
+      job.stop();
+      jobRegistered = false;
+      onMemoryWrite(undefined);
+      if (memoryEmbedTimer) clearTimeout(memoryEmbedTimer);
+      memoryEmbedTimer = undefined;
+      background.abort(new Error("embedding job stopped"));
+    },
+  };
 }

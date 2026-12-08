@@ -3887,6 +3887,35 @@ export function setSetting(key: string, value: string): void {
   ).run(key, value);
 }
 
+function settingCount(key: string): number {
+  const raw = Number(getSetting(key) ?? "0");
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+}
+
+/**
+ * Adds amount to a counter setting only if the total stays within cap. Read and write are one
+ * IMMEDIATE transaction, so concurrent callers (or another process on this database) can't
+ * both pass the cap.
+ */
+export function reserveSettingCount(key: string, amount: number, cap: number): boolean {
+  const add = Math.max(0, Math.ceil(amount));
+  return db.transaction(() => {
+    const used = settingCount(key);
+    if (used + add > cap) return false;
+    setSetting(key, String(used + add));
+    return true;
+  }).immediate();
+}
+
+/** Moves a counter setting by delta (a reservation settled or released), never below zero. */
+export function adjustSettingCount(key: string, delta: number): void {
+  const change = Math.round(delta);
+  if (change === 0) return;
+  db.transaction(() => {
+    setSetting(key, String(Math.max(0, settingCount(key) + change)));
+  }).immediate();
+}
+
 export function deleteSetting(key: string): void {
   db.prepare("DELETE FROM settings WHERE key = ?").run(key);
 }

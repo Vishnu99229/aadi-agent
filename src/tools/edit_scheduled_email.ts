@@ -1,7 +1,7 @@
 import type { LlmTool } from "../llm.js";
 import { config } from "../config.js";
 import { editScheduledSendFromTool } from "../scheduled_sends.js";
-import { parseRecipientNameClaims, recipientNamesField } from "../email_grounding.js";
+import { parseRecipientNameClaims, recipientNamesField, requestedGreetingField } from "../email_grounding.js";
 import type { ToolTurn } from "./index.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
@@ -21,6 +21,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
         ...recipientNamesField,
         description: `${recipientNamesField.description} Needed when To or Cc change and the greeting names someone, or when the body's greeting names someone new.`,
       },
+      requested_greeting: requestedGreetingField,
     },
     required: [],
   },
@@ -45,6 +46,7 @@ export function handler(input: unknown, turn: ToolTurn): string {
       to: strings(values.to),
       cc: strings(values.cc),
       recipientNames: parseRecipientNameClaims(values.recipient_names),
+      requestedGreeting: typeof values.requested_greeting === "string" ? values.requested_greeting : undefined,
     },
     turn,
   );
