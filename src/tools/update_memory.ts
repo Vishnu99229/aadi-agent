@@ -1,9 +1,7 @@
 import type { LlmTool } from "../llm.js";
-import { confirmAction, withdrawConfirmation } from "../receipt.js";
-import { confirmationLine } from "../memory_logic.js";
 import { getMemory, memoryHistory, updateMemory } from "../db.js";
 import { isMemoryCategory, isSensitiveMemoryText } from "../memory_logic.js";
-import { dropSavedThisTurn, OWN_MESSAGE_ONLY, SENSITIVE_REFUSAL } from "../memory.js";
+import { dropSavedThisTurn, noteDeliberateMemoryWrite, OWN_MESSAGE_ONLY, SENSITIVE_REFUSAL } from "../memory.js";
 import type { ToolTurn } from "./index.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
@@ -88,17 +86,17 @@ export function handler(input: unknown, turn: ToolTurn): string {
   if (!updated) {
     throw new Error(`Memory ${values.id} was not found.`);
   }
+  // His own change: an autosave of an earlier message never overwrites it.
+  noteDeliberateMemoryWrite(updated.id);
   // Only a save from this same turn can be removed; any other id is left alone.
-  const replaced = typeof replaces === "number" ? getMemory(replaces) : undefined;
   const removed = typeof replaces === "number" ? dropSavedThisTurn(turn.confirmation, replaces) : false;
-  // The removed save is no longer a change he should see confirmed: this update holds it.
-  if (removed && replaced) withdrawConfirmation(confirmationLine("Noted", replaced.content, replaced.tag));
   const kept = memoryHistory(updated.id)[0];
-  confirmAction(confirmationLine("Updated", updated.content, updated.tag));
+  // Memory writes are silent: no confirmation line is shown to him (no confirmAction).
   return JSON.stringify({
     id: updated.id,
     updated: true,
-    text: `Updated: ${updated.content} (${updated.tag})`,
+    memory: updated.content,
+    hint: "Updated quietly: nothing was shown to him. If he asked for this change, acknowledge it in a few natural words; don't quote the saved text, its tag or its id.",
     ...(updated.content !== before.content ? { previous: before.content } : {}),
     ...(kept && updated.content !== before.content ? { previous_kept_in_history: kept.id } : {}),
     ...(typeof replaces === "number"

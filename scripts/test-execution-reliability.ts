@@ -168,7 +168,7 @@ async function testMemoryAutosave(later: ReturnType<typeof deferred<Update[]>>) 
   const atlasResult = deferred<ReturnType<typeof modelReply>>();
   const cedarResult = deferred<ReturnType<typeof modelReply>>();
   const fact = (content: string) => modelReply({ text: JSON.stringify({ facts: [
-    { content, category: "plan", tag: "work", weight: "important", action: "new", event_date: null, update_of_id: null },
+    { content, category: "plan", tag: "work", action: "new", event_date: null, update_of_id: null },
   ] }) });
   const saved = (content: string) => listMemories().some(row => row.content === content && row.source === "auto");
   let atlasBudget: ExecutionBudget | undefined;

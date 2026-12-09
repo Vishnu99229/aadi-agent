@@ -734,14 +734,32 @@ function actionContext(chatId: number | undefined): string {
   const approvals = approvalStateNote(chatId);
   const pending = chatId === undefined ? undefined : getPendingAction(chatId);
   const meeting = chatId === undefined ? "" : activeMeetingNote(chatId);
+  const contactQuestion = contactQuestionContext(chatId);
+  const ignoreQuestion = pendingIgnoreContext(chatId);
   return [
     approvals,
     pending ? formatPendingAction(pending) : "",
     meeting,
-    contactQuestionContext(chatId),
-    pendingIgnoreContext(chatId),
+    contactQuestion,
+    ignoreQuestion,
+    openQuestionsNote(chatId, [contactQuestion, ignoreQuestion]),
     presentedItemsContext(chatId),
   ].filter(Boolean).join("\n\n");
+}
+
+/**
+ * Says so when none of the questions held in these records is open: the contact and
+ * ignore questions (each listed above when open, and lapsing on their own windows) and
+ * tasks waiting on his answer. Silence read as "maybe one is still open", so a question
+ * that survived only in the chat or the summary came back. It names exactly what it
+ * checked: cards with buttons (Remember this?, Forget, sends, approvals) and pending
+ * actions are not among them, so it never says no question at all is open.
+ */
+function openQuestionsNote(chatId: number | undefined, listed: readonly string[]): string {
+  if (chatId === undefined || listed.some(Boolean) || listPausedTasks(chatId).length > 0) {
+    return "";
+  }
+  return "From records: no contact question, no ignore question and no paused task is waiting on his answer. One that appears only in earlier messages or the summary was answered or has lapsed: don't raise it again unless he does.";
 }
 
 /** Adds a rerun's costs and records to the turn's report. */

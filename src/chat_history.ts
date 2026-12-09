@@ -54,13 +54,43 @@ export function redactAllSecrets(text: string): string {
   return redactApiKeys(redactSecrets(text));
 }
 
+/** When a stored message was written: SQLite's UTC "YYYY-MM-DD HH:MM:SS", or an ISO time. */
+function storedTime(createdAt: string): Date | undefined {
+  const parsed = new Date(createdAt.includes("T") ? createdAt : `${createdAt.replace(" ", "T")}Z`);
+  return Number.isFinite(parsed.getTime()) ? parsed : undefined;
+}
+
 /** The Asia/Kolkata day a stored message was written ("8 Dec 2026"), or "" when unreadable. */
 function messageDay(createdAt: string): string {
-  const parsed = new Date(createdAt.includes("T") ? createdAt : `${createdAt.replace(" ", "T")}Z`);
-  if (!Number.isFinite(parsed.getTime())) {
+  const parsed = storedTime(createdAt);
+  if (!parsed) {
     return "";
   }
   return new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", year: "numeric" }).format(parsed);
+}
+
+/**
+ * When he sent an earlier message, as the tag it carries in the model's history
+ * ("[Wed, 9 Dec 2026, 2:05 pm]"), or "" when the stored time is unreadable. Only his
+ * messages carry it: the model writes Aadi's turns and would copy a tag there into its
+ * replies. Taken from the stored time, so the history reads the same on every turn.
+ */
+export function messageTimeTag(createdAt: string): string {
+  const parsed = storedTime(createdAt);
+  if (!parsed) {
+    return "";
+  }
+  const when = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kolkata",
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  }).format(parsed);
+  return `[${when}]`;
 }
 
 export function buildSummarizerInput(

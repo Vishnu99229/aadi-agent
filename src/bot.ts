@@ -158,7 +158,7 @@ import {
   handleMemoryReminderCallback,
   sendMemoryList,
 } from "./memory.js";
-import { ranMemoryTool } from "./memory_logic.js";
+import { ranMemoryWrite } from "./memory_logic.js";
 import { quotedMessageText, withQuotedContext } from "./reply_context.js";
 import {
   installCaptionEditFallback,
@@ -1339,7 +1339,7 @@ async function handleUserText(
   // Retry tap, and documents, email, A2A and jobs never reach this handler.
   void captureFromUserMessage(userText, {
     ownMessage: confirmation !== undefined,
-    memoryToolRan: ranMemoryTool(routed.report?.tools ?? []),
+    memoryWriteRan: ranMemoryWrite(routed.report?.tools ?? []),
   }).catch((error: unknown) => {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Memory capture failed (${errorType}).`);

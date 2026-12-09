@@ -11,6 +11,7 @@ import { draftBodyFromCall, DRAFT_CARD_ONLY, REACTION_ONLY, shortenDraftReply } 
 import {
   CONVERSATION_SUMMARY_KEY,
   CONVERSATION_SUMMARY_UNTIL_KEY,
+  getActiveRecentMessages,
   getRecentMessages,
   getSetting,
   saveMessage,
@@ -62,6 +63,7 @@ import {
   SUMMARISE_SYSTEM,
   buildSummarizerInput,
   historyLimits,
+  messageTimeTag,
   planHistoryWindow,
   redactAllSecrets,
   stubLongToolOutputs,
@@ -495,11 +497,15 @@ async function summariseOlderMessages(
   return { summary, input, cloudBackend, cloudModel };
 }
 
+/** Earlier conversation for the model. His messages carry the time he sent them
+ *  (messageTimeTag), so how old a question or detail is can be read; this turn's own
+ *  message is added by the caller without one. */
 function storedToLlmMessages(stored: StoredMessage[]): LlmMessage[] {
   const out: LlmMessage[] = [];
   for (const message of stored) {
     if (message.role === "user") {
-      out.push({ role: "user", content: message.content });
+      const tag = messageTimeTag(message.created_at);
+      out.push({ role: "user", content: tag ? `${tag} ${message.content}` : message.content });
       continue;
     }
     const last = out.at(-1);
@@ -766,10 +772,11 @@ async function runAgentLoop(
   const basePrompt = specialist ? await specialist.prompt() : await readAadiPrompt();
   const recentUpload = recentUploadLine();
   // Read before this turn is saved, so the recent turns are the ones before his message;
-  // the query embedding overlaps loading history and never fails the turn.
+  // the query embedding overlaps loading history and never fails the turn. Only the active
+  // conversation steers the search: nothing from before the history boundary.
   const memoriesPending = memoryContextBlock(
     userText,
-    getRecentMessages(6).filter((message) => !message.tool_name),
+    getActiveRecentMessages(6).filter((message) => !message.tool_name),
   ).catch((error: unknown) => {
     console.error(`memory-retrieval: failed (${error instanceof Error ? error.name : "UnknownError"}).`);
     return "Memory search failed for this message, so saved memories weren't searched. If he asks about something saved, say memory search is degraded.";
@@ -823,7 +830,7 @@ async function runAgentLoop(
       "If Vishnu asked a specific question about a document or photo, answer only that question. Do not dump a full summary unless he asked for a summary.",
       memories,
       summary
-        ? `Summary of older conversation, before the recent messages (the recent messages and current records come first when they differ):\n${summary}`
+        ? `Summary of older conversation, before the recent messages. It is history: a task, draft or question in it is not open unless the current state above lists it, and the recent messages and current records come first when they differ:\n${summary}`
         : "",
       refs.length > 0
         ? `Earlier tool results referenced (open with your tools if needed): ${refs.join(", ")}`
