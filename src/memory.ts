@@ -402,6 +402,8 @@ let memoryOrder = 0;
 const lastWrittenBy = new Map<number, number>();
 /** The order of the latest deliberate forget. */
 let lastForgetOrder = 0;
+/** The order of the latest deliberate change of any kind (save, update or forget). */
+let lastDeliberateOrder = 0;
 
 function nextMemoryOrder(): number {
   memoryOrder += 1;
@@ -411,13 +413,16 @@ function nextMemoryOrder(): number {
 /** A save or update he made himself (save_memory, update_memory, a Yes on a card): an
  *  autosave of an earlier message never overwrites it. */
 export function noteDeliberateMemoryWrite(id: number): void {
-  lastWrittenBy.set(id, nextMemoryOrder());
+  const order = nextMemoryOrder();
+  lastDeliberateOrder = order;
+  lastWrittenBy.set(id, order);
 }
 
 /** A forget he made himself: an autosave of an earlier message saves nothing new after it,
  *  so what he said before forgetting a fact never brings it back. */
 export function noteDeliberateForget(ids: readonly number[]): void {
   const order = nextMemoryOrder();
+  lastDeliberateOrder = order;
   lastForgetOrder = order;
   for (const id of ids) lastWrittenBy.set(id, order);
 }
@@ -478,21 +483,37 @@ function unchangedMemory(memory: MemoryRecord, fact: ExtractedFact): boolean {
 }
 
 /**
- * Why an autosave of an earlier message must not write this fact, from the order of
- * decisions alone: the memory it would update was forgotten, or was written by a newer
- * decision (his own change, or a later message's autosave); or a new fact would come after
- * he deliberately forgot something, which it might restate.
+ * Why an autosave of an earlier message must not write this fact, from record ids and the
+ * order of decisions alone (no reading of the words). Autosaves run in message order, so
+ * a write newer than this one is his own: his newer word on the subject stands.
+ * - The memory it would update was forgotten.
+ * - A related memory (one of the candidates the model was shown, its update target
+ *   included) was changed or forgotten after this message: the fact, as an update or
+ *   as a new memory beside it, could contradict what he decided.
+ * - He changed a memory while the model was deciding: the model could not weigh it, and
+ *   a memory he created then was never among the candidates.
+ * - A new fact after he deliberately forgot something, which it might restate.
  */
-function supersededBy(fact: ExtractedFact, target: number | undefined, order: number): string | undefined {
-  if (target !== undefined) {
-    if (!getMemory(target)) return `memory ${target} was forgotten`;
-    if ((lastWrittenBy.get(target) ?? 0) > order) return `memory ${target} has a newer change`;
-    return undefined;
+function supersededBy(
+  fact: ExtractedFact,
+  target: number | undefined,
+  order: number,
+  candidateIds: ReadonlySet<number>,
+  decidedFrom: number,
+): string | undefined {
+  if (target !== undefined && !getMemory(target)) return `memory ${target} was forgotten`;
+  for (const id of candidateIds) {
+    if ((lastWrittenBy.get(id) ?? 0) > order) return `related memory ${id} has a newer change`;
   }
-  return lastForgetOrder > order ? "a memory was forgotten after this message" : undefined;
+  if (lastDeliberateOrder > decidedFrom) return "a memory changed while this was being decided";
+  if (target === undefined && lastForgetOrder > order) return "a memory was forgotten after this message";
+  return undefined;
 }
 
 async function captureFacts(userText: string, recent: readonly StoredMessage[], order: number): Promise<void> {
+  // Any change he makes after this point happens while the candidates are read and the
+  // model decides.
+  const decidedFrom = memoryOrder;
   // The same kind of candidates save_memory shows the model, with their ids, found for his
   // message both on its own and in the conversation around it.
   const { memories: candidates } = await memoryCandidates(userText, recent);
@@ -517,7 +538,7 @@ async function captureFacts(userText: string, recent: readonly StoredMessage[], 
     if (fact.action === "update" && target === undefined) {
       console.log(`Memory capture: update_of_id was not a candidate; saving as new`);
     }
-    const superseded = supersededBy(fact, target, order);
+    const superseded = supersededBy(fact, target, order, candidateIds, decidedFrom);
     if (superseded) {
       console.log(`Memory capture: not written (${superseded})`);
       continue;

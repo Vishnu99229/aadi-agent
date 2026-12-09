@@ -794,16 +794,25 @@ passed.push("auto-capture: skips an empty message, a forward, a turn that ran a 
 
 // An autosave queued before his own change never overwrites it or brings back a forgotten fact.
 {
-  /** Runs one autosave whose model answers only once `between` (his own change) has happened. */
-  const captureAround = async (text: string, facts: Array<Record<string, unknown>>, between: () => Promise<void> | void) => {
+  /** Runs one autosave whose model answers only once `between` (his own change) has happened.
+   *  `between` runs before the candidates are read unless it first awaits `deciding`, which
+   *  settles once the model is deciding. */
+  const captureAround = async (
+    text: string,
+    facts: Array<Record<string, unknown>>,
+    between: (deciding: Promise<void>) => Promise<void> | void,
+  ) => {
     let release!: () => void;
+    let decide!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
+    const deciding = new Promise<void>((resolve) => { decide = resolve; });
     setCompleteForTests(async () => {
+      decide();
       await gate;
       return modelReply({ text: JSON.stringify({ facts }) });
     });
     const pending = captureFromUserMessage(text, own);
-    await between();
+    await between(deciding);
     release();
     await pending;
     setCompleteForTests(undefined);
@@ -829,6 +838,39 @@ passed.push("auto-capture: skips an empty message, a forward, a turn that ran a 
   assert(!getMemory(budget.id), "the forgotten memory stays gone");
   assert(memoriesWith(`${MARKER} laptop budget is 95k`).length === 0, "and nothing from the earlier message brings it back");
   passed.push("auto-capture: an autosave queued before his own update or forget does not overwrite it or restore the forgotten fact");
+
+  // A new fact beside a related memory he changed after the message would contradict it: skipped.
+  const phone = createMemory({ content: `${MARKER} phone budget is 30k`, category: "plan", tag: "personal", source: "auto" });
+  await captureAround("my phone budget is 35k", [
+    { content: `${MARKER} phone budget is 35k`, category: "plan", tag: "personal", event_date: null, action: "new", update_of_id: null },
+  ], () => {
+    updateMemory(phone.id, { content: `${MARKER} phone budget is 40k` });
+    noteDeliberateMemoryWrite(phone.id);
+  });
+  assert(getMemory(phone.id)?.content === `${MARKER} phone budget is 40k`, "his newer value stands");
+  assert(memoriesWith(`${MARKER} phone budget is 35k`).length === 0, "and no older, contradicting memory was added beside it");
+
+  // A memory he saves while the model decides was never a candidate: the older fact is skipped.
+  let tablet: { id: number } | undefined;
+  await captureAround("my tablet budget is 20k", [
+    { content: `${MARKER} tablet budget is 20k`, category: "plan", tag: "personal", event_date: null, action: "new", update_of_id: null },
+  ], async (deciding) => {
+    await deciding;
+    tablet = createMemory({ content: `${MARKER} tablet budget is 25k`, category: "plan", tag: "personal", source: "explicit" });
+    noteDeliberateMemoryWrite(tablet.id);
+  });
+  assert(memoriesWith(`${MARKER} tablet budget is 20k`).length === 0, "a fact decided while he saved a memory is not written");
+  assert(memoriesWith(`${MARKER} tablet budget is 25k`).length === 1, "and his own save stands alone");
+
+  // With no newer change, the same kind of fact is saved as usual.
+  await captureAround("my watch budget is 15k", [
+    { content: `${MARKER} watch budget is 15k`, category: "plan", tag: "personal", event_date: null, action: "new", update_of_id: null },
+  ], () => undefined);
+  assert(memoriesWith(`${MARKER} watch budget is 15k`).length === 1, "an autosave with nothing newer still saves");
+  for (const memory of [...memoriesWith(`${MARKER} phone budget`), ...memoriesWith(`${MARKER} tablet budget`), ...memoriesWith(`${MARKER} watch budget`)]) {
+    deleteMemory(memory.id);
+  }
+  passed.push("auto-capture: an older autosave adds no memory beside a related one he changed after it or saved while it decided; otherwise it saves");
 }
 
 setMemoryTestHooks({});

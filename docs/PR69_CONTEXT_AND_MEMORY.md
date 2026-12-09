@@ -18,7 +18,7 @@ The production context was reset by hand on 9 Dec 2026 at 13:46Z. The history bo
 |---|---|
 | Each of his earlier messages carries the time he sent it, e.g. `[Wed, 9 Dec 2026, 2:05 pm]` (Asia/Kolkata). Aadi's messages and this turn's message carry none. | `messageTimeTag` (`src/chat_history.ts`), `storedToLlmMessages` (`src/agent.ts`); prompt rule in `prompts/system.md` and `prompts/agents/_core.md` |
 | Memory search for a turn reads only the active conversation, after the history boundary | `getActiveRecentMessages` (`src/db.ts`), used in `runAgent` |
-| When no question of Aadi's is open (no live contact or ignore question, no task waiting on him), the turn state says so, and says a question only in the chat or summary has lapsed | `openQuestionsNote` in `actionContext` (`src/agents/orchestrator.ts`) |
+| When no contact question, ignore question or paused task is open, the turn state says so in those words, and says one that appears only in the chat or summary has lapsed. It names only the records it checks: cards with buttons (Remember this?, Forget, sends, approvals) and pending actions are not covered, so it never claims no question at all is open | `openQuestionsNote` in `actionContext` (`src/agents/orchestrator.ts`) |
 | The summary is labelled as history: nothing in it is open unless the current state lists it | dynamic context in `runAgent` |
 
 Conversation search (`search_history`), stored messages, embeddings and memories are unchanged.
@@ -37,7 +37,12 @@ All of this happens in the existing `memory_autosave` call, still one model call
 - **Order and newer corrections:**
   - Autosaves run one at a time, in his message order (owner turns are processed one at a time, and each queues its autosave before the next begins). A later message's correction is decided on top of an earlier message's fact.
   - Each autosave takes an order number when queued; each deliberate change takes the next one when made. Deliberate changes are `save_memory`, `update_memory`, `forget_memory`, a Forget button, Forget all, and a Yes on a "Remember this?" card.
-  - An autosave never writes over a memory that a newer decision wrote, never updates a memory that has since been forgotten (it used to re-create it as new), and saves nothing new after a later deliberate forget. All of this is checked with no await between the check and the write (`supersededBy` in `src/memory.ts`).
+  - An autosave of an earlier message writes nothing when:
+    - the memory it would update has since been forgotten (it used to re-create it as new);
+    - a related memory, meaning one of the candidates the model was shown, was changed or forgotten by a newer decision. This covers its update target, and a new fact that would sit beside his newer value and contradict it;
+    - he changed any memory while its model call was deciding, since the model couldn't weigh that change and a memory he created then was never a candidate;
+    - it is a new fact and he deliberately forgot something after the message.
+  - All of this uses record ids and order numbers only, with no await between the check and the write (`supersededBy` in `src/memory.ts`). The fact is skipped; there is no further model call.
 - **Silence:** saves and updates are silent.
   - `save_memory` and `update_memory` no longer call `confirmAction`. Their results tell the model nothing was shown, so it acknowledges an explicit request in a few natural words.
   - A Yes on a "Remember this?" card answers on the button only.
@@ -53,10 +58,10 @@ Agents, permissions, operational confirmations, model assignments and reasoning 
 - What gets remembered depends on the `memory_autosave` model's judgement. It can still keep a borderline detail or miss a fact. There is no checker, and the memories panel or "forget …" undoes a wrong save.
 - Auto-save runs after the turn, so a fact it keeps is not available to that same turn.
 - An update naming a memory the model was not shown is still saved as a new memory (unchanged behaviour). It is now subject to the forget rule.
-- Every non-empty message of his now gets the autosave call. It is the same single background call, made on more messages, so memory model usage rises.
+- Every non-empty message of his now gets the autosave call. It is the same single background call, made on more messages, so memory model usage rises. This is accepted for now; it will be measured and optimised in Phase 6.
 - Autosaves now run one at a time, so in a burst of messages later ones wait. Each one's 30-second budget starts when it runs.
 - The order is kept in memory only. Autosaves still waiting at a shutdown are skipped, and none survives a restart (as before).
-- A deliberate forget stops new facts from every autosave queued before it, including unrelated ones, so one could be lost. A deliberate save does not stop them, so a differently worded duplicate of what he just saved can still appear.
+- The stale-write rules are deliberately cautious. A newer change to any candidate stops an older autosave, even one that is unrelated but was shown because it is not yet indexed. So does any deliberate change during its model call, and any deliberate forget stops the new facts of autosaves queued before it. Each can drop a fact that would have been fine; it can be said again or saved by asking.
 - An autosave update still marks the memory's source as `auto`, even if he saved it explicitly (unchanged).
 - `restoreMemoryVersion` has no production caller and is not ordered.
 - **Before this PR:**
@@ -85,3 +90,5 @@ Agents, permissions, operational confirmations, model assignments and reasoning 
 | 13 | "My laptop budget is 75k." Then quickly: "make it 90k" | One memory, ending at 90k; never back to 75k |
 | 14 | "My laptop budget is 75k." Then immediately: "forget my laptop budget" | The memory stays gone; it is not saved again from the first message |
 | 15 | "ok" or "thanks" | Nothing saved (the model call happens; check the log for `Memory capture:`) |
+| 16 | "My laptop budget is 75k." Then quickly: "remember my laptop budget is 90k" | Only 90k is kept; no separate 75k or 80k memory beside it (log: `not written (related memory … has a newer change)` or `… while this was being decided`) |
+| 17 | While a "Remember this?" card is open, say "hi" | No claim that nothing is waiting; the card still works |
