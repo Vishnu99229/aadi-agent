@@ -504,8 +504,8 @@ async function summariseOlderMessages(
 function storedToLlmMessages(stored: StoredMessage[]): LlmMessage[] {
   const out: LlmMessage[] = [];
   for (const message of stored) {
-    // A stored tool result is the system's record of a call, not Aadi's words: it goes in
-    // the dynamic context as a tool record (toolRecordsContext), never into a reply turn.
+    // A stored tool result is the system's record of a call, not Aadi's words. It is never a
+    // reply turn; the system context lists the call (toolRecordsContext), without its result.
     if (message.role === "tool") {
       continue;
     }
@@ -531,9 +531,11 @@ function storedToLlmMessages(stored: StoredMessage[]): LlmMessage[] {
 async function historyForAgent(skipHistory: boolean): Promise<{
   summary: string;
   messages: StoredMessage[];
+  /** The window's tool calls, as code-written lines for the system context. */
+  records: string;
 }> {
   if (skipHistory) {
-    return { summary: "", messages: [] };
+    return { summary: "", messages: [], records: "" };
   }
   const lookback = historyLimits().keepMax + historyLimits().fold * 5;
   const all = getRecentMessages(lookback);
@@ -572,16 +574,20 @@ async function historyForAgent(skipHistory: boolean): Promise<{
   const dropped = plan.folds
     .slice(0, foldedBlocks)
     .reduce((count, block) => count + block.length, 0);
-  const remaining = stubLongToolOutputs(
-    all.filter((message) => message.id > storedUntil),
-  );
-  return { summary, messages: remaining.slice(dropped) };
+  const kept = all.filter((message) => message.id > storedUntil).slice(dropped);
+  return {
+    summary,
+    messages: stubLongToolOutputs(kept),
+    // From the stored rows: their ids are what the log points to, and a stub has none.
+    records: toolRecordsContext(kept),
+  };
 }
 
 /** Test seam: same fold path runAgent uses, including fire-and-forget shadow. */
 export async function historyForAgentForTests(skipHistory = false): Promise<{
   summary: string;
   messages: StoredMessage[];
+  records: string;
 }> {
   assertTestSeam("historyForAgentForTests");
   return historyForAgent(skipHistory);
@@ -789,7 +795,7 @@ async function runAgentLoop(
   });
   // A specialist's own turn gets the same bounded recent window whatever the request
   // says, with earlier tool output as references. Aadi keeps its full folded window.
-  let history: { summary: string; messages: StoredMessage[] };
+  let history: { summary: string; messages: StoredMessage[]; records?: string };
   let historyRefs: string[] = [];
   /** A specialist's bounded window, read before this turn's own message is saved. */
   const specialistWindow = () => {
@@ -817,8 +823,8 @@ async function runAgentLoop(
     : undefined;
   const memories = await memoriesPending;
   saveTurnOpening(userText, saveUserMessage, saveAssistantMessage);
-  // records: the window's stored tool results (toolRecordsContext). Only Aadi's own window
-  // holds tool rows; a specialist's window, also after a hand-off, has references instead.
+  // records: the window's tool calls (toolRecordsContext). Only Aadi's own window holds tool
+  // rows; a specialist's window, also after a hand-off, has references instead.
   const dynamicContext = (summary: string, refs: readonly string[], agent = specialist, records = ""): string => [
       `Current date and time in ${TIME_ZONE}: ${formatCurrentTime()}`,
       sendIntentContext(options.sendConfirmation),
@@ -849,7 +855,7 @@ async function runAgentLoop(
       .join("\n");
   const system = {
     cacheable: basePrompt.trim(),
-    dynamic: dynamicContext(history.summary, historyRefs, specialist, toolRecordsContext(history.messages)),
+    dynamic: dynamicContext(history.summary, historyRefs, specialist, history.records ?? ""),
   };
 
   const messages: LlmMessage[] = storedToLlmMessages(history.messages);
