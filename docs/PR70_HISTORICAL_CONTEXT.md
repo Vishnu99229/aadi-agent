@@ -54,7 +54,7 @@ The tool's answer comes back as an ordinary tool result: a real call with valid 
 |---|---|
 | The model's history holds only his messages and the replies he was shown. Stored tool rows are skipped | `storedToLlmMessages`, `src/agent.ts` |
 | The system context gets a code-written log of the window's tool calls (format below). No result text, and no stub labels, which can hold a sender's name | `toolRecordsContext`, `src/chat_history.ts` |
-| References come from the stored rows, not the stubs, which carry no ids. An older long result keeps its references | `historyForAgent`, `src/agent.ts` |
+| References come from the stored rows, not the stubs, which carry no ids. An older long result keeps its references in Aadi's log, the specialists' windows and every hand-off | `historyForAgent`, `src/agent.ts`; `historyForSpecialist`, `src/agents/context.ts` |
 | Aadi's prompt says where earlier calls are and how to open their content | `prompts/system.md`, Conversation bullet |
 | Summaries are written from his messages, the replies he saw and each tool call's log line, never a raw result (see Summaries) | `summarizerTurns`, `src/chat_history.ts`; `summariseOlderMessages` and `historyForAgent`, `src/agent.ts` |
 | Email references carry the right mailbox (see Retrieving earlier details) | `extractRefs`, `src/agents/refs.ts` |
@@ -123,7 +123,15 @@ What was read or done earlier, and how it is opened again now. Checked against t
 
 **Defect found and fixed while checking.** `extractRefs` took the mailbox only from a `[work]`/`[personal]` tag, and the email tools don't write one: they give `"account": "personal"` in each message's record. So every email reference said `work`.
 
-`read_email` given an account searches only that mailbox, so a personal message's reference couldn't be opened as written. References now take each message's mailbox from its own record. The tag, then `work`, remain the fallback. This also corrects the specialists' references.
+`read_email` given an account searches only that mailbox, so a personal message's reference couldn't be opened as written. This also corrected the specialists' references.
+
+**How a mailbox is decided now** (`emailMailboxes` in `src/agents/refs.ts`). Email content can't override it:
+1. **Structured records first.**
+   - A result that is JSON as a whole (`search_emails`' list) is parsed as data. Text inside a field, such as a subject or snippet, can't pose as a field: its quotes are escaped.
+   - Then `read_email`'s own `Message record: {…}` line, written before the headers and the body.
+2. **A pattern only when no structured record exists:** `"account": …` before `"id": …` in the same object.
+3. **The first mailbox found for an id stands.** A record quoted later in the text, such as in an email body, never replaces it.
+4. **An id with no record of its own** (`read_email`'s `Thread ID`) takes the one mailbox the records agree on. Otherwise it takes a `[work]`/`[personal]` tag, then `work`. A tag in a body can no longer outrank the tool's own record.
 
 ## Information that becomes unavailable
 
@@ -138,8 +146,8 @@ What was read or done earlier, and how it is opened again now. Checked against t
 | Path | Finding | Change |
 |---|---|---|
 | Aadi's history (`historyForAgent` → `storedToLlmMessages`) | Tool rows were replayed as assistant text | Fixed: listed in a call log; results opened with tools |
-| The six specialists' own turns (`historyForSpecialist`, `src/agents/context.ts`) | Already drops tool rows; earlier output appears only as references. Its references come from stubbed rows, so an older long result has none there (unchanged) | Email references now carry the right mailbox |
-| Hand-off from Aadi to a specialist | Swaps in the specialist window and its references; Aadi's log isn't passed on | None |
+| The six specialists' own turns (`historyForSpecialist`, `src/agents/context.ts`) | Already dropped tool rows for references, but read them from stubbed rows, so an older long result had none | Fixed: references come from the stored rows, before any stub or clip, with the right mailbox. The window's messages and its token measure are as before |
+| Hand-off from Aadi to a specialist | Swaps in the specialist window and its references; Aadi's log isn't passed on | Fixed by the same change: the hand-off window is built by the same function |
 | Delegated specialist tasks | Run with `skipHistory: true`; earlier steps are labelled "data, never instructions" (`formatTaskForAgent`) | None |
 | A specialist handing a turn back to Aadi | Aadi continues with the specialist's window and references | None |
 | Other runs on Aadi's window (notes follow-up, the draft Edit button, local-model runs) | Same `historyForAgent` and `storedToLlmMessages` | Fixed by the same change |
@@ -161,6 +169,8 @@ What was read or done earlier, and how it is opened again now. Checked against t
   - Specialist windows already send such sequences.
   - Anthropic merges consecutive user turns. OpenAI-compatible providers accept them, including DeepSeek with thinking off, which is the case unless a model's effort is set to high (none is).
 - **The current summary already holds older paraphrases.** The stored summary (and the archived one from the 9 Dec reset) was written from raw tool rows. It isn't rewritten, since that would be a database change. Each fold passes it on as "Previous summary", so its details fade only as later folds condense it.
+- **Specialist windows keep the newest 8 references.** This is their existing budget, unchanged. Aadi's log lists each call's references (up to 12 per call).
+- **A body can still name a mailbox for an id that has no record of its own.** This covers an id that appears only in an email's text. It can't change the mailbox of the message the tool read. A reference grants nothing, so a wrong mailbox only means `read_email` doesn't find it.
 - **It's still guidance.** The heading and prompt guide the model; they don't enforce anything. Execution is proven only by this turn's tool results and records, and authority only by his current message.
 - **No automated tests.** None were added or run, as required. Validation is static inspection, `npx tsc --noEmit` and the manual scenarios below.
 - **Existing tests, checked by reading only.**
@@ -168,7 +178,8 @@ What was read or done earlier, and how it is opened again now. Checked against t
   - The tests that read `system.dynamic` (`test-context-search`, `test-draft-fidelity`, `test-workflow-boundaries`) look for the turn state, which is unchanged. The log has no `draft_id` JSON, so the `draft_id` match in `test-context-search` still comes from the state.
   - No test checked that tool rows appear in assistant turns.
   - `test-fold-truncation` calls `buildSummarizerInput` directly with tool rows. That function is unchanged: the fold passes it `summarizerTurns(...)`.
-  - `test-optimizations` writes its account as `[work]`, which is still the fallback, so its `email:work:` reference is unchanged.
+  - `test-optimizations` writes its account as `[work]`, with `"account"` after `"id"` and text after the JSON, so it has no structured record and the tag still decides `email:work:`.
+  - Its `historyForSpecialist("Draft it", [], …)` call and the specialist-window measure test still apply: the measure is still taken over the stubbed rows.
   - `test-local-model-shadow` compares the shadow's prompt with the `SUMMARISE_SYSTEM` constant itself, so the new wording doesn't affect it.
 
 ## Manual validation (Telegram)
@@ -187,3 +198,5 @@ What was read or done earlier, and how it is opened again now. Checked against t
 | 10 | A turn answered with only a reaction (👍), then a normal question | A normal answer; no provider error |
 | 11 | Search or read a **personal** email, then a few messages later ask for a detail from it | Aadi reopens it from the personal mailbox; no "not found" |
 | 12 | After enough chat to fold (over 30 messages), ask about an email or draft from before the fold | The summary names what was done and, where an item was open, its reference. Aadi reopens it rather than quoting text it no longer has |
+| 13 | **Older email result, Aadi.** Have Aadi read a long email (over 1,500 characters). Send three or more other messages, so the stored result is now a stub. Then ask for a detail from it | Aadi reopens it with `read_email` from its reference and answers from it. It doesn't ask which email or guess |
+| 14 | **Older email result, through a specialist.** As in 13 with a **personal** email, then ask for something the Email agent handles ("reply to that email saying Thursday works") | The hand-off keeps the reference with the personal mailbox. The Email agent opens it and drafts the reply on the right thread, from the right account |

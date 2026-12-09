@@ -1,3 +1,4 @@
+import { stubLongToolOutputs } from "../chat_history.js";
 import type { StoredMessage } from "../db.js";
 import type { DependencyResult } from "./handle.js";
 import { type AgentMessage } from "./protocol.js";
@@ -134,17 +135,22 @@ export interface SpecialistHistory {
  * The part of the conversation a specialist's turn gets: the bounded recent window and
  * the running summary of what came before it, the same projection for every request.
  * The request itself never decides how much of the chat is seen.
+ *
+ * `stored` is the window's rows as stored. Tool rows are never shown; their references
+ * are read from the stored result, before any stub or clip, since a stub has no ids.
+ * What is measured is the window as it was always counted, long old tool output stubbed.
  */
 export function historyForSpecialist(
   request: string,
-  recent: StoredMessage[],
+  stored: StoredMessage[],
   runningSummary: string,
   startedAt = Date.now(),
 ): SpecialistHistory {
+  const recent = stubLongToolOutputs(stored);
   const fullText = `${runningSummary}\n${recent.map((message) => message.content).join("\n")}`;
   const refs = new Set<string>();
   const conversation: StoredMessage[] = [];
-  for (const message of recent) {
+  for (const message of stored) {
     if (message.role === "tool") {
       for (const ref of extractRefs(message.content)) {
         refs.add(ref);

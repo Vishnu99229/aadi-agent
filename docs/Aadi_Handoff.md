@@ -108,12 +108,12 @@ DeepSeek reports cache-read tokens; Gemini cache rates are zero in config. Tool 
 - No result text is shown. A result can be outside text (an email, a web page), and the system context carries the weight of Aadi's own instructions.
 - Content needed now is opened with a tool this turn, so it returns as a tool result. Specialists and the recent-upload line already work this way.
 - Before this, a tool row was merged into the next assistant turn. On 9 Dec 2026, DeepSeek copied a stored `update_memory` result (`{"id":59,"updated":true,…}`) into a reply as `{"id":61,"updated":true}`.
-- Specialists' windows already dropped tool rows for references (`historyForSpecialist`). A hand-off keeps that window and its references.
+- Specialists' windows already dropped tool rows for references (`historyForSpecialist`). Since PR #70 their references come from the stored rows, before any stub. A hand-off keeps that window and its references.
 - Summaries follow the same rule. `summariseOlderMessages` writes from `summarizerTurns(block)`:
   - his messages and the replies he saw, as stored, with their confirmation lines and draft cards;
   - each tool row as its log line with references, never its result.
 - The fold uses the stored rows, so references survive stubbing.
-- `extractRefs` takes each email's mailbox from its own record (`"account": "personal"`). Before, every email reference said `work`.
+- `extractRefs` takes each email's mailbox from the tool's structured record (`search_emails` JSON, then `read_email`'s `Message record:` line, then a pattern). The first mailbox for an id stands, so a body can't replace it. Before, every email reference said `work`.
 - What can still be retrieved, and what is no longer available: `docs/PR70_HISTORICAL_CONTEXT.md`.
 
 **(c) `messages` is not searchable.** Runtime reads of the `messages` table go only through `getRecentMessages` (agent lookback; outbound last-assistant check). There is no SQL search, FTS, or tool that queries chat history. `search_memories` / `search_notes` / `search_qa_bank` hit other tables. Clearing the conversation history (`run_maintenance` `clear_conversation_history`, on his tap; `clearMessages`) deletes all `messages` rows and the two summary settings.

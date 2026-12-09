@@ -809,9 +809,8 @@ async function runAgentLoop(
   const specialistWindow = () => {
     const compressStarted = Date.now();
     const storedUntil = Number(getSetting(CONVERSATION_SUMMARY_UNTIL_KEY) ?? 0);
-    const recent = stubLongToolOutputs(
-      getRecentMessages(historyLimits().keepMax).filter((message) => message.id > storedUntil),
-    );
+    // The stored rows: references come from them before any stub (historyForSpecialist).
+    const recent = getRecentMessages(historyLimits().keepMax).filter((message) => message.id > storedUntil);
     return historyForSpecialist(options.guardText ?? userText, recent, getSetting(CONVERSATION_SUMMARY_KEY) ?? "", compressStarted);
   };
   const historyLoaded = !options.delegation && options.skipHistory !== true;
