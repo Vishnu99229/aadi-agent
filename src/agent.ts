@@ -31,7 +31,12 @@ import {
   formatPendingDraftContext,
   type SendConfirmation,
 } from "./approvals.js";
-import { activeEditableEmail, emailIsScheduled, getPendingAction as getChatPendingAction } from "./action_context.js";
+import {
+  AUTH_TTL_MS,
+  activeEditableEmail,
+  emailIsScheduled,
+  getPendingAction as getChatPendingAction,
+} from "./action_context.js";
 import { issueGrant, revokeGrant, type AuthGrant } from "./agents/auth.js";
 import {
   closeTurnContext,
@@ -1040,9 +1045,15 @@ async function runAgentLoop(
    * never attempted; the normal tools when the reply was incomplete.
    */
   let checkRetry: "none" | "read_only" | "draft_once" | "tools" = "none";
+  /**
+   * The structured claim kinds of an action an earlier check this turn found claimed with
+   * no record behind it. Set only from the checker's verdict, never from the reply's words.
+   */
+  let unsupportedClaims: readonly ClaimKind[] | undefined;
   let formatRetryUsed = false;
   const receipts: ToolReceipt[] = [];
-  /** This turn's tools as the reply checker sees them: records only, no bodies. */
+  /** This turn's tools as the reply checker sees them: their records, and what each returned
+   *  (the checker gets a bounded, redacted excerpt of that; nothing is fetched again). */
   const checkedTools: CheckedTool[] = [];
   const receiptReads: ReturnType<typeof deliveryReadsFromTool> = [];
   let writeFailed = false;
@@ -1094,6 +1105,7 @@ async function runAgentLoop(
       status,
       records: [...(extra.recordIds ?? [])],
       ...(writes && receipt.content ? { note: statusLine(receipt.content) } : {}),
+      ...(receipt.content ? { output: receipt.content } : {}),
     };
     checkedTools.push(checked);
     if (status !== "ok" && !shownByCode) {
@@ -1129,6 +1141,7 @@ async function runAgentLoop(
       summary: checkHistory.summary,
       memories: memories.shown,
       state: options.extraContext ?? "",
+      toolEffect: (name) => toolOwnership(name)?.effect ?? (metaTools.has(name) ? "task" : undefined),
     }),
     tools: checkedTools,
     recordedOutcomes: [...journal.writes.values()].map(({ id, line }) => ({ id, line })),
@@ -1159,23 +1172,64 @@ async function runAgentLoop(
       `reply check: verdict=${entry.verdict} action=${action}${entry.model ? ` model=${entry.model}` : ""}${entry.reason ? ` reason=${entry.reason}` : ""} ms=${entry.ms}`,
     );
   };
-  /** No checker could read the reply (logged as sent_unchecked): the records' lines for what
-   *  this turn's tools did, then the reply as written. With no reply of the model's own, the
-   *  records' lines stand alone. */
+  /** No tool this turn changed anything. A hand-off or delegation is not itself a write; what
+   *  a delegated agent wrote is credited under its own tool. An effect not on record counts
+   *  as a possible write. */
+  const wroteNothing = (): boolean =>
+    checkedTools.every((tool) => tool.effect === "read" || tool.effect === "task");
+  /**
+   * From records only: on his own chat turn, an email send he authorized (within the
+   * authorization window) is still open, not scheduled, and nothing this turn wrote.
+   * Whatever the reply says, that email has not gone.
+   */
+  const authorizedSendStillOpen = (): boolean => {
+    const chatId = options.sendConfirmation?.chatId;
+    if (chatId === undefined || !wroteNothing()) {
+      return false;
+    }
+    const pending = getChatPendingAction(chatId);
+    const authorizedAt = Date.parse(pending?.authorizedAt ?? "");
+    return Boolean(
+      pending?.status === "open" &&
+        pending.action === "send_email" &&
+        pending.email &&
+        !emailIsScheduled(pending.email) &&
+        Number.isFinite(authorizedAt) &&
+        Date.now() - authorizedAt <= AUTH_TTL_MS,
+    );
+  };
+  /**
+   * No checker could read the reply (logged as sent_unchecked). Conversation goes out as
+   * written. Execution is stated from records, never from the reply: the lines for what this
+   * turn's tools did and, when an email he authorized is still unsent, that it has not gone,
+   * so no unverified send reads as done. With no reply of the model's own, the records' lines
+   * stand alone.
+   */
   const unchecked = (reply: string | undefined): string =>
-    [...outcomeLines(), ...(reply ? [reply] : [])].join("\n\n");
+    [
+      ...outcomeLines(),
+      ...(authorizedSendStillOpen() ? unperformedClaimLines(["email_sent"]) : []),
+      ...(reply ? [reply] : []),
+    ].join("\n\n");
   /** A reply that failed its check after the retry is not sent (logged as withheld). In its
    *  place, from records and the checker's structured claim kinds only: what this turn's tools
    *  did; when they wrote nothing, which claimed email or draft action did not happen;
    *  otherwise a plain conversational line. */
   const withheld = (claims: readonly ClaimKind[] = []): string => {
-    // A hand-off or delegation is not itself a write; what a delegated agent wrote is
-    // credited under its own tool. An effect not on record counts as a possible write.
-    const wroteNothing = checkedTools.every((tool) => tool.effect === "read" || tool.effect === "task");
-    const lines = [...outcomeLines(), ...(wroteNothing ? unperformedClaimLines(claims) : [])];
+    const lines = [...outcomeLines(), ...(wroteNothing() ? unperformedClaimLines(claims) : [])];
     return (lines.length > 0 ? lines : [UNSURE_REPLY]).join("\n\n");
   };
   const formatProblem = (): string => [...outcomeLines(), FORMAT_PROBLEM_TEXT].join("\n\n");
+  /**
+   * No checker answered. A conversational reply goes out as written, with the records' lines
+   * for every action this turn attempted (unchecked). But when an earlier check this turn
+   * found an action claimed with no record, and no recovery write has since been attempted,
+   * the corrected reply can't be confirmed to have dropped that claim: it is withheld, so an
+   * unverified action is never presented as done. Decided from records and the earlier
+   * verdict only.
+   */
+  const claimStillOpen = (): readonly ClaimKind[] | undefined =>
+    unsupportedClaims && !turnContext.draftRecovery?.used ? unsupportedClaims : undefined;
   /** A model-written reply the loop can't retry any more: one check, then send (unchecked when no checker answers) or withhold. */
   const finishOnce = async (reply: string): Promise<string> => {
     if (options.delegation) {
@@ -1190,6 +1244,11 @@ async function runAgentLoop(
     }
     const result = await checkReply(checkInputFor(reply));
     if (result.status === "unavailable") {
+      const open = claimStillOpen();
+      if (open) {
+        recordCheck(result, "withheld");
+        return withheld(open);
+      }
       recordCheck(result, "sent_unchecked");
       return unchecked(reply);
     }
@@ -1474,6 +1533,12 @@ async function runAgentLoop(
       const input = checkInputFor(finalReply);
       const result = await checkReply(input);
       if (result.status === "unavailable") {
+        const open = claimStillOpen();
+        if (open) {
+          recordCheck(result, "withheld");
+          succeeded = false;
+          return saveReply(withheld(open), saveAssistantMessage);
+        }
         recordCheck(result, "sent_unchecked");
         succeeded = !toolFailed;
         // The model wrote nothing and something did not finish: say what, from the records.
@@ -1485,6 +1550,11 @@ async function runAgentLoop(
       }
       if (result.verdict !== "ok") {
         if (checkRetry === "none") {
+          // Only an action claim (a structured claim kind) is held open; an unsupported fact
+          // that is no action carries none, and its corrected reply stays conversation.
+          if (result.verdict === "unsupported_claim" && (result.claims?.length ?? 0) > 0) {
+            unsupportedClaims = result.claims;
+          }
           if (result.verdict === "incomplete") {
             checkRetry = "tools";
             recordCheck(result, "retry_tools");
@@ -1549,9 +1619,10 @@ async function runAgentLoop(
   }
 
   if (checkRetry !== "none") {
-    // The corrected reply never arrived within the step limit.
+    // The corrected reply never arrived within the step limit. An action the earlier check
+    // found claimed with no record is still named as not done.
     recordCheck("step_limit", "withheld");
-    return saveReply(withheld(), saveAssistantMessage);
+    return saveReply(withheld(claimStillOpen() ?? []), saveAssistantMessage);
   }
   const partialReply =
     collectedText.join("\n\n") || "I couldn't finish the request.";
