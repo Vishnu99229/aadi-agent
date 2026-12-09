@@ -31,12 +31,7 @@ import {
   formatPendingDraftContext,
   type SendConfirmation,
 } from "./approvals.js";
-import {
-  AUTH_TTL_MS,
-  activeEditableEmail,
-  emailIsScheduled,
-  getPendingAction as getChatPendingAction,
-} from "./action_context.js";
+import { activeEditableEmail, emailIsScheduled, getPendingAction as getChatPendingAction } from "./action_context.js";
 import { issueGrant, revokeGrant, type AuthGrant } from "./agents/auth.js";
 import {
   closeTurnContext,
@@ -1050,6 +1045,8 @@ async function runAgentLoop(
    * no record behind it. Set only from the checker's verdict, never from the reply's words.
    */
   let unsupportedClaims: readonly ClaimKind[] | undefined;
+  /** Where in checkedTools a draft-claim recovery began, so only its own calls can confirm it. */
+  let recoveryFrom: number | undefined;
   let formatRetryUsed = false;
   const receipts: ToolReceipt[] = [];
   /** This turn's tools as the reply checker sees them: their records, and what each returned
@@ -1178,39 +1175,18 @@ async function runAgentLoop(
   const wroteNothing = (): boolean =>
     checkedTools.every((tool) => tool.effect === "read" || tool.effect === "task");
   /**
-   * From records only: on his own chat turn, an email send he authorized (within the
-   * authorization window) is still open, not scheduled, and nothing this turn wrote.
-   * Whatever the reply says, that email has not gone.
-   */
-  const authorizedSendStillOpen = (): boolean => {
-    const chatId = options.sendConfirmation?.chatId;
-    if (chatId === undefined || !wroteNothing()) {
-      return false;
-    }
-    const pending = getChatPendingAction(chatId);
-    const authorizedAt = Date.parse(pending?.authorizedAt ?? "");
-    return Boolean(
-      pending?.status === "open" &&
-        pending.action === "send_email" &&
-        pending.email &&
-        !emailIsScheduled(pending.email) &&
-        Number.isFinite(authorizedAt) &&
-        Date.now() - authorizedAt <= AUTH_TTL_MS,
-    );
-  };
-  /**
    * No checker could read the reply (logged as sent_unchecked). Conversation goes out as
-   * written. Execution is stated from records, never from the reply: the lines for what this
-   * turn's tools did and, when an email he authorized is still unsent, that it has not gone,
-   * so no unverified send reads as done. With no reply of the model's own, the records' lines
-   * stand alone.
+   * written, after the records' lines for what this turn's tools did; nothing else is added.
+   * With no reply of the model's own, the records' lines stand alone.
+   *
+   * Residual risk, accepted by design: on a turn where no check ran at all, an action the
+   * reply claims without any tool behind it (a reminder "set", an email "sent" with no
+   * pending card) goes out as written, since spotting it would mean reading the reply's
+   * words, and neither phrase matching nor another classifier or model call is used. It is
+   * logged as sent_unchecked, and later checks never take Aadi's earlier words as evidence.
    */
   const unchecked = (reply: string | undefined): string =>
-    [
-      ...outcomeLines(),
-      ...(authorizedSendStillOpen() ? unperformedClaimLines(["email_sent"]) : []),
-      ...(reply ? [reply] : []),
-    ].join("\n\n");
+    [...outcomeLines(), ...(reply ? [reply] : [])].join("\n\n");
   /** A reply that failed its check after the retry is not sent (logged as withheld). In its
    *  place, from records and the checker's structured claim kinds only: what this turn's tools
    *  did; when they wrote nothing, which claimed email or draft action did not happen;
@@ -1221,15 +1197,43 @@ async function runAgentLoop(
   };
   const formatProblem = (): string => [...outcomeLines(), FORMAT_PROBLEM_TEXT].join("\n\n");
   /**
-   * No checker answered. A conversational reply goes out as written, with the records' lines
-   * for every action this turn attempted (unchecked). But when an earlier check this turn
-   * found an action claimed with no record, and no recovery write has since been attempted,
-   * the corrected reply can't be confirmed to have dropped that claim: it is withheld, so an
-   * unverified action is never presented as done. Decided from records and the earlier
-   * verdict only.
+   * The draft claim kinds a draft-claim recovery made true, from authoritative records only:
+   * a draft tool the recovery itself called, whose status is ok and whose email-journal
+   * outcome records the Gmail write (created → draft_created, updated → draft_changed). An
+   * attempted recovery, a refused, failed or uncertain one, or a card alone confirms nothing.
    */
-  const claimStillOpen = (): readonly ClaimKind[] | undefined =>
-    unsupportedClaims && !turnContext.draftRecovery?.used ? unsupportedClaims : undefined;
+  const confirmedByRecovery = (): Set<ClaimKind> => {
+    const confirmed = new Set<ClaimKind>();
+    if (recoveryFrom === undefined) {
+      return confirmed;
+    }
+    for (const tool of checkedTools.slice(recoveryFrom)) {
+      if (tool.effect !== "draft" || tool.status !== "ok") {
+        continue;
+      }
+      for (const id of tool.records) {
+        const event = journal.writes.get(id)?.draft?.event;
+        if (event === "created") confirmed.add("draft_created");
+        if (event === "updated") confirmed.add("draft_changed");
+      }
+    }
+    return confirmed;
+  };
+  /**
+   * No checker answered, or the corrected reply never came. When an earlier check this turn
+   * found an action claimed with no record, every claim kind the records have not since
+   * confirmed stays open: the corrected reply can't be shown to have dropped it, so it is
+   * withheld and the claim named as not done. Decided from records and the earlier verdict
+   * only.
+   */
+  const claimStillOpen = (): readonly ClaimKind[] | undefined => {
+    if (!unsupportedClaims) {
+      return undefined;
+    }
+    const confirmed = confirmedByRecovery();
+    const open = unsupportedClaims.filter((claim) => !confirmed.has(claim));
+    return open.length > 0 ? open : undefined;
+  };
   /** A model-written reply the loop can't retry any more: one check, then send (unchecked when no checker answers) or withhold. */
   const finishOnce = async (reply: string): Promise<string> => {
     if (options.delegation) {
@@ -1582,6 +1586,7 @@ async function runAgentLoop(
             if (recovery.kind === "draft_once" && agentCanDraft(turnContext.allowed)) {
               const boundary = { openDraftId: recovery.updateDraftId, allowCreate: recovery.allowCreate };
               turnContext.draftRecovery = { ...boundary, used: false };
+              recoveryFrom = checkedTools.length;
               checkRetry = "draft_once";
               recordCheck(result, "retry_draft_once");
               allowedTools.retryToolAllowed = (name) => isDraftRecoveryTool(name);
