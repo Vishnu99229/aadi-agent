@@ -50,7 +50,7 @@ import {
   withEmailTurn,
 } from "./email_outcomes.js";
 import { didNotFinish, failureLine, failureLines, isSilentTool, markRetried, mayWrite, stillUnfinished, type TurnTool, type TurnToolStatus } from "./turn_outcomes.js";
-import { acceptsRetryLink, retryTargetArguments } from "./tool_executions.js";
+import { acceptsRetryLink, retryRecordArgument } from "./tool_executions.js";
 import { FORMAT_PROBLEM_TEXT, isRawPayload } from "./raw_text_guard.js";
 import type { WorkflowToolRun } from "./agents/dispatch.js";
 import {
@@ -260,8 +260,8 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   executionId?: string;
   /** Earlier executions this completed call resolved, as the dispatcher established them. */
   resolves?: string[];
-  /** A failed or refused call a later call may link to with retry_of: the targets it must keep. */
-  retryLink?: readonly string[];
+  /** A failed or refused call a later call may link to with retry_of: the record-id argument it must keep. */
+  retryLink?: string;
   /** Ids of the outcomes the tool's write recorded (deliveries, cards). */
   recordIds?: string[];
   /** What code already showed Vishnu for this call's writes (its card, its outcome line). */
@@ -295,11 +295,10 @@ function toolResultForModel(result: AgentToolResult): LlmMessage {
 
 /**
  * How the model links a corrected attempt to this failed one. Only a link the dispatcher
- * validates (same tool, same target, see tool_executions) clears the failure Vishnu is shown.
+ * validates (same tool, same record id, see tool_executions) clears the failure Vishnu is shown.
  */
-function retryLinkForModel(executionId: string, targets: readonly string[]): string {
-  const keep = targets.length > 0 ? ` with the same ${targets.join(" / ")}` : "";
-  return `\n\nThis attempt is recorded as execution ${JSON.stringify(executionId)}. If you make this same change again${keep} and corrected arguments, pass retry_of=${JSON.stringify(executionId)}. Its failure is cleared only if that call completes on the same target; otherwise it stays shown.`;
+function retryLinkForModel(executionId: string, recordArgument: string): string {
+  return `\n\nThis attempt is recorded as execution ${JSON.stringify(executionId)}. If you make this same change again on the same ${recordArgument} with corrected arguments, pass retry_of=${JSON.stringify(executionId)}. Its failure is cleared only if that call completes on the same ${recordArgument}; otherwise it stays shown.`;
 }
 
 /** Statuses of a call that did not happen, which a later linked call may resolve. */
@@ -348,7 +347,7 @@ async function runTool(
   // His confirmation is code's to show: the model is told it is already on screen.
   const shown = [...ownerVisibleOutcomes(outcome.emailOutcomes ?? []), ...(outcome.confirmation ? [outcome.confirmation] : [])];
   const retryLink = outcome.executionId && !outcome.emailRecovery && LINKABLE_FAILURE.has(outcome.status) && acceptsRetryLink(call.name)
-    ? retryTargetArguments(call.name)
+    ? retryRecordArgument(call.name)
     : undefined;
   return {
     role: "tool",
