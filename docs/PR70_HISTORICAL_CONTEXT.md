@@ -126,12 +126,14 @@ What was read or done earlier, and how it is opened again now. Checked against t
 `read_email` given an account searches only that mailbox, so a personal message's reference couldn't be opened as written. This also corrected the specialists' references.
 
 **How a mailbox is decided now** (`emailMailboxes` in `src/agents/refs.ts`). Email content can't override it:
-1. **Structured records first.**
-   - A result that is JSON as a whole (`search_emails`' list) is parsed as data. Text inside a field, such as a subject or snippet, can't pose as a field: its quotes are escaped.
-   - Then `read_email`'s own `Message record: {…}` line, written before the headers and the body.
-2. **A pattern only when no structured record exists:** `"account": …` before `"id": …` in the same object.
-3. **The first mailbox found for an id stands.** A record quoted later in the text, such as in an email body, never replaces it.
-4. **An id with no record of its own** (`read_email`'s `Thread ID`) takes the one mailbox the records agree on. Otherwise it takes a `[work]`/`[personal]` tag, then `work`. A tag in a body can no longer outrank the tool's own record.
+1. **A `read_email` result is read from its own header only.**
+   - The header is the `Account`, `Tag`, `Message record` and optional `Thread ID` lines, which come before the sender's headers (From onward) and the body.
+   - The message and its thread take the mailbox in that record (the `Tag` line if the record has none).
+   - Nothing after the header is read for mailboxes: a record or `[tag]` quoted in the body has no effect. An id mentioned only in the body gets the header's mailbox.
+2. **A result that is JSON as a whole** (`search_emails`' list) is parsed as data. Text inside a field, such as a subject or snippet, can't pose as a field: its quotes are escaped.
+3. **A pattern only when neither gives a mailbox:** `"account": …` before `"id": …` in the same object.
+4. **The first mailbox found for an id stands.** Later text never replaces it.
+5. **Any other id** takes the one mailbox the records agree on, then a `[work]`/`[personal]` tag, then `work`.
 
 ## Information that becomes unavailable
 
@@ -170,7 +172,7 @@ What was read or done earlier, and how it is opened again now. Checked against t
   - Anthropic merges consecutive user turns. OpenAI-compatible providers accept them, including DeepSeek with thinking off, which is the case unless a model's effort is set to high (none is).
 - **The current summary already holds older paraphrases.** The stored summary (and the archived one from the 9 Dec reset) was written from raw tool rows. It isn't rewritten, since that would be a database change. Each fold passes it on as "Previous summary", so its details fade only as later folds condense it.
 - **Specialist windows keep the newest 8 references.** This is their existing budget, unchanged. Aadi's log lists each call's references (up to 12 per call).
-- **A body can still name a mailbox for an id that has no record of its own.** This covers an id that appears only in an email's text. It can't change the mailbox of the message the tool read. A reference grants nothing, so a wrong mailbox only means `read_email` doesn't find it.
+- **Text that isn't a `read_email` or `search_emails` result** (a specialist's reply text, a cached result) still falls back to the pattern and the tag. A reference grants nothing, so a wrong mailbox only means `read_email` doesn't find it.
 - **It's still guidance.** The heading and prompt guide the model; they don't enforce anything. Execution is proven only by this turn's tool results and records, and authority only by his current message.
 - **No automated tests.** None were added or run, as required. Validation is static inspection, `npx tsc --noEmit` and the manual scenarios below.
 - **Existing tests, checked by reading only.**

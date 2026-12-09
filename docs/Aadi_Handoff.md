@@ -113,7 +113,11 @@ DeepSeek reports cache-read tokens; Gemini cache rates are zero in config. Tool 
   - his messages and the replies he saw, as stored, with their confirmation lines and draft cards;
   - each tool row as its log line with references, never its result.
 - The fold uses the stored rows, so references survive stubbing.
-- `extractRefs` takes each email's mailbox from the tool's structured record (`search_emails` JSON, then `read_email`'s `Message record:` line, then a pattern). The first mailbox for an id stands, so a body can't replace it. Before, every email reference said `work`.
+- `extractRefs` takes each email's mailbox from the tool's own metadata:
+  - for `read_email`, its header alone (`Account`, `Tag`, `Message record`, `Thread ID`, before From and the body), for the message and its thread;
+  - for `search_emails`, its JSON;
+  - otherwise a pattern.
+- Records quoted in a body never affect it. Before, every email reference said `work`.
 - What can still be retrieved, and what is no longer available: `docs/PR70_HISTORICAL_CONTEXT.md`.
 
 **(c) `messages` is not searchable.** Runtime reads of the `messages` table go only through `getRecentMessages` (agent lookback; outbound last-assistant check). There is no SQL search, FTS, or tool that queries chat history. `search_memories` / `search_notes` / `search_qa_bank` hit other tables. Clearing the conversation history (`run_maintenance` `clear_conversation_history`, on his tap; `clearMessages`) deletes all `messages` rows and the two summary settings.
