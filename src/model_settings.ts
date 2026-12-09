@@ -116,7 +116,7 @@ const job = (id: string, label: string, empty: string, providers: readonly Model
 });
 
 export const MODEL_ROLES: readonly ModelRoleDef[] = [
-  job(CHECKER_PRIMARY_ROLE, "Reply checker, main", "replies go out marked Not double-checked"),
+  job(CHECKER_PRIMARY_ROLE, "Reply checker, main", "replies go out without being checked"),
   job(CHECKER_FALLBACK_ROLE, "Reply checker, backup", "no second checker when the main one fails"),
   job(JOB.conversationSummary, "Conversation summary", "older chat isn't folded into the summary"),
   job(JOB.memoryAutosave, "Memory auto-save", "facts in your messages aren't saved on their own"),

@@ -169,6 +169,26 @@ const DEGRADED_MEMORY_LIMIT = 8;
  * says so and holds only recent and upcoming memories; it never ranks by shared words.
  */
 export async function memoryContextBlock(userText: string, recent: readonly ConversationTurn[]): Promise<string> {
+  return (await memoryContext(userText, recent)).block;
+}
+
+/** A turn's memory block, and the saved memories it shows, as records with their provenance. */
+export interface MemoryContext {
+  block: string;
+  /** Every memory the block shows, once each: what the reply check is given as saved before the turn. */
+  shown: MemoryRecord[];
+}
+
+function distinctMemories(groups: ReadonlyArray<readonly MemoryRecord[]>): MemoryRecord[] {
+  const byId = new Map<number, MemoryRecord>();
+  for (const memory of groups.flat()) {
+    if (!byId.has(memory.id)) byId.set(memory.id, memory);
+  }
+  return [...byId.values()];
+}
+
+/** The same one retrieval as the block: the records come from it, never from a second search. */
+export async function memoryContext(userText: string, recent: readonly ConversationTurn[]): Promise<MemoryContext> {
   const today = kolkataYmd();
   const upcoming = memoriesWithEventDateBetween(today, addDaysYmd(today, 14));
   const retrieval = await retrieveMemories(memoryQueries(userText, recent), {
@@ -176,17 +196,27 @@ export async function memoryContextBlock(userText: string, recent: readonly Conv
     minScore: MEMORY_CONTEXT_MIN_SCORE,
   });
   if (retrieval.status === "unavailable") {
-    if (retrieval.reason === "empty") return formatMemoryContextBlock([], upcoming, today);
+    if (retrieval.reason === "empty") {
+      return { block: formatMemoryContextBlock([], upcoming, today), shown: distinctMemories([upcoming]) };
+    }
     console.log(`memory-retrieval: unavailable (${retrieval.reason})`);
-    return formatMemoryContextBlock(retrieval.recent.slice(0, DEGRADED_MEMORY_LIMIT), upcoming, today, {
-      kind: "unavailable",
-      reason: unavailableReason(retrieval.reason),
-    });
+    const recentShown = retrieval.recent.slice(0, DEGRADED_MEMORY_LIMIT);
+    return {
+      block: formatMemoryContextBlock(recentShown, upcoming, today, {
+        kind: "unavailable",
+        reason: unavailableReason(retrieval.reason),
+      }),
+      shown: distinctMemories([recentShown, upcoming]),
+    };
   }
-  return formatMemoryContextBlock(retrieval.hits.map((hit) => hit.memory), upcoming, today, {
-    kind: "semantic",
-    unindexed: retrieval.unindexed,
-  });
+  const hits = retrieval.hits.map((hit) => hit.memory);
+  return {
+    block: formatMemoryContextBlock(hits, upcoming, today, {
+      kind: "semantic",
+      unindexed: retrieval.unindexed,
+    }),
+    shown: distinctMemories([hits, upcoming, retrieval.unindexed]),
+  };
 }
 
 export function memoriesForBrief(): MemoryRecord[] {

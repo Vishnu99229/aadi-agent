@@ -58,4 +58,5 @@ export function assertSendableText(text: string, method = "sendMessage"): void {
   }
 }
 
-export const FORMAT_PROBLEM_TEXT = "I hit a formatting problem; nothing else was done.";
+/** In place of raw data that never goes out. What the turn's tools did is reported by its own lines. */
+export const FORMAT_PROBLEM_TEXT = "Sorry, my answer came out garbled. Could you ask that again?";

@@ -8,8 +8,13 @@ export const HISTORY_FOLD = 10;
 export const HISTORY_TOKEN_BUDGET = 8_000;
 export const TOOL_STUB_MIN_CHARS = 1_500;
 
+/**
+ * The running summary is history. Items still open when these turns were written are
+ * kept with the day they came up, because only current records (the state each turn
+ * reads) say whether they are still open now.
+ */
 export const SUMMARISE_SYSTEM =
-  "Summarise this Telegram chat for Aadi: key decisions and facts; my stated preferences and how I want things done; open tasks, promises and pending drafts; names, companies, dates and specifics. Plain text, under 250 words. No secrets, OTPs, passwords or account numbers.";
+  "Summarise this Telegram chat for Aadi: key decisions and facts, keeping my latest word where I changed something; my stated preferences and how I want things done; tasks, promises, drafts and questions still open at the end of these turns, each with the day it came up and written as history (for example \"8 Dec: Aadi asked which bills to ignore; no answer in the chat\"), since only current records say whether it is still open; names, companies, dates and specifics. Plain text, under 250 words. No secrets, OTPs, passwords or account numbers.";
 
 const DEFAULTS = {
   keepMax: HISTORY_KEEP_MAX,
@@ -49,13 +54,23 @@ export function redactAllSecrets(text: string): string {
   return redactApiKeys(redactSecrets(text));
 }
 
+/** The Asia/Kolkata day a stored message was written ("8 Dec 2026"), or "" when unreadable. */
+function messageDay(createdAt: string): string {
+  const parsed = new Date(createdAt.includes("T") ? createdAt : `${createdAt.replace(" ", "T")}Z`);
+  if (!Number.isFinite(parsed.getTime())) {
+    return "";
+  }
+  return new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", year: "numeric" }).format(parsed);
+}
+
 export function buildSummarizerInput(
   older: StoredMessage[],
   previous: string,
 ): string {
   const lines = older.map((message) => {
     const body = redactAllSecrets(message.content).slice(0, TOOL_STUB_MIN_CHARS);
-    return `${message.role}: ${body}`;
+    const day = messageDay(message.created_at);
+    return `${message.role}${day ? ` (${day})` : ""}: ${body}`;
   });
   return redactAllSecrets(
     `${previous ? `Previous summary:\n${previous}\n\n` : ""}New turns:\n${lines.join("\n")}`,

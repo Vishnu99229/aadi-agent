@@ -19,7 +19,7 @@ import {
 } from "./db.js";
 import { complete } from "./llm.js";
 import type { UsageTask } from "./usage.js";
-import { memoryContextBlock } from "./memory.js";
+import { memoryContext, type MemoryContext } from "./memory.js";
 import { recentUploadLine } from "./recent_upload.js";
 import {
   SPECIALIST_ONLY_TOOLS,
@@ -48,7 +48,7 @@ import { isDeliveryTool, legacyToolStatus, toolSucceeded, type ToolReceipt, type
 import { confirmedSentReads, deliveryReadsFromTool, recordedReceipt } from "./receipt_records.js";
 import { emailRecoveryForModel, hasEmailRecovery, recordEmailRecovery, type EmailRecovery } from "./email_recovery.js";
 import {
-  addEmailOutcomes, currentEmailTurn, hasEmailOutcomeLines, newEmailTurn, ownerVisibleOutcomes, renderEmailOutcomes,
+  addEmailOutcomes, currentEmailTurn, newEmailTurn, ownerVisibleOutcomes, renderEmailOutcomes,
   withEmailTurn,
 } from "./email_outcomes.js";
 import {
@@ -58,16 +58,17 @@ import {
 } from "./draft_claim_recovery.js";
 import {
   changeLines,
+  checkerContext,
   checkReply,
   failureLines,
   checkRetryPrompt,
-  NOT_CHECKED_LABEL,
-  NOTHING_CHANGED_TEXT,
-  UNCONFIRMED_TEXT,
+  unperformedClaimLines,
+  UNSURE_REPLY,
   type CheckedTool,
   type CheckedToolStatus,
   type CheckInput,
   type CheckResult,
+  type ClaimKind,
   type ReplyCheckRecord,
 } from "./reply_checker.js";
 import { FORMAT_PROBLEM_TEXT, isRawPayload } from "./raw_text_guard.js";
@@ -397,6 +398,9 @@ function statusLine(content: string): string {
   return (content.trim().split("\n", 1)[0] ?? "").slice(0, 160);
 }
 
+/** Under a reply cut short by a step limit: that it is partial, in his words, not the loop's. */
+const PARTIAL_REPLY_NOTE = "I couldn't get through all of that in one go, so this may be incomplete.";
+
 const FORMAT_RETRY_PROMPT =
   "Your last reply was raw data (JSON, or a tool call written out as text), so it was not sent and nothing in it was run. To use a tool, make a real tool call. Otherwise answer Vishnu in plain words.";
 
@@ -586,15 +590,8 @@ function usageTaskForAgent(task: ModelTask | undefined): UsageTask {
   }
 }
 
-/** Lines added under a reply that the laptop model was meant to answer but didn't. */
-const LOCAL_NOTES = {
-  unreachable: "(answered by cloud: laptop unreachable)",
-  slow: "(answered by cloud: laptop too slow)",
-  error: "(answered by cloud: laptop model error)",
-  memory: "(answered by cloud: needed a memory write)",
-  tool: "(answered by cloud: needed a tool the laptop model can't use)",
-} as const;
-type LocalNote = keyof typeof LOCAL_NOTES;
+/** Why a laptop-model run fell back to cloud. Logged for diagnostics, never added to his reply. */
+type LocalNote = "unreachable" | "slow" | "error" | "memory" | "tool";
 
 /** A specialist's run on the laptop model: its own read tools only, one deadline for the whole run. */
 interface LocalRun {
@@ -612,10 +609,6 @@ class LocalRunAbort extends Error {
     super(`the local run called ${tool}`);
     this.name = "LocalRunAbort";
   }
-}
-
-function withLine(reply: string, line: string): string {
-  return reply.trim() ? `${reply}\n\n${line}` : reply;
 }
 
 /**
@@ -646,7 +639,8 @@ function localPlan(
  * One agent turn. An agent switched to the laptop model (Knowledge only; see
  * local_agent_models.ts) answers there first with its read tools. If the laptop
  * can't be reached, is too slow, or the turn needs anything else, the same turn
- * runs on the agent's cloud models with its normal tools, and the reply says why.
+ * runs on the agent's cloud models with its normal tools. Which model answered, and
+ * why it fell back, goes to the log, not into his conversation.
  */
 export async function runAgent(
   userText: string,
@@ -689,7 +683,7 @@ export async function runAgent(
     }
     const ms = Date.now() - startedAt;
     console.log(`local model: agent=${options.modelAgent} model=${plan.model.model} answered ms=${ms}`);
-    return withLine(reply, `(${plan.model.model}, local, ${Math.round(ms / 1000)}s)`);
+    return reply;
   } catch (error) {
     const note: LocalNote | undefined =
       error instanceof LocalModelUnavailable || error instanceof LocalRunAbort ? error.reason : undefined;
@@ -699,7 +693,7 @@ export async function runAgent(
     console.log(
       `local model: agent=${options.modelAgent} model=${plan.model.model} fell back to cloud reason=${note} ms=${Date.now() - startedAt}`,
     );
-    return withLine(await runAgentLoop(userText, options), LOCAL_NOTES[note]);
+    return runAgentLoop(userText, options);
   }
 }
 
@@ -774,12 +768,15 @@ async function runAgentLoop(
   const recentUpload = recentUploadLine();
   // Read before this turn is saved, so the recent turns are the ones before his message;
   // the query embedding overlaps loading history and never fails the turn.
-  const memoriesPending = memoryContextBlock(
+  const memoriesPending = memoryContext(
     userText,
     getRecentMessages(6).filter((message) => !message.tool_name),
-  ).catch((error: unknown) => {
+  ).catch((error: unknown): MemoryContext => {
     console.error(`memory-retrieval: failed (${error instanceof Error ? error.name : "UnknownError"}).`);
-    return "Memory search failed for this message, so saved memories weren't searched. If he asks about something saved, say memory search is degraded.";
+    return {
+      block: "Memory search failed for this message, so saved memories weren't searched. If he asks about something saved, say memory search is degraded.",
+      shown: [],
+    };
   });
   // A specialist's own turn gets the same bounded recent window whatever the request
   // says, with earlier tool output as references. Aadi keeps its full folded window.
@@ -828,7 +825,7 @@ async function runAgentLoop(
           : "",
       recentUpload,
       "If Vishnu asked a specific question about a document or photo, answer only that question. Do not dump a full summary unless he asked for a summary.",
-      memories,
+      memories.block,
       summary
         ? `Summary of older conversation, before the recent messages (the recent messages and current records come first when they differ):\n${summary}`
         : "",
@@ -839,6 +836,8 @@ async function runAgentLoop(
       .filter(Boolean)
       .join("\n");
   const system = { cacheable: basePrompt.trim(), dynamic: dynamicContext(history.summary, historyRefs) };
+  /** The earlier conversation the model reads now, as the reply check is shown it. A hand-off swaps both. */
+  let checkHistory: { summary: string; messages: readonly StoredMessage[] } = history;
 
   const messages: LlmMessage[] = storedToLlmMessages(history.messages);
   /** How many of the messages are earlier conversation, before this turn's own message. */
@@ -999,6 +998,7 @@ async function runAgentLoop(
       messages.splice(0, historyCount, ...window);
       historyCount = window.length;
       system.dynamic = dynamicContext(handOffWindow.summary, handOffWindow.refs, next);
+      checkHistory = handOffWindow;
       if (report) {
         report.context = handOffWindow.measure;
       }
@@ -1112,16 +1112,24 @@ async function runAgentLoop(
   const checksReplies = !options.delegation && options.task !== "brief";
   /** Code-written lines for writes the email journal has no line for, then one for each
    *  tool that did not finish and that no code-written line shows: from the records, for a
-   *  reply no check could confirm. */
-  const fallbackLead = (nothingLine: boolean): string[] => {
-    const lines = changeLines(checkedTools, (tool) => tool.records.length > 0 || hasEmailRecovery(tool.name));
-    const lead = lines.length > 0 || hasEmailOutcomeLines(journal) || !nothingLine ? lines : [NOTHING_CHANGED_TEXT];
-    return [...lead, ...failureLines(unreportedFailures)];
-  };
-  /** The reply as the checker sees it: his words, the draft, and this turn's records. */
+   *  reply no check could confirm. A turn whose tools did nothing has none: what was not
+   *  attempted is not reported. */
+  const outcomeLines = (): string[] => [
+    ...changeLines(checkedTools, (tool) => tool.records.length > 0 || hasEmailRecovery(tool.name)),
+    ...failureLines(unreportedFailures),
+  ];
+  /** The reply as the checker sees it: his words, the draft, the context the model read
+   *  (projected from what is already loaded, no second retrieval) and this turn's records. */
   const checkInputFor = (reply: string): CheckInput => ({
     ownerMessage: guardText,
     reply,
+    context: checkerContext({
+      now: formatCurrentTime(),
+      messages: checkHistory.messages,
+      summary: checkHistory.summary,
+      memories: memories.shown,
+      state: options.extraContext ?? "",
+    }),
     tools: checkedTools,
     recordedOutcomes: [...journal.writes.values()].map(({ id, line }) => ({ id, line })),
     deliveryGrounded: recordedReceipt({
@@ -1151,13 +1159,24 @@ async function runAgentLoop(
       `reply check: verdict=${entry.verdict} action=${action}${entry.model ? ` model=${entry.model}` : ""}${entry.reason ? ` reason=${entry.reason}` : ""} ms=${entry.ms}`,
     );
   };
-  /** Outcome lines first, then the reply under a label: never blocked silently. With no
-   *  reply of the model's own, the records' lines stand alone, not a stock sentence. */
+  /** No checker could read the reply (logged as sent_unchecked): the records' lines for what
+   *  this turn's tools did, then the reply as written. With no reply of the model's own, the
+   *  records' lines stand alone. */
   const unchecked = (reply: string | undefined): string =>
-    [...fallbackLead(true), ...(reply ? [`${NOT_CHECKED_LABEL}\n${reply}`] : [])].join("\n\n");
-  const withheld = (): string => [...fallbackLead(true), UNCONFIRMED_TEXT].join("\n\n");
-  const formatProblem = (): string => [...fallbackLead(false), FORMAT_PROBLEM_TEXT].join("\n\n");
-  /** A model-written reply the loop can't retry any more: one check, then send, label or withhold. */
+    [...outcomeLines(), ...(reply ? [reply] : [])].join("\n\n");
+  /** A reply that failed its check after the retry is not sent (logged as withheld). In its
+   *  place, from records and the checker's structured claim kinds only: what this turn's tools
+   *  did; when they wrote nothing, which claimed email or draft action did not happen;
+   *  otherwise a plain conversational line. */
+  const withheld = (claims: readonly ClaimKind[] = []): string => {
+    // A hand-off or delegation is not itself a write; what a delegated agent wrote is
+    // credited under its own tool. An effect not on record counts as a possible write.
+    const wroteNothing = checkedTools.every((tool) => tool.effect === "read" || tool.effect === "task");
+    const lines = [...outcomeLines(), ...(wroteNothing ? unperformedClaimLines(claims) : [])];
+    return (lines.length > 0 ? lines : [UNSURE_REPLY]).join("\n\n");
+  };
+  const formatProblem = (): string => [...outcomeLines(), FORMAT_PROBLEM_TEXT].join("\n\n");
+  /** A model-written reply the loop can't retry any more: one check, then send (unchecked when no checker answers) or withhold. */
   const finishOnce = async (reply: string): Promise<string> => {
     if (options.delegation) {
       return reply;
@@ -1176,7 +1195,7 @@ async function runAgentLoop(
     }
     if (result.verdict !== "ok") {
       recordCheck(result, "withheld");
-      return withheld();
+      return withheld(result.claims);
     }
     recordCheck(result, "sent");
     return reply;
@@ -1404,8 +1423,9 @@ async function runAgentLoop(
       const partialReply =
         collectedText.join("\n\n") || "I couldn't finish the request.";
       succeeded = !toolFailed;
+      console.log("agent loop: the provider's tool continuation limit was reached; reply is partial");
       return saveReply(
-        await finishOnce(`${partialReply}\n\nNote: the server-side tool continuation limit was reached.`),
+        await finishOnce(`${partialReply}\n\n${PARTIAL_REPLY_NOTE}`),
         saveAssistantMessage,
       );
     }
@@ -1512,7 +1532,7 @@ async function runAgentLoop(
         }
         recordCheck(result, "withheld");
         succeeded = false;
-        return saveReply(withheld(), saveAssistantMessage);
+        return saveReply(withheld(result.claims), saveAssistantMessage);
       }
       recordCheck(result, "sent");
     }
@@ -1535,8 +1555,9 @@ async function runAgentLoop(
   }
   const partialReply =
     collectedText.join("\n\n") || "I couldn't finish the request.";
+  console.log(`agent loop: stopped at the ${maxIterations}-iteration limit; reply is partial`);
   return saveReply(
-    await finishOnce(`${partialReply}\n\nNote: I hit the ${maxIterations}-iteration safety limit.`),
+    await finishOnce(`${partialReply}\n\n${PARTIAL_REPLY_NOTE}`),
     saveAssistantMessage,
   );
   } finally {

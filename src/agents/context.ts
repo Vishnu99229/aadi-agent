@@ -117,7 +117,8 @@ export const RECENT_TOTAL_CHARS = 16_000;
 /** The running summary of older conversation is written under 250 words; this is its cap. */
 const SUMMARY_CHARS = 2_000;
 
-function clipped(text: string, limit: number): string {
+/** Shared with the reply check's view of the same context (reply_checker.ts). */
+export function clipped(text: string, limit: number): string {
   return text.length <= limit ? text : `${text.slice(0, limit - 1)}…`;
 }
 
