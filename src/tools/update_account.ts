@@ -1,5 +1,5 @@
 import type { LlmTool } from "../llm.js";
-import { confirmAction } from "../receipt.js";
+import { confirmAction, toolOutcome } from "../receipt.js";
 import { getAccount, updateAccount } from "../db.js";
 import {
   accountRelationshipAndStage,
@@ -78,7 +78,12 @@ export function handler(input: unknown, turn?: ToolTurn): string {
     via_partner?: unknown;
   };
   let id: number | undefined;
-  if (typeof values.id === "number" && Number.isSafeInteger(values.id)) {
+  // An explicit id is the only target: an invalid or unknown id fails, never falls back to
+  // the name (the call's record id is what its retry linkage relies on).
+  if (values.id !== undefined && values.id !== null) {
+    if (typeof values.id !== "number" || !Number.isSafeInteger(values.id) || values.id <= 0) {
+      throw new Error("id must be a positive integer account id from list_accounts.");
+    }
     id = values.id;
   } else if (typeof values.name === "string" && values.name.trim()) {
     const matches = findAccountByName(decodedAccounts(), values.name.trim());
@@ -97,7 +102,7 @@ export function handler(input: unknown, turn?: ToolTurn): string {
     throw new Error("Provide id or name.");
   }
   if (!getAccount(id)) {
-    return JSON.stringify({ updated: false, reason: "not_found" });
+    return toolOutcome("failed", JSON.stringify({ updated: false, reason: "not_found" }));
   }
   let viaPartnerId: number | null | undefined;
   if (typeof values.via_partner === "string" && values.via_partner.trim()) {

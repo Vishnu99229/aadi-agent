@@ -1,5 +1,5 @@
 import type { LlmTool } from "../llm.js";
-import { confirmAction } from "../receipt.js";
+import { confirmAction, toolOutcome } from "../receipt.js";
 import { getAccount, removeAccount } from "../db.js";
 import { findAccountByName, formatAccountListLine } from "../account_logic.js";
 import { decodedAccounts } from "../accounts.js";
@@ -22,14 +22,19 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 export function handler(input: unknown): string {
   const values = input as { id?: unknown; name?: unknown };
 
-  if (typeof values.id === "number" && Number.isSafeInteger(values.id) && values.id > 0) {
+  // An explicit id is the only target: an invalid or unknown id fails, never falls back to
+  // the name (the call's record id is what its retry linkage relies on).
+  if (values.id !== undefined && values.id !== null) {
+    if (typeof values.id !== "number" || !Number.isSafeInteger(values.id) || values.id <= 0) {
+      throw new Error("id must be a positive integer account id.");
+    }
     const existing = getAccount(values.id);
     if (!existing) {
-      return JSON.stringify({
+      return toolOutcome("failed", JSON.stringify({
         removed: false,
         reason: "not_found",
         found: decodedAccounts().map((account) => formatAccountListLine(account)),
-      });
+      }));
     }
     removeAccount(values.id);
     console.log(`Account ${values.id}: removed`);
