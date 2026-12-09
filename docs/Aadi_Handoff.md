@@ -340,7 +340,7 @@ Send-path inventory, enforced by `test-security.ts`:
 
 ### `/build` merge gate
 
-`src/build_logic.ts` protected areas: `src/security/`, `deploy.sh` + `scripts/phone-*`, backup logic, `local_llm_guard.ts`, `.cursor/rules`, `.github/workflows`. Touching those → Telegram Deploy / Ask / Discard, no auto-merge. `scripts/test-merge-ready.ts`. `AUTO_DEPLOY=true` only merges when CI is green and protected list is empty. Phone apply: `scripts/phone-self-deploy.sh` (zip of main, rollback copy, never overwrites `aadi.db` / Google tokens).
+`src/build_logic.ts` protected areas: `src/security/`, `deploy.sh` + `scripts/phone-*`, backup logic, `local_llm_guard.ts`, `.cursor/rules`, `.github/workflows`. Touching those → Telegram Deploy / Ask / Discard, no auto-merge. `scripts/test-merge-ready.ts`. `AUTO_DEPLOY=true` only merges when CI is green and protected list is empty. Phone apply: none from `/build` any more. After a merge it prints `npm run deploy -- <merge sha>` for the owner to run (`docs/DEPLOY.md`, "/build"); the old `scripts/phone-self-deploy.sh` is gone.
 
 ### Env / secrets
 
@@ -360,14 +360,17 @@ Other enforcing tests: `test:direct-send`, `test:send-intent`, `test:create-meet
 
 Permanent host: Android Termux. SSH `u0_a289@i2301` port **8022** (Tailscale MagicDNS; IP `100.79.235.3`). `scripts/phone-host.sh`. **One** Aadi at a time (Mac or phone) or Telegram long polling fights itself.
 
-Boot (`scripts/phone-boot.sh` → `~/.termux/boot/start-aadi.sh`, install with `npm run phone:install-boot` only — **deploy and `/build` never overwrite it**):
+Boot (`scripts/phone-boot.sh` → `~/.termux/boot/start-aadi.sh`, the **only** file allowed in `~/.termux/boot/`). Install it with `npm run phone:install-boot` only; **deploy and `/build` never overwrite it**. Details in `docs/DEPLOY.md`, "Boot":
 
-1. `termux-wake-lock`
+1. `termux-wake-lock`, then `sshd` (verified running)
 2. Sleep 20s
-3. Broadcast Tailscale `CONNECT_VPN` to `com.tailscale.ipn/.IPNReceiver`, `MainActivity` fallback
-4. Re-broadcast `CONNECT_VPN` every **10 minutes**
-5. `sshd`
-6. `tmux` session `aadi`: `cd ~/aadi-agent && while true; do npm start; sleep 5; done`
+3. Broadcast Tailscale `CONNECT_VPN` to `com.tailscale.ipn/.IPNReceiver`, then open `MainActivity`
+4. Exactly one managed loop re-broadcasts `CONNECT_VPN` every **10 minutes** (it holds `~/.termux/tailscale-reconnect.lock`)
+5. `tmux` session `aadi`: `sh ~/aadi/current/scripts/phone/supervise.sh`, verified through `~/aadi/shared/supervisor/supervisor.pid`. The supervisor runs `node ~/aadi/current/dist/index.js` with `AADI_DATA_DIR=~/aadi/shared`.
+
+There is **no fallback to `~/aadi-agent`** (the pre-release-layout folder, with an older database). Without a complete `~/aadi/current`, the boot script starts no Aadi and logs an `ERROR`; sshd and Tailscale stay up. Each step's real result goes to `~/.termux/boot-logs/boot.log`. Logging is best effort, falling back to stderr or `/dev/null`, and never blocks a service. `npm run phone:resume` behaves the same way.
+
+`phone:install-boot` refuses unknown files in the boot folder before changing anything. It stops legacy reconnect loops, which wrote `~/.termux/boot/tailscale-am.log`: it identifies each one exactly, sends `SIGTERM` and verifies it is gone. It moves leftovers to `~/.termux/boot-backups/`, installs in one rename, verifies the result, and makes sure exactly one managed reconnect loop runs.
 
 Mac Tailscale must be the **personal** account to reach the phone. Epicode tailnet cannot SSH.
 
@@ -377,15 +380,9 @@ Mac Tailscale must be the **personal** account to reach the phone. Epicode tailn
 
 ### Deploy
 
-`npm run deploy` / `deploy.sh`:
+`npm run deploy -- <sha>` deploys one exact commit on `origin/main` into `~/aadi/releases/<sha>`. It stops Aadi gracefully through the supervisor, backs up `~/aadi/shared/aadi.db`, switches `~/aadi/current` and lets the supervisor start the new release; see `docs/DEPLOY.md`. The old rsync deploy into `~/aadi-agent` (with `pkill tsx` so a tmux loop restarted Aadi) and `phone-self-deploy.sh` are gone.
 
-1. Refuse if Mac `.env` missing required keys
-2. Snapshot phone `aadi.db` → Mac `backups/` (keep 10)
-3. `git fetch`; refuse if Mac is behind `origin/main`
-4. rsync excluding `node_modules`, `dist`, `*.db`, `backups`, `google-token*.json`, `.git`, `VERSION`
-5. Phone `npm install`, `write-version.sh` with Mac HEAD, `pkill` tsx so tmux restarts Aadi
-
-`/build` path: Cursor agent → PR → CI → maybe auto-merge → `phone-self-deploy.sh`.
+`/build` path: Cursor agent → PR → CI → maybe auto-merge → the owner runs the `npm run deploy -- <merge sha>` it prints.
 
 Pause/resume: `npm run phone:pause` / `phone:resume`. Screen: `phone:wifi` then `phone:screen`.
 

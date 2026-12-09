@@ -26,16 +26,25 @@ sqlite3 aadi.db "PRAGMA integrity_check; SELECT id, name FROM accounts;"
 
 Only one copy of Aadi may run at a time.
 
-1. From the Mac repo: `npm run phone:pause`
-2. Copy the restored `aadi.db` into place (this replaces the live database):
+1. From the Mac repo: `npm run phone:pause`. It closes tmux session `aadi`, and the supervisor stops Aadi gracefully.
+2. Wait until Aadi has exited, and check there is no hot journal. Wait until this prints `stopped`, with no journal listed:
 
 ```sh
 . scripts/phone-host.sh
-scp -P "$PHONE_PORT" aadi.db "$PHONE:~/aadi-agent/aadi.db"
+ssh -p "$PHONE_PORT" "$PHONE" 'test -e ~/aadi/shared/supervisor/app.pid && echo "still running" || echo stopped; ls ~/aadi/shared/aadi.db-journal 2>/dev/null'
 ```
 
-3. `npm run phone:resume`
-4. Confirm Aadi is up, then in Telegram send `/accounts`.
+   If a journal is listed, Aadi did not stop cleanly: do not continue.
+3. Keep the current database, then put the restored one in place with a single rename (this replaces the live database at `~/aadi/shared/aadi.db`):
+
+```sh
+scp -P "$PHONE_PORT" aadi.db "$PHONE:~/aadi/shared/aadi.db.restoring"
+ssh -p "$PHONE_PORT" "$PHONE" 'cd ~/aadi/shared && cp -p aadi.db "aadi.db.before-restore-$(date -u +%Y%m%dT%H%M%SZ)" && chmod 600 aadi.db.restoring && mv aadi.db.restoring aadi.db'
+```
+
+   Never copy it to `~/aadi-agent/aadi.db`. That is the pre-release-layout folder, and nothing starts it any more.
+4. `npm run phone:resume`. It starts only the current release's supervisor. If `~/aadi/current` is incomplete, it refuses and starts nothing. Aadi also refuses a database whose schema version the release does not support (`docs/DEPLOY.md`, "Schema versions"). Either way, `~/aadi/shared/logs/supervisor.log` and `aadi.log` say why.
+5. Confirm Aadi is up, then in Telegram send `/accounts`.
 
 ## Wireless screen mirroring
 
@@ -50,7 +59,14 @@ After a reboot, network ADB is off: plug in USB and run `phone:wifi` again. If t
 
 ## Phone boot script
 
-`scripts/phone-boot.sh` is the source of truth for `~/.termux/boot/start-aadi.sh`. Termux:Boot runs it on power-up: wake lock, wait ~20s, broadcast Tailscale `CONNECT_VPN` to `com.tailscale.ipn/.IPNReceiver` with a `MainActivity` fallback, a 10-minute reconnect loop, `sshd`, then Aadi in tmux: the supervisor (`~/aadi/current/scripts/phone/supervise.sh`) once the release layout exists, otherwise the old loop (`cd ~/aadi-agent && npm start`). Deploys and `/build` never install or overwrite this file.
+`scripts/phone-boot.sh` is the source of truth for `~/.termux/boot/start-aadi.sh`, which must be the only file in `~/.termux/boot/`. Termux:Boot runs it on power-up, in this order:
+
+1. Wake lock, then `sshd`.
+2. Wait about 20 s, broadcast Tailscale `CONNECT_VPN` to `com.tailscale.ipn/.IPNReceiver`, and open `MainActivity`.
+3. Make sure exactly one 10-minute reconnect loop runs (it holds `~/.termux/tailscale-reconnect.lock`).
+4. Start the supervisor of the current release (`~/aadi/current/scripts/phone/supervise.sh`) in tmux session `aadi`.
+
+There is no fallback to `~/aadi-agent`. Without a complete `~/aadi/current`, it starts no Aadi and logs an `ERROR`, while sshd and Tailscale stay up. Each step's actual result goes to `~/.termux/boot-logs/boot.log`, or to stderr or nowhere if that log cannot be written; a logging failure never stops a service. Deploys and `/build` never install or overwrite this file.
 
 On a fresh phone, after Termux SSH works:
 
@@ -58,7 +74,7 @@ On a fresh phone, after Termux SSH works:
 npm run phone:install-boot
 ```
 
-That shows a diff, backs up the phone copy, then installs the repo script. It only runs when you invoke it.
+It shows a diff and installs the repo script in a single rename. Before anything changes, it refuses unknown files in `~/.termux/boot/` (unless `--move-unknown`) and stops any legacy reconnect loop. It moves leftovers to `~/.termux/boot-backups/`, verifies the result, and makes sure exactly one managed reconnect loop runs. Running it again changes nothing. It only runs when you invoke it. Details: `docs/DEPLOY.md`, "Boot".
 
 Phone settings it relies on:
 

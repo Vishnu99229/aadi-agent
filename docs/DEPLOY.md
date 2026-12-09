@@ -262,7 +262,8 @@ Termux:Boot starts the phone's services after a reboot. The only file it may fin
 ```
 ~/.termux/
   boot/start-aadi.sh     the only file here (scripts/phone-boot.sh)
-  boot-logs/             boot.log (rotated once to boot.log.1 at 1 MB), tailscale-reconnect.lock
+  boot-logs/             boot.log (rotated once to boot.log.1 at 1 MB)
+  tailscale-reconnect.lock        held by the one managed reconnect loop for its whole life
   boot-backups/<time>.<random>/   what an install replaced or moved out of boot/
   boot-staging/          install.lock, one mktemp file per install, the Mac's upload.<random>/
 ```
@@ -270,17 +271,27 @@ Termux:Boot starts the phone's services after a reboot. The only file it may fin
 On every boot, `start-aadi.sh`:
 
 1. Takes the Termux wake lock and starts `sshd` (unless it already runs). SSH never waits for the network or for Aadi.
-2. Waits 20 s, sends Tailscale `CONNECT_VPN` and opens its main activity, exactly as before.
-3. Starts one reconnect loop that sends `CONNECT_VPN` every 10 minutes. The loop runs under `flock -n` on `boot-logs/tailscale-reconnect.lock` for its whole life, so a second run of the script cannot start another loop. Without `flock` it starts none and logs why.
-4. Starts `~/aadi/current/scripts/phone/supervise.sh` in tmux session `aadi`, unless that session already exists. The supervisor's own lock still keeps it to one instance.
+2. Waits 20 s, sends Tailscale `CONNECT_VPN` and opens its main activity, as before.
+3. Makes sure one managed reconnect loop sends `CONNECT_VPN` every 10 minutes. The loop holds `~/.termux/tailscale-reconnect.lock` (`flock`) for its whole life. If a process already holds it, nothing is started. Otherwise one loop is started and the lock is checked again: "started" is logged only once something holds it. A loop that finds the lock taken waits 5 s and exits, so there is never a second one. The lock is not in the log folder, so a logging failure cannot stop the loop. Without `flock` it starts none and logs why. `start-aadi.sh --reconnect-loop` does only this step; the installer uses it.
+4. Starts `~/aadi/current/scripts/phone/supervise.sh` in tmux session `aadi`, unless that session already exists. It then waits up to 20 s for `~/aadi/shared/supervisor/supervisor.pid` to name a live `supervise.sh`. The supervisor's own lock still keeps it to one instance, and the supervisor starts Aadi.
+
+**Every result is checked, not assumed.** The log records:
+- the exit status of the wake lock, sshd, `CONNECT_VPN` and the main activity;
+- whether an sshd process exists afterwards (from `/proc`);
+- whether the reconnect lock is held;
+- whether the supervisor is live.
+
+The `CONNECT_VPN` line says whether Android accepted the intent, not whether the VPN connected. The last line says whether every service started, and the exit status is non-zero if any did not.
+
+**Logging is best effort.** The script picks one sink up front: `boot.log`, but only if the folder can be created and the file opened. A failed rotation just keeps appending. Otherwise it uses stderr, and failing that `/dev/null`. Every command writes through that one already-open descriptor. A redirection that cannot be opened would make the shell skip the command, so this is what keeps a logging failure from stopping the wake lock, sshd, Tailscale or the supervisor. If the redirection fails anyway, the script falls through to the next sink and runs, rather than exiting. `SIGPIPE` is ignored, so a closed stderr pipe cannot kill it.
 
 There is no fallback to the old `~/aadi-agent` folder. Its database is older than
 `~/aadi/shared/aadi.db`, so starting it would answer from stale state and could repeat
 writes. If `~/aadi/current` has no `supervise.sh` or `dist/index.js`, or tmux is missing,
-the script logs `ERROR: ... Aadi was NOT started` to `~/.termux/boot-logs/boot.log` and
-exits. sshd and Tailscale are already up, so the phone stays reachable, and
-`npm run deploy -- <sha>` repairs it. The database location (`~/aadi/shared/aadi.db`),
-SSH (port 8022) and Tailscale behave as before.
+the script logs `ERROR: ... Aadi was NOT started` and exits non-zero. sshd and Tailscale
+are already up, so the phone stays reachable, and `npm run deploy -- <sha>` repairs it.
+The database location (`~/aadi/shared/aadi.db`), SSH (port 8022) and Tailscale behave as
+before.
 
 ### Installing it
 
@@ -301,12 +312,43 @@ release's `scripts/phone-boot.sh` (below). `install-boot.sh`:
    - `boot-staging/` and `boot/` are not on one filesystem, so the final rename would not be atomic;
    - another install holds `boot-staging/install.lock` for more than 30 s.
 2. Holding that lock, it copies the source into its own `mktemp` file in `boot-staging/`, so two installs, or an interrupted one, never share a staging file. It checks the copy's sha256 against the one the caller computed, then `sh -n` and the `~/aadi-agent` guard. A failed copy (for example a full disk) is a refusal. The staging file is removed on every exit, including a hang-up or interrupt.
-3. It looks at every entry in `boot/`, dotfiles included. Any entry it does not know refuses the install before anything changes, unless `--move-unknown` is given. Leftovers of earlier installs are moved to a new `boot-backups/<time>.<random>/`: `start-aadi.sh.*` (such as `start-aadi.sh.bak.<time>` or the migration's old `start-aadi.sh.new`) and the old `tailscale-am.log`.
-4. If the installed `start-aadi.sh` is a regular file with the same sha256, it is left as it is, with no backup. Otherwise the old one is copied into the backup folder, then the staged file replaces it with one `mv` (a rename on one filesystem), with `sync` before and after. A reboot at any moment sees either the whole old file or the whole new one. A failure after a change says what was already moved and where. Running it again goes on from there.
-5. It verifies the result: `start-aadi.sh` is a regular file with the expected sha256, and `boot/` holds nothing else.
+3. It looks at every entry in `boot/`, dotfiles included. Any entry it does not know refuses the install before anything changes, unless `--move-unknown` is given.
+4. It stops legacy reconnect loops (below) before anything in `boot/` changes.
+5. Leftovers of earlier installs are moved to a new `boot-backups/<time>.<random>/`: `start-aadi.sh.*` (such as `start-aadi.sh.bak.<time>` or the migration's old `start-aadi.sh.new`) and the old `tailscale-am.log`.
+6. If the installed `start-aadi.sh` is a regular file with the same sha256, it is left as it is, with no backup. Otherwise the old one is copied into the backup folder, then the staged file replaces it with one `mv` (a rename on one filesystem), with `sync` before and after. A reboot at any moment sees either the whole old file or the whole new one. A failure after a change says what was already moved and where. Running it again goes on from there.
+7. It verifies the result: `start-aadi.sh` is a regular file with the expected sha256, and `boot/` holds nothing else.
+8. On Termux, it runs the verified `start-aadi.sh --reconnect-loop`, with its own lock and any caller's lock closed, so exactly one managed loop runs. One is started if none holds the lock, and an existing one is left alone, also on every repeat install. Then it checks that no legacy loop runs. If the loop cannot be confirmed, the install exits non-zero and says so. The boot file stays installed, and the next boot starts the loop too.
 
 Running it again with nothing changed prints "Nothing changed" and changes nothing in
 `boot/` or `boot-backups/`.
+
+#### Legacy reconnect loops
+
+Boot scripts before the release layout started this loop once per boot file, including
+each `.bak` copy:
+
+```sh
+nohup sh -c "AM=... LOG=\"$HOME/.termux/boot/tailscale-am.log\" while true; do sleep 600; ...CONNECT_VPN loop...; done" &
+```
+
+Each one appends to `~/.termux/boot/tailscale-am.log` by path every 10 minutes. Moving
+that log while a loop runs only gets it re-created in the boot folder, where Termux:Boot
+would run it. `install-boot.sh` therefore:
+
+1. Reads every `/proc/<pid>/cmdline` and treats a process as a legacy loop only when all of these hold:
+   - its arguments are exactly `sh` (or `.../sh`), `-c` and one script;
+   - the script assigns `LOG="<boot folder>/tailscale-am.log"`;
+   - the script contains `while true; do`, `sleep 600`, `CONNECT_VPN loop` and `com.tailscale.ipn.CONNECT_VPN`.
+2. Refuses, signalling nothing, if any other process names the boot folder in its arguments, so a process it cannot classify is never guessed at. Such a process could be a boot script still running in the minute after boot, a variant loop, or a loop run through a different launcher.
+3. Sends each legacy loop `SIGTERM`, after checking its arguments again so a reused PID is never signalled. It then waits up to 10 s until each PID is gone or no longer matches (a zombie counts as gone). If any still runs, it refuses before anything in `boot/` changes. It never sends `SIGKILL`.
+4. Scans again, refusing if a legacy loop or another process naming the boot folder appeared, and only then moves the log.
+
+Nothing else is signalled: not sshd, Tailscale, tmux, the supervisor, Aadi, the managed
+loop (its arguments name neither the boot folder nor that log), nor the legacy loop's own
+`sleep 600` child. That child writes nothing and ends within 10 minutes. An `am` the loop
+was running at that moment finishes writing to the log it already has open, wherever it
+was moved. Without a readable `/proc` (never the case on Termux), it refuses if `boot/`
+shows any trace of the legacy loop: `tailscale-am.log`, or a boot file mentioning it.
 
 ### Starting Aadi by hand
 
