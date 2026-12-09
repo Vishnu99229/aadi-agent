@@ -67,7 +67,7 @@ import {
   currentEmailTurn, noteEmailFailure, noteEmailNotice, noteEmailTarget, oneLine, outcomeRecipient, recordEmailOutcome,
   sentOutcomeLine, trackEmailProviderWrite,
 } from "./email_outcomes.js";
-import { toolOutcome } from "./receipt.js";
+import { confirmAction, toolOutcome } from "./receipt.js";
 
 const PREVIEW_LIMIT = 3800;
 /** Only a draft that would not fit in one Telegram message is shortened on the card. */
@@ -1821,6 +1821,7 @@ export async function discardPendingDraftByText(
     }
     await markCardDiscarded(action);
     const recipient = await fetchDraftRecipientLabel(action);
+    confirmAction(`Discarded the draft to ${recipient}.`);
     return { ok: true, message: toolOutcome("ok", `Discarded the draft to ${recipient}.`) };
   } finally {
     activeActions.delete(action.id);

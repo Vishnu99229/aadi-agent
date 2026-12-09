@@ -8,7 +8,7 @@ import {
 } from "./db.js";
 import { allowOwnerChatSalesFacts } from "./security/send_approval.js";
 import type { ToolTurn } from "./tools/index.js";
-import { toolOutcome } from "./receipt.js";
+import { confirmAction, toolOutcome } from "./receipt.js";
 
 export const SALES_FACTS_PATH = fileURLToPath(
   new URL("../docs/sales_facts.md", import.meta.url),
@@ -102,6 +102,7 @@ export function addSalesFactFromTool(input: unknown, turn: Pick<ToolTurn, "confi
         (title) => title !== undefined && sectionMatches(title, section),
       ) ?? section)
     : ADDED_HEADING;
+  confirmAction(`Added to sales facts under "${placed}": ${fact}`);
   return `Added to sales facts (#${row.id}) under "${placed}": ${fact}\nFollow-ups use it from the next one written.`;
 }
 
@@ -138,5 +139,6 @@ export function removeSalesFactFromTool(input: unknown, turn: Pick<ToolTurn, "co
   }
   const row = matches[0]!;
   deleteAddedSalesFact(row.id);
+  confirmAction(`Removed from sales facts: ${row.fact}`);
   return `Removed sales fact #${row.id}: ${row.fact}`;
 }

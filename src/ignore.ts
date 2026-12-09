@@ -35,7 +35,7 @@ import {
   type ReminderRecurrence,
   type TaskRecord,
 } from "./db.js";
-import { toolOutcome } from "./receipt.js";
+import { confirmAction, toolOutcome } from "./receipt.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 
@@ -1390,6 +1390,13 @@ export function confirmationForIgnore(
   if (result.duplicate) {
     return `Already ignoring ${label}${until}.`;
   }
+  const line = ignoreConfirmation(result, label, until);
+  // A new rule is a completed change: its line is his confirmation (confirmAction).
+  confirmAction(line);
+  return line;
+}
+
+function ignoreConfirmation(result: IgnoreApplyResult, label: string, until: string): string {
   if (result.rule.entity_type === "bill") {
     return `Got it. I'll stop tracking ${label} and exclude them from your reminders and reports${until}.`;
   }
@@ -1403,6 +1410,12 @@ export function confirmationForResume(rules: IgnoreRuleRecord[]): string {
   if (rules.length === 0) {
     return toolOutcome("no_op", "Nothing matching that is currently ignored.");
   }
+  const line = resumeConfirmation(rules);
+  confirmAction(line);
+  return line;
+}
+
+function resumeConfirmation(rules: IgnoreRuleRecord[]): string {
   if (rules.length === 1) {
     const rule = rules[0]!;
     if (rule.entity_type === "bill") {

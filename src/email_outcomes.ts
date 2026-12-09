@@ -72,6 +72,9 @@ export interface EmailTurnOutcomes {
   inFlight: number;
   /** Tools that changed something this turn (any write that went through). */
   changed: Set<string>;
+  /** Plain-word confirmations of changes this turn's tools completed, from their own
+   *  records (confirmAction). Rendered once above the reply, like the email lines. */
+  confirmations: Set<string>;
   onLateOutcome?: (outcome: EmailOutcome) => void;
 }
 
@@ -101,6 +104,7 @@ export function newEmailTurn(): EmailTurnOutcomes {
     uncertain: false,
     inFlight: 0,
     changed: new Set(),
+    confirmations: new Set(),
   };
 }
 
@@ -154,7 +158,7 @@ export function emailCardAcknowledgement(
 
 /** Code-written lines for this turn: deliveries, cards, notices and recoveries. */
 export function hasEmailOutcomeLines(journal: EmailTurnOutcomes): boolean {
-  return journal.writes.size > 0 || journal.notices.size > 0 || journal.recoveries.size > 0;
+  return journal.writes.size > 0 || journal.confirmations.size > 0 || journal.notices.size > 0 || journal.recoveries.size > 0;
 }
 
 /** Something this turn may have changed: a recorded write, a write tool that went through, or one still in doubt. */
@@ -183,7 +187,7 @@ export function outcomeShownByCard(outcome: EmailOutcome): boolean {
  *   line for it is left out.
  * - A draft with no confirmed card keeps its "created" line, so a failed card never hides
  *   that the draft exists. Deliveries, schedules and anything without a draft record are
- *   shown as recorded. The journal itself keeps every outcome for the checker.
+ *   shown as recorded. The journal itself keeps every outcome.
  */
 export function presentedOutcomeLines(outcomes: Iterable<EmailOutcome>): string[] {
   const all = [...outcomes];
@@ -225,6 +229,8 @@ export function ownerVisibleOutcomes(outcomes: readonly EmailOutcome[]): string[
  */
 export function renderEmailOutcomes(journal: EmailTurnOutcomes, reply: string): string {
   const lines = presentedOutcomeLines(journal.writes.values());
+  // Completed changes from other tools, as their records put them; a Set, so never twice.
+  lines.push(...journal.confirmations);
   const seenNotices = new Set<string>();
   for (const notice of journal.notices) {
     if (seenNotices.has(notice)) continue;

@@ -2,7 +2,6 @@ import { recordImmediateDraftSend } from "../src/db.ts";
 import { recordEmailOutcome } from "../src/email_outcomes.ts";
 import { runAgent, setToolInterceptorForTests } from "../src/agent.ts";
 import { isSuccessfulToolResult } from "../src/receipt.ts";
-import { setReplyCheckerForTests } from "../src/reply_checker.ts";
 import { LlmChainError, setCompleteForTests } from "../src/llm.ts";
 import { formatHealthReport } from "../src/scheduler.ts";
 import {
@@ -10,6 +9,7 @@ import {
   closeTurn,
   formatTurnFailure,
   formatTurnsHealthLine,
+  turnFailureDetail,
   retryKeyboard,
   settleChatWork,
 } from "../src/turns.ts";
@@ -29,31 +29,34 @@ function testToolResults(): void {
   assert(isSuccessfulToolResult("Sent to priya@acme.com."), "Sent to is success");
 }
 
-async function testFakeModelSentClaimBlocked(): Promise<void> {
+/**
+ * No reply checker: a claim with no tool behind it is not read, judged or withheld, and no
+ * extra model call is made to check it. What code adds comes from records only, so a turn
+ * where nothing ran gets no confirmation line. The model's own words go out as written:
+ * the accepted residual risk of removing the checker (prompts carry the claim rule).
+ */
+async function testNoToolNoRecordLine(): Promise<void> {
+  const tasks: string[] = [];
   setCompleteForTests(async (params) => {
+    tasks.push(String(params.task ?? "agent"));
     if (params.tools.length === 0) {
       return modelReply({ text: '{"facts":[]}' });
     }
-    return modelReply({ text: "I sent the email to Priya." });
+    return modelReply({ text: "Here's what I'd say to Priya." });
   });
-  // The checker reads the records: nothing ran, so the claim is unsupported both times.
-  const seen: string[] = [];
-  setReplyCheckerForTests((input) => {
-    seen.push(input.tools.map((tool) => `${tool.name}:${tool.status}`).join(","));
-    return { status: "checked", verdict: "unsupported_claim", issues: ["No send is on record."], model: "test", ms: 0 };
+  let ran = 0;
+  setToolInterceptorForTests(() => {
+    ran += 1;
+    return "should not run";
   });
-  setToolInterceptorForTests(() => "should not run");
-  const reply = await runAgent("send the Eternal email", {
+  const reply = await runAgent("what should I tell Priya?", {
     saveUserMessage: false,
     saveAssistantMessage: false,
     skipHistory: true,
   });
-  assert(seen.length === 2 && seen.every((tools) => tools === ""), `checked twice with no tool on record (${seen.join(" | ")})`);
-  assert(
-    reply === "Nothing was sent or changed this turn.\n\nI've left out the rest of my reply because I couldn't confirm it.",
-    `an unsupported sent claim is withheld, got: ${reply}`,
-  );
-  setReplyCheckerForTests(undefined);
+  assert(ran === 0, "no tool ran");
+  assert(!tasks.includes("reply_check"), `no checker call is made (${tasks.join(", ")})`);
+  assert(reply === "Here's what I'd say to Priya.", `the reply carries no code-written line when nothing ran, got: ${reply}`);
   setCompleteForTests(undefined);
   setToolInterceptorForTests(undefined);
 }
@@ -106,12 +109,12 @@ async function testThrownEmptyTimeout(): Promise<void> {
   if (thrown.status === "failed") {
     assert(thrown.reason === "boom from model", "the logged reason is the error");
     assert(
-      formatTurnFailure(thrown.cause) === "I couldn't finish that (internal error). Nothing was sent or changed.",
-      `an internal error gets the fixed message, got: ${formatTurnFailure(thrown.cause)}`,
+      formatTurnFailure(thrown.cause) === "Sorry, I ran into a problem and couldn't finish that. It's safe to try again.",
+      `an internal error gets the fixed plain message, got: ${formatTurnFailure(thrown.cause)}`,
     );
   }
 
-  // A provider 400 with a JSON body: the message names the provider and class, never the body.
+  // A provider 400 with a JSON body: he gets a plain line; the provider and class go to the log only, never the body.
   const body = '400 {"type":"error","error":{"type":"invalid_request_error","message":"messages.1: bad"}}';
   const provider = await settleChatWork(async () => {
     throw new LlmChainError(`All models for aadi failed: [anthropic:test-model-a:${body}]`, [
@@ -122,10 +125,12 @@ async function testThrownEmptyTimeout(): Promise<void> {
   assert(provider.status === "failed", "a provider failure is failed");
   if (provider.status === "failed") {
     const text = formatTurnFailure(provider.cause);
-    assert(text === "I couldn't finish that (Claude: request rejected). Nothing was sent or changed.", `fixed provider message, got: ${text}`);
+    assert(text === "Sorry, I ran into a problem and couldn't finish that. It's safe to try again.", `fixed provider message, got: ${text}`);
     assert(!text.includes("{") && !text.includes("invalid_request_error"), "no JSON from the provider body");
+    assert(!text.includes("Claude") && !text.includes("request rejected"), "no provider name or failure class in his message");
+    assert(turnFailureDetail(provider.cause) === "Claude: request rejected", `the detail stays in the log, got: ${turnFailureDetail(provider.cause)}`);
     assert(
-      formatTurnFailure(provider.cause, true) === "I couldn't finish that (Claude: request rejected). Something may already have changed; check before trying again.",
+      formatTurnFailure(provider.cause, true) === "Sorry, I ran into a problem and couldn't finish that. Part of it may already have gone through, so please check before trying again.",
       "a turn that wrote something does not promise that nothing changed",
     );
   }
@@ -133,13 +138,13 @@ async function testThrownEmptyTimeout(): Promise<void> {
     throw new LlmChainError("All LLM backends failed: [gemini:429]", [{ provider: "gemini", model: "gemini", outcome: "rate_limit" }]);
   }, 1_000);
   if (limited.status === "failed") {
-    assert(formatTurnFailure(limited.cause) === "I couldn't finish that (Gemini: rate limit). Nothing was sent or changed.", "rate limit class");
+    assert(formatTurnFailure(limited.cause) === "Sorry, I couldn't finish that because the service I rely on is busy right now. It's safe to try again.", "rate limit, in plain words");
   }
 
   const empty = await settleChatWork(async () => "", 1_000);
   assert(empty.status === "empty", "empty string is empty");
   assert(
-    formatTurnFailure({ kind: "empty" }) === "I couldn't finish that (the model returned an empty reply). Nothing was sent or changed.",
+    formatTurnFailure({ kind: "empty" }) === "Sorry, I couldn't put an answer together for that. It's safe to try again.",
     "empty failure message",
   );
 
@@ -152,7 +157,7 @@ async function testThrownEmptyTimeout(): Promise<void> {
   assert(timed.status === "timeout", "slow work times out");
   assert(
     formatTurnFailure({ kind: "timeout" }) ===
-      "I couldn't finish that (the reply timed out). Nothing was sent or changed.",
+      "Sorry, that took too long and I couldn't finish it. It's safe to try again.",
     "timeout failure message",
   );
 }
@@ -171,7 +176,7 @@ function testHealthCounts(): void {
 
 async function main(): Promise<void> {
   testToolResults();
-  await testFakeModelSentClaimBlocked();
+  await testNoToolNoRecordLine();
   await testRealToolSuccessAllowed();
   testRetryButton();
   await testThrownEmptyTimeout();

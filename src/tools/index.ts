@@ -2,6 +2,7 @@ import type { LlmTool } from "../llm.js";
 import type { SendConfirmation } from "../approvals.js";
 import { CACHEABLE_TOOLS, FRESH_PROPERTY, RETRY_OF_PROPERTY } from "../agents/cache_policy.js";
 import { hasEmailRecovery } from "../email_recovery.js";
+import { acceptsRetryLink, RETRY_LINK_PROPERTY } from "../tool_executions.js";
 import * as accountStatus from "./account_status.js";
 import * as bookMeeting from "./book_meeting.js";
 import * as confirmSendPendingDraft from "./confirm_send_pending_draft.js";
@@ -312,9 +313,14 @@ function withFreshOption(name: string, tool: RegisteredTool): RegisteredTool {
   };
 }
 
-/** Email write tools advertise retry_of so a model can clear one prior failure. */
+/**
+ * Email write tools, and the write tools that accept linked retries (tool_executions),
+ * advertise retry_of so a model can link a corrected attempt to one prior failure. The
+ * dispatcher validates the link and strips it before the tool runs.
+ */
 function withRetryOfOption(name: string, tool: RegisteredTool): RegisteredTool {
-  if (!hasEmailRecovery(name)) {
+  const property = hasEmailRecovery(name) ? RETRY_OF_PROPERTY : acceptsRetryLink(name) ? RETRY_LINK_PROPERTY : undefined;
+  if (!property) {
     return tool;
   }
   const schema = tool.definition.inputSchema;
@@ -324,7 +330,7 @@ function withRetryOfOption(name: string, tool: RegisteredTool): RegisteredTool {
       ...tool.definition,
       inputSchema: {
         ...schema,
-        properties: { ...(schema.properties ?? {}), retry_of: RETRY_OF_PROPERTY },
+        properties: { ...(schema.properties ?? {}), retry_of: property },
       },
     },
   };

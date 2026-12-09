@@ -30,7 +30,6 @@ import { setCompleteForTests, type CompleteParams } from "../src/llm.ts";
 import { withOwnerChatForTests } from "../src/owner_chat.ts";
 import { PANELS, setOwnerSurfaceForTests, type OwnerSurface, type PanelName } from "../src/owner_panels.ts";
 import { recordPresentedEntities } from "../src/referents.ts";
-import { setReplyCheckerForTests } from "../src/reply_checker.ts";
 import { clearBotCommandMenu } from "../src/telegram_commands.ts";
 import { FORWARDED_TOOLS, TOOL_ORDER, tools, type ToolTurn } from "../src/tools/index.ts";
 import { modelReply } from "./fakes.ts";
@@ -151,7 +150,7 @@ log("- parity: every old slash command's capability is a tool the model can call
   check(surfaceTools.every((name) => !(FORWARDED_TOOLS as readonly string[]).includes(name)), "none of them is offered on a forwarded message");
   check(surfaceTools.every((name) => toolOwnership(name)?.owner === "aadi"), "each belongs to Aadi (core tools)");
   check(toolOwnership("show_panel")?.effect === "read" && ["change_setting", "run_maintenance", "manage_big_job", "file_meeting_notes"].every((name) => toolOwnership(name)?.effect === "write"),
-    "effects: show_panel reads; settings, maintenance, jobs and notes are writes (reply-checked and journaled)");
+    "effects: show_panel reads; settings, maintenance, jobs and notes are writes (journaled from their records)");
   // A schedule-only email's edits (once read from his words by the pre-route) are a structured tool.
   check(toolOwnership("edit_scheduled_email")?.owner === "email" && toolOwnership("edit_scheduled_email")?.effect === "external" && !(FORWARDED_TOOLS as readonly string[]).includes("edit_scheduled_email"),
     "edit_scheduled_email: the Email Agent's, an external effect (own turn only), never offered on a forward");
@@ -165,14 +164,14 @@ async function turn(text: string, steps: Step[], options: { forwarded?: boolean 
   const calls: CompleteParams[] = [];
   const queue = [...steps];
   const ran: Array<{ name: string; input: unknown }> = [];
-  setReplyCheckerForTests(undefined);
   setToolInterceptorForTests((call) => {
     ran.push({ name: call.name, input: call.input });
     if (["update_draft", "change_meeting_attendees", "list_events", "read_draft"].includes(call.name)) return JSON.stringify({ ok: true });
     return undefined;
   });
   setCompleteForTests(async (params) => {
-    if (params.task === "reply_check") return modelReply({ text: JSON.stringify({ verdict: "ok", issues: [], unsupported_claims: [] }) });
+    // There is no reply checker: every call here is a turn's own model call.
+    assert.notEqual(params.task, "reply_check", "no reply-check call is ever made");
     calls.push(params);
     return modelReply(queue.shift() ?? { text: "Done." });
   });

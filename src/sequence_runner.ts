@@ -75,7 +75,7 @@ import { prepareSequenceStep } from "./sequence_writer.js";
 import { ownAddressOf, workGmail } from "./sequences.js";
 import { assertTestSeam } from "./test_seam.js";
 import type { ToolTurn } from "./tools/index.js";
-import { toolOutcome } from "./receipt.js";
+import { confirmAction, toolOutcome } from "./receipt.js";
 
 const TICK_INTERVAL_MS = 5 * 60 * 1000;
 const TICK_TIMEOUT_MS = 10 * 60 * 1000;
@@ -671,9 +671,12 @@ export async function stopSequenceFromTool(
       stopped.push(row);
     }
   }
-  return stopped.length > 0
-    ? `Stopped ${stopped.length === 1 ? "this sequence" : `these ${stopped.length} sequences`}. No more automatic emails will go to:\n${options(stopped)}`
-    : "Nothing stopped: that sequence had already ended.";
+  if (stopped.length === 0) {
+    return toolOutcome("no_op", "Nothing stopped: that sequence had already ended.");
+  }
+  const line = `Stopped ${stopped.length === 1 ? "this sequence" : `these ${stopped.length} sequences`}. No more automatic emails will go to:\n${options(stopped)}`;
+  confirmAction(line);
+  return line;
 }
 
 function clockText(at: Date, timeZone: string, withDay: boolean): string {
@@ -789,7 +792,9 @@ export function setSequenceTimezoneFromTool(
   const row = match.rows[0]!;
   setSalesSequenceTimezone(row.id, zone, "owner");
   console.log(`Sequence ${row.id}: timezone set by owner`);
-  return `Set: ${zoneLine({ ...row, prospect_timezone: zone, prospect_timezone_source: "owner" })}. Follow-ups now go out Mon-Fri 9am-5pm their time.`;
+  const line = `Set: ${zoneLine({ ...row, prospect_timezone: zone, prospect_timezone_source: "owner" })}. Follow-ups now go out Mon-Fri 9am-5pm their time.`;
+  confirmAction(line);
+  return line;
 }
 
 export function registerSequenceSend(api: Api): IntervalJob | undefined {

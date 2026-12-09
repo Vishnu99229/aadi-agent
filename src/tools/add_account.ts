@@ -1,4 +1,5 @@
 import type { LlmTool } from "../llm.js";
+import { confirmAction } from "../receipt.js";
 import { createAccount } from "../db.js";
 import {
   accountRelationshipAndStage,
@@ -135,6 +136,7 @@ export function handler(input: unknown, turn?: ToolTurn): string {
     waitingOn,
   });
   console.log(`Account ${account.id}: created`);
+  confirmAction(`Account added: ${account.name}.`);
   return JSON.stringify({
     id: account.id,
     name: account.name,

@@ -357,7 +357,6 @@ function cacheTtlForTask(task?: UsageTask): CacheTtl {
     task === "document" ||
     task === "contract_review" ||
     task === "memory_extraction" ||
-    task === "reply_check" ||
     task === "other"
   ) {
     return "5m";

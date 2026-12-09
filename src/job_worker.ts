@@ -1,4 +1,5 @@
 import type { Api } from "grammy";
+import { confirmAction } from "./receipt.js";
 import { JOB } from "./model_settings.js";
 import { config } from "./config.js";
 import { completeForJob } from "./job_llm.js";
@@ -701,6 +702,7 @@ export function changeBigJob(action: "cancel" | "continue", jobId?: number): str
       }
     }
     logJob(job.job_id, "-", "cancelled");
+    confirmAction(`Cancelled ${job.title}.`);
     return `Cancelled ${job.title}.`;
   }
   if (job.status !== "paused" && job.status !== "running") {
@@ -712,7 +714,9 @@ export function changeBigJob(action: "cancel" | "continue", jobId?: number): str
   });
   logJob(job.job_id, "-", "continued");
   void nudgeJobWorker().catch(() => undefined);
-  return `Continuing ${job.title}. Raised the cap by $${DEFAULT_JOB_BUDGET_USD.toFixed(2)}.`;
+  const continuing = `Continuing ${job.title}. Raised the cap by $${DEFAULT_JOB_BUDGET_USD.toFixed(2)}.`;
+  confirmAction(continuing);
+  return continuing;
 }
 
 export function jobsListText(): string {

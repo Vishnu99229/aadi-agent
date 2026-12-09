@@ -52,7 +52,6 @@ import {
 import { setGoogleAccountForTests, type LoadedGoogleAccount } from "../src/google/auth.ts";
 import { setGmailClientForTests } from "../src/google/mail.ts";
 import { setCompleteForTests, type CompleteParams, type CompleteResult } from "../src/llm.ts";
-import { NOT_CHECKED_LABEL, setReplyCheckerForTests, type CheckInput } from "../src/reply_checker.ts";
 import { JOB } from "../src/model_settings.ts";
 import { handler as draftNewEmail } from "../src/tools/draft_new_email.ts";
 import { DRAFT_READ_LIMIT, handler as readDraft } from "../src/tools/read_draft.ts";
@@ -628,24 +627,14 @@ const outcome = (id: string, line: string, draft?: DraftOutcomeRef): EmailOutcom
 }
 
 // ---- Card-only replies never hide a failure (Codex P2 on #53) ----
-// The card-only shortcut skips the reply check, so it is allowed only when the dispatch
-// records show nothing left unreported. The checker is replaced here to see whether it ran.
-const checks: CheckInput[] = [];
-let verdicts: Array<"ok" | "hides_failure"> = [];
-setReplyCheckerForTests((input) => {
-  checks.push(input);
-  const verdict = verdicts.shift() ?? "ok";
-  return { status: "checked", verdict, issues: verdict === "ok" ? [] : ["read_email failed and the reply leaves it out."], model: "test", ms: 0 };
-});
-const statusOf = (input: CheckInput | undefined, name: string) => input?.tools.find((tool) => tool.name === name)?.status;
+// The card-only shortcut is allowed only when the dispatch records show nothing left
+// unreported. There is no reply checker: what a failure needs is said from its record.
+const NO_LOOKUP_LINE = "I couldn't look something up just now, so part of this may be missing.";
 
 // T25: a draft posts its card but a read in the same turn fails, and the model says
-// nothing. The failed read has no code-written line, so the turn goes through the reply
-// check; hides_failure sends the model back, and its sentence about the failure is what
-// Vishnu reads beside the card. No "Draft created" line comes back.
+// nothing. The turn is not reduced to its card: the failed read is said from its record,
+// in plain words, beside the card. No retry or extra model call; no "Draft created" line.
 {
-  checks.length = 0;
-  verdicts = ["hides_failure", "ok"];
   let step = 0;
   chat = () => {
     step += 1;
@@ -655,9 +644,7 @@ const statusOf = (input: CheckInput | undefined, name: string) => input?.tools.f
         { name: "read_email", input: { id: "missing-message", account: "work" } },
       ] });
     }
-    return step === 2
-      ? modelReply({})
-      : modelReply({ text: "The note is on its card. I couldn't read the email you asked me to summarize." });
+    return modelReply({});
   };
   const before = cards.length;
   let reply = "";
@@ -669,19 +656,16 @@ const statusOf = (input: CheckInput | undefined, name: string) => input?.tools.f
     chat = undefined;
   }
   assert(cards.slice(before).filter((card) => card.text.includes("Subject: Read failed")).length === 1, "T25 the draft's card posted");
-  assert(checks.length === 2 && statusOf(checks[0], "read_email") === "failed" && statusOf(checks[0], "draft_new_email") === "ok",
-    `T25 the empty reply reached the reply check with the failed read on record: ${checks.map((check) => check.tools.map((tool) => `${tool.name}:${tool.status}`).join(",")).join(" | ")}`);
-  assert(reply !== DRAFT_CARD_ONLY && reply.endsWith("I couldn't read the email you asked me to summarize.") &&
-    !reply.includes("Draft created for") && !reply.includes("Approval card posted"),
-    `T25 the failure is said, and the draft is still announced only by its card: ${JSON.stringify(reply)}`);
+  assert(step === 2, `T25 no retry or extra model call: ${step} calls`);
+  assert(reply !== DRAFT_CARD_ONLY && reply === NO_LOOKUP_LINE &&
+    !reply.includes("Draft created for") && !reply.includes("Approval card posted") && !INTERNAL_MARKS.test(reply),
+    `T25 the failure is said from its record, and the draft is still announced only by its card: ${JSON.stringify(reply)}`);
 }
 
 // T26: partial success whose failure code already shows. The rejected draft has a
 // recorded recovery, so its line is the report; the successful draft is on its card. No
 // check is needed for an empty model reply, and nothing is said twice.
 {
-  checks.length = 0;
-  verdicts = [];
   rejectCreateTo = "fail@mu.example";
   let step = 0;
   chat = () => ++step === 1
@@ -699,15 +683,13 @@ const statusOf = (input: CheckInput | undefined, name: string) => input?.tools.f
     chat = undefined;
   }
   assert(cards.slice(before).some((card) => card.text.includes("Subject: Partial works")), "T26 the successful draft is on its card");
-  assert(reply === "Gmail rejected the new draft. No draft was created." && checks.length === 0,
-    `T26 the code-shown failure is the whole report, once: ${JSON.stringify(reply)} (checks: ${checks.length})`);
+  assert(reply === "Gmail rejected the new draft. No draft was created.",
+    `T26 the code-shown failure is the whole report, once: ${JSON.stringify(reply)}`);
 }
 
-// T27: a clean card-only turn: every tool finished, the card is the presentation, no
-// check runs and nothing more is sent.
+// T27: a clean card-only turn: every tool finished, the card is the presentation and
+// nothing more is sent.
 {
-  checks.length = 0;
-  verdicts = [];
   let step = 0;
   chat = () => ++step === 1
     ? modelReply({ tools: [{ name: "draft_new_email", input: { to: "nia@nu.example", subject: "Clean card", body: "Short note." } }] })
@@ -719,9 +701,9 @@ const statusOf = (input: CheckInput | undefined, name: string) => input?.tools.f
   } finally {
     chat = undefined;
   }
-  assert(reply === DRAFT_CARD_ONLY && checks.length === 0 &&
+  assert(reply === DRAFT_CARD_ONLY &&
     cards.slice(before).filter((card) => card.text.includes("Subject: Clean card")).length === 1,
-    `T27 a clean card-only turn: ${JSON.stringify(reply)} (checks: ${checks.length})`);
+    `T27 a clean card-only turn: ${JSON.stringify(reply)}`);
 }
 // ---- Long drafts: a partial preview is never the body (Codex P2 on #53, action_context) ----
 // The chat context carries at most ACTIVE_BODY_LIMIT characters of a body. A longer draft
@@ -873,22 +855,17 @@ const rhea = await draft("rhea@xi.example", "Rollout plan", longBody);
     `T31b Vishnu is told why: ${reply}`);
 }
 
-// T32: the card-only fix with the checker unavailable. A turn whose read failed is not
-// reduced to its card, and with no model sentence to send, the failure is said from its
-// record instead of a stock "I couldn't produce a text response".
+// T32: the same turn where the model explains the failed read itself. Its sentence goes
+// out beside the card as written; a failed read is the model's to explain, so no code line
+// repeats it, and the draft is still announced only by its card.
 {
-  checks.length = 0;
-  setReplyCheckerForTests((input) => {
-    checks.push(input);
-    return { status: "unavailable", reason: "error", ms: 0 };
-  });
   let step = 0;
   chat = () => ++step === 1
     ? modelReply({ tools: [
-      { name: "draft_new_email", input: { to: "omi@pi.example", subject: "Checker down", body: "Short note." } },
+      { name: "draft_new_email", input: { to: "omi@pi.example", subject: "Read explained", body: "Short note." } },
       { name: "read_email", input: { id: "missing-message", account: "work" } },
     ] })
-    : modelReply({});
+    : modelReply({ text: "The note is on its card. I couldn't read the email you asked me to summarize." });
   let reply = "";
   try {
     reply = await runAgent("Draft a note to omi@pi.example and summarize the latest email", {
@@ -897,11 +874,11 @@ const rhea = await draft("rhea@xi.example", "Rollout plan", longBody);
   } finally {
     chat = undefined;
   }
-  assert(checks.length === 1 && statusOf(checks[0], "read_email") === "failed", "T32 the reply went to the (unavailable) check with the failed read on record");
-  assert(reply === "Not done: read email." && !reply.includes(NOT_CHECKED_LABEL) && !reply.includes("I couldn't produce a text response.") &&
-    !reply.includes("Draft created for") && !INTERNAL_MARKS.test(reply), `T32 the failure is said from its record when the checker is down: ${JSON.stringify(reply)}`);
+  assert(step === 2, `T32 no retry or extra model call: ${step} calls`);
+  assert(reply === "The note is on its card. I couldn't read the email you asked me to summarize." &&
+    !reply.includes(NO_LOOKUP_LINE) && !reply.includes("I couldn't produce a text response.") &&
+    !reply.includes("Draft created for") && !INTERNAL_MARKS.test(reply), `T32 the model's own account goes out once: ${JSON.stringify(reply)}`);
 }
-setReplyCheckerForTests(undefined);
 
 // ---- Body versions: a body is replaced only from the body Gmail holds now (#53 follow-up) ----
 

@@ -1,4 +1,6 @@
 import type { LlmTool } from "../llm.js";
+import { confirmAction } from "../receipt.js";
+import { confirmWhen, quoted, tagNote } from "../confirm_text.js";
 import {
   createReminder,
   type ItemTag,
@@ -97,6 +99,9 @@ export function handler(input: unknown): string {
     parseRecurrence(values.recurrence),
   );
   console.log(`Reminder ${reminder.id}: status -> pending`);
+  confirmAction(
+    `Reminder set for ${confirmWhen(reminder.remind_at) ?? reminder.remind_at}${tagNote(reminder.tag)}: ${quoted(reminder.text)}${reminder.recurrence && reminder.recurrence !== "none" ? `, repeating ${reminder.recurrence}` : ""}.`,
+  );
   return JSON.stringify({
     id: reminder.id,
     tag: reminder.tag,

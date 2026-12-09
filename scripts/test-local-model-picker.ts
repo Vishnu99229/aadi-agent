@@ -63,13 +63,11 @@ const READ_TOOLS = specialistFor("knowledge")!
   .definition.tools.filter((tool) => tool.effect === "read")
   .map((tool) => tool.name)
   .sort();
-const NOTE = {
-  slow: "(answered by cloud: laptop too slow)",
-  unreachable: "(answered by cloud: laptop unreachable)",
-  memory: "(answered by cloud: needed a memory write)",
-  tool: "(answered by cloud: needed a tool the laptop model can't use)",
-};
-const FOOTER = /\n\n\(test-local-model, local, \d+s\)$/;
+/**
+ * Which model answered (the laptop, or cloud after a fallback) is recorded and logged, never
+ * written into his reply: no footer, no fallback note, no "includes a step" line.
+ */
+const ANNOTATION = /\((?:test-local-model, local|answered by cloud|includes a step answered by)/;
 
 // ---------------------------------------------------------------- fakes
 type OllamaStep = { content?: string; tools?: Array<{ name: string; arguments?: unknown }> } | "hang";
@@ -246,7 +244,7 @@ await withOllama([{ content: "the laptop should never be asked" }], async (url, 
 setSetting(LOCAL_AGENT_SETTING, JSON.stringify({ knowledge: MODEL }));
 passed.push("enforced where the model is resolved: every locked agent with a stored local choice runs on cloud");
 
-// ---------------------------------------------------------------- a local answer, with its footer
+// ---------------------------------------------------------------- a local answer, recorded not annotated
 await withOllama(
   [{ tools: [{ name: "search_memory", arguments: { query: "Jeff" } }] }, { content: "Jeff prefers morning calls." }],
   async (url, bodies) => {
@@ -256,7 +254,7 @@ await withOllama(
     const report = newRunReport();
     const text = "What do we know about Jeff's call times?";
     const reply = await runAgent(text, { agentId: "knowledge", modelAgent: "knowledge", guardText: text, report });
-    assert(/^Jeff prefers morning calls\./.test(reply) && FOOTER.test(reply), `the reply carries the local footer (${JSON.stringify(reply)})`);
+    assert(reply === "Jeff prefers morning calls." && !ANNOTATION.test(reply), `the reply carries no model footer (${JSON.stringify(reply)})`);
     assert(cloudCalls.length === 0, "no cloud call");
     assert(bodies.length === 2, `two laptop calls: the tool step and the answer (${bodies.length})`);
     const first = bodies[0]!;
@@ -274,7 +272,7 @@ await withOllama(
     assert(saved.some((message) => message.role === "assistant" && message.content === "Jeff prefers morning calls."), "the saved reply has no footer");
   },
 );
-passed.push("local answer: Knowledge's read tools on Ollama, tool results sent back, footer on the reply");
+passed.push("local answer: Knowledge's read tools on Ollama, tool results sent back, recorded as local with no footer on the reply");
 
 // ---------------------------------------------------------------- timeout: cloud answers, with a note
 await withOllama(["hang"], async (url, bodies) => {
@@ -282,11 +280,11 @@ await withOllama(["hang"], async (url, bodies) => {
   cloudCalls = [];
   const started = Date.now();
   const reply = await knowledgeTurn("Summarise the pricing document.");
-  assert(reply === `Cloud answer.\n\n${NOTE.slow}`, `too slow: cloud answers with a note (${JSON.stringify(reply)})`);
+  assert(reply === "Cloud answer.", `too slow: cloud answers, with no note in the reply (${JSON.stringify(reply)})`);
   assert(bodies.length === 1 && Date.now() - started < 3_000, "after one laptop call that ran out of time");
   assert(cloudCalls.length > 0 && cloudCalls.every((call) => call.agent === "knowledge" && call.tools.includes("save_memory")), "on Knowledge's cloud model with its normal tools");
 });
-passed.push("timeout: the laptop is given up on and Knowledge's cloud model answers, with '(answered by cloud: laptop too slow)'");
+passed.push("timeout: the laptop is given up on and Knowledge's cloud model answers; why is logged, not added to the reply");
 
 // ---------------------------------------------------------------- unreachable: cloud answers, with a note
 {
@@ -294,11 +292,11 @@ passed.push("timeout: the laptop is given up on and Knowledge's cloud model answ
   cloudCalls = [];
   const started = Date.now();
   const reply = await knowledgeTurn("Summarise the pricing document.");
-  assert(reply === `Cloud answer.\n\n${NOTE.unreachable}`, `unreachable: cloud answers with a note (${JSON.stringify(reply)})`);
+  assert(reply === "Cloud answer.", `unreachable: cloud answers, with no note in the reply (${JSON.stringify(reply)})`);
   assert(Date.now() - started < 3_000, "without waiting out the connect timeout");
   assert(cloudCalls.length > 0 && cloudCalls.every((call) => call.agent === "knowledge" && call.tools.includes("save_memory")), "on Knowledge's cloud model with its normal tools");
 }
-passed.push("unreachable: Knowledge's cloud model answers, with '(answered by cloud: laptop unreachable)'");
+passed.push("unreachable: Knowledge's cloud model answers; why is logged, not added to the reply");
 
 // ---------------------------------------------------------------- memory writes go to cloud
 await withOllama([{ tools: [{ name: "save_memory", arguments: { fact: "Jeff prefers mornings", category: "person" } }] }], async (url, bodies) => {
@@ -308,7 +306,7 @@ await withOllama([{ tools: [{ name: "save_memory", arguments: { fact: "Jeff pref
   const reply = await knowledgeTurn("Look up Jeff's details.");
   assert(bodies.length === 1, "the laptop answered once, with a call to save_memory");
   assert(toolLog.length === 0, `nothing ran from the local run (${toolLog.join(",")})`);
-  assert(reply === `Cloud answer.\n\n${NOTE.memory}`, `the turn reran on cloud with the note (${JSON.stringify(reply)})`);
+  assert(reply === "Cloud answer.", `the turn reran on cloud, with no note in the reply (${JSON.stringify(reply)})`);
   assert(cloudCalls.length > 0 && cloudCalls.every((call) => call.agent === "knowledge" && call.tools.includes("save_memory")), "with Knowledge's normal tools");
 });
 // No word rule sends a memory write to cloud: the laptop model only has read tools, and
@@ -321,7 +319,7 @@ await withOllama([{ content: "Jeff prefers mornings." }], async (url, bodies) =>
   cloudCalls = [];
   const goal = "Find what we know about Jeff's call times.";
   const done = await delegate({ agentId: "knowledge", capability: "goal", input: { goal }, grant: ownerGrant(goal) });
-  assert(done.state === "completed" && /^Jeff prefers mornings\./.test(done.text ?? "") && FOOTER.test(done.text ?? ""), `a delegated read answers locally (${JSON.stringify(done.text)})`);
+  assert(done.state === "completed" && /^Jeff prefers mornings\./.test(done.text ?? "") && !ANNOTATION.test(done.text ?? ""), `a delegated read answers locally, with no footer (${JSON.stringify(done.text)})`);
   const offered = (bodies[0]?.tools ?? []).map((tool) => tool.function.name);
   assert(READ_TOOLS.every((name) => offered.includes(name)) && offered.includes("report_result") && !offered.includes("escalate_to_aadi"), `with its read tools and the task tools (${offered.join(",")})`);
   assert(!offered.some((name) => ["save_memory", "update_memory", "forget_memory", "learn_qa_bank", "ignore_item"].includes(name)), "and no write tool");
@@ -349,13 +347,13 @@ passed.push("delegated goal: Knowledge's read goal runs on the laptop with only 
     assert(cloudCalls[0]?.agent === "aadi" && cloudCalls[0].tools.includes("hand_off_to_agent"), "Aadi read the turn first, with hand_off_to_agent");
     assert(out.value?.kind === "specialist" && out.value.agentId === "knowledge", `a one-domain Knowledge turn (${JSON.stringify(out.value)})`);
     assert(bodies.length === 1 && (bodies[0]?.tools ?? []).some((tool) => tool.function.name === "escalate_to_aadi"), "the hand-off reran the turn on the laptop, which was offered escalate_to_aadi and called it");
-    assert(reply === `Cloud answer.\n\n${NOTE.tool}`, `the turn reran on cloud (${JSON.stringify(reply)})`);
+    assert(reply === "Cloud answer.", `the turn reran on cloud, with no note in the reply (${JSON.stringify(reply)})`);
     assert(cloudCalls[1]?.agent === "knowledge" && cloudCalls[1].tools.includes("escalate_to_aadi") && cloudCalls[1].tools.includes("save_memory"), "as Knowledge with its normal tools, which can hand back to Aadi");
   });
 }
 passed.push("hand-off to a laptop-model specialist: Aadi's loop stops and the turn reruns as Knowledge on the laptop; escalate_to_aadi reruns it on Knowledge's cloud model");
 
-// ---------------------------------------------------------------- a job with a local step: one line, in code
+// ---------------------------------------------------------------- a job with a local step: logged, never in the reply
 {
   const LINE = `(includes a step answered by ${MODEL}, local)`;
   const text = "Find what we know about Jeff's call times and judge whether Northwind is worth a first conversation.";
@@ -393,11 +391,11 @@ passed.push("hand-off to a laptop-model specialist: Aadi's loop stops and the tu
     const reply = await job();
     assert(bodies.length === 1, `the Knowledge step went to the laptop (${bodies.length})`);
     assert(cloudCalls.some((call) => call.agent === "sales") && !cloudCalls.some((call) => call.agent === "knowledge"), "Sales ran on cloud, Knowledge did not");
-    assert(reply === `Summary for Vishnu.\n\n${LINE}` && occurrences(reply) === 1, `the final reply ends with the line once (${JSON.stringify(reply)})`);
+    assert(reply === "Summary for Vishnu." && occurrences(reply) === 0 && !ANNOTATION.test(reply), `the final reply carries no model line (${JSON.stringify(reply)})`);
     assert(!getRecentMessages(20).some((message) => message.content.includes("(includes a step")), "the line is not saved to history");
   });
 
-  // Two Knowledge steps on the laptop: still one line.
+  // Two Knowledge steps on the laptop: still no line.
   await withOllama([{ content: "Jeff prefers morning calls." }, { content: "Northwind's last call notes are from May." }], async (url, bodies) => {
     setLocalAgentModelConfigForTests({ model: MODEL, url });
     cloudPlay = playJob([
@@ -406,7 +404,7 @@ passed.push("hand-off to a laptop-model specialist: Aadi's loop stops and the tu
       salesStep,
     ]);
     const reply = await job();
-    assert(bodies.length === 2 && occurrences(reply) === 1, `two local steps, one line (${bodies.length} ${JSON.stringify(reply)})`);
+    assert(bodies.length === 2 && occurrences(reply) === 0, `two local steps, no line (${bodies.length} ${JSON.stringify(reply)})`);
   });
 
   // The same two-step job with the laptop unreachable: Knowledge falls back, no line.
@@ -418,7 +416,7 @@ passed.push("hand-off to a laptop-model specialist: Aadi's loop stops and the tu
   assert(fellBack === "Summary for Vishnu." && occurrences(fellBack) === 0, `no line when every local attempt fell back (${JSON.stringify(fellBack)})`);
   cloudPlay = undefined;
 }
-passed.push("job: a Knowledge step answered locally adds '(includes a step answered by test-local-model, local)' once to Aadi's final reply, not to history; a fallback adds nothing");
+passed.push("job: a Knowledge step answered locally is logged and recorded, never added to Aadi's final reply or history");
 
 // ---------------------------------------------------------------- the choice survives a restart
 {

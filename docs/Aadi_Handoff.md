@@ -313,12 +313,19 @@ Send-path inventory, enforced by `test-security.ts`:
 
 **Tool status (Phase 5, F05).**
 - How a tool call ended is recorded by the code that knows it, using `toolOutcome(status, text)` in `src/receipt.ts`. The statuses are ok, awaiting_approval, no_op, refused, failed, uncertain, cancelled and expired.
-- The dispatcher carries it as `ToolOutcome.status`. De-duplication, caching, receipts and the reply checker's statuses all come from it.
+- The dispatcher carries it as `ToolOutcome.status`. De-duplication, caching, receipts and the turn's code-written outcome lines (`src/turn_outcomes.ts`) all come from it.
+- There is no reply checker. The model's reply is sent as written. Execution confirmations come from records only:
+  - A tool that completes a change calls `confirmAction(line)` (`src/receipt.ts`) right after its write is on record, in plain words built from that record (for example "Reminder set for Tue, 10 Dec, 5:00 pm: …", "Added x to Acme review."). The dispatcher attaches it only to an `ok` call, so a card waiting on his tap (awaiting_approval), a no-op, a refusal or a failure never confirms anything. Helpers for the wording: `src/confirm_text.ts`.
+  - The turn journal (`EmailTurnOutcomes.confirmations`, a Set) holds each line once; `renderEmailOutcomes` puts it above the reply, on error paths too and in a late job's notice. The model's tool result lists it under "Already shown to Vishnu", so the model does not repeat it. A call that undoes an earlier change of the same turn (a memory save merged into `update_memory`) withdraws its line (`withdrawConfirmation`).
+  - Email writes keep their own journal lines and cards; panels and settings (`owner_surface_tools`) show their own UI; `react_to_message` is silent, done or not (a reaction-only turn sends no text: `REACTION_ONLY`).
+  - A write that did not finish gets a plain line from `failureLine` (`src/turn_outcomes.ts`): "I couldn't …", "I haven't been able to … yet." for a refusal or a question first, "I can't confirm I managed to …" when uncertain. Tool names, raw exceptions and error codes stay in the logs. A failed or refused call's line is withdrawn only when the dispatcher links a later completed call to it (`src/tool_executions.ts`): an identical re-run (same tool, same canonical input), or a `retry_of` naming its execution id where both calls name the same record id (same tool, a tool in `RETRY_LINKS`, which acts on one record by id, and for an update the same arguments supplied). An execution id alone proves nothing, and a call identified only by a description (a reminder's text, an event's title, a person or account name) is never linked: its failure stays unless the identical call is re-run. The same tool succeeding on something else never clears it; an uncertain call is never cleared. Email writes keep their own `retry_of` validation (`resolveRetryOf`).
+  - The turn's success record (`metric_turns.succeeded`) comes from the same records: no tool still unfinished (a failed call resolved only through that linkage), a reaction aside.
+  - Nothing reads the reply's words to judge them. `metric_turns.reply_checks_json` keeps earlier turns' checks; new turns leave it at `[]`. The `reply_check` usage task stays known so historical usage rows still resolve.
 - The old prefix convention ("Not …", "Tool failed…", "Unknown tool…") is now only a fallback, for plain text from a tool that records no status.
 - `test-tool-outcomes` includes a static guard: a not-done wording returned in a tool path must record its status.
 - Email write tools keep the B09 recovery classification.
 
-`src/receipt.ts` + agent retry. Claimed actions: sent, booked, created, scheduled, saved, discarded, reminded, invited, deleted, updated, answered, completed, **searched**. `scripts/test-anti-laziness.ts` (send) and `scripts/test-web-search.ts` (live-news without search).
+There is no claim retry. `scripts/test-receipt.ts` covers `confirmAction`/`runToolCall` and the failure lines; `scripts/test-tool-outcomes.ts` covers a failed calendar change, a confirmed one, a no-op and a silent reaction through the bot; `scripts/test-anti-laziness.ts` and `scripts/test-web-search.ts` check that a turn with no tool behind it gets no code-written line, no citation and no extra model call.
 
 ### Job done-checks and autonomy
 

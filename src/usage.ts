@@ -21,6 +21,7 @@ export const USAGE_TASKS = [
   "embedding",
   "sequence",
   "sequence_check",
+  // No longer issued (the reply checker was removed); kept so historical usage rows still name a known task.
   "reply_check",
   "command_send",
   "tts",

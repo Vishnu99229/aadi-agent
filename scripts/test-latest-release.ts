@@ -14,7 +14,6 @@ import { runOwnerTurn, type Route } from "../src/agents/orchestrator.ts";
 import { allToolOwnership } from "../src/agents/registry.ts";
 import { setCompleteForTests, type CompleteParams } from "../src/llm.ts";
 import { isSuccessfulToolResult } from "../src/receipt.ts";
-import { setReplyCheckerForTests, UNCONFIRMED_TEXT } from "../src/reply_checker.ts";
 import {
   changelogTop,
   compareVersions,
@@ -419,25 +418,21 @@ const direct = await ask("What's the latest version of the Lumen protocol?");
 assert(direct.reply.startsWith("As of today the latest stable release is v1.0.1"), `a release check counts as a live lookup (${direct.reply.slice(0, 80)})`);
 
 github({ "/search/repositories": { items: [apiRepo("TheTutorials/Lumen"), apiRepo("lumenproto/lumen")] } });
+const askWhich = "GitHub has two projects called Lumen: TheTutorials/Lumen and lumenproto/lumen. Which one do you mean?";
 script = [
   { tools: [{ name: "latest_release", input: { project: "Lumen" } }] },
-  { text: "As of today the latest release of Lumen is v3.2." },
-  { text: "As of today the latest release of Lumen is v3.2." },
+  { text: askWhich },
 ];
-// The checker decides from the records: the release check did not succeed, so the version is unsupported.
-const releaseStatuses: string[] = [];
-setReplyCheckerForTests((input) => {
-  const release = input.tools.find((tool) => tool.name === "latest_release");
-  releaseStatuses.push(release?.status ?? "none");
-  return release?.status === "ok"
-    ? { status: "checked", verdict: "ok", issues: [], model: "test", ms: 0 }
-    : { status: "checked", verdict: "unsupported_claim", issues: ["No release check succeeded."], model: "test", ms: 0 };
-});
+// No reply checker: what stops a guessed version is the tool result itself, which tells the
+// model in so many words that nothing was checked and no version may be named. Its reply
+// goes out as written, with no retry and no extra model call. (A model that names a version
+// anyway is no longer withheld: the accepted residual risk of removing the checker.)
 const guessed = await ask("What's the latest version of Lumen?");
-setReplyCheckerForTests(undefined);
-assert(releaseStatuses.length === 2 && releaseStatuses.every((status) => status !== "ok"), `checked twice against a release check that did not succeed (${releaseStatuses.join(",")})`);
-assert(guessed.reply.endsWith(UNCONFIRMED_TEXT) && !guessed.reply.includes("v3.2"), `a version named after nothing was checked is not delivered (${guessed.reply})`);
-ok("the reply check: a release check counts as a live lookup; naming a latest version when nothing was checked is withheld");
+assert(modelCalls.length === 2 && script.length === 0, `one call to check, one to answer: no retry (${modelCalls.length} calls)`);
+assert(/Not checked yet/.test(lastToolResult(modelCalls[1]!)) && /lumenproto\/lumen/.test(lastToolResult(modelCalls[1]!)),
+  "the release check's own result says nothing was checked and lists the candidates");
+assert(guessed.reply === askWhich, `the model's question goes out as written (${guessed.reply})`);
+ok("an ambiguous release check: the tool result says nothing was checked; the reply is the model's own, with no checker or retry");
 
 // No project or version is baked into the lookup code. The invented histories
 // above already move past v1.0.1; this check keeps A2A (or any other project)

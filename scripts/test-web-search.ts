@@ -20,7 +20,6 @@ function assert(condition: boolean, message: string): void {
 const { runAgent, setToolInterceptorForTests } = await import("../src/agent.ts");
 const { setCompleteForTests } = await import("../src/llm.ts");
 const { clearLlmBackendFlagsForTests } = await import("../src/llm_fallback.ts");
-const { setReplyCheckerForTests, UNCONFIRMED_TEXT } = await import("../src/reply_checker.ts");
 const {
   formatSearchToolResult,
   getSearchOrder,
@@ -142,27 +141,28 @@ async function testCitationsAppended(): Promise<void> {
   assert(parsed.length === 2 && parsed[0]?.url === bbc.url, "parses source marker");
 }
 
-async function testAgentBlocksInventedSearch(): Promise<void> {
+/**
+ * No reply checker: a live figure with no search behind it is not judged or withheld, and
+ * no extra model call checks it. Code adds sources only from a search that ran, so an
+ * answer from no search carries no citation block. (A model that states a live figure
+ * without searching is no longer withheld: the accepted residual risk of removing the
+ * checker; the prompt's search rule stands.)
+ */
+async function testNoSearchNoCitationNoRetry(): Promise<void> {
+  const searches: string[] = [];
   setSearchProvidersForTests({
-    deepseek: async () => ({ hits: [] }),
-    gemini: async () => ({ hits: [] }),
+    deepseek: async () => { searches.push("deepseek"); return { hits: [] }; },
+    gemini: async () => { searches.push("gemini"); return { hits: [] }; },
   });
+  let agentCalls = 0;
+  const tasks: string[] = [];
   setCompleteForTests(async (params) => {
+    tasks.push(String(params.task ?? "agent"));
     if (params.tools.length === 0) {
       return modelReply({ text: '{"facts":[]}' });
     }
-    return modelReply({
-      text: "As of today Nifty closed at 99,999.",
-    });
-  });
-  // No web_search ran, so the checker finds the live figure unsupported, twice.
-  let checks = 0;
-  setReplyCheckerForTests((input) => {
-    checks += 1;
-    const searched = input.tools.some((tool) => tool.name === "web_search" && tool.status === "ok");
-    return searched
-      ? { status: "checked", verdict: "ok", issues: [], model: "test", ms: 0 }
-      : { status: "checked", verdict: "unsupported_claim", issues: ["No search ran this turn."], model: "test", ms: 0 };
+    agentCalls += 1;
+    return modelReply({ text: "I haven't looked that up yet. Want me to check today's close?" });
   });
   setToolInterceptorForTests(undefined);
   const reply = await runAgent("What's Nifty at as of today?", {
@@ -170,12 +170,9 @@ async function testAgentBlocksInventedSearch(): Promise<void> {
     saveAssistantMessage: false,
     skipHistory: true,
   });
-  assert(checks === 2, `checked, retried, checked again (${checks})`);
-  assert(
-    reply.endsWith(UNCONFIRMED_TEXT) && !reply.includes("99,999"),
-    `invented live claim is withheld, got: ${reply}`,
-  );
-  setReplyCheckerForTests(undefined);
+  assert(agentCalls === 1 && !tasks.includes("reply_check"), `one answer, no checker call or retry (${tasks.join(", ")})`);
+  assert(searches.length === 0, "no search ran");
+  assert(reply === "I haven't looked that up yet. Want me to check today's close?", `no citation block without a search, got: ${reply}`);
   setCompleteForTests(undefined);
 }
 
@@ -222,7 +219,7 @@ async function main(): Promise<void> {
   await testAllFailClearMessage();
   await testDailyCap();
   await testCitationsAppended();
-  await testAgentBlocksInventedSearch();
+  await testNoSearchNoCitationNoRetry();
   await testAgentUsesPrimaryAndCites();
   setSearchProvidersForTests(undefined);
   setCompleteForTests(undefined);

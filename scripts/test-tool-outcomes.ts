@@ -2,78 +2,85 @@
  * Phase 5 F05: a tool's execution status is what the tool and the dispatcher recorded,
  * never what its words start with. A failed calendar change is never "Done", a document
  * whose text starts with "NOT" is still a successful read, and nothing changed is never
- * reported as a change. Counting fakes and a stand-in reply checker; nothing real runs.
+ * reported as a change. There is no reply checker (PR #68): what code says about
+ * execution is built from these records alone. Counting fakes; nothing real runs.
  */
 import { readFileSync, readdirSync } from "node:fs";
-import { check, counts, finish, say, setAfterTools, setDecide, type Step } from "./phase5_harness.ts";
+import { calendarGuests, check, counts, finish, say, setAfterTools, setDecide, type Step } from "./phase5_harness.ts";
 import { createDocument } from "../src/db.ts";
 import { setOwnerCalendarTestHooks } from "../src/owner_calendar.ts";
-import { setReplyCheckerForTests, type CheckedTool, type CheckInput } from "../src/reply_checker.ts";
-import { legacyToolStatus, runToolCall, toolOutcome, toolSucceeded } from "../src/receipt.ts";
+import { confirmAction, legacyToolStatus, runToolCall, toolOutcome, toolSucceeded } from "../src/receipt.ts";
 
-let checked: CheckInput | undefined;
-const statusOf = (tool: string): string | undefined => checked?.tools.find((item) => item.name === tool)?.status;
-const show = (tools: readonly CheckedTool[] | undefined) => JSON.stringify((tools ?? []).map((tool) => `${tool.name}:${tool.status}`));
-function checkerSays(available: boolean): void {
-  checked = undefined;
-  setReplyCheckerForTests((input) => {
-    checked = input;
-    return available
-      ? { status: "checked", verdict: "ok", issues: [], model: "stand-in", ms: 0 }
-      : { status: "unavailable", reason: "error", ms: 0 };
-  });
-}
-/** The model calls one tool, then (wrongly) says it worked. */
+/** The model calls one tool, then says `claim`. */
 function oneTool(name: string, input: unknown, claim: string): void {
   setDecide((): Step => ({ tools: [{ name, input }] }));
   setAfterTools(() => ({ text: claim }));
 }
+const replyOf = (result: { replies: Array<{ text: string }> }) => result.replies.map((message) => message.text).join("\n");
+/** Internal names, raw errors and checker labels never reach him. */
+const INTERNAL = /add_calendar_attendee|stop_sequence|react_to_message|Tool failed|Calendar API 500|Not double-checked|Done: /;
 
 const event = { accountId: "work" as const, eventId: "evt-acme", title: "Acme review", start: new Date(Date.now() + 86_400_000).toISOString(), attendeeCount: 1 };
+let patchFails = true;
 setOwnerCalendarTestHooks({
   list: async () => [event],
-  getAttendees: async () => [{ email: "rahul@acme.example" }],
-  patch: async () => {
-    throw new Error("Calendar API 500");
+  getAttendees: async () => (calendarGuests.get(event.eventId) ?? ["rahul@acme.example"]).map((email) => ({ email })),
+  patch: async ({ attendees }) => {
+    if (patchFails) throw new Error("Calendar API 500");
+    calendarGuests.set(event.eventId, attendees.map((person) => (person.email ?? "").toLowerCase()));
   },
 });
 
 console.log("- F05 a calendar change that failed is a failure, whatever its words");
 {
-  checkerSays(true);
   oneTool("add_calendar_attendee", { event_title: "Acme review", attendee_email: "priya@acme.example" }, "Added Priya to the Acme review.");
   const before = counts();
-  await say("Add priya@acme.example to the Acme review.");
+  const reply = replyOf(await say("Add priya@acme.example to the Acme review."));
   check(counts().patches === before.patches, "the calendar was not changed");
-  check(statusOf("add_calendar_attendee") === "failed", `the checker is told it failed (${show(checked?.tools)})`);
+  // Code states the failure from its record, in plain words, ahead of the model's words.
+  check(reply.startsWith("I couldn't add the attendee."), `a code-written line says it failed, first (${JSON.stringify(reply.slice(0, 120))})`);
+  check(!INTERNAL.test(reply), `no tool name, raw error or checker label (${JSON.stringify(reply.slice(0, 160))})`);
+  check(!reply.includes("Added priya@acme.example to Acme review."), "and no code-written confirmation of a change that did not happen");
+}
 
-  checkerSays(false);
+console.log("- F05 a completed change is confirmed once, from its record, above the reply");
+{
+  patchFails = false;
+  oneTool("add_calendar_attendee", { event_title: "Acme review", attendee_email: "priya@acme.example" }, "Anything else for the review?");
   const result = await say("Add priya@acme.example to the Acme review.");
-  const reply = result.replies.map((message) => message.text).join("\n");
-  check(!/Done: add calendar attendee/.test(reply), `with no checker, no code line claims it was done (${JSON.stringify(reply.slice(0, 160))})`);
-  // Code shows the failure itself, ahead of the unchecked model words: the tool's own
-  // failure line (a notice), or a "Not done" line when no notice showed it.
-  const lead = reply.split("Not double-checked:")[0] ?? "";
-  check(/Failed to add priya@acme\.example|Not done: add calendar attendee/.test(lead), `and a code-written line ahead of it says it failed (${JSON.stringify(lead.slice(0, 120))})`);
+  const reply = replyOf(result);
+  const line = "Added priya@acme.example to Acme review.";
+  check(reply.startsWith(line) && reply.split(line).length === 2, `the confirmation is shown once, first (${JSON.stringify(reply.slice(0, 160))})`);
+  check(reply.endsWith("Anything else for the review?"), "and the model's own words follow it");
+  const told = result.modelCalls.at(-1)?.history.some((entry) => entry.includes("Already shown to Vishnu") && entry.includes(line));
+  check(told === true, "the model is told the confirmation is already shown, so it need not repeat it");
+  patchFails = true;
+  calendarGuests.delete(event.eventId);
 }
 
 console.log("- F05 a document that starts with \"NOT\" is a successful read");
 {
   const document = createDocument("terms.pdf", "work" as never, "NOT FOR DISTRIBUTION\n\nPayment terms are net 30.", null);
-  checkerSays(true);
   oneTool("read_document", { id: document.id }, "Payment terms are net 30.");
-  await say("What are the payment terms in that PDF?");
-  check(statusOf("read_document") === "ok", `the read succeeded (${show(checked?.tools)})`);
+  const reply = replyOf(await say("What are the payment terms in that PDF?"));
+  check(reply === "Payment terms are net 30.", `the read succeeded: no failure line is added (${JSON.stringify(reply)})`);
 }
 
-console.log("- F05 nothing to stop is not a change");
+console.log("- F05 nothing to stop is not a change, and not a failure");
 {
-  checkerSays(false);
-  oneTool("stop_sequence", { target: "Pinnacle" }, "Stopped the Pinnacle sequence.");
-  const result = await say("Stop the Pinnacle follow-ups.");
-  const reply = result.replies.map((message) => message.text).join("\n");
-  check(statusOf("stop_sequence") !== "ok", `the checker is not told it worked (${show(checked?.tools)})`);
-  check(!/Done: stop sequence/.test(reply), `no code line claims a change (${JSON.stringify(reply.slice(0, 160))})`);
+  oneTool("stop_sequence", { target: "Pinnacle" }, "There's no active Pinnacle sequence to stop.");
+  const reply = replyOf(await say("Stop the Pinnacle follow-ups."));
+  check(!/No more automatic emails|Stopped this sequence/.test(reply), `no code line claims a change (${JSON.stringify(reply.slice(0, 160))})`);
+  check(!/I couldn't stop/.test(reply), "and a no-op is not reported as a failure");
+  check(reply === "There's no active Pinnacle sequence to stop.", `the reply is the model's own (${JSON.stringify(reply)})`);
+}
+
+console.log("- an emoji reaction is silent: no confirmation or failure message, ever");
+{
+  oneTool("react_to_message", { emoji: "👍" }, "");
+  const result = await say("Thanks, that's all.");
+  const reply = replyOf(result);
+  check(!/react|Done|I couldn't|Sorry/i.test(reply), `a reaction-only turn sends no text about the reaction (${JSON.stringify(reply)})`);
 }
 
 console.log("- F05 a status is recorded by the code that knows it, and a plain text only falls back");
@@ -86,10 +93,11 @@ console.log("- F05 a status is recorded by the code that knows it, and a plain t
   });
   check(last.status === "failed", "the last status recorded in a call is the one that counts");
   const [one, two] = await Promise.all([
-    runToolCall(async () => { await new Promise((resolve) => setTimeout(resolve, 5)); return toolOutcome("ok", "a"); }),
+    runToolCall(async () => { await new Promise((resolve) => setTimeout(resolve, 5)); confirmAction("a done"); return toolOutcome("ok", "a"); }),
     runToolCall(async () => toolOutcome("failed", "b")),
   ]);
   check(one.status === "ok" && two.status === "failed", "parallel calls keep their own status");
+  check(one.confirmation === "a done" && two.confirmation === undefined, "and their own confirmation");
   check((await runToolCall(() => "plain")).status === undefined, "an untagged text records nothing");
   check(toolOutcome("failed", "outside") === "outside", "outside a dispatched call it only returns the text");
   check(legacyToolStatus("Not sent: missing draft_id.") === "refused" && legacyToolStatus("Sent.", true) === "failed" && legacyToolStatus("Sent.") === "ok", "the fallback keeps the historical convention");
@@ -111,5 +119,12 @@ console.log("- F05 guard: a not-done wording in a tool path always records its s
   check(untagged.length === 0, `no untagged not-done wording (${untagged.join(", ") || "none"})`);
 }
 
-setReplyCheckerForTests(undefined);
+console.log("- confirmations are recorded only after a write, never on a card waiting for his tap");
+{
+  // Static: no proposal or card path records a confirmation.
+  const cardPaths = ["src/tools/propose_calendar_event.ts", "src/tools/propose_meeting_slots.ts", "src/tools/prepare_build.ts", "src/tools/resend_draft_card.ts"];
+  const confirming = cardPaths.filter((file) => readFileSync(file, "utf8").includes("confirmAction("));
+  check(confirming.length === 0, `no card path confirms a change (${confirming.join(", ") || "none"})`);
+}
+
 finish("test-tool-outcomes");

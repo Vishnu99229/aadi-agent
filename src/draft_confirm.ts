@@ -8,6 +8,12 @@ const DRAFT_TOOLS = new Set(["draft_new_email", "draft_reply", "draft_mom"]);
 /** Non-empty marker. The chat sender drops it so the card is the only message. */
 export const DRAFT_CARD_ONLY = "\u2063";
 
+/**
+ * The same marker for a turn whose emoji reaction is the whole answer: the sender drops it,
+ * so no message follows the reaction. Code-written lines, if any, still go out alone.
+ */
+export const REACTION_ONLY = DRAFT_CARD_ONLY;
+
 export function isDraftCardOnly(reply: string): boolean {
   return reply === DRAFT_CARD_ONLY;
 }

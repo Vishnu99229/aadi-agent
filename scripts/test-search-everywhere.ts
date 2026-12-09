@@ -285,7 +285,8 @@ await withOllama([{ tools: [{ name: "search_emails", arguments: { query: "Shrira
   cloudCalls.length = 0;
   const reply = await knowledgeTurn("Where is the Shriram BRD?");
   assert(bodies.length === 1, "the laptop asked for search_emails once");
-  assert(reply === "Cloud answer.\n\n(answered by cloud: needed a tool the laptop model can't use)", `search_emails from a local run reruns on cloud (${JSON.stringify(reply)})`);
+  // Why it reran on cloud is logged, never added to his reply.
+  assert(reply === "Cloud answer.", `search_emails from a local run reruns on cloud, with no note in the reply (${JSON.stringify(reply)})`);
   assert(cloudCalls.length > 0 && cloudCalls.every((call) => call.agent === "knowledge"), "on Knowledge's cloud model");
 });
 setSetting(LOCAL_AGENT_SETTING, "{}");

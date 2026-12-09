@@ -357,11 +357,13 @@ own turn; a tap is not a typed turn, so a re-run from a tap can read and draft
 but anything that sends still needs its own approval. Background jobs and
 forwarded messages search as they always did.
 
-The reply check that blocks "I sent it" when no tool sent anything
-(`src/receipt.ts`) now tells a claim from a description: after a successful
-read, on a request that asked only to look something up, "her email was sent on
-Tuesday" is a summary. "I sent…", a go-ahead, a requested or attempted send,
-and live-lookup claims are checked exactly as before.
+There is no reply checker: a reply is sent as written, and nothing reads its
+words. What was done is stated from records only, above the reply: each
+completed write's own confirmation (`confirmAction`, `src/receipt.ts`), the
+email journal's cards and delivery lines, and a plain line for a write that did
+not finish (`src/turn_outcomes.ts`). So after a read, "her email was sent on
+Tuesday" is delivered as written, and a send the model claims without a tool
+behind it has no confirmation line above it.
 
 ## Task lifecycle
 
@@ -518,7 +520,7 @@ Its skills then appear to Aadi as `<id>` capabilities marked (remote).
 | `npm run test:agent-routing` | one owner per tool, routing table, zero-model direct answers, specialist loop and hand-back, dispatcher authorization, the command menu |
 | `npm run test:agent-scenarios` | scenarios A to E with a scripted model and fixture tools |
 | `npm run test:a2a` | real HTTP on loopback against a separately running example agent, and Aadi's own endpoint |
-| `npm run test:contacts` | who a name means: unique, duplicate, full and unknown names, the follow-up answer by text and by tap, the three agents, who may ask and answer, and the reply check on read-only turns. Real bot handlers and tools; scripted model, fake Telegram, Gmail and Calendar |
+| `npm run test:contacts` | who a name means: unique, duplicate, full and unknown names, the follow-up answer by text and by tap, the three agents, who may ask and answer, and a read-only summary delivered as written. Real bot handlers and tools; scripted model, fake Telegram, Gmail and Calendar |
 | `npm run test:latest-release` | latest version/release: version ordering, major vs patch vs prerelease vs SDK, dates vs versions, changelog cross-check, routing, web_search nudge, Knowledge Agent turn with official citations. Invented projects only; fake GitHub and search |
 | `npm run live:latest-release` | the real chat model, real web search and real GitHub on a release question (default: latest A2A protocol release); nothing reaches Telegram, Gmail or Calendar |
 | `npm run live:agent-routing` | the real chat model on invented data; nothing is read, sent or booked |

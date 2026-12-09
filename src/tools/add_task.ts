@@ -1,4 +1,6 @@
 import type { LlmTool } from "../llm.js";
+import { confirmAction } from "../receipt.js";
+import { confirmWhen, quoted, tagNote } from "../confirm_text.js";
 import { createTask, type ItemTag } from "../db.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
@@ -60,6 +62,7 @@ export function handler(input: unknown): string {
 
   const task = createTask(values.text.trim(), parseTag(values.tag), dueAt);
   console.log(`Task ${task.id}: status -> open`);
+  confirmAction(`Task added${tagNote(task.tag)}: ${quoted(task.text)}${task.due_at ? `, due ${confirmWhen(task.due_at) ?? task.due_at}` : ""}.`);
   return JSON.stringify({
     id: task.id,
     tag: task.tag,

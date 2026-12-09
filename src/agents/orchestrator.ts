@@ -38,7 +38,7 @@ import {
   setCheckpoint,
   type WorkflowOrigin,
 } from "./store.js";
-import type { AgentTaskResult } from "./types.js";
+import type { AgentTaskResult, TaskError } from "./types.js";
 import { newTurnMeter, recordLateWorkflow, recordTurn, type TurnMeter, type TurnWorkflow } from "../metrics.js";
 import { toAgentResult } from "./protocol.js";
 import { parseRef } from "./refs.js";
@@ -177,6 +177,26 @@ function summaryForModel(summary: WorkflowSummary): string {
   });
 }
 
+/** Why a step didn't finish, in his words. The error code itself stays in the log. */
+const UNFINISHED_REASON: Readonly<Record<TaskError["code"], string>> = {
+  invalid_input: "it ran into a problem",
+  invalid_output: "it ran into a problem",
+  unknown_agent: "it ran into a problem",
+  unknown_capability: "it ran into a problem",
+  not_authorized: "it needs your go-ahead from your own message",
+  tool_not_allowed: "it isn't allowed to do that",
+  deadline_exceeded: "it ran out of time",
+  budget_exceeded: "it reached its spending limit",
+  depth_exceeded: "it needed too many hand-offs",
+  dependency_failed: "an earlier step didn't finish",
+  transient: "a service it relies on wasn't available",
+  uncertain_outcome: "I couldn't confirm how it ended",
+  interrupted: "it was interrupted",
+  remote_error: "a service it relies on returned an error",
+  canceled: "it was cancelled",
+  failed: "it ran into a problem",
+};
+
 /**
  * What a job that finished after its turn tells Vishnu. A tool capability's text
  * is the tool's raw output, so it is never shown: what it did reaches him as the
@@ -198,7 +218,8 @@ export function summaryForOwner(summary: WorkflowSummary): string {
       } else if (task.state === "input-required" || task.state === "auth-required") {
         body = shown(task.inputRequired?.question) ?? "Waiting on you.";
       } else {
-        body = `Didn't finish (${task.error?.code ?? task.state}).${task.error?.uncertain ? " It may have partly run; check before trying again." : ""}`;
+        const reason = task.error ? UNFINISHED_REASON[task.error.code] : task.state === "canceled" ? UNFINISHED_REASON.canceled : undefined;
+        body = `Didn't finish${reason ? `: ${reason}` : ""}.${task.error?.uncertain ? " It may have partly run, so please check before trying again." : ""}`;
       }
       return `${label}: ${body}`;
     })
@@ -236,9 +257,20 @@ function localStepModel(workflowId: string): string | undefined {
   return run ? run.backend.slice("local:".length) : undefined;
 }
 
-/** Added by code under Aadi's reply, once however many steps ran on the laptop. Never saved to history. */
-export function withLocalStepLine(reply: string, model: string | undefined): string {
-  return model && reply.trim() ? `${reply}\n\n(includes a step answered by ${model}, local)` : reply;
+/** Which laptop model answered a step of this job, for the log only; never added to his reply. */
+function logLocalStep(workflowId: string, model: string | undefined): void {
+  if (model) {
+    console.log(`agent orchestrator: workflow=${workflowId} a step was answered by the laptop model ${model}`);
+  }
+}
+
+/** The step outcomes behind a job summary, for the log: error codes never reach his chat. */
+function logUnfinishedSteps(summary: WorkflowSummary): void {
+  for (const task of summary.tasks) {
+    if (task.state !== "completed" && task.error) {
+      console.log(`agent orchestrator: workflow=${summary.workflowId} task=${task.taskId} capability=${task.capability} state=${task.state} code=${task.error.code}`);
+    }
+  }
 }
 
 function logGoalTotals(summary: WorkflowSummary): void {
@@ -444,10 +476,21 @@ function delegateTool(
           addEmailOutcomes((late.toolsRun ?? []).flatMap(run =>
             run.emailOutcomes?.filter(outcome => !foregroundJournal?.writes.has(outcome.id)) ?? [],
           ));
+          // Changes the job completed, in the tools' own words; one already shown in the
+          // foreground turn is not shown again.
+          for (const run of late.toolsRun ?? []) {
+            if (run.status !== "ok") continue;
+            if (run.confirmation && !foregroundJournal?.confirmations.has(run.confirmation)) {
+              lateJournal.confirmations.add(run.confirmation);
+            }
+            for (const line of run.withdrawn ?? []) lateJournal.confirmations.delete(line);
+          }
           await postCards(late, postCard);
+          logUnfinishedSteps(late);
+          logLocalStep(late.workflowId, localStepModel(late.workflowId));
           const heading = late.state === "working" ? "That job is waiting for its next step." : "That job finished.";
           const reply = renderEmailOutcomes(lateJournal, `${heading}\n${summaryForOwner(late)}`);
-          await lateNotifier?.(withLocalStepLine(reply, localStepModel(late.workflowId)));
+          await lateNotifier?.(reply);
         });
       }, { externalWrites: false }).catch((error: unknown) => {
         const errorType = error instanceof Error ? error.name : "UnknownError";
@@ -478,7 +521,9 @@ function delegateTool(
       rememberOwnerWords(finished, grant);
       logGoalTotals(finished);
       meter?.workflows.push(workflowMeasure(finished, workflowStartedAt));
+      logUnfinishedSteps(finished);
       const localModel = localStepModel(finished.workflowId);
+      logLocalStep(finished.workflowId, localModel);
       if (meter && localModel) {
         meter.localModel ??= localModel;
       }
@@ -708,7 +753,6 @@ function mergeReport(into: RunReport, from: RunReport): void {
   into.servedModels.push(...from.servedModels);
   into.fallbacks += from.fallbacks;
   into.tools.push(...from.tools);
-  into.replyChecks = [...(into.replyChecks ?? []), ...(from.replyChecks ?? [])];
   into.modelAgent = from.modelAgent;
   into.succeeded = from.succeeded;
   into.widened = from.widened;
@@ -829,8 +873,6 @@ export async function runOwnerTurn(modelText: string, options: OwnerTurnOptions)
   if (failure !== undefined) {
     throw failure;
   }
-  // After the loop saved its reply, so the line reaches Vishnu and not the history.
-  reply = withLocalStepLine(reply, meter.localModel);
   console.log(
     `agent routing: route=${route.kind === "specialist" ? route.agentId : `aadi (${route.reason})`} handed_back=${report.widened} llm_calls=${report.llmCalls} first_input_tokens=${report.inputTokens} cost_usd=${report.costUsd.toFixed(6)} tools=[${report.tools.map((entry) => `${entry.owner}.${entry.tool}`).join(", ")}] ms=${Date.now() - startedAt}`,
   );

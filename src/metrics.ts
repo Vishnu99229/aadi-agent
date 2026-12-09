@@ -93,7 +93,9 @@ for (const table of ["metric_turns", "metric_agent_runs"]) {
   addColumn(table, "tools_json", "TEXT NOT NULL DEFAULT '[]'");
 }
 addColumn("metric_turns", "receipt_retries_json", "TEXT NOT NULL DEFAULT '[]'");
-// Each reply check this turn: verdict, issues, checker model and what the loop did next.
+// Each reply check a turn ran: verdict, issues, checker model and what the loop did next.
+// The reply checker is gone, so new turns leave it at its default '[]'. The column stays
+// so earlier turns' checks remain readable and no schema change is needed.
 addColumn("metric_turns", "reply_checks_json", "TEXT NOT NULL DEFAULT '[]'");
 
 db.exec(`
@@ -409,9 +411,8 @@ export function recordTurn(input: TurnRecordInput): number | undefined {
            created_at, chat_id, route, path, agents_json, models_json, fallbacks, model_calls,
            input_tokens, output_tokens, cost_usd, tool_calls, duplicate_skipped, first_model_ms,
            total_ms, workflow_ms, workflows, workflows_failed, success, auth_required, uncertain, error,
-           queue_ms, ctx_original_tokens, ctx_compressed_tokens, compress_ms, cache_hits, tools_json,
-           reply_checks_json
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           queue_ms, ctx_original_tokens, ctx_compressed_tokens, compress_ms, cache_hits, tools_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         new Date().toISOString(),
@@ -442,7 +443,6 @@ export function recordTurn(input: TurnRecordInput): number | undefined {
         Math.round(report?.context?.ms ?? 0) + goals.compressMs,
         (report?.cacheHits ?? 0) + goals.cacheHits,
         JSON.stringify([...tools.map((entry) => entry.tool), ...goals.toolNames].slice(0, 40)),
-        JSON.stringify(report?.replyChecks ?? []),
       );
     turnId = Number(result.lastInsertRowid);
     if (input.path !== "fast" || input.report) {

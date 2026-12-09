@@ -44,8 +44,12 @@ export type TurnFailureCause =
   | { kind: "no_model"; message: string }
   | { kind: "error"; provider?: string; reason: FailureClass };
 
-export const NOTHING_CHANGED_ON_FAILURE = "Nothing was sent or changed.";
-export const MAY_HAVE_CHANGED_ON_FAILURE = "Something may already have changed; check before trying again.";
+/**
+ * Retry safety, in his words, from the turn's execution records (turnMayHaveChanged):
+ * nothing went through, or part of it may have.
+ */
+export const SAFE_TO_RETRY = "It's safe to try again.";
+export const CHECK_BEFORE_RETRY = "Part of it may already have gone through, so please check before trying again.";
 
 function failureClass(outcome: CallOutcome): FailureClass {
   switch (outcome) {
@@ -80,21 +84,48 @@ export function failureCause(error: unknown): TurnFailureCause {
   return { kind: "error", reason: "internal error" };
 }
 
-/** A fixed message: what failed and whether anything changed. Never raw provider text. */
+/** What went wrong, said plainly. Provider names and failure classes stay in the log
+ *  (turnFailureDetail), except where he has to act: a provider refusing on credit or key. */
+function plainFailure(cause: Exclude<TurnFailureCause, { kind: "no_model" }>): string {
+  if (cause.kind === "timeout" || (cause.kind === "error" && cause.reason === "timeout")) {
+    return "Sorry, that took too long and I couldn't finish it.";
+  }
+  if (cause.kind === "empty") {
+    return "Sorry, I couldn't put an answer together for that.";
+  }
+  if (cause.reason === "rate limit") {
+    return "Sorry, I couldn't finish that because the service I rely on is busy right now.";
+  }
+  if (cause.reason === "credit") {
+    return `Sorry, I couldn't finish that because ${cause.provider ?? "the AI service I use"} turned the request down; its credit or key may need attention.`;
+  }
+  return "Sorry, I ran into a problem and couldn't finish that.";
+}
+
+/**
+ * A fixed message: what failed, in plain words, and whether trying again is safe. Never
+ * raw provider text. `changed` comes from the turn's execution records, never its words.
+ */
 export function formatTurnFailure(cause: TurnFailureCause, changed = false): string {
   if (cause.kind === "no_model") {
-    // Never another model: which role to set, in code.
-    return `${cause.message} ${changed ? MAY_HAVE_CHANGED_ON_FAILURE : NOTHING_CHANGED_ON_FAILURE}`;
+    // Never another model: which role to set, in code. Trying again won't help until it is set.
+    return changed ? `${cause.message} ${CHECK_BEFORE_RETRY}` : cause.message;
   }
-  const what =
-    cause.kind === "timeout"
-      ? "the reply timed out"
-      : cause.kind === "empty"
-        ? "the model returned an empty reply"
-        : cause.provider
-          ? `${cause.provider}: ${cause.reason}`
-          : cause.reason;
-  return `I couldn't finish that (${what}). ${changed ? MAY_HAVE_CHANGED_ON_FAILURE : NOTHING_CHANGED_ON_FAILURE}`;
+  return `${plainFailure(cause)} ${changed ? CHECK_BEFORE_RETRY : SAFE_TO_RETRY}`;
+}
+
+/** The technical detail of a failed turn, for the log only. */
+export function turnFailureDetail(cause: TurnFailureCause): string {
+  switch (cause.kind) {
+    case "timeout":
+      return "the reply timed out";
+    case "empty":
+      return "the model returned an empty reply";
+    case "no_model":
+      return "no model set";
+    default:
+      return cause.provider ? `${cause.provider}: ${cause.reason}` : cause.reason;
+  }
 }
 
 export function retryKeyboard(turnId: number): InlineKeyboard {
