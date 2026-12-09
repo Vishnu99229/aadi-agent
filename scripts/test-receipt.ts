@@ -6,6 +6,8 @@
 import assert from "node:assert/strict";
 import { confirmAction, isDeliveryTool, isSuccessfulToolResult, legacyToolStatus, runToolCall, toolOutcome } from "../src/receipt.ts";
 import { didNotFinish, failureLine, failureLines, isSilentTool, markRetried, stillUnfinished, type TurnTool } from "../src/turn_outcomes.ts";
+import { resolveEarlierExecutions, toolExecution, type ToolExecution } from "../src/tool_executions.ts";
+import type { ToolStatus } from "../src/receipt.ts";
 
 assert.equal(process.env.AADI_DB_PATH, ":memory:");
 assert.equal(process.env.DOTENV_CONFIG_PATH, "scripts/fixtures/test.env");
@@ -104,19 +106,72 @@ await test("an emoji reaction is silent, done or not", () => {
   assert.deepEqual(failureLines([tool("react_to_message", "refused")]), []);
 });
 
-await test("a later completed call of the same tool withdraws an earlier failure, never an uncertain one", () => {
-  const failed = tool("complete_task", "failed");
-  const uncertain = tool("complete_task", "uncertain");
-  const other = tool("add_task", "refused");
-  const tools = [failed, uncertain, other];
-  assert.deepEqual(markRetried(tools, "complete_task"), [failed]);
-  assert.equal(stillUnfinished(failed), false);
+await test("a completed call resolves only the earlier calls the dispatcher linked to it, never by tool name", () => {
+  const linked = { ...tool("complete_task", "failed"), executionId: "exec:a" };
+  const unlinked = { ...tool("complete_task", "failed"), executionId: "exec:b" };
+  const uncertain = { ...tool("complete_task", "uncertain"), executionId: "exec:c" };
+  const other = { ...tool("add_task", "refused"), executionId: "exec:d" };
+  const tools = [linked, unlinked, uncertain, other];
+  assert.deepEqual(markRetried(tools, { name: "complete_task", executionId: "exec:e" }), [],
+    "the same tool completing later resolves nothing on its own");
+  assert.equal(stillUnfinished(linked), true);
+  assert.deepEqual(markRetried(tools, { name: "complete_task", executionId: "exec:e", resolves: ["exec:a", "exec:c", "exec:d"] }), [linked],
+    "only the linked failure of the same tool; never an uncertain call or another tool's");
+  assert.equal(linked.resolvedBy, "exec:e");
+  assert.equal(stillUnfinished(unlinked), true, "an unlinked failure of the same tool stays");
   assert.equal(stillUnfinished(uncertain), true, "it may have happened outside: still shown");
   assert.equal(stillUnfinished(other), true, "a different tool is untouched");
   assert.deepEqual(failureLines(tools), [
+    "I couldn't complete the task.",
     "I can't confirm I managed to complete the task, so please check before trying again.",
     "I haven't been able to add the task yet.",
-  ]);
+  ], "the unlinked failure keeps its line");
+});
+
+await test("the dispatcher links a retry only for the same operation and target", () => {
+  const executions = new Map<string, ToolExecution>();
+  let next = 0;
+  const run = (name: string, input: Record<string, unknown>, status: ToolStatus, retryOf?: string) => {
+    const id = `exec:${next++}`;
+    const execution = toolExecution(id, name, `${name}:${JSON.stringify(input)}`, input, status);
+    const result = resolveEarlierExecutions(executions, execution, retryOf);
+    executions.set(id, execution);
+    return { id, ...result };
+  };
+  // An identical re-run is the same operation on the same target.
+  const flaky = run("complete_task", { id: 5 }, "failed");
+  assert.deepEqual(run("complete_task", { id: 5 }, "ok").resolves, [flaky.id]);
+  // The same tool completing on another record resolves nothing, linked or not.
+  const missing = run("complete_task", { id: 7 }, "failed");
+  assert.deepEqual(run("complete_task", { id: 8 }, "ok").resolves, []);
+  const wrongTarget = run("complete_task", { id: 9 }, "ok", missing.id);
+  assert.deepEqual(wrongTarget.resolves, []);
+  assert.equal(wrongTarget.rejected, "different target");
+  assert.equal(executions.get(missing.id)!.resolvedBy, undefined, "its failure stands");
+  // A corrected retry, linked, on the same target.
+  const pastTime = run("set_reminder", { text: "Call Ravi", tag: "work", remind_at: "2026-12-01T10:00:00Z" }, "failed");
+  assert.deepEqual(run("set_reminder", { text: "Call Ravi", tag: "work", remind_at: "2026-12-10T10:00:00Z" }, "ok", pastTime.id).resolves, [pastTime.id]);
+  // Not linked: no retry_of, or a different reminder.
+  const other = run("set_reminder", { text: "Pay rent", tag: "personal", remind_at: "2026-12-01T10:00:00Z" }, "failed");
+  assert.deepEqual(run("set_reminder", { text: "Pay rent", tag: "personal", remind_at: "2026-12-11T10:00:00Z" }, "ok").resolves, [],
+    "without retry_of a corrected call is a different operation");
+  assert.equal(run("set_reminder", { text: "Call Amma", tag: "personal", remind_at: "2026-12-11T10:00:00Z" }, "ok", other.id).rejected, "different target");
+  // An update that changes a different field is a different change.
+  const stage = run("update_account", { id: 3, stage: "Negotation" }, "refused");
+  assert.equal(run("update_account", { id: 3, next_step: "Send deck" }, "ok", stage.id).rejected, "different change");
+  assert.deepEqual(run("update_account", { id: 3, stage: "negotiation" }, "ok", stage.id).resolves, [stage.id]);
+  // Never: an uncertain call, a card awaiting his tap, another tool, or a tool with no link rule.
+  const unsure = run("move_event", { event_title: "Standup", new_start: "2026-12-10T10:00:00Z" }, "uncertain");
+  assert.equal(run("move_event", { event_title: "Standup", new_start: "2026-12-10T11:00:00Z" }, "ok", unsure.id).rejected, "prior status uncertain");
+  const card = run("discard_pending_draft", { draft_id: 4 }, "failed");
+  assert.equal(run("discard_pending_draft", { draft_id: 4 }, "awaiting_approval", card.id).rejected, "status awaiting_approval");
+  assert.equal(run("add_task", { text: "x", tag: "work" }, "ok", card.id).rejected, "different tool");
+  const setting = run("change_setting", { panel: "models", setting: "a" }, "failed");
+  assert.equal(run("change_setting", { panel: "models", setting: "b" }, "ok", setting.id).rejected, "tool takes no linked retries");
+  // A link is used once.
+  const once = run("cancel_reminder", { id: 2 }, "failed");
+  assert.deepEqual(run("cancel_reminder", { id: 2 }, "ok", once.id).resolves, [once.id]);
+  assert.equal(run("cancel_reminder", { id: 2 }, "ok", once.id).rejected, "already resolved");
 });
 
 console.log = originalLog;

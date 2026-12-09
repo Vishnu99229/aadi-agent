@@ -50,6 +50,7 @@ import {
   withEmailTurn,
 } from "./email_outcomes.js";
 import { didNotFinish, failureLine, failureLines, isSilentTool, markRetried, mayWrite, stillUnfinished, type TurnTool, type TurnToolStatus } from "./turn_outcomes.js";
+import { acceptsRetryLink, retryTargetArguments } from "./tool_executions.js";
 import { FORMAT_PROBLEM_TEXT, isRawPayload } from "./raw_text_guard.js";
 import type { WorkflowToolRun } from "./agents/dispatch.js";
 import {
@@ -255,8 +256,12 @@ interface ToolScope {
 type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   emailRecovery?: EmailRecovery;
   delegatedRuns?: readonly WorkflowToolRun[];
-  /** Turn-wide execution identity for recoveries (not the provider tool-call id). */
+  /** Turn-wide execution identity of the call (not the provider tool-call id). */
   executionId?: string;
+  /** Earlier executions this completed call resolved, as the dispatcher established them. */
+  resolves?: string[];
+  /** A failed or refused call a later call may link to with retry_of: the targets it must keep. */
+  retryLink?: readonly string[];
   /** Ids of the outcomes the tool's write recorded (deliveries, cards). */
   recordIds?: string[];
   /** What code already showed Vishnu for this call's writes (its card, its outcome line). */
@@ -275,10 +280,10 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
  * they leave out. Built from the outcome records, never from the reply's words.
  */
 function toolResultForModel(result: AgentToolResult): LlmMessage {
-  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, shownToOwner, status: _status, confirmation: _confirmation, withdrawn: _withdrawn, ...raw } = result;
+  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, retryLink, shownToOwner, status: _status, confirmation: _confirmation, withdrawn: _withdrawn, ...raw } = result;
   const content = emailRecovery
     ? raw.content.replace(/\bTry again\./gi, "").trim() + emailRecoveryForModel(emailRecovery, executionId)
-    : raw.content;
+    : raw.content + (retryLink && executionId ? retryLinkForModel(executionId, retryLink) : "");
   const delegatedRecoveries = delegatedRuns?.flatMap(run =>
     run.emailRecovery ? [emailRecoveryForModel(run.emailRecovery, run.executionId)] : [],
   ).join("") ?? "";
@@ -287,6 +292,18 @@ function toolResultForModel(result: AgentToolResult): LlmMessage {
     : "";
   return { ...raw, content: content + delegatedRecoveries + shown };
 }
+
+/**
+ * How the model links a corrected attempt to this failed one. Only a link the dispatcher
+ * validates (same tool, same target, see tool_executions) clears the failure Vishnu is shown.
+ */
+function retryLinkForModel(executionId: string, targets: readonly string[]): string {
+  const keep = targets.length > 0 ? ` with the same ${targets.join(" / ")}` : "";
+  return `\n\nThis attempt is recorded as execution ${JSON.stringify(executionId)}. If you make this same change again${keep} and corrected arguments, pass retry_of=${JSON.stringify(executionId)}. Its failure is cleared only if that call completes on the same target; otherwise it stays shown.`;
+}
+
+/** Statuses of a call that did not happen, which a later linked call may resolve. */
+const LINKABLE_FAILURE: ReadonlySet<ToolStatus> = new Set<ToolStatus>(["failed", "refused", "expired", "cancelled"]);
 
 /** Every tool call goes to the agent that owns the tool, through the dispatcher. */
 async function runTool(
@@ -330,12 +347,17 @@ async function runTool(
   const outcome = await dispatchTool(call, turn, state.turnContext);
   // His confirmation is code's to show: the model is told it is already on screen.
   const shown = [...ownerVisibleOutcomes(outcome.emailOutcomes ?? []), ...(outcome.confirmation ? [outcome.confirmation] : [])];
+  const retryLink = outcome.executionId && !outcome.emailRecovery && LINKABLE_FAILURE.has(outcome.status) && acceptsRetryLink(call.name)
+    ? retryTargetArguments(call.name)
+    : undefined;
   return {
     role: "tool",
     toolCallId: call.id,
     content: outcome.content,
     status: outcome.status,
     ...(outcome.executionId ? { executionId: outcome.executionId } : {}),
+    ...(outcome.resolves?.length ? { resolves: outcome.resolves } : {}),
+    ...(retryLink ? { retryLink } : {}),
     ...(outcome.emailRecovery ? { emailRecovery: outcome.emailRecovery } : {}),
     ...(outcome.emailOutcomes?.length ? { recordIds: outcome.emailOutcomes.map((item) => item.id) } : {}),
     ...(shown.length > 0 ? { shownToOwner: shown } : {}),
@@ -911,6 +933,8 @@ async function runAgentLoop(
         if (run.emailRecoveryUpdate) recordEmailRecovery(turnContext.emailTurn, run.emailRecoveryUpdate);
         toolsUsed.add(run.tool);
         noteToolReceipt({ name: run.tool, success: toolSucceeded(run.status), status: run.status, content: run.content }, {
+          executionId: run.executionId,
+          resolves: run.resolves,
           confirmation: run.confirmation,
           withdrawn: run.withdrawn,
           recovery: run.emailRecovery,
@@ -1020,6 +1044,10 @@ async function runAgentLoop(
   function noteToolReceipt(
     receipt: ToolReceipt,
     extra: {
+      /** The dispatcher's execution id for the call. */
+      executionId?: string;
+      /** Earlier executions this completed call resolved, as the dispatcher established them. */
+      resolves?: readonly string[];
       /** The tool's own confirmation of a completed change (confirmAction). */
       confirmation?: string;
       /** Earlier confirmations this call undid (withdrawConfirmation). */
@@ -1038,16 +1066,20 @@ async function runAgentLoop(
       effect: effect ?? (metaTools.has(receipt.name) ? "task" : "unknown"),
       status,
       records: [...(extra.recordIds ?? [])],
+      ...(extra.executionId ? { executionId: extra.executionId } : {}),
     };
-    // A completed call of a tool withdraws the line for an earlier failed or refused call of
-    // the same tool this turn (the model corrected its input): the change is on record. A line
-    // still stands while another unfinished call of that tool, or an uncertain one, needs it.
-    if (status === "ok" && !hasEmailRecovery(receipt.name)) {
-      for (const earlier of markRetried(turnTools, receipt.name)) {
+    // A completed call withdraws the line only for the earlier calls the dispatcher found it
+    // resolved: the same operation on the same target (an identical re-run, or a validated
+    // retry_of link). Another call of the same tool that it did not link keeps its line, and
+    // so does an uncertain one. A line still stands while another unfinished call shares it.
+    // Email writes' lines are recoveries, which the dispatcher already cleared.
+    if (status === "ok") {
+      for (const earlier of markRetried(turnTools, { name: receipt.name, executionId: extra.executionId, resolves: extra.resolves })) {
         const line = failureLine(earlier);
-        if (line && !turnTools.some((other) => other !== earlier && stillUnfinished(other) && failureLine(other) === line)) {
+        if (line && !hasEmailRecovery(earlier.name) && !turnTools.some((other) => other !== earlier && stillUnfinished(other) && failureLine(other) === line)) {
           turnContext.emailTurn.notices.delete(line);
         }
+        console.log(`agent loop: ${earlier.name} failure resolved by a linked call`);
       }
     }
     turnTools.push(tool);
@@ -1093,7 +1125,11 @@ async function runAgentLoop(
    * used or never came: each tool that did not finish and that no line shows.
    */
   const recordLines = (): string[] => failureLines(unreportedFailures);
-  /** The turn did what was asked: no tool failed, was refused or is uncertain (a reaction aside). */
+  /**
+   * The turn did what was asked: no tool is still unfinished (a reaction aside). A failed or
+   * refused call counts as done only when the dispatcher linked a later completed call to it
+   * (the same operation on the same target); an uncertain call never does.
+   */
   const turnSucceeded = (): boolean => turnTools.every((tool) => isSilentTool(tool.name) || !stillUnfinished(tool));
   /**
    * A write that did not finish and that no code-written line shows: stated from the records
@@ -1273,6 +1309,8 @@ async function runAgentLoop(
         const status = result.status ?? legacyToolStatus(result.content, result.isError);
         const success = toolSucceeded(status);
         noteToolReceipt({ name: call.name, success, status, content: result.content }, {
+          executionId: result.executionId,
+          resolves: result.resolves,
           confirmation: result.confirmation,
           withdrawn: result.withdrawn,
           recovery: result.emailRecovery,

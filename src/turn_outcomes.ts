@@ -20,12 +20,15 @@ export interface TurnTool {
   status: TurnToolStatus;
   /** Record ids the call's write left behind (email-journal outcomes). */
   records: string[];
+  /** The dispatcher's execution id for the call, when it ran through the dispatcher. */
+  executionId?: string;
   /**
-   * A failed or refused call that a later call of the same tool in this turn completed
-   * (status ok): the model corrected its input and the change is on record. An uncertain
-   * call is never retried away: it may have happened outside.
+   * The execution id of a later call that resolved this failed or refused one: the
+   * dispatcher established that it completed the same operation on the same target (an
+   * identical re-run, or a validated retry_of link; see tool_executions). Never set by tool
+   * name alone, and never on an uncertain call: it may have happened outside.
    */
-  retried?: boolean;
+  resolvedBy?: string;
 }
 
 /**
@@ -48,24 +51,32 @@ export function didNotFinish(tool: Pick<TurnTool, "status">): boolean {
   return tool.status === "failed" || tool.status === "refused" || tool.status === "uncertain";
 }
 
-/** Did not finish, and nothing later in the turn finished it (see TurnTool.retried). */
-export function stillUnfinished(tool: Pick<TurnTool, "status" | "retried">): boolean {
-  return didNotFinish(tool) && tool.retried !== true;
+/** Did not finish, and no later call of the turn resolved it (see TurnTool.resolvedBy). */
+export function stillUnfinished(tool: Pick<TurnTool, "status" | "resolvedBy">): boolean {
+  return didNotFinish(tool) && tool.resolvedBy === undefined;
 }
 
 /**
- * A call of `name` just completed: each earlier failed or refused call of the same tool in
- * the turn is marked retried. Returns those calls, so their lines can be withdrawn.
+ * A call just completed, and the dispatcher resolved these earlier executions with it
+ * (`resolves`: an identical re-run or a validated retry_of link, see tool_executions).
+ * Marks exactly those earlier calls, of the same tool, that failed or were refused, and
+ * returns them so their lines can be withdrawn. A call of the same tool that the
+ * dispatcher did not link stays unfinished, and so does an uncertain one.
  */
-export function markRetried(tools: readonly TurnTool[], name: string): TurnTool[] {
-  const retried: TurnTool[] = [];
+export function markRetried(
+  tools: readonly TurnTool[],
+  completed: { name: string; executionId?: string; resolves?: readonly string[] },
+): TurnTool[] {
+  const marked: TurnTool[] = [];
+  if (!completed.executionId || !completed.resolves?.length) return marked;
   for (const tool of tools) {
-    if (tool.name === name && (tool.status === "failed" || tool.status === "refused") && !tool.retried) {
-      tool.retried = true;
-      retried.push(tool);
-    }
+    if (tool.executionId === undefined || !completed.resolves.includes(tool.executionId)) continue;
+    if (tool.name !== completed.name || tool.resolvedBy !== undefined) continue;
+    if (tool.status !== "failed" && tool.status !== "refused") continue;
+    tool.resolvedBy = completed.executionId;
+    marked.push(tool);
   }
-  return retried;
+  return marked;
 }
 
 /**
@@ -145,11 +156,11 @@ export function failureLine(tool: Pick<TurnTool, "name" | "effect" | "status">):
   return action ? `I couldn't ${action}.` : "One of the changes I tried didn't go through.";
 }
 
-/** A line for each tool that did not finish (and was not retried), each said once. */
+/** A line for each tool that did not finish (and was not resolved), each said once. */
 export function failureLines(tools: readonly TurnTool[]): string[] {
   const lines: string[] = [];
   for (const tool of tools) {
-    if (tool.retried) continue;
+    if (tool.resolvedBy !== undefined) continue;
     const line = failureLine(tool);
     if (line && !lines.includes(line)) {
       lines.push(line);

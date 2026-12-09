@@ -35,6 +35,13 @@ import { cacheBypassed, cacheGet, cachePut, invalidateOwner, isCacheable } from 
 import { contactQuestionAsked, contactQuestionMark } from "../contact_questions.js";
 import { notePresentedFromTool } from "../referents.js";
 import { acquire } from "../governor.js";
+import {
+  allocateExecutionId,
+  markExecutionResolved,
+  resolveEarlierExecutions,
+  toolExecution,
+  type ToolExecution,
+} from "../tool_executions.js";
 
 /**
  * The single route from a model's tool call to a tool handler. Whoever asks
@@ -57,8 +64,17 @@ export interface ToolOutcome {
   /** Confirmations of earlier calls this turn that this call undid (withdrawConfirmation). Only on an ok status. */
   withdrawn?: string[];
   isError?: boolean;
-  /** Turn-wide execution identity for recoveries (not the provider tool-call id). */
+  /**
+   * Turn-wide execution identity of this call (not the provider tool-call id): every
+   * dispatched call that ran or was refused here has one. Email recoveries are keyed by it.
+   */
   executionId?: string;
+  /**
+   * Earlier executions of this turn that this completed call resolved: the same operation
+   * on the same target, established by the dispatcher (an identical re-run, or a validated
+   * retry_of link). Only on an ok status. Never inferred from the tool name alone.
+   */
+  resolves?: string[];
   emailRecovery?: EmailRecovery;
   emailRecoveryUpdate?: EmailRecoveryUpdate;
   emailOutcomes?: readonly EmailOutcome[];
@@ -145,6 +161,8 @@ export interface TurnContext {
   inflight: Map<string, Promise<ToolOutcome>>;
   emailFailures: Map<string, ToolOutcome>;
   emailTurn: EmailTurnOutcomes;
+  /** Each call this context dispatched, by execution id: what a later call may resolve. */
+  executions?: Map<string, ToolExecution>;
 }
 
 /** His own chat turn: an owner_chat grant with his confirmation, at the top level of
@@ -199,6 +217,7 @@ export function newTurnContext(input: {
     inflight: new Map(),
     emailFailures: new Map(),
     emailTurn: currentEmailTurn() ?? newEmailTurn(),
+    executions: new Map(),
   };
 }
 
@@ -222,6 +241,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function withoutDispatchControls(input: Record<string, unknown>): Record<string, unknown> {
   const { fresh: _fresh, retry_of: _retryOf, ...rest } = input;
   return rest;
+}
+
+function recordExecution(ctx: TurnContext, execution: ToolExecution): void {
+  (ctx.executions ??= new Map()).set(execution.id, execution);
 }
 
 function ensureWorkflow(ctx: TurnContext): void {
@@ -259,9 +282,9 @@ export async function dispatchTool(
     ? withoutDispatchControls(call.input)
     : call.input;
   const key = stableKey(call.name, input);
-  const beginExecution = (): string | undefined => {
-    if (!hasEmailRecovery(call.name)) return undefined;
-    // Provider ids (e.g. Gemini call-0) are not recovery keys; allocate turn-wide.
+  const beginExecution = (): string => {
+    // Provider ids (e.g. Gemini call-0) are not execution keys; allocate turn-wide.
+    if (!hasEmailRecovery(call.name)) return allocateExecutionId();
     const operationId = allocateEmailExecutionId();
     rememberEmailExecution(ctx.emailTurn, operationId, executionTargetFromInput(call.name, input));
     return operationId;
@@ -274,6 +297,8 @@ export async function dispatchTool(
       recordEmailRecovery(ctx.emailTurn, emailRecoveryUpdate);
     }
     const outcome: ToolOutcome = { content, status: "refused", isError: true, emailRecovery: recovery, executionId: operationId, emailRecoveryUpdate };
+    // On record, so the same operation allowed later (another agent's tool, after a hand-off) resolves it.
+    recordExecution(ctx, toolExecution(operationId, call.name, key, input, outcome.status));
     noteWorkflowToolRun(ctx, { tool: call.name, ok: false, ...outcome });
     return outcome;
   };
@@ -345,7 +370,7 @@ async function runCall(
   repeatable: boolean,
   fresh: boolean,
   retryOf: string | undefined,
-  operationId: string | undefined,
+  operationId: string,
   ownership: NonNullable<ReturnType<typeof toolOwnership>>,
   turn: ToolTurn,
   ctx: TurnContext,
@@ -453,7 +478,9 @@ async function runCall(
   }
   if (observation.writes.length) outcome.emailOutcomes = observation.writes;
   const ok = toolSucceeded(outcome.status);
-  if (tracksRecovery && !stubbed && operationId) {
+  /** The earlier email execution this call's validated retry_of resolved (email_recovery). */
+  let emailResolved: string | undefined;
+  if (tracksRecovery && !stubbed) {
     const target = executionTargetFromInput(call.name, input, observation.target);
     rememberEmailExecution(ctx.emailTurn, operationId, target);
     const recovery = emailRecoveryFor(call.name, input, turn, outcome.content, observation.failure, outcome.isError, target.resolved);
@@ -471,9 +498,31 @@ async function runCall(
       recordEmailRecovery(ctx.emailTurn, outcome.emailRecoveryUpdate);
       // Clear a prior failure only when retry_of names a validated prior execution.
       if (retryOf) {
-        clearLinkedRecoverableFailure(ctx.emailTurn, retryOf, target);
+        emailResolved = clearLinkedRecoverableFailure(ctx.emailTurn, retryOf, target);
+        if (!emailResolved) console.log(`agent dispatch: retry_of not linked capability=${call.name} reason=email target or recovery`);
       }
     }
+  }
+  // Which earlier calls this one resolved, from execution records only: never because the
+  // same tool succeeded later. Email writes are resolved only by their own validated retry_of.
+  const execution = toolExecution(operationId, call.name, key, input, outcome.status);
+  const executions = ctx.executions ??= new Map();
+  let resolves: string[] = [];
+  if (tracksRecovery) {
+    if (emailResolved) {
+      markExecutionResolved(executions, emailResolved, operationId);
+      resolves = [emailResolved];
+    }
+  } else {
+    outcome.executionId = operationId;
+    const linked = resolveEarlierExecutions(executions, execution, retryOf);
+    resolves = linked.resolves;
+    if (linked.rejected) console.log(`agent dispatch: retry_of not linked capability=${call.name} reason=${linked.rejected}`);
+  }
+  executions.set(operationId, execution);
+  if (resolves.length > 0) {
+    outcome.resolves = resolves;
+    console.log(`agent dispatch: capability=${call.name} resolved ${resolves.length} earlier execution(s)`);
   }
   const ms = Date.now() - startedAt;
   if (ok) {

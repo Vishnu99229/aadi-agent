@@ -217,17 +217,19 @@ export function resolveRetryOf(
 }
 
 /**
- * Clear one prior recoverable failure when resolveRetryOf accepted it.
- * Never clears read_only / uncertain recoveries.
+ * Clear one prior recoverable failure when resolveRetryOf accepted it, and return its
+ * execution id (undefined when the link did not hold). Never clears read_only / uncertain
+ * recoveries.
  */
 export function clearLinkedRecoverableFailure(
   journal: EmailTurnOutcomes,
   operationId: string,
   current: EmailExecutionTarget,
-): void {
+): string | undefined {
   const resolved = resolveRetryOf(journal, operationId, current);
-  if (!resolved) return;
+  if (!resolved) return undefined;
   journal.recoveries.delete(resolved);
+  return resolved;
 }
 
 /** Dispatch-only retry pointer: names the prior recovery operation (execution id). */
