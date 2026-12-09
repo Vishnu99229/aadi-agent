@@ -15,7 +15,7 @@ export const TOOL_STUB_MIN_CHARS = 1_500;
  * reads) say whether they are still open now.
  */
 export const SUMMARISE_SYSTEM =
-  "Summarise this Telegram chat for Aadi: key decisions and facts, keeping my latest word where I changed something; my stated preferences and how I want things done; tasks, promises, drafts and questions still open at the end of these turns, each with the day it came up and written as history (for example \"8 Dec: Aadi asked which bills to ignore; no answer in the chat\"), since only current records say whether it is still open; names, companies, dates and specifics. Plain text, under 250 words. No secrets, OTPs, passwords or account numbers.";
+  "Summarise this Telegram chat for Aadi: key decisions and facts, keeping my latest word where I changed something; my stated preferences and how I want things done; tasks, promises, drafts and questions still open at the end of these turns, each with the day it came up and written as history (for example \"8 Dec: Aadi asked which bills to ignore; no answer in the chat\"), since only current records say whether it is still open; names, companies, dates and specifics. Lines from tool are the system's log of which tools ran, with references and no results; what I was told is in Aadi's lines. Keep a reference (such as draft:… or email:…) where an open item or decision needs it, and never write a tool call as something I said or asked. Plain text, under 250 words. No secrets, OTPs, passwords or account numbers.";
 
 const DEFAULTS = {
   keepMax: HISTORY_KEEP_MAX,
@@ -180,28 +180,49 @@ const TOOL_LOG_HEADER =
  * outside data. Pass the stored rows, not stubbed ones: a stub has no ids.
  */
 export function toolRecordsContext(messages: readonly StoredMessage[]): string {
-  const lines: string[] = [];
+  const lines = withToolCallLines(messages)
+    .filter((message) => message.role === "tool")
+    .map((message) => `- ${message.content}`);
+  return lines.length > 0 ? [TOOL_LOG_HEADER, ...lines].join("\n") : "";
+}
+
+/**
+ * The rows with each tool row's content replaced by its call line: the tool, when it ran,
+ * the time tag of the message of his it came after, and the references (ids extractRefs
+ * finds) in its result. Written by code; no text of the result itself.
+ */
+function withToolCallLines(messages: readonly StoredMessage[]): StoredMessage[] {
   let after = "";
-  for (const message of messages) {
+  return messages.map((message) => {
     if (message.role === "user") {
       after = messageTimeTag(message.created_at);
-      continue;
+      return message;
     }
     if (message.role !== "tool") {
-      continue;
+      return message;
     }
     const ran = messageTime(message.created_at);
     const refs = extractRefs(message.content);
-    lines.push(
-      [
-        `- ${(message.tool_name ?? "tool").replace(/[^\w.-]/g, "")}`,
-        ran ? `, ran ${ran}` : "",
-        after ? `, after his message ${after}` : "",
-        refs.length > 0 ? `; references: ${refs.join(", ")}` : "",
-      ].join(""),
-    );
-  }
-  return lines.length > 0 ? [TOOL_LOG_HEADER, ...lines].join("\n") : "";
+    const line = [
+      (message.tool_name ?? "tool").replace(/[^\w.-]/g, ""),
+      ran ? `, ran ${ran}` : "",
+      after ? `, after his message ${after}` : "",
+      refs.length > 0 ? `; references: ${refs.join(", ")}` : "",
+    ].join("");
+    return { ...message, content: line };
+  });
+}
+
+/**
+ * The turns a conversation summary is written from. His messages and the replies he was
+ * shown stay as stored, with the confirmations written above a reply and the draft cards
+ * he saw. A tool row becomes its call line, with references and no result: the summary
+ * goes into the system context on every later turn, so a raw result (an email, a web
+ * page) folded into it would reach Aadi as if it were part of the conversation. Pass the
+ * stored rows, not stubbed ones: a stub has no ids.
+ */
+export function summarizerTurns(messages: readonly StoredMessage[]): StoredMessage[] {
+  return withToolCallLines(messages);
 }
 
 export function historyTokenCount(messages: readonly StoredMessage[]): number {

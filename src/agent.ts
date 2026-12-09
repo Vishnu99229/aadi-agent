@@ -67,6 +67,7 @@ import {
   planHistoryWindow,
   redactAllSecrets,
   stubLongToolOutputs,
+  summarizerTurns,
   toolRecordsContext,
 } from "./chat_history.js";
 import { saveOwnerMessageFirst } from "./conversation_record.js";
@@ -472,7 +473,8 @@ async function summariseOlderMessages(
   older: StoredMessage[],
   previous: string,
 ): Promise<FoldSummaryResult> {
-  const input = buildSummarizerInput(older, previous);
+  // Tool rows go in as their call lines, never their results (summarizerTurns).
+  const input = buildSummarizerInput(summarizerTurns(older), previous);
   const result = await complete({
     role: JOB.conversationSummary,
     effort: "low",
@@ -542,6 +544,9 @@ async function historyForAgent(skipHistory: boolean): Promise<{
   const storedUntil = Number(getSetting(CONVERSATION_SUMMARY_UNTIL_KEY) ?? 0);
   let summary = getSetting(CONVERSATION_SUMMARY_KEY) ?? "";
   const plan = planHistoryWindow(all, storedUntil);
+  // The plan's blocks have long tool rows stubbed, and a stub has no ids: the summary is
+  // written from the stored rows (only tool rows ever differ), so its references survive.
+  const stored = new Map(all.map((message) => [message.id, message]));
   let foldedBlocks = 0;
   for (const block of plan.folds) {
     const last = block.at(-1);
@@ -549,7 +554,10 @@ async function historyForAgent(skipHistory: boolean): Promise<{
       continue;
     }
     try {
-      const folded = await summariseOlderMessages(block, summary);
+      const folded = await summariseOlderMessages(
+        block.map((message) => stored.get(message.id) ?? message),
+        summary,
+      );
       summary = folded.summary;
       foldedBlocks += 1;
       setSetting(CONVERSATION_SUMMARY_KEY, summary);
