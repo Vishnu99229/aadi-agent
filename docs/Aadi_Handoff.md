@@ -133,6 +133,29 @@ Tests: `test-conversation-context`, `test-phase5-recipients`. Record: `docs/PHAS
 
 Gates in one line: **owner lock** = ignore anyone except `OWNER_TELEGRAM_ID`. **Send/book/delete** = Telegram approval tap, unless an aadi.mdc exception below. **Receipt** = cannot claim the action without a successful tool this turn.
 
+### Conversation boundary, chronology and autonomous memory (PR #69)
+
+**Context boundary.** `conversation_summary_until_id` is the start of the active conversation. Every reader that puts chat into a model's context takes only messages after it:
+- Aadi's folded window (`historyForAgent`) and the specialists' window;
+- the memory search for a turn (`getActiveRecentMessages` in `src/db.ts`, used in `runAgent`);
+- the background memory autosave's view of the conversation.
+
+Moving the boundary forward (the 9 Dec 2026 reset did it by hand, with the old value and summary kept in a `conversation_context_archive:<time>` settings row) gives a fresh context. No message, embedding, memory or record is deleted. Older chat stays reachable through `search_history`.
+
+**Chronology.** In the model's history each of his earlier messages starts with the time he sent it, in Asia/Kolkata (`messageTimeTag` in `src/chat_history.ts`, applied in `storedToLlmMessages`): `[Wed, 9 Dec 2026, 2:05 pm] …`.
+- Aadi's own messages carry no tag, so the model has nothing to copy into its replies.
+- This turn's message has none either; the current time is in the dynamic context.
+- The tag comes from the stored time, so the history prefix is identical on every turn and provider prompt caching still applies.
+
+**Open questions.** The turn state (`actionContext` in `src/agents/orchestrator.ts`) lists an open contact or ignore question when its record is live. When none is open and no task is waiting on his answer, it says so (`openQuestionsNote`): a question that survives only in the chat or the summary has lapsed. The summary is labelled as history: nothing in it is open unless the current state lists it. Acting on a lapsed question was already impossible: `ignore_item` refuses `candidate_numbers` with no stored question.
+
+**Autonomous memory.** After each of his own messages, the existing `memory_autosave` call (one model call, as before) decides what deserves remembering.
+- **Inputs:** his message; the last 6 messages of the active conversation with their times (context only, facts come from his words); and the saved memories closest to his message, alone and in that context. Both queries go in one embedding request.
+- **Judgement:** the model weighs relevance, importance, durability and context itself. Code has no importance tiers or keyword rules; the old important/unsure/trivial weight is gone.
+- **Writes:** it returns at most two facts, each new or an update of a candidate it was shown (the old text goes to `memory_history`). An update that changes nothing is skipped; an identical fact is never saved twice; a fact holding a secret is refused (`isSensitiveMemoryText`).
+- **When it runs:** a turn that ran a memory write tool (`save_memory`, `update_memory`, `forget_memory`) is not captured again (`ranMemoryWrite`). A turn that only read memories is.
+- **Silence:** memory saves and updates show nothing. `save_memory` and `update_memory` record no confirmation, so the model acknowledges an explicit request in its own words. A Yes on a "Remember this?" card answers on the button only. Dated memories no longer get a "Set a reminder" card; older cards still work. Forgetting is unchanged: the forget cards, "Forget all", and the "Forgotten: …" confirmation.
+
 ### Owner requests (no slash commands)
 
 Aadi has no slash commands (`src/bot.ts`). Vishnu asks in his own words, and Aadi picks the tool. Each start clears any command menu an earlier version registered and registers none (`clearBotCommandMenu`, `src/telegram_commands.ts`). Buttons on cards and panels stay: a tap is a structured choice, not wording.
@@ -316,8 +339,8 @@ Send-path inventory, enforced by `test-security.ts`:
 - The dispatcher carries it as `ToolOutcome.status`. De-duplication, caching, receipts and the turn's code-written outcome lines (`src/turn_outcomes.ts`) all come from it.
 - There is no reply checker. The model's reply is sent as written. Execution confirmations come from records only:
   - A tool that completes a change calls `confirmAction(line)` (`src/receipt.ts`) right after its write is on record, in plain words built from that record (for example "Reminder set for Tue, 10 Dec, 5:00 pm: …", "Added x to Acme review."). The dispatcher attaches it only to an `ok` call, so a card waiting on his tap (awaiting_approval), a no-op, a refusal or a failure never confirms anything. Helpers for the wording: `src/confirm_text.ts`.
-  - The turn journal (`EmailTurnOutcomes.confirmations`, a Set) holds each line once; `renderEmailOutcomes` puts it above the reply, on error paths too and in a late job's notice. The model's tool result lists it under "Already shown to Vishnu", so the model does not repeat it. A call that undoes an earlier change of the same turn (a memory save merged into `update_memory`) withdraws its line (`withdrawConfirmation`).
-  - Email writes keep their own journal lines and cards; panels and settings (`owner_surface_tools`) show their own UI; `react_to_message` is silent, done or not (a reaction-only turn sends no text: `REACTION_ONLY`).
+  - The turn journal (`EmailTurnOutcomes.confirmations`, a Set) holds each line once; `renderEmailOutcomes` puts it above the reply, on error paths too and in a late job's notice. The model's tool result lists it under "Already shown to Vishnu", so the model does not repeat it. A call that undoes an earlier change of the same turn can withdraw that change's line (`withdrawConfirmation`); since PR #69 no tool does, because memory saves and updates no longer confirm anything.
+  - Email writes keep their own journal lines and cards; panels and settings (`owner_surface_tools`) show their own UI; memory saves and updates (`save_memory`, `update_memory`, background autosave) are silent and record no confirmation, while `forget_memory` still confirms "Forgotten: …"; `react_to_message` is silent, done or not (a reaction-only turn sends no text: `REACTION_ONLY`).
   - A write that did not finish gets a plain line from `failureLine` (`src/turn_outcomes.ts`): "I couldn't …", "I haven't been able to … yet." for a refusal or a question first, "I can't confirm I managed to …" when uncertain. Tool names, raw exceptions and error codes stay in the logs. A failed or refused call's line is withdrawn only when the dispatcher links a later completed call to it (`src/tool_executions.ts`): an identical re-run (same tool, same canonical input), or a `retry_of` naming its execution id where both calls name the same record id (same tool, a tool in `RETRY_LINKS`, which acts on one record by id, and for an update the same arguments supplied). An execution id alone proves nothing, and a call identified only by a description (a reminder's text, an event's title, a person or account name) is never linked: its failure stays unless the identical call is re-run. The same tool succeeding on something else never clears it; an uncertain call is never cleared. Email writes keep their own `retry_of` validation (`resolveRetryOf`).
   - The turn's success record (`metric_turns.succeeded`) comes from the same records: no tool still unfinished (a failed call resolved only through that linkage), a reaction aside.
   - Nothing reads the reply's words to judge them. `metric_turns.reply_checks_json` keeps earlier turns' checks; new turns leave it at `[]`. The `reply_check` usage task stays known so historical usage rows still resolve.

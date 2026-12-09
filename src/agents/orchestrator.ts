@@ -734,14 +734,30 @@ function actionContext(chatId: number | undefined): string {
   const approvals = approvalStateNote(chatId);
   const pending = chatId === undefined ? undefined : getPendingAction(chatId);
   const meeting = chatId === undefined ? "" : activeMeetingNote(chatId);
+  const contactQuestion = contactQuestionContext(chatId);
+  const ignoreQuestion = pendingIgnoreContext(chatId);
   return [
     approvals,
     pending ? formatPendingAction(pending) : "",
     meeting,
-    contactQuestionContext(chatId),
-    pendingIgnoreContext(chatId),
+    contactQuestion,
+    ignoreQuestion,
+    openQuestionsNote(chatId, [contactQuestion, ignoreQuestion]),
     presentedItemsContext(chatId),
   ].filter(Boolean).join("\n\n");
+}
+
+/**
+ * Says so when no question of Aadi's is open, from the records that hold them: the
+ * contact and ignore questions (each listed above when open, and lapsing on their own
+ * windows) and tasks waiting on his answer. Silence about questions read as "maybe one
+ * is still open", so a question that survives only in the chat or the summary came back.
+ */
+function openQuestionsNote(chatId: number | undefined, listed: readonly string[]): string {
+  if (chatId === undefined || listed.some(Boolean) || listPausedTasks(chatId).length > 0) {
+    return "";
+  }
+  return "Questions you asked him that are still open, from records: none. A question that appears only in earlier messages or the summary was answered or has lapsed: don't raise it again unless he does.";
 }
 
 /** Adds a rerun's costs and records to the turn's report. */

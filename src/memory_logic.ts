@@ -22,7 +22,6 @@ export interface ExtractedFact {
   category: MemoryCategory;
   tag: ItemTag;
   event_date: string | null;
-  weight: "important" | "unsure" | "trivial";
   /** The model's call: a new fact, or an update of the candidate in update_of_id. */
   action: "new" | "update";
   update_of_id: number | null;
@@ -108,29 +107,32 @@ export function buildRelationshipFact(input: {
 /** Below this many characters ("ok", "thanks", "send it") there is no fact to keep. */
 export const AUTO_CAPTURE_MIN_CHARS = 12;
 
-/** Every memory tool. A turn that ran one already had the model decide what to keep. */
-export const MEMORY_TOOLS: readonly string[] = [
+/**
+ * The memory tools that write. A turn that ran one already had the model decide what to
+ * keep, change or forget from his message (and a forgotten fact must not be saved again
+ * from the same message). Reading memories (search_memory, list_memories) decides nothing,
+ * so a turn that only read them is still captured.
+ */
+export const MEMORY_WRITE_TOOLS: readonly string[] = [
   "save_memory",
-  "search_memory",
-  "forget_memory",
   "update_memory",
-  "list_memories",
+  "forget_memory",
 ];
 
-/** True when this turn's dispatcher record shows any memory tool, whatever its result. */
-export function ranMemoryTool(trace: ReadonlyArray<{ tool: string }>): boolean {
-  return trace.some((entry) => MEMORY_TOOLS.includes(entry.tool));
+/** True when this turn's dispatcher record shows a memory write tool, whatever its result. */
+export function ranMemoryWrite(trace: ReadonlyArray<{ tool: string }>): boolean {
+  return trace.some((entry) => MEMORY_WRITE_TOOLS.includes(entry.tool));
 }
 
 export interface CaptureTurn {
   /** His own typed or voice message: not a forward, a Retry tap, a document, an
    *  email, another agent or a background job. */
   ownMessage: boolean;
-  /** A memory tool ran on this turn. */
-  memoryToolRan: boolean;
+  /** A memory write tool ran on this turn. */
+  memoryWriteRan: boolean;
 }
 
-export type CaptureSkip = "not_own_message" | "short" | "memory_tool_ran";
+export type CaptureSkip = "not_own_message" | "short" | "memory_write_ran";
 
 /** Why auto-capture leaves a message alone, from structure only: whose message it
  *  is, its shape and what already ran. Nothing here reads the words. */
@@ -141,8 +143,8 @@ export function autoCaptureSkip(text: string, turn: CaptureTurn): CaptureSkip | 
   if (text.trim().length < AUTO_CAPTURE_MIN_CHARS) {
     return "short";
   }
-  if (turn.memoryToolRan) {
-    return "memory_tool_ran";
+  if (turn.memoryWriteRan) {
+    return "memory_write_ran";
   }
   return undefined;
 }
@@ -199,15 +201,6 @@ export function validUpdateTarget(
   return fact.action === "update" && fact.update_of_id !== null && candidateIds.has(fact.update_of_id)
     ? fact.update_of_id
     : undefined;
-}
-
-export function confirmationLine(
-  kind: "Noted" | "Updated",
-  content: string,
-  tag: ItemTag,
-): string {
-  const preview = content.length > 140 ? `${content.slice(0, 137)}...` : content;
-  return `${kind}: ${preview} (${tag})`;
 }
 
 export function formatMemoryLine(
@@ -300,10 +293,6 @@ export function reminderAtNine(eventDate: string): string {
   return `${eventDate}T09:00:00+05:30`;
 }
 
-export function looksLikeDatedEvent(fact: Pick<ExtractedFact, "category" | "event_date">): boolean {
-  return Boolean(fact.event_date) && (fact.category === "event" || fact.category === "plan" || fact.category === "deal");
-}
-
 export function parseExtractedFacts(raw: string): ExtractedFact[] {
   const start = raw.indexOf("[");
   const end = raw.lastIndexOf("]");
@@ -338,10 +327,6 @@ function normalizeFacts(value: unknown): ExtractedFact[] {
       ? (entry.category as MemoryCategory)
       : "other";
     const tag: ItemTag = entry.tag === "personal" ? "personal" : "work";
-    const weight =
-      entry.weight === "important" || entry.weight === "unsure"
-        ? entry.weight
-        : "trivial";
     const eventDate =
       typeof entry.event_date === "string" &&
       /^\d{4}-\d{2}-\d{2}$/.test(entry.event_date)
@@ -357,7 +342,6 @@ function normalizeFacts(value: unknown): ExtractedFact[] {
       category,
       tag,
       event_date: eventDate,
-      weight,
       action: entry.action === "update" ? "update" : "new",
       update_of_id: updateOfId,
     });

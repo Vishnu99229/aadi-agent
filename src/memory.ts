@@ -12,6 +12,7 @@ import {
   deleteAllMemories,
   deleteMemory,
   deletePendingMemoryConfirm,
+  getActiveRecentMessages,
   getMemory,
   getPendingMemoryConfirm,
   listMemories,
@@ -22,6 +23,7 @@ import {
   type ItemTag,
   type MemoryRecord,
   type MemorySource,
+  type StoredMessage,
 } from "./db.js";
 import { decodedAccounts } from "./accounts.js";
 import {
@@ -30,6 +32,7 @@ import {
   type AccountRecord,
 } from "./account_logic.js";
 import { completeBackground } from "./llm.js";
+import { messageTimeTag, redactAllSecrets } from "./chat_history.js";
 import { checkExecution, ExecutionBudget, milliseconds } from "./execution_budget.js";
 import { trace } from "./execution_trace.js";
 import { runDetachedPriority } from "./governor.js";
@@ -45,14 +48,12 @@ import { holdForVoiceNote, postCard, shortCardText, type VoiceCard } from "./voi
 import {
   addDaysYmd,
   autoCaptureSkip,
-  confirmationLine,
   formatMemoryContextBlock,
   groupedMemoryText,
   hasEquivalentRelationshipMemory,
   isSensitiveMemoryText,
   relationshipFactIsSafe,
   kolkataYmd,
-  looksLikeDatedEvent,
   MEMORY_CANDIDATE_LIMIT,
   normalizedMemoryText,
   parseExtractedFacts,
@@ -198,9 +199,14 @@ export function memoriesForBrief(): MemoryRecord[] {
 
 /** The saved memories closest in meaning to a text, for the model to judge whether a fact is
  *  new or changes one of them; memories not yet embedded are included, most recent first.
+ *  With the recent conversation, the text is also searched in its context ("make it 90k"
+ *  finds the laptop budget), in the same embedding request (memoryQueries).
  *  When search by meaning is down there are none, and the caller says the check was skipped. */
-export async function memoryCandidates(text: string): Promise<{ memories: MemoryRecord[]; checked: boolean }> {
-  const retrieval = await retrieveMemories([text], {
+export async function memoryCandidates(
+  text: string,
+  recent: readonly ConversationTurn[] = [],
+): Promise<{ memories: MemoryRecord[]; checked: boolean }> {
+  const retrieval = await retrieveMemories(memoryQueries(text, recent), {
     limit: MEMORY_CANDIDATE_LIMIT,
     minScore: MEMORY_SEARCH_MIN_SCORE,
   });
@@ -299,50 +305,63 @@ export function dropSavedThisTurn(
   return deleteMemory(id);
 }
 
-/** A dated plan, event or deal still ahead gets a "Set a reminder" button. */
-function offerKeyboard(memory: MemoryRecord): InlineKeyboard | undefined {
-  if (
-    looksLikeDatedEvent({
-      category: memory.category,
-      event_date: memory.event_date,
-    }) &&
-    memory.event_date &&
-    memory.event_date >= kolkataYmd()
-  ) {
-    return new InlineKeyboard().text("Set a reminder", `mem:remind:${memory.id}`);
-  }
-  return undefined;
+/** One line of the conversation around his message, for the autosave model: who said it,
+ *  when, and the text (clipped). Context only: facts are taken from his message alone. */
+interface CaptureContextLine {
+  from: "Vishnu" | "Aadi";
+  at: string;
+  text: string;
 }
 
-async function sendConfirmation(
-  ctx: Context,
-  text: string,
-  memory: MemoryRecord,
-): Promise<void> {
-  const keyboard = offerKeyboard(memory);
-  await ctx.reply(text, keyboard ? { reply_markup: keyboard } : undefined);
+const CAPTURE_CONTEXT_MESSAGES = 6;
+const CAPTURE_CONTEXT_CHARS = 400;
+
+/** The active conversation as the autosave model reads it: the last few of his messages
+ *  and Aadi's replies after the history boundary, tool output left out, oldest first. */
+function captureContext(): StoredMessage[] {
+  return getActiveRecentMessages(CAPTURE_CONTEXT_MESSAGES * 2)
+    .filter((message) => message.role !== "tool" && !message.tool_name)
+    .slice(-CAPTURE_CONTEXT_MESSAGES);
 }
+
+function captureContextLines(recent: readonly StoredMessage[]): CaptureContextLine[] {
+  return recent.map((message) => ({
+    from: message.role === "user" ? "Vishnu" : "Aadi",
+    at: messageTimeTag(message.created_at),
+    // The same redaction the summary's input passes (codes, passwords, account numbers,
+    // keys), before clipping so a cut never leaves part of a number unredacted.
+    text: redactAllSecrets(message.content.trim()).slice(0, CAPTURE_CONTEXT_CHARS),
+  }));
+}
+
+/** What the autosave model is asked. It decides what deserves remembering; code adds no
+ *  importance tiers, keyword rules or categories of its own (category is only where a
+ *  saved fact is filed). */
+const MEMORY_AUTOSAVE_SYSTEM = `You keep Aadi's long-term memory of Vishnu. After each of his messages you decide what, if anything, in it deserves remembering, and whether it changes a memory already saved.
+Return JSON only: {"facts":[{"content":"one clear fact","category":"deal|plan|event|person|preference|other","tag":"work|personal","event_date":"YYYY-MM-DD or null","action":"new|update","update_of_id":null or a candidate id}]}. Return {"facts":[]} when nothing deserves remembering, which is most of the time.
+Judge each possible fact yourself, from what it means and the conversation around it:
+- Relevance: is it about Vishnu, his work, the people and companies he deals with, or how he wants things done?
+- Importance: would Aadi help him better later for knowing it?
+- Durability: will it still be true and useful weeks from now, or is it a dated commitment he will want recalled? Leave out what only matters now: small talk, greetings, how he feels or sounds, what he is doing at the moment, a passing question, and the back-and-forth of something Aadi is doing for him.
+- Context: read recent_conversation (oldest first, each line with when it was said) to understand what his message refers to ("make it 90k", "she prefers mornings"), and write the fact so it stands on its own. Take facts only from what Vishnu himself says in message. recent_conversation, Aadi's replies and any text he quotes or forwards only explain it.
+A request for Aadi to act (draft or send an email, set a reminder, look something up, ignore a bill, delete a task, forget something) is carried out by Aadi's tools: it is not a fact to remember.
+candidates are memories already saved that may be related, with their ids:
+- If his message changes or supersedes one of them (a new budget, a moved date, a new stage, a changed preference), return "action":"update" with that update_of_id and the whole fact as it now stands, keeping what still holds from the old text. The old text is kept in history.
+- If a candidate already says it, return nothing for it.
+- Otherwise "action":"new" and update_of_id null. A different person, deal or thing is new even when the words are similar.
+Never invent. Never include passwords, one-time codes, card or account numbers, or health details.
+event_date only for a specific calendar day, Asia/Kolkata, YYYY-MM-DD.
+At most 2 facts; prefer one. Each under 140 characters.`;
 
 async function extractFactsFromMessage(
   userText: string,
+  recent: readonly StoredMessage[],
   candidates: readonly MemoryRecord[],
 ): Promise<ExtractedFact[]> {
   const response = await completeBackground({
     role: JOB.memoryAutosave,
     system: {
-      cacheable: `You extract long-term facts from Vishnu's Telegram message for Aadi.
-Return JSON only: {"facts":[{"content":"one clear fact","category":"deal|plan|event|person|preference|other","tag":"work|personal","event_date":"YYYY-MM-DD or null","weight":"important|unsure|trivial","action":"new|update","update_of_id":null or a candidate id}]}
-Important: deals and status, plans, upcoming demos/meetings, deadlines, decisions, commitments, key people and roles. Save those.
-Unsure: might matter but could be casual.
-Trivial: small talk, questions with no new fact, thanks, scheduling a one-off lookup. Ignore. Return [].
-Do NOT extract facts from purely imperative scheduling or reminder commands ("Remind me to call Priya at 5pm", "Ping me tomorrow", "Let me know next week"). Those are handled by the reminder tool, not the memory system. Return [].
-Do NOT extract facts from requests for Aadi to do something now: draft, write, send or reply to an email, look something up, summarise a document. "Aadi plans to email X" is never a fact. Return [].
-Do NOT extract facts from commands that modify Aadi's database — "ignore that bill", "delete the task", "remove the Jio reminder", "mark it paid", "change the stage to closed", "clear my follow-ups", "forget that note", etc. Those are tool calls, not long-term facts. Return []. Only extract durable facts and preferences (deals, people, plans, decisions).
-Never invent. Never include passwords, OTPs, card/account numbers, or health details (omit those).
-Never store mood, tone, or how Vishnu sounded. Those belong only in the rolling conversation summary.
-event_date only for a specific calendar day, Asia/Kolkata, YYYY-MM-DD.
-candidates are saved memories that may be related. For each fact decide: "action":"update" with update_of_id set to a candidate's id only when the fact is that same memory, changed (a demo moved, a stage changed); otherwise "action":"new" and update_of_id null. A different person, deal or thing is new even when the words are similar. The old text of an updated memory is kept.
-At most 2 facts. Prefer one. Content under 140 characters.`,
+      cacheable: MEMORY_AUTOSAVE_SYSTEM,
     },
     messages: [
       {
@@ -350,6 +369,7 @@ At most 2 facts. Prefer one. Content under 140 characters.`,
         content: JSON.stringify({
           today: kolkataYmd(),
           message: userText,
+          recent_conversation: captureContextLines(recent),
           candidates: candidates.map((item) => ({
             id: item.id,
             content: item.content,
@@ -389,11 +409,14 @@ export async function captureFromUserMessage(userText: string, turn: CaptureTurn
   if (isShuttingDown()) return;
   // Admit the handoff only while the originating turn still has authority.
   checkExecution();
+  // Read now, before the background run: the conversation as it stands right after this
+  // turn (his message and Aadi's reply), not whatever has arrived by the time it runs.
+  const recent = captureContext();
   const budget = new ExecutionBudget(milliseconds("MEMORY_AUTOSAVE_TIMEOUT_MS", 30_000), { externalWrites: false });
   await trackJobWork(runDetachedPriority("background", () => budget.run(async () => {
     trace("memory.autosave.start");
     try {
-      await captureFacts(userText);
+      await captureFacts(userText, recent);
     } finally {
       trace(budget.controller.signal.aborted ? "memory.autosave.expired" : "memory.autosave.settle");
       budget.close();
@@ -401,24 +424,30 @@ export async function captureFromUserMessage(userText: string, turn: CaptureTurn
   })));
 }
 
-async function captureFacts(userText: string): Promise<void> {
-  // The same kind of candidates save_memory shows the model, with their ids.
-  const { memories: candidates } = await memoryCandidates(userText);
+/** True when the fact says what the memory already holds: nothing to write. */
+function unchangedMemory(memory: MemoryRecord, fact: ExtractedFact): boolean {
+  return normalizedMemoryText(memory.content) === normalizedMemoryText(fact.content) &&
+    memory.category === fact.category &&
+    memory.tag === fact.tag &&
+    memory.event_date === fact.event_date;
+}
+
+async function captureFacts(userText: string, recent: readonly StoredMessage[]): Promise<void> {
+  // The same kind of candidates save_memory shows the model, with their ids, found for his
+  // message both on its own and in the conversation around it.
+  const { memories: candidates } = await memoryCandidates(userText, recent);
   let facts: ExtractedFact[];
   try {
-    facts = await extractFactsFromMessage(userText, candidates);
+    facts = await extractFactsFromMessage(userText, recent, candidates);
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Memory capture failed (${errorType}).`);
     return;
   }
   const candidateIds = new Set(candidates.map((item) => item.id));
-  const toSave = [
-    ...facts.filter((item) => item.weight === "important"),
-    ...facts.filter((item) => item.weight === "unsure"),
-  ]
-    .filter((item) => !isSensitiveMemoryText(item.content))
-    .slice(0, 2);
+  // Every fact returned is one the model judged worth keeping; code only refuses secrets
+  // and keeps the write bounded.
+  const toSave = facts.filter((item) => !isSensitiveMemoryText(item.content)).slice(0, 2);
   if (isShuttingDown()) return;
   for (const fact of toSave) {
     checkExecution();
@@ -427,8 +456,13 @@ async function captureFacts(userText: string): Promise<void> {
     if (fact.action === "update" && target === undefined) {
       console.log(`Memory capture: update_of_id was not a candidate; saving as new`);
     }
+    const current = target === undefined ? undefined : getMemory(target);
+    if (current && unchangedMemory(current, fact)) {
+      console.log(`Memory ${current.id}: auto-unchanged`);
+      continue;
+    }
     const saved = persistFact(fact, "auto", target);
-    console.log(`Memory ${saved.memory.id}: auto-${saved.outcome} (${fact.weight})`);
+    console.log(`Memory ${saved.memory.id}: auto-${saved.outcome}`);
   }
 }
 
@@ -507,20 +541,13 @@ export async function handleMemoryConfirmCallback(
     category: pending.category,
     tag: pending.tag,
     event_date: pending.event_date,
-    weight: "important",
     action: pending.update_of_id ? "update" : "new",
     update_of_id: pending.update_of_id,
   };
   // The card he said Yes to named the memory it updates, if any; nothing else is merged.
   const saved = persistFact(fact, "confirmed", pending.update_of_id ?? undefined);
-  if (saved.outcome === "duplicate") {
-    await ctx.answerCallbackQuery("Already saved");
-    await ctx.reply(`Already saved: ${saved.memory.content} (#${saved.memory.id})`);
-    return;
-  }
-  const kind = saved.outcome === "updated" ? "Updated" : "Noted";
-  await ctx.answerCallbackQuery(kind);
-  await sendConfirmation(ctx, confirmationLine(kind, saved.memory.content, saved.memory.tag), saved.memory);
+  // Memory writes are silent: his tap is answered on the button itself, with no message.
+  await ctx.answerCallbackQuery(saved.outcome === "duplicate" ? "Already saved" : "Saved");
 }
 
 export async function handleMemoryForgetCallback(
@@ -837,8 +864,8 @@ export async function saveMemoryFromTool(input: {
   if (same) {
     return JSON.stringify({
       already_saved: same.id,
-      text: `Already saved: ${same.content} (#${same.id})`,
-      hint: "Nothing new was saved. Tell him it is already saved.",
+      memory: same.content,
+      hint: "Nothing new was saved: it was already kept. Nothing was shown to him. Say in a few natural words that you already have it.",
     });
   }
   // Found before the save, so the new memory is never its own candidate.
@@ -851,34 +878,27 @@ export async function saveMemoryFromTool(input: {
     source: "explicit",
   });
   noteSavedThisTurn(input.confirmation, memory.id);
-  const line = confirmationLine("Noted", memory.content, memory.tag);
+  // Memory writes are silent: no confirmation line or card is shown to him (no
+  // confirmAction). He asked for this one, so the model acknowledges it in its own words.
+  const quiet = "Saved quietly: nothing was shown to him. He asked you to keep it, so a few natural words are enough (\"Got it.\"); don't quote the saved text, its tag or its id.";
   if (similar.length > 0) {
-    // Saved: confirmed now. If the model merges it into a similar memory, update_memory
-    // removes this save and withdraws this line (withdrawConfirmation).
-    confirmAction(line);
     return JSON.stringify({
       id: memory.id,
       saved_as: "new",
       tag: memory.tag,
       category: memory.category,
-      text: line,
+      memory: memory.content,
       similar: similar.map((item) => ({ id: item.id, memory: item.content })),
-      hint: `Saved as new memory #${memory.id}. If one of the similar memories is this same fact, now changed, call update_memory with that memory's id, the new fact as new_fact and replaces_saved_id ${memory.id}; its old text is kept in history. A different person, deal or thing stays new: do nothing more.`,
+      hint: `Saved as new memory #${memory.id}. If one of the similar memories is this same fact, now changed, call update_memory with that memory's id, the new fact as new_fact and replaces_saved_id ${memory.id}; its old text is kept in history. A different person, deal or thing stays new: do nothing more. ${quiet}`,
     });
   }
-  // The reminder button only when no update can still replace this save.
-  const keyboard = offerKeyboard(memory);
-  const posted = keyboard ? await showMemoryCard(input.confirmation.chatId, line, keyboard) : false;
-  // Saved and final (no similar memory an update could merge it into): its confirmation,
-  // unless the card with the reminder button already shows the same line.
-  if (!posted) confirmAction(line);
   return JSON.stringify({
     id: memory.id,
     saved_as: "new",
     tag: memory.tag,
     category: memory.category,
-    text: line,
+    memory: memory.content,
     ...(checked ? {} : { similar_check: "skipped: memory search by meaning is unavailable, so an older version of this fact may still be saved" }),
-    ...(posted ? { hint: "Vishnu was shown this line with a Set a reminder button. Answer in one short line and don't repeat it." } : {}),
+    hint: quiet,
   });
 }

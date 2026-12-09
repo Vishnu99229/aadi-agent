@@ -14,7 +14,6 @@ ensureTestEnv();
 
 const {
   autoCaptureSkip,
-  confirmationLine,
   formatMemoryContextBlock,
   formatMemoryLine,
   groupedMemoryText,
@@ -23,7 +22,7 @@ const {
   kolkataYmd,
   normalizedMemoryText,
   parseExtractedFacts,
-  ranMemoryTool,
+  ranMemoryWrite,
   validUpdateTarget,
 } = await import("../src/memory_logic.ts");
 const { MEMORY_RECENCY_WEIGHT, rankMemoryHits } = await import("../src/memory_retrieval.ts");
@@ -192,7 +191,6 @@ function testStoreSearchAndReset(): void {
   const ctx = formatMemoryContextBlock([updated!], [], today);
   assert(ctx.includes("Long-term memories"), ctx);
   assert(groupedMemoryText([created]).includes("EVENT"), "grouped");
-  assert(confirmationLine("Updated", "Eternal demo moved", "work").startsWith("Updated:"), "updated line");
 
   deleteMemory(created.id);
   deleteMemory(past.id);
@@ -200,10 +198,10 @@ function testStoreSearchAndReset(): void {
 
 function testExtractedFacts(): void {
   const facts = parseExtractedFacts(
-    `{"facts":[{"content":"${MARKER} demo moved","category":"event","tag":"work","event_date":"2026-10-23","weight":"important","update_of_id":9}]}`,
+    `{"facts":[{"content":"${MARKER} demo moved","category":"event","tag":"work","event_date":"2026-10-23","update_of_id":9}]}`,
   );
   assert(facts.length === 1 && facts[0]?.update_of_id === 9, "json facts");
-  assert(facts[0]?.weight === "important", "weight");
+  assert(facts[0]?.action === "new", "no action given: new");
 }
 
 function testForgetAllCount(): void {
@@ -314,7 +312,8 @@ const memoriesWith = (word: string) => listMemories().filter((memory) => memory.
   // A keyword rule would have filed "prefers" under preference; the model's choice stands.
   assert(saved[0]!.category === "person", `the model's category is kept (${saved[0]!.category})`);
   assert(saved[0]!.source === "explicit", "saved as an explicit memory");
-  assert(/^\{/.test(said.results[0] ?? "") && said.results[0]!.includes("Noted:"), `the tool confirms (${said.results[0]})`);
+  const result = JSON.parse(said.results[0] ?? "{}") as { memory?: string; hint?: string };
+  assert(result.memory === "Sharath prefers mornings for calls" && /nothing was shown/i.test(result.hint ?? "") && !(said.results[0] ?? "").includes("Noted:"), `the save is silent: no confirmation line (${said.results[0]})`);
   passed.push("save: \"keep in mind Sharath prefers mornings\" → save_memory with the model's category (person)");
   deleteMemory(saved[0]!.id);
 }
@@ -723,10 +722,10 @@ async function spokenForget(memoryIds: number[], replyText = "Which one should I
 
 getRoleModel(JOB.memoryAutosave);
 let lastCaptureInput: { candidates?: Array<{ id: number; content: string }> } = {};
-const newFact = (content: string) => ({ content, category: "other", tag: "work", event_date: null, weight: "important", action: "new", update_of_id: null });
+const newFact = (content: string) => ({ content, category: "other", tag: "work", event_date: null, action: "new", update_of_id: null });
 async function captureCalls(
   text: string,
-  turnFacts: { ownMessage: boolean; memoryToolRan: boolean },
+  turnFacts: { ownMessage: boolean; memoryWriteRan: boolean },
   facts: Array<Record<string, unknown>> = [],
 ): Promise<number> {
   let calls = 0;
@@ -740,14 +739,15 @@ async function captureCalls(
   setCompleteForTests(undefined);
   return calls;
 }
-const own = { ownMessage: true, memoryToolRan: false };
+const own = { ownMessage: true, memoryWriteRan: false };
 const longText = `${MARKER} the Shriram pilot kicks off in January with three branches`;
 setRoleModel(JOB.memoryAutosave, "anthropic", "test-model-b", "test");
 assert(autoCaptureSkip(`/${longText}`, own) === undefined, "a leading slash is ordinary text: there are no slash commands");
-assert(await captureCalls(wrapForwardedContent(longText), { ownMessage: false, memoryToolRan: false }) === 0, "no model call on a forwarded email");
-assert(ranMemoryTool([{ tool: "list_events" }, { tool: "save_memory" }]), "a turn that saved ran a memory tool");
-assert(!ranMemoryTool([{ tool: "list_events" }]), "a turn without one did not");
-assert(await captureCalls(longText, { ownMessage: true, memoryToolRan: true }) === 0, "no model call on a turn that already saved");
+assert(await captureCalls(wrapForwardedContent(longText), { ownMessage: false, memoryWriteRan: false }) === 0, "no model call on a forwarded email");
+assert(ranMemoryWrite([{ tool: "list_events" }, { tool: "save_memory" }]), "a turn that saved ran a memory write");
+assert(!ranMemoryWrite([{ tool: "list_events" }]), "a turn without one did not");
+assert(!ranMemoryWrite([{ tool: "search_memory" }, { tool: "list_memories" }]), "reading memories is not a write: the turn is still captured");
+assert(await captureCalls(longText, { ownMessage: true, memoryWriteRan: true }) === 0, "no model call on a turn that already saved");
 assert(await captureCalls("ok thanks", own) === 0, "no model call on a short message");
 clearRoleModel(JOB.memoryAutosave, "test");
 assert(await captureCalls(longText, own) === 0, "memory_autosave empty: skipped with no model call");
@@ -759,7 +759,7 @@ assert(captured.length === 2 && captured.every((memory) => memory.source === "au
 for (const memory of captured) {
   deleteMemory(memory.id);
 }
-passed.push("auto-capture: skips a slash command, a forward, a turn that ran a memory tool and an empty memory_autosave with no model call; saves at most 2");
+passed.push("auto-capture: skips a slash command, a forward, a turn that ran a memory write and an empty memory_autosave with no model call; saves at most 2");
 
 // The autosave model sees the candidates with their ids and says new or update per fact.
 {
@@ -768,7 +768,7 @@ passed.push("auto-capture: skips a slash command, a forward, a turn that ran a m
   const message = "The Shriram pilot now kicks off in February instead";
   // An update naming an id that wasn't a candidate is saved as new; nothing else changes.
   await captureCalls(message, own, [
-    { content: "Shriram pilot kicks off in February", category: "plan", tag: "work", event_date: null, weight: "important", action: "update", update_of_id: unrelated.id },
+    { content: "Shriram pilot kicks off in February", category: "plan", tag: "work", event_date: null, action: "update", update_of_id: unrelated.id },
   ]);
   const shown = lastCaptureInput.candidates ?? [];
   assert(shown.some((item) => item.id === pilot.id && item.content === pilot.content), `the model was given the candidates with their text (${JSON.stringify(shown)})`);
@@ -780,7 +780,7 @@ passed.push("auto-capture: skips a slash command, a forward, a turn that ran a m
   deleteMemory(asNew[0]!.id);
   // An update of a candidate it was shown replaces it and keeps the old text.
   await captureCalls(message, own, [
-    { content: "Shriram pilot kicks off in February", category: "plan", tag: "work", event_date: null, weight: "important", action: "update", update_of_id: pilot.id },
+    { content: "Shriram pilot kicks off in February", category: "plan", tag: "work", event_date: null, action: "update", update_of_id: pilot.id },
   ]);
   assert(getMemory(pilot.id)?.content === "Shriram pilot kicks off in February", "a candidate's update replaces it");
   assert(memoryHistory(pilot.id)[0]?.content === "Shriram pilot kicks off in January", "with its old text kept");

@@ -1917,6 +1917,18 @@ export function getRecentMessages(limit = 10): StoredMessage[] {
   return rows.reverse();
 }
 
+/**
+ * The newest messages of the active conversation, oldest first: only those after the
+ * boundary the running summary covers (conversation_summary_until_id), the same rows the
+ * history window takes. Earlier messages stay stored and searchable; they are not this
+ * conversation's context.
+ */
+export function getActiveRecentMessages(limit = 10): StoredMessage[] {
+  const until = Number(getSetting(CONVERSATION_SUMMARY_UNTIL_KEY) ?? 0);
+  const boundary = Number.isFinite(until) ? until : 0;
+  return getRecentMessages(limit).filter((message) => message.id > boundary);
+}
+
 export interface MessageHit {
   id: number;
   content: string;
