@@ -30,7 +30,7 @@ The [verification and state-transition report](B07_progress.md) records the revi
 ### Agent loop (`src/agent.ts`)
 
 1. Load system prompt, memories, and conversation history (`historyForAgent`: last **80** `messages` rows, then fold; see Conversation history).
-2. Call `complete()` with `defaultToolNames` (every `TOOL_ORDER` tool; `SEND_ON_COMMAND_ENABLED` swaps `create_meeting` for `send_email`, `create_event`, `book_meeting`, `move_event` and `cancel_scheduled_send`). Chat backend comes from `/model` (`getTaskBackend`) unless the caller passed one.
+2. Call `complete()` with `defaultToolNames` (every `TOOL_ORDER` tool; `SEND_ON_COMMAND_ENABLED` swaps `create_meeting` for `send_email`, `create_event`, `book_meeting`, `move_event` and `cancel_scheduled_send`). Chat backend comes from the model settings panel (`getTaskBackend`) unless the caller passed one.
 3. If `stopReason === "tool_use"`, run **client** tools in `src/tools/*`. Provider-side tools are not used on the default path.
 4. Guards before accepting a final reply:
    - **Command guarantee** (`src/command_intent.ts`): on his own message (never a forwarded one), `commandIntents` finds explicit action commands in English, and a tool from each command's family (`FAMILIES`: its action tools plus the lookups it may need first, such as `list_tasks`) has to run this turn. Families: start sequence, stop follow-ups, prospect time zone, add / remove sales fact, send email, draft (write or change), discard draft, calendar, reminder (set or cancel), add task, complete / delete task, bill (paid or skipped), add date, remove date, account (add / update / remove), memory (remember / forget / update), Q&A bank. A specific object wins over a generic word: "cancel the reminder for the call" is a reminder, not a calendar change. Where safe and needing no lookup, the tool is forced on the first step via `toolChoice` (start_sequence, set_sequence_timezone, add_sales_fact, remove_sales_fact, add_task, add_date) on DeepSeek, Gemini and local backends; Claude Sonnet 5.5 rejects forced tool use (400), so it is never sent there, and stop_sequence is never forced ("pause all" stops everything). If the turn would end with no family tool: a sequence request runs `start_sequence` in code with the name from his words (`sequenceTargets`); otherwise retry once (`commandRetryPrompt`), then reply `commandNotRunMessage` ("I didn't carry that out…"). A reply whose first line repeats an earlier answer while this turn's tools returned something new is replaced by this turn's action result, or by `commandNotRunMessage` when only a lookup ran (`echoesEarlierReply`). Added after DeepSeek answered "start a sequence for Dorothy" from chat history on 2026-11-08 without calling the tool. `scripts/test-command-guarantee.ts`.
@@ -44,12 +44,12 @@ The [verification and state-transition report](B07_progress.md) records the revi
 
 `complete()` walks `getFallbackChain(primary)`:
 
-1. The requested backend (from `/model` or the caller).
+1. The requested backend (from the model settings panel or the caller).
 2. Then `FALLBACK_CHAIN` or the default rest: **`deepseek`, `gemini`, `haiku`, `claude`**.
 
 Skip a backend if it has no API key, or if it is Anthropic (`claude` / `haiku`) and either side is **credit-flagged**. Credit/auth errors (402, insufficient credit, invalid key, unauthorized) set `llm_backend_flags` for **6 hours**; flagging Haiku also flags Claude and vice versa. DeepSeek/Gemini network failures cascade to the next usable backend; they do **not** jump straight to Claude if a non-Anthropic option remains.
 
-`completeBackground()` (classification: bills, follow-ups, etc.) prefers DeepSeek when `DEEPSEEK_API_KEY` is set, else the `/model` brief backend.
+`completeBackground()` (classification: bills, follow-ups, etc.) prefers DeepSeek when `DEEPSEEK_API_KEY` is set, else the brief backend from the model settings panel.
 
 Vision (photos) uses `imageVisionBackends()`: Gemini first, then other vision-capable backends in the same chain. PDFs stay on Anthropic in the chain (`hasPdf` skips non-Anthropic). DeepSeek document extract uses `json_object` (not `json_schema`) plus a one-shot retry if dates/amounts are empty (`src/document_llm.ts`).
 
@@ -57,21 +57,21 @@ Local Gemma (`backend=local-gemma`) is blocked on the phone and whenever Aadi is
 
 ### Which model does which task (`src/chat_backend.ts`)
 
-Persisted in SQLite setting `llm_task_backends` (and effort in `llm_task_efforts`). `/model` edits this. Code defaults after the `v3-gemini-migration` generation: **Haiku 5.5 for all five tasks**. Vishnu can set each independently:
+Persisted in SQLite setting `llm_task_backends` (and effort in `llm_task_efforts`). The model settings panel edits this. Code defaults after the `v3-gemini-migration` generation: **Haiku 5.5 for all five tasks**. Vishnu can set each independently:
 
 | Task | Setting key | Used for |
 | --- | --- | --- |
 | `chat` | Chat and questions | Normal Telegram turns |
-| `brief` | Morning brief and weekly review | `/brief`, `/weekly`, scheduled brief |
+| `brief` | Morning brief and weekly review | Asking for the morning brief or weekly review, scheduled brief |
 | `documents` | PDFs, contracts, RFPs | Upload analysis, job steps |
-| `meetings` | Meeting briefs and account status | Pre-meeting brief, `/accounts` status |
+| `meetings` | Meeting briefs and account status | Pre-meeting brief, accounts panel status |
 | `drafting` | Email drafting | Draft tools |
 
 Display names: Haiku 5.5, Claude Sonnet 5.5, DeepSeek Flash, Gemini 3.6 Flash. Effort (`low` / `medium` / `high`) applies only to Haiku and Sonnet. Code model ids: `CLAUDE_MODEL`, `BACKGROUND_MODEL` (default `claude-haiku-5-5`), `DEEPSEEK_MODEL` (default `deepseek-flash`), `GEMINI_MODEL` (default `gemini-3.6-flash`).
 
-`LLM_PROVIDER` must be `claude` (fail-fast). It does not choose the chat backend; `/model` does.
+`LLM_PROVIDER` must be `claude` (fail-fast). It does not choose the chat backend; the model settings panel does.
 
-One override: while `SEND_ON_COMMAND_ENABLED` is on, `handleUserText`'s call to `runAgent` passes `backend: "claude"` when `looksLikeCommandTurn` matches his words, so turns that can act with no card run on Sonnet whatever `/model` says. It picks the model and grants nothing. `writeCommandEmail` always uses Sonnet with `noFallback`, at scheduled fire time too.
+One override: while `SEND_ON_COMMAND_ENABLED` is on, `handleUserText`'s call to `runAgent` passes `backend: "claude"` when `looksLikeCommandTurn` matches his words, so turns that can act with no card run on Sonnet whatever the model settings panel says. It picks the model and grants nothing. `writeCommandEmail` always uses Sonnet with `noFallback`, at scheduled fire time too.
 
 ### Web search tiers (`src/web_search.ts`)
 
@@ -102,7 +102,7 @@ DeepSeek reports cache-read tokens; Gemini cache rates are zero in config. Tool 
 
 **(b) Fold behaviour — re-folded (summary-of-summary), not truncated.** `summariseOlderMessages` in `src/agent.ts` summarises each successful block **together with the previous stored summary** (`buildSummarizerInput` in `src/chat_history.ts` prefixes `Previous summary:` when one exists, then `New turns:`), then the result **replaces** `conversation_summary` and advances `conversation_summary_until_id`. Older raw rows are not truncated in place; they stay in `messages` but are skipped on later turns by `until_id`. Before summarising, `buildSummarizerInput` caps each message at `TOOL_STUB_MIN_CHARS` (1500) characters and applies `redactAllSecrets` per message and to the joined input; the summary output is also passed through `redactAllSecrets`. The merged summary is injected as `Earlier conversation summary:` in `system.dynamic`. If a fold LLM call fails, later blocks in that turn are skipped (`break`); already-written summary/`until_id` stay.
 
-**(c) `messages` is not searchable.** Runtime reads of the `messages` table go only through `getRecentMessages` (agent lookback; outbound last-assistant check). There is no SQL search, FTS, or tool that queries chat history. `search_memories` / `search_notes` / `search_qa_bank` hit other tables. `/reset` (`clearMessages`) deletes all `messages` rows and the two summary settings.
+**(c) `messages` is not searchable.** Runtime reads of the `messages` table go only through `getRecentMessages` (agent lookback; outbound last-assistant check). There is no SQL search, FTS, or tool that queries chat history. `search_memories` / `search_notes` / `search_qa_bank` hit other tables. Clearing the conversation history (`run_maintenance` `clear_conversation_history`, on his tap; `clearMessages`) deletes all `messages` rows and the two summary settings.
 
 
 ### Conversation context, Phase 5 (stacked draft PRs #60, #61, #62; not merged)
@@ -123,7 +123,7 @@ Every owner turn reads one projection of the conversation, whatever its wording 
 **Specialists.** They get a bounded window for every request: 30 messages, at most 4,000 characters each and 16,000 in all, newest first, always keeping the latest exchange. Earlier tool output appears as references only, and the summary is capped at 2,000 characters. Aadi keeps its folded window, (a)–(b) above.
 
 **Forgetting.**
-- `/reset` clears everything.
+- Clearing the conversation history (asked for in words, confirmed by a tap) clears everything.
 - `discard_pending_draft` with `forget_content` rewrites that draft's card and tool rows to "content forgotten at Vishnu's request" and deletes their embeddings.
 
 Tests: `test-conversation-context`, `test-phase5-recipients`. Record: `docs/PHASE5_CHECKPOINT.md`.
@@ -133,33 +133,21 @@ Tests: `test-conversation-context`, `test-phase5-recipients`. Record: `docs/PHAS
 
 Gates in one line: **owner lock** = ignore anyone except `OWNER_TELEGRAM_ID`. **Send/book/delete** = Telegram approval tap, unless an aadi.mdc exception below. **Receipt** = cannot claim the action without a successful tool this turn.
 
-### Telegram commands
+### Owner requests (no slash commands)
 
-| Command | What it does | Gate |
+Aadi has no slash commands (`src/bot.ts`). Vishnu asks in his own words, and Aadi picks the tool. Each start clears any command menu an earlier version registered and registers none (`clearBotCommandMenu`, `src/telegram_commands.ts`). Buttons on cards and panels stay: a tap is a structured choice, not wording.
+
+| He asks for | Tool | Gate |
 | --- | --- | --- |
-| `/start` | Greeting | Owner lock |
-| `/reset` | Clears `messages` conversation history (not memories, not DB) | Owner lock |
-| `/memory` | List memories; forget buttons | Owner lock; forget is a tool / button, not a silent delete of others’ data |
-| `/brief` | Run morning brief now | Owner lock; read-only to Vishnu |
-| `/weekly` | Run weekly review now | Owner lock |
-| `/menu` | Command menu | Owner lock |
-| `/model` | Per-task backend + effort panel | Owner lock; no spend |
-| `/build <task>` | Cursor cloud agent against this repo | Owner lock; confirm card; CI; protected-path block; optional auto-merge |
-| `/builds` | Recent `/build` runs | Owner lock |
-| `/showkeyboard` `/hidekeyboard` | Reply keyboard | Owner lock |
-| `/jobs` | Running/recent multi-step jobs; cancel from chat | Owner lock; jobs cannot send/book |
-| `/health` | Version, turns, LLM credit flags, heartbeat, last-success per job | Owner lock |
-| `/meetings` | Auto-handled meeting threads | Owner lock |
-| `/sequence <who>` | Offer a follow-up sequence: shows the Start card only (`handleSequenceCommand`, `requestSequenceCard`) | Owner lock; refuses forwarded; enrols only on tapping Start |
-| `/scheduledsends` | Emails scheduled to send later, with a Cancel button each (`handleScheduledSendsCommand`, `handleScheduledSendCallback`) | Owner lock; refuses forwarded |
-| `/sequences` | Active sequences with step, next send time and a Stop button each (`handleSequencesCommand`, `handleSequenceStopCallback`) | Owner lock; refuses forwarded |
-| `/cost` | Token cost report | Owner lock |
-| `/accounts` | Deal list | Owner lock |
-| `/backup` | Encrypted `aadi.db` to Telegram | Owner lock; requires `BACKUP_PASSWORD`; AES-256-CBC |
-| `/next` | Pre-meeting brief for the next work meeting | Owner lock |
-| `/wrapup` | Save call/meeting notes | Owner lock |
-
-Also on the bot menu (set at startup): `/model`, `/build`, `/builds`, `/health`, `/memory`, `/meetings`, `/reset`, `/jobs`.
+| A panel or report: menu, settings, model settings (per-agent model and effort), ignored items, outbox, scheduled emails (Cancel button each), sequences (Stop button each), upcoming bills, open tasks, recent builds, jobs, meetings, agent report (day or week), model recommendations, cost, health, memories (forget buttons), morning brief, weekly review, next meeting brief, accounts, greeting | `show_panel` (`src/tools/owner_surface_tools.ts`) | Owner lock; read-only; models change only by his tap |
+| Voice replies or the quick keyboard on or off | `change_setting` | Owner lock; only when he asks for that change now |
+| An encrypted database backup now | `run_maintenance` `send_backup` | Owner lock; requires `BACKUP_PASSWORD`; AES-256-CBC |
+| Clear the conversation history (not memories, tasks or records) | `run_maintenance` `clear_conversation_history` | Owner lock; confirm card, cleared only on his tap (`clearMessages`) |
+| File notes from a meeting he had | `file_meeting_notes` | Owner lock |
+| A code change | `prepare_build` | Owner lock; Start / Cancel card; CI; protected-path block; optional auto-merge |
+| Follow-ups for a prospect | `start_sequence` | Owner lock; quoted and document text is data; Start card when tentative |
+| Cancel a running multi-step job | `manage_big_job` | Owner lock; jobs cannot send/book |
+| Forget a memory | `forget_memory` | Owner lock |
 
 Retry callback `retry:<turnId>` re-runs the last failed user text for that turn.
 
@@ -184,8 +172,8 @@ Reading / searching / drafting is free. Side effects:
 | Calendar on command (`create_event`, `move_event`, `delete_calendar_event`) | **No tap**, only with `SEND_ON_COMMAND_ENABLED`, on Vishnu's own chat or voice turn; not in `FORWARDED_TOOLS`. `createOwnerCalendarEvent` invites nobody. `moveOwnerCalendarEvent` tells existing attendees. `notAnEventCommand` refuses "don't", "should I", "remind me to", "propose" and similar. Off: `create_event` and `move_event` are hidden and refuse |
 | Meeting on command (`book_meeting` → `bookResolvedMeeting`, `createCommandEvent`) | **No tap**, only with `SEND_ON_COMMAND_ENABLED`. The invite takes the email path: `recipientSlots` needs each attendee in his own words, `resolveRecipient` needs exactly one address, zero or several asks. `evaluateCommandEventGate` then `claimCommandSend` then `events.insert`, so a repeat can't invite twice. A clash is a warning in the reply, not a stop. While on, `create_meeting` refuses and `add_calendar_attendee` resolves through `resolveCommandAttendee` |
 | `cancel_scheduled_send` | Owner chat/voice (`allowOwnerChatCancelScheduledSend`), through `cancelScheduledSendFromTool`. By name, address, subject or "all"; asks first when more than one matches. Closes the task too. Not in `FORWARDED_TOOLS` |
-| Scheduled email on command (`send_email` with `send_on` → `fireScheduledSend`) | Same checks as sending now, on Vishnu's own turn. `createScheduledSend` saves the row and a normal task together; `recheckRecipients` looks the recipients up again at fire time and `holdScheduledSend` holds and asks if they changed. `claimScheduledSend` runs after writing, right before `sendCommandEmail`, and needs the task open, so a cancel by any route stops it. A step stuck in `sending` is reported and never resent. Cancel: `cancel_scheduled_send`, the Cancel button or `/scheduledsends`, or closing the task. Off: nothing fires |
-| Sequence time zone and step 3 times | `resolveProspectTimezone` (`src/sequence_timezone.ts`) runs at Start, and before the first send if Start's lookup failed: (a) the UTC offset on the newest Date header of their own mail, named as a US or Indian zone when one matches that day, so daylight saving follows; (b) a place in their signature or the thread; (c) the company's HQ when clearly identifiable; (d) IST. (b) and (c) come from one background model call (`LOCATION_SYSTEM`). A +0000 header loses to a place they name, since it's often a mail server's clock. Stored as `prospect_timezone` (IANA name or `+HH:MM`) with `prospect_timezone_source`; `/sequences` shows "Munil Shah, Talkdesk - US Pacific". Vishnu corrects it with `set_sequence_timezone` ("Munil is in New York"), source `owner`, never looked up again. Step 3 offers up to 3 of his free times (`MEETING_HOURS` and free/busy) that also fall in 09:00-18:00 on their weekday (`slotInProspectHours`); with none, it asks them for a time. With his default 10:00-18:30 IST hours, US zones never overlap, so US step 3 always asks |
+| Scheduled email on command (`send_email` with `send_on` → `fireScheduledSend`) | Same checks as sending now, on Vishnu's own turn. `createScheduledSend` saves the row and a normal task together; `recheckRecipients` looks the recipients up again at fire time and `holdScheduledSend` holds and asks if they changed. `claimScheduledSend` runs after writing, right before `sendCommandEmail`, and needs the task open, so a cancel by any route stops it. A step stuck in `sending` is reported and never resent. Cancel: `cancel_scheduled_send`, the Cancel button on the scheduled emails panel, or closing the task. Off: nothing fires |
+| Sequence time zone and step 3 times | `resolveProspectTimezone` (`src/sequence_timezone.ts`) runs at Start, and before the first send if Start's lookup failed: (a) the UTC offset on the newest Date header of their own mail, named as a US or Indian zone when one matches that day, so daylight saving follows; (b) a place in their signature or the thread; (c) the company's HQ when clearly identifiable; (d) IST. (b) and (c) come from one background model call (`LOCATION_SYSTEM`). A +0000 header loses to a place they name, since it's often a mail server's clock. Stored as `prospect_timezone` (IANA name or `+HH:MM`) with `prospect_timezone_source`; the sequences panel shows "Munil Shah, Talkdesk - US Pacific". Vishnu corrects it with `set_sequence_timezone` ("Munil is in New York"), source `owner`, never looked up again. Step 3 offers up to 3 of his free times (`MEETING_HOURS` and free/busy) that also fall in 09:00-18:00 on their weekday (`slotInProspectHours`); with none, it asks them for a time. With his default 10:00-18:30 IST hours, US zones never overlap, so US step 3 always asks |
 | Auto-scheduling email (`sendSchedulingEmail`) | **No tap** for a lone prospect. Only the three fixed templates (proposal / clarify / confirm) with a validated opening line. `autoSendBlockedParty` blocks the three automatic paths when the sender, reply From, or a non-self attendee/Cc is a partner domain or `epicode.in`: first proposal (`processInboundMeetingMessage`) becomes the not-replying card; a reply (`processReplyOnProposal`) is handed over; a delayed confirm (`processDuePendingBookings`) is not sent and the private calendar event is left in place. `handleMeetingBookCallback` ("Actually, offer slots") and `sendCreatedDraftNow` (send-it) are not blocked |
 | Auto-book from Epicode inbox | Prospects only (`AUTO_HANDLE_SENDER_TYPES`). Confidence `AUTO_BOOK_MIN_CONFIDENCE`, daily caps (`AUTO_BOOK_DAILY_CAP`, `AUTO_SEND_DAILY_CAP`); template body must match. Domain block is `blockedAutoSendDomains`: `PARTNER_DOMAINS`, `email_domains` on partner and end-client accounts, and `epicode.in`. `scripts/test-security.ts` forges From/Cc; `scripts/test-stage12.ts` covers the partner guard |
 | Voice notes | Needs `SARVAM_API_KEY`; ≤30s; transcript is treated as Vishnu’s chat (same sendConfirmation). A non-forwarded voice note gets one voice note back (`deliverVoiceTurn`), captioned with Aadi’s words only (`voiceCaption`); the agent is told to answer as speech (`voiceAnswer: "spoken"`), and long answers are cut at a sentence with "Want me to send that in writing?" (`speechText`). Cards made during the turn are held (`collectVoiceCards`, `holdForVoiceNote`) and the first card's buttons ride on the voice note with the short text they need; `installCaptionEditFallback` turns a later text edit of that message into a caption edit. Text only when he asks in writing (`wantsItInWriting`, `voiceAnswer: "written"`) or the voice fails, then the full text and every card |
@@ -206,7 +194,7 @@ Self-scheduling `setTimeout`, Asia/Kolkata. Last success in `job_runs`. Catch-up
 | `weekly-backup` | Sundays 21:00 | Encrypted file to Telegram if `BACKUP_PASSWORD` set |
 | `sequence-detect` | every 30 min when `SEQUENCES_ENABLED` | `runSequenceDetection`: offers a Start card only, creates no active sequence |
 | `scheduled-send` | every minute when `SEND_ON_COMMAND_ENABLED` | `runScheduledSendTick`: closed tasks cancel, stuck sends are reported, due sends go out, written fresh on Sonnet. Late ones fire when the phone is back |
-| `sequence-send` | every 5 min when `SEQUENCES_ENABLED` | `runSequenceTick`: `evaluateStopRules` on every active sequence (out-of-office sorted first by `classifyInbound`), the 5-day ping (`pingWaitingCards`), then at most one send, with all stop rules checked again right before it. Also a line on `/health` (`off` when disabled). No per-send message and no digest |
+| `sequence-send` | every 5 min when `SEQUENCES_ENABLED` | `runSequenceTick`: `evaluateStopRules` on every active sequence (out-of-office sorted first by `classifyInbound`), the 5-day ping (`pingWaitingCards`), then at most one send, with all stop rules checked again right before it. Also a line on the health panel (`off` when disabled). No per-send message and no digest |
 | `meeting-inbox` | every 10 min | `processInboundMeetingMessage`. `gatherMeetingContext` (thread, sender's recent mail, memories, `searchHistory`, accounts) runs before `detectMeetingRequest`. Auto-send only for `prospect_enquiry` (`AUTO_HANDLE_SENDER_TYPES`). Partner / own domains get the not-replying card instead |
 | `meeting-poll` | every 2 min | Same |
 | `meeting-pending` | every 1 min | `processDuePendingBookings` after `AUTO_BOOK_DELAY_MINUTES`. A blocked partner/own confirm is not patched and not mailed; the event inserted with `sendUpdates: "none"` stays on the calendar |
@@ -234,7 +222,7 @@ Required at process start (`src/security/env_guard.ts`): `TELEGRAM_BOT_TOKEN`, `
 | `BRIEF_TIME` | Morning brief clock `HH:MM` |
 | `ANTHROPIC_API_KEY` | Claude / Haiku / Claude web-search fallback |
 | `CLAUDE_MODEL` | Sonnet model id |
-| `BACKGROUND_MODEL` | Haiku id for `/model` haiku and some background paths (default `claude-haiku-5-5`) |
+| `BACKGROUND_MODEL` | Haiku id for the model settings panel's haiku choice and some background paths (default `claude-haiku-5-5`) |
 | `LLM_PROVIDER` | Must be `claude` |
 | `BILL_SCAN_TIME` | Bill scan clock |
 | `WEEKLY_REVIEW_TIME` | Sunday review clock |
@@ -249,8 +237,8 @@ Required at process start (`src/security/env_guard.ts`): `TELEGRAM_BOT_TOKEN`, `
 | `VOICE_NOTES_ENABLED` | Deploy.sh only: if true, `SARVAM_API_KEY` is required to deploy |
 | `BACKUP_PASSWORD` | openssl AES-256-CBC for Telegram DB copies |
 | `GOOGLE_VISION_API_KEY` | Optional photo OCR |
-| `CURSOR_API_KEY` | `/build` cloud agents |
-| `GITHUB_TOKEN` | `/build` PRs (repo `Vishnu99229/aadi-agent`) |
+| `CURSOR_API_KEY` | Build cloud agents (`prepare_build`) |
+| `GITHUB_TOKEN` | Build PRs (repo `Vishnu99229/aadi-agent`) |
 | `AUTO_DEPLOY` | Merge+phone deploy when CI is green and no protected paths |
 | `MEETING_TIMEZONE` | Default Asia/Kolkata |
 | `MEETING_HOURS` / `MEETING_BREAK` | Slot window `HH:MM-HH:MM` |
@@ -338,9 +326,9 @@ Send-path inventory, enforced by `test-security.ts`:
 
 `scripts/test-autonomy.ts`: JWZ threading + near-dupe + CSP timeout so the event loop cannot freeze on the phone.
 
-### `/build` merge gate
+### Build merge gate
 
-`src/build_logic.ts` protected areas: `src/security/`, `deploy.sh` + `scripts/phone-*`, backup logic, `local_llm_guard.ts`, `.cursor/rules`, `.github/workflows`. Touching those → Telegram Deploy / Ask / Discard, no auto-merge. `scripts/test-merge-ready.ts`. `AUTO_DEPLOY=true` only merges when CI is green and protected list is empty. Phone apply: `scripts/phone-self-deploy.sh` (zip of main, rollback copy, never overwrites `aadi.db` / Google tokens).
+`src/build_logic.ts` protected areas: `src/security/`, `deploy.sh` + `scripts/phone-*`, backup logic, `local_llm_guard.ts`, `.cursor/rules`, `.github/workflows`. Touching those → Telegram Deploy / Ask / Discard, no auto-merge. `scripts/test-merge-ready.ts`. `AUTO_DEPLOY=true` only merges when CI is green and protected list is empty. Phone apply: none from a build any more. After a merge it prints `npm run deploy -- <merge sha>` for the owner to run (`docs/DEPLOY.md`, "Builds from Telegram"); the old `scripts/phone-self-deploy.sh` is gone.
 
 ### Env / secrets
 
@@ -360,32 +348,29 @@ Other enforcing tests: `test:direct-send`, `test:send-intent`, `test:create-meet
 
 Permanent host: Android Termux. SSH `u0_a289@i2301` port **8022** (Tailscale MagicDNS; IP `100.79.235.3`). `scripts/phone-host.sh`. **One** Aadi at a time (Mac or phone) or Telegram long polling fights itself.
 
-Boot (`scripts/phone-boot.sh` → `~/.termux/boot/start-aadi.sh`, install with `npm run phone:install-boot` only — **deploy and `/build` never overwrite it**):
+Boot (`scripts/phone-boot.sh` → `~/.termux/boot/start-aadi.sh`, the **only** file allowed in `~/.termux/boot/`). Install it with `npm run phone:install-boot` only; **deploys and builds from Telegram never overwrite it**. Details in `docs/DEPLOY.md`, "Boot":
 
-1. `termux-wake-lock`
+1. `termux-wake-lock`, then `sshd` (verified running)
 2. Sleep 20s
-3. Broadcast Tailscale `CONNECT_VPN` to `com.tailscale.ipn/.IPNReceiver`, `MainActivity` fallback
-4. Re-broadcast `CONNECT_VPN` every **10 minutes**
-5. `sshd`
-6. `tmux` session `aadi`: `cd ~/aadi-agent && while true; do npm start; sleep 5; done`
+3. Broadcast Tailscale `CONNECT_VPN` to `com.tailscale.ipn/.IPNReceiver`, then open `MainActivity`
+4. Exactly one managed loop re-broadcasts `CONNECT_VPN` every **10 minutes** (it holds `~/.termux/tailscale-reconnect.lock`)
+5. `tmux` session `aadi`: `sh ~/aadi/current/scripts/phone/supervise.sh`, verified by identity (`supervisor.pid` names `sh .../supervise.sh`), lock ownership (that process holds `supervisor.lock`) and no `stopped` file; unreadable `/proc` entries count as unverified, never as running. The supervisor runs `node ~/aadi/current/dist/index.js` with `AADI_DATA_DIR=~/aadi/shared`.
+
+There is **no fallback to `~/aadi-agent`** (the pre-release-layout folder, with an older database). Without a complete `~/aadi/current`, the boot script starts no Aadi and logs an `ERROR`; sshd and Tailscale stay up. Each step's real result goes to `~/.termux/boot-logs/boot.log`. Logging is best effort, falling back to stderr or `/dev/null`. No service writes to or inherits the log, and the reconnect loop opens it by path per line, so a logging failure never blocks a service and no process keeps a rotated log open. `npm run phone:resume` starts and verifies the supervisor the same way.
+
+`phone:install-boot` refuses unknown files in the boot folder before changing anything. It stops obsolete reconnect loops: legacy ones (which wrote `tailscale-am.log`, wherever their `LOG` pointed) and managed ones that no longer hold the live lock. It classifies each from `/proc`, sends `SIGTERM` and verifies it is gone. It refuses, signalling nothing, when a process of ours cannot be read or classified. It moves leftovers to `~/.termux/boot-backups/`, installs in one rename, verifies the result, and makes sure exactly one managed reconnect loop runs.
 
 Mac Tailscale must be the **personal** account to reach the phone. Epicode tailnet cannot SSH.
 
-### `/health`
+### Health panel
 
 `formatHealthReport()`: `VERSION` (`hash=` + `deployed=` IST), today’s turn counts, `llm credit: ok` or flagged backends, `.aadi-heartbeat` age, last-success for each `HEALTH_JOBS` name. Morning brief shows `off` until enabled.
 
 ### Deploy
 
-`npm run deploy` / `deploy.sh`:
+`npm run deploy -- <sha>` deploys one exact commit on `origin/main` into `~/aadi/releases/<sha>`. It stops Aadi gracefully through the supervisor, backs up `~/aadi/shared/aadi.db`, switches `~/aadi/current` and lets the supervisor start the new release; see `docs/DEPLOY.md`. The old rsync deploy into `~/aadi-agent` (with `pkill tsx` so a tmux loop restarted Aadi) and `phone-self-deploy.sh` are gone.
 
-1. Refuse if Mac `.env` missing required keys
-2. Snapshot phone `aadi.db` → Mac `backups/` (keep 10)
-3. `git fetch`; refuse if Mac is behind `origin/main`
-4. rsync excluding `node_modules`, `dist`, `*.db`, `backups`, `google-token*.json`, `.git`, `VERSION`
-5. Phone `npm install`, `write-version.sh` with Mac HEAD, `pkill` tsx so tmux restarts Aadi
-
-`/build` path: Cursor agent → PR → CI → maybe auto-merge → `phone-self-deploy.sh`.
+Build path (`prepare_build`, then his Start tap): Cursor agent → PR → CI → maybe auto-merge → the owner runs the `npm run deploy -- <merge sha>` it prints.
 
 Pause/resume: `npm run phone:pause` / `phone:resume`. Screen: `phone:wifi` then `phone:screen`.
 
@@ -423,9 +408,9 @@ Live file: phone `aadi.db`. Created/migrated in `src/db.ts`.
 | `usage_log` | Token/cost rows (ids, not bodies) |
 | `bills` | Upcoming / paid / ignored renewals |
 | `important_dates` | Birthdays etc. (`month_day`) |
-| `settings` | Key/value: `/model`, morning brief on/off, keyboard, web-search daily counts, wrap-up pending, `conversation_summary` + `conversation_summary_until_id`, … |
+| `settings` | Key/value: model settings, morning brief on/off, keyboard, web-search daily counts, wrap-up pending, `conversation_summary` + `conversation_summary_until_id`, … |
 | `llm_backend_flags` | 6h credit/auth flags |
-| `builds` | `/build` pipeline state |
+| `builds` | Build pipeline state |
 | `meeting_briefs` | Pre-meeting briefs + wrap-up state |
 | `accounts` | Epicode deals (partner / end_client) |
 | `pending_account_updates` | Confirm-stage buttons after wrap-up |
@@ -453,7 +438,7 @@ Live file: phone `aadi.db`. Created/migrated in `src/db.ts`.
 
 ## Open items
 
-- **Downtime alerts — not built.** `/health` and `.aadi-heartbeat` are on-box only. If Termux/Tailscale/Aadi die, nobody is messaged. No watchdog chat, no external ping.
+- **Downtime alerts — not built.** The health panel and `.aadi-heartbeat` are on-box only. If Termux/Tailscale/Aadi die, nobody is messaged. No watchdog chat, no external ping.
 - **Gemini grounding quota.** Live fallback hit `429 RESOURCE_EXHAUSTED` on `google_search` (31 Oct 2026). Cascade then used Claude. Chat Gemini and DeepSeek Search were fine. No code TODO; operational quota.
 - **TODOs in code:** none (`TODO` / `FIXME` / `XXX` not used in `src/` or `scripts/` as of this HEAD).
 - **WhatsApp:** `isOwnerWhatsApp` exists; no WhatsApp transport.

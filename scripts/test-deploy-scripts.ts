@@ -929,8 +929,12 @@ await section("the migration refuses on a token-file mismatch", () => {
   rmSync(join(lab.data, "aadi.db"));
   const sha = "c".repeat(40);
   fakeRelease(lab, sha, [0, 1], new Date());
-  const boot = join(lab.dir, "start-aadi.sh");
-  writeFileSync(boot, "sh $HOME/aadi/current/scripts/phone/supervise.sh\n");
+  // The release-aware boot script is already installed, alone in its folder.
+  mkdirSync(join(lab.releases, sha, "scripts"));
+  copyFileSync(join(ROOT, "scripts/phone-boot.sh"), join(lab.releases, sha, "scripts/phone-boot.sh"));
+  mkdirSync(join(lab.dir, "boot"));
+  const boot = join(lab.dir, "boot/start-aadi.sh");
+  copyFileSync(join(ROOT, "scripts/phone-boot.sh"), boot);
   const migrateBin = join(lab.dir, "migrate-bin");
   mkdirSync(migrateBin);
   // No old tmux session and no old process: nothing to stop.
@@ -1103,8 +1107,11 @@ await section("after the owner's pause the migration moves everything, starts th
   asideDb?.close();
   check(["aadi.db", ".env", "google-token.json"].every((name, index) => readFileSync(join(m.old, name)).equals(oldFiles[index]!)), "the old folder's files are unchanged");
   check(read(join(m.lab.data, ".env")) === read(join(m.old, ".env")) && read(join(m.lab.data, "google-token.json")) === read(join(m.old, "google-token.json")), "credentials were copied exactly");
-  check(read(m.boot) === read(join(ROOT, "scripts/phone-boot.sh")) && readdirSync(join(m.lab.dir, "boot")).some((name) => name.startsWith("start-aadi.sh.bak.")),
-    "the release-aware boot script is installed; the old one is kept");
+  const bootBackups = join(m.lab.dir, "boot-backups");
+  const keptBoot = existsSync(bootBackups) ? readdirSync(bootBackups).map((dir) => join(bootBackups, dir, "start-aadi.sh")).find((path) => existsSync(path)) : undefined;
+  check(read(m.boot) === read(join(ROOT, "scripts/phone-boot.sh")) && keptBoot !== undefined && read(keptBoot) === OLD_BOOT
+    && readdirSync(join(m.lab.dir, "boot")).join(",") === "start-aadi.sh",
+    "the release-aware boot script is installed; the old one is kept outside the boot folder, which holds nothing else");
   check(existsSync(join(m.old, "MOVED-TO-RELEASE-LAYOUT.txt")) && !existsSync(join(m.old, "old-sigterm.log")) && oldStarts(m).length === 1,
     "the old folder says where Aadi went; the old Aadi was never signalled or started again");
   check(!read(join(m.lab.releases, m.sha, ".release-check-env.txt")).includes("TELEGRAM_BOT_TOKEN"), "the release check saw no credentials");
