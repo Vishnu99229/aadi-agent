@@ -519,7 +519,11 @@ db.exec(`
     DELETE FROM memory_embeddings WHERE memory_id = old.id;
   END;
 
-  CREATE TRIGGER IF NOT EXISTS memories_embedding_au AFTER UPDATE OF content ON memories BEGIN
+  -- Replaced, not IF NOT EXISTS: a database that has the earlier trigger (any write to
+  -- content, even the same text) gets this one, which fires only when the text changes.
+  DROP TRIGGER IF EXISTS memories_embedding_au;
+  CREATE TRIGGER memories_embedding_au AFTER UPDATE OF content ON memories
+  WHEN old.content IS NOT new.content BEGIN
     DELETE FROM memory_embeddings WHERE memory_id = new.id;
   END;
 

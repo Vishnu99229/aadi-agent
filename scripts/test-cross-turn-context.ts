@@ -941,18 +941,18 @@ const draftIdIn = (result: string) => /draft_id:\s*(\S+)/.exec(result)?.[1];
   const before = formatPendingAction(getPendingAction(chat)!);
   assert.match(before, /<scheduled_email_instruction>\nShare the proposal on Wednesday and include the pricing\.\n<\/scheduled_email_instruction>/);
   const revised = "Hi Raghavendra,\n\nSharing the proposal on Wednesday, with the pricing. Delivery is Friday.";
-  const edited = editScheduledEmail({ body: revised }, turnOf(chat, 2, "mention that delivery is Friday"));
+  const edited = await editScheduledEmail({ body: revised }, turnOf(chat, 2, "mention that delivery is Friday"));
   assert.match(edited, /Updated the scheduled email \(body\)/, edited);
   assert.equal((JSON.parse(getScheduledSend(scheduled!.id)!.request) as { finalBody?: string }).finalBody, revised);
   const after = formatPendingAction(getPendingAction(chat)!);
   assert.match(after, /<scheduled_email_body>\nHi Raghavendra,[\s\S]*Delivery is Friday\.\n<\/scheduled_email_body>/);
   assert.doesNotMatch(after, /scheduled_email_instruction/);
   // Exact provenance: an address inside a longer one he typed is not his.
-  const lookalike = editScheduledEmail({ to: ["bob@example.com"] }, turnOf(chat, 3, "Send it to notbob@example.com instead"));
+  const lookalike = await editScheduledEmail({ to: ["bob@example.com"] }, turnOf(chat, 3, "Send it to notbob@example.com instead"));
   assert.match(lookalike, /not an address Vishnu typed/);
   assert.match(getScheduledSend(scheduled!.id)!.request, /raghavendra\.kv@tenxpipe\.com/);
   assert.doesNotMatch(getScheduledSend(scheduled!.id)!.request, /bob@example\.com/);
-  const typed = editScheduledEmail({ to: ["bob@example.com"] }, turnOf(chat, 4, "Send it to bob@example.com instead"));
+  const typed = await editScheduledEmail({ to: ["bob@example.com"] }, turnOf(chat, 4, "Send it to bob@example.com instead"));
   assert.match(typed, /Updated the scheduled email \(To bob@example\.com\)/, typed);
   // A copy too long to show whole is never rewritten whole; its subject still changes.
   const long = createScheduledSend({
@@ -970,9 +970,9 @@ const draftIdIn = (result: string) => /draft_id:\s*(\S+)/.exec(result)?.[1];
     email: { ...getPendingAction(chat)!.email!, subject: "Report", scheduledSendId: long!.id },
   });
   assert.match(formatPendingAction(getPendingAction(chat)!), /too long to show here/);
-  assert.match(editScheduledEmail({ body: "short" }, turnOf(chat, 6, "rewrite it shorter")), /too long to rewrite whole/);
+  assert.match(await editScheduledEmail({ body: "short" }, turnOf(chat, 6, "rewrite it shorter")), /too long to rewrite whole/);
   assert.equal((JSON.parse(getScheduledSend(long!.id)!.request) as { finalBody?: string }).finalBody, "x".repeat(5000));
-  assert.match(editScheduledEmail({ subject: "Weekly report" }, turnOf(chat, 7, "call it Weekly report")), /Updated the scheduled email/);
+  assert.match(await editScheduledEmail({ subject: "Weekly report" }, turnOf(chat, 7, "call it Weekly report")), /Updated the scheduled email/);
 }
 
 // A meeting waiting for a time is booked on the calendar it was set up on.

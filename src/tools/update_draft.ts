@@ -29,7 +29,7 @@ import { applyBodyEdits, revisableBody, type BodyEdit } from "../draft_body.js";
 import type { ToolTurn } from "./index.js";
 import { sameConversation } from "../subject_logic.js";
 import { parseAddressList } from "../address_list.js";
-import { greetingNames, greetingRefusal, parseRecipientNameClaims, recipientNamesField, requestedGreetingField } from "../email_grounding.js";
+import { composeGreeting, greetingField, greetingNames, parseRecipientNameClaims, recipientNamesField, requestedGreetingField, threadIdentityNames } from "../email_grounding.js";
 import { photoOnlyRecipients } from "../email_references.js";
 import {
   emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget,
@@ -96,6 +96,10 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
         description: `${recipientNamesField.description} Needed when To or Cc change and the greeting names someone, or when the greeting line itself changes to a new name.`,
       },
       requested_greeting: requestedGreetingField,
+      greeting: {
+        ...greetingField,
+        description: `${greetingField.description} Only together with body, which is then the body without its greeting. Omit both to keep the greeting as it is.`,
+      },
     },
     required: ["draft_id"],
   },
@@ -166,6 +170,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     body_edits?: unknown;
     recipient_names?: unknown;
     requested_greeting?: unknown;
+    greeting?: unknown;
   };
   if (typeof values.draft_id !== "string" || !values.draft_id.trim()) {
     throw new Error("draft_id must be a non-empty Gmail draft ID.");
@@ -179,6 +184,10 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   const bodyEdits = bodyEditsFrom(values.body_edits);
   if (bodyEdits && values.body !== undefined) {
     throw new Error("Pass body or body_edits, not both.");
+  }
+  const greeting = typeof values.greeting === "string" ? values.greeting : undefined;
+  if (greeting !== undefined && typeof values.body !== "string") {
+    throw new Error("Pass greeting together with body (the body without its greeting).");
   }
   if (
     values.body === undefined &&
@@ -236,17 +245,47 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   const edited = applied?.ok && !applied.body.trim()
     ? { ok: false as const, message: "Those edits would leave the body empty, so nothing was changed." }
     : applied;
-  const body =
+  const content =
     typeof values.body === "string"
       ? stripSignature(values.body).body
       : edited?.ok ? edited.body : current.body;
-  if (!body.trim()) {
+  if (!content.trim()) {
     throw new Error("The draft has no plain-text body to keep; pass body.");
   }
   const cc =
     values.cc === undefined
       ? header(headers, "Cc")
       : dropSelf(toAddressList(values.cc).join(", "));
+  // The greeting is checked only when what it depends on changes: the recipients, or the
+  // greeting itself. A greeting he or an earlier check settled stays as it is through
+  // unrelated edits, and code never rewrites it here: an unverified one is refused (below,
+  // once the write target is recorded). Only then is the reply's thread read, in this
+  // draft's own mailbox, for the names its headers give these exact addresses.
+  const firstLine = (text: string) => text.split(/\r?\n/).find((line) => line.trim())?.trim() ?? "";
+  const recipientsChanged = addressSet(header(headers, "To")) !== addressSet(to) || addressSet(header(headers, "Cc")) !== addressSet(cc);
+  let body = content;
+  let greetingRefused: string | undefined;
+  if (greeting !== undefined || recipientsChanged || firstLine(content) !== firstLine(current.body)) {
+    let headerNames: Map<string, string[]> | undefined;
+    if (header(headers, "In-Reply-To")) {
+      try {
+        headerNames = await threadIdentityNames(gmail, threadId);
+      } catch (error) {
+        console.log(`update_draft: thread names unavailable (${error instanceof Error ? error.name : "UnknownError"})`);
+      }
+    }
+    const composed = composeGreeting(greeting, content, {
+      to: parseAddressList(to).map((box) => box.email),
+      cc: parseAddressList(cc).map((box) => box.email),
+      ownWords: turn?.userText ?? "",
+      claims: parseRecipientNameClaims(values.recipient_names),
+      ...(headerNames ? { headerNames } : {}),
+      keptNames: recipientsChanged ? [] : greetingNames(current.body),
+      ...(typeof values.requested_greeting === "string" ? { requestedGreeting: values.requested_greeting } : {}),
+    }, "refuse");
+    if (composed.ok) body = composed.body;
+    else greetingRefused = composed.refusal;
+  }
   const bcc = header(headers, "Bcc");
 
   // A reply whose subject he changes can't stay in its thread: Gmail keeps a reply there
@@ -313,22 +352,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     }
     if (edited && !edited.ok) throw new EmailOperationError(edited.message, "body_not_read", evidence);
   }
-  // The greeting is checked only when what it depends on changes: the recipients, or the
-  // greeting line itself. A greeting he or an earlier check settled stays as it is through
-  // unrelated edits, and code never rewrites it here: an unverified one is refused.
-  const firstLine = (text: string) => text.split(/\r?\n/).find((line) => line.trim())?.trim() ?? "";
-  const recipientsChanged = addressSet(header(headers, "To")) !== addressSet(to) || addressSet(header(headers, "Cc")) !== addressSet(cc);
-  if (recipientsChanged || firstLine(body) !== firstLine(current.body)) {
-    const refusal = greetingRefusal(body, {
-      to: parseAddressList(to).map((box) => box.email),
-      cc: parseAddressList(cc).map((box) => box.email),
-      ownWords: turn?.userText ?? "",
-      claims: parseRecipientNameClaims(values.recipient_names),
-      keptNames: recipientsChanged ? [] : greetingNames(current.body),
-      ...(typeof values.requested_greeting === "string" ? { requestedGreeting: values.requested_greeting } : {}),
-    });
-    if (refusal) throw new EmailOperationError(refusal, "refused", { draftId, account: account.id, recipient: to });
-  }
+  if (greetingRefused) throw new EmailOperationError(greetingRefused, "refused", { draftId, account: account.id, recipient: to });
   const result = await emailProviderWrite(() => gmail.users.drafts.update({
     userId: "me",
     id: draftId,

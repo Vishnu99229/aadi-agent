@@ -449,7 +449,8 @@ async function handleForwardedContent(ctx: Context, content: string): Promise<vo
       runAgent(wrapped, {
         toolNames: FORWARDED_TOOLS,
         sendConfirmation: undefined,
-        guardText: wrapped,
+        // Forwarded text is someone else's words: none of it is his instruction or consent.
+        guardText: "",
         // Aadi reads it and talks to Vishnu about it, so Aadi's own model answers.
         modelAgent: "aadi",
       }),
@@ -1143,6 +1144,8 @@ async function handleSelectedDraftEdit(ctx: Context, userId: number, userText: s
   const editInstruction = selectedDraftEditInstruction(edit, userText);
   await completeChatReply(ctx, userText, () =>
     runAgent(editInstruction, {
+      // The draft is data in the instruction; only his own edit words authorize anything.
+      guardText: userText,
       saveUserMessage: false,
       task: "drafting",
       reactions: session,
@@ -1387,7 +1390,7 @@ async function answerDocumentCaption(
   await completeChatReply(ctx, caption, () =>
     runAgent(
       `Vishnu's question about the document just uploaded (id ${documentId}, file "${fileName}"): ${caption}\nUse read_document with id ${documentId} to answer from its saved text. Answer ONLY this question. Do not summarize the entire document unless he asked for a summary.`,
-      { task: "documents" },
+      { task: "documents", guardText: caption },
     ),
   );
 }

@@ -246,7 +246,7 @@ export async function runMemoryEmbed(now = new Date(), signal?: AbortSignal): Pr
   let estimate = 0;
   for (const row of rows) {
     const text = memoryEmbedText(row.content);
-    const tokens = estimateTokens(text);
+    const tokens = embedTokenUpperBound(text);
     if (used + estimate + tokens > config.embedDailyTokenCap) break;
     chosen.push({ ...row, text });
     estimate += tokens;
@@ -281,6 +281,18 @@ export interface MessageEmbedResult {
 
 function tokenKey(now: Date): string {
   return `${TOKEN_SETTING_PREFIX}${kolkataDateKey(now)}`;
+}
+
+/**
+ * What one text can cost, at most, for the daily cap: its UTF-8 bytes plus a per-text
+ * allowance for the provider's own framing tokens. It rests on one assumption about the
+ * provider's tokenizer, that no token is shorter than one byte (true of byte-level BPE and
+ * SentencePiece with byte fallback); the provider doesn't publish a bound. Typical text costs
+ * about a quarter of this, which is what is logged when the provider reports no count.
+ */
+export const EMBED_TOKEN_OVERHEAD_PER_TEXT = 16;
+export function embedTokenUpperBound(text: string): number {
+  return Buffer.byteLength(text, "utf8") + EMBED_TOKEN_OVERHEAD_PER_TEXT;
 }
 
 /** For choosing how much of a batch may fit; the cap itself is enforced by the reservation. */
@@ -401,15 +413,22 @@ function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 }
 
 /**
- * The one way an embedding request is made. Its estimated tokens are reserved against today's
- * cap first, atomically, so concurrent requests can't overrun it together; the reservation is
- * then settled:
- * - success: to the provider's count (the estimate when it reports none), logged as usage;
- * - the provider refused it (an HTTP error status): released, as nothing was processed;
- * - timeout, cancellation, network failure or a malformed answer: kept against the cap, since
- *   the provider may have processed and billed it, and logged as unconfirmed, not as cost.
+ * The one way an embedding request is made. Its upper-bound cost (embedTokenUpperBound) is
+ * reserved against today's cap first, in one IMMEDIATE transaction, so concurrent requests and
+ * other processes can't overrun it together; a request that doesn't fit is refused, and so is
+ * every request once the day's count reaches the cap. The reservation is then settled:
+ * - success with a reported count: to that count, recorded as it is even when it is above the
+ *   reservation or takes the day past the cap (later requests are then refused);
+ * - success with no count reported: the upper bound stays on the cap, and usage is logged at
+ *   the usual estimate (characters / 4), marked estimated;
+ * - refused by the provider with a client error (4xx): released, as nothing was processed;
+ * - a server error (5xx), timeout, cancellation, network failure or malformed answer: kept,
+ *   since the provider may have processed and billed it, and logged as unconfirmed.
  * The request is aborted at its deadline (at most EMBED_REQUEST_TIMEOUT_MS, never past the
  * caller's execution budget) or when the caller's signal or budget aborts.
+ *
+ * The cap is strict for the counter, not for spend: a provider whose tokenizer breaks the
+ * one-byte assumption could report more than was reserved, and that is recorded, not hidden.
  */
 async function embedRequest(
   texts: readonly string[],
@@ -417,8 +436,8 @@ async function embedRequest(
   options: { now: Date; deadlineMs: number; signal?: AbortSignal },
 ): Promise<EmbedCall> {
   const key = tokenKey(options.now);
-  const estimate = texts.reduce((sum, text) => sum + estimateTokens(text), 0);
-  if (!reserveSettingCount(key, estimate, config.embedDailyTokenCap)) {
+  const reserved = texts.reduce((sum, text) => sum + embedTokenUpperBound(text), 0);
+  if (!reserveSettingCount(key, reserved, config.embedDailyTokenCap)) {
     return { ok: false, reason: "daily_cap" };
   }
   const budget = executionBudget();
@@ -441,12 +460,12 @@ async function embedRequest(
   }
   try {
     if (controller.signal.aborted) {
-      adjustSettingCount(key, -estimate);
+      adjustSettingCount(key, -reserved);
       return { ok: false, reason: ended ?? "cancelled" };
     }
     const batch = await untilAborted(batchEmbed(texts, model, controller.signal), controller.signal);
     if (ended) throw controller.signal.reason;
-    adjustSettingCount(key, batch.tokens - estimate);
+    if (batch.reported !== false) adjustSettingCount(key, batch.tokens - reserved);
     logLlmUsage({
       task: "embedding",
       model,
@@ -458,16 +477,17 @@ async function embedRequest(
       costUsd: (batch.tokens * (registryRatesForModelId(model)?.inputCostPerMillion ?? 0)) / 1_000_000,
     });
     if (batch.reported === false) {
-      console.log(`embed-usage: model=${model} tokens=${batch.tokens} estimated (no count reported)`);
+      console.log(`embed-usage: model=${model} tokens=${batch.tokens} estimated (no count reported); ${reserved} kept against today's cap`);
     }
     return { ok: true, vectors: batch.vectors, tokens: batch.tokens };
   } catch (error) {
     const status = ended ? undefined : httpStatus(error);
-    if (status !== undefined) {
-      adjustSettingCount(key, -estimate);
+    if (status !== undefined && status >= 400 && status < 500) {
+      adjustSettingCount(key, -reserved);
       return { ok: false, reason: "http", httpStatus: status };
     }
-    console.log(`embed-usage: model=${model} tokens=${estimate} unconfirmed (${ended ?? "error"}); kept against today's cap`);
+    console.log(`embed-usage: model=${model} tokens<=${reserved} unconfirmed (${ended ?? (status !== undefined ? `http ${status}` : "error")}); kept against today's cap`);
+    if (status !== undefined) return { ok: false, reason: "http", httpStatus: status };
     return { ok: false, reason: ended ?? "http" };
   } finally {
     clearTimeout(timer);
@@ -534,7 +554,7 @@ export async function runMessageEmbed(now = new Date(), signal?: AbortSignal): P
   const chosen: Array<{ row: AwaitingEmbedMessage; text: string }> = [];
   let estimate = 0;
   for (const item of ready) {
-    const tokens = estimateTokens(item.text);
+    const tokens = embedTokenUpperBound(item.text);
     if (used + estimate + tokens > cap) {
       break;
     }

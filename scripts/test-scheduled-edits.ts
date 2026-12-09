@@ -348,14 +348,14 @@ function emailAgentReply(params: Pick<CompleteParams, "messages">): CompleteResu
 setRouteModelCompleteForTests(async (_spec, params) => emailAgentReply(params));
 const writerCalls: CompleteParams[] = [];
 /** Runs while the Command writer is composing a copy at send time. */
-let duringWrite: (() => void) | undefined;
+let duringWrite: (() => void | Promise<void>) | undefined;
 const standardModel = async (params: CompleteParams): Promise<CompleteResult> => {
   if (params.task === "command_send") {
     writerCalls.push(params);
     if (duringWrite) {
       const hook = duringWrite;
       duringWrite = undefined;
-      hook();
+      await hook();
     }
     const asked = JSON.stringify(params.messages);
     const line = /Revised plan/.test(asked) ? "The revised plan is below." : "The note he asked for.";
@@ -563,18 +563,18 @@ async function tapConfirmFor(id: number, data = latestConfirm(id)): Promise<stri
   const row = listOpenScheduledSends().sort((left, right) => right.id - left.id)[0]!;
   assert(!requestOf(row.id).draftId && getPendingAction(chat)?.email?.scheduledSendId === row.id, "no draft, linked by chat");
 
-  const retitled = editScheduledEmail({ subject: "Roadmap review" }, turnIn(chat, "Change the subject to Roadmap review"));
+  const retitled = await editScheduledEmail({ subject: "Roadmap review" }, turnIn(chat, "Change the subject to Roadmap review"));
   assert(/^Updated the scheduled email/.test(retitled) && /Roadmap review/.test(retitled), `he is told, got ${retitled}`);
   assert(requestOf(row.id).subject === "Roadmap review" || requestOf(row.id).finalSubject === "Roadmap review", "the scheduled subject changes without a draft");
 
   // Subject and content together: one call, both land or neither.
-  const both = editScheduledEmail(
+  const both = await editScheduledEmail(
     { subject: "Roadmap and pricing", body: "Hi Priya,\n\nSharing the roadmap for your feedback. The proposal will be shared Friday." },
     turnIn(chat, "Change the subject to Roadmap and pricing and mention that the proposal will be shared Friday"),
   );
   assert(/^Updated the scheduled email/.test(both), `got ${both}`);
   // A schedule-only edit names no address he did not type, and a draft-bound schedule is refused here.
-  const untyped = editScheduledEmail({ to: ["mallory@example.com"] }, turnIn(chat, "send it to her instead"));
+  const untyped = await editScheduledEmail({ to: ["mallory@example.com"] }, turnIn(chat, "send it to her instead"));
   assert(/not an address Vishnu typed/.test(untyped) && !requestOf(row.id).to.some((slot) => slot.mailbox.email === "mallory@example.com"), `an address he did not type is refused, got ${untyped}`);
 
   const before = sends.length;
@@ -591,17 +591,19 @@ async function tapConfirmFor(id: number, data = latestConfirm(id)): Promise<stri
   const chat = 4;
   const { draftId, row } = await draftThenSchedule(chat, "erin@example.com", "Kickoff");
   await updateDraft({ draft_id: draftId, body: "Hi Erin,\n\nKickoff is Monday." }, turnIn(chat, "edit"));
+  let refusedEdit: Promise<string> | undefined;
   duringPrepare = () => {
     // "Send it to frank@example.com instead" mid-prepare: the scheduled copy takes it (as
     // update_draft would sync it); the draft-bound path is refused by edit_scheduled_email.
-    const refused = editScheduledEmail({ to: ["frank@example.com"] }, turnIn(chat, "Send it to frank@example.com instead"));
-    assert(/update_draft/.test(refused), `a draft-bound schedule changes through update_draft, got ${refused}`);
+    refusedEdit = editScheduledEmail({ to: ["frank@example.com"] }, turnIn(chat, "Send it to frank@example.com instead"));
     const sync = applyToSchedule(row.id, { to: [{ name: "frank@example.com", email: "frank@example.com" }] });
     assert(sync.kind === "synced", `the correction lands mid-prepare, got ${sync.kind}`);
   };
   const before = sends.length;
   await fire();
   assert(!duringPrepare, "the change happened while preparing");
+  const refused = await refusedEdit!;
+  assert(/update_draft/.test(refused), `a draft-bound schedule changes through update_draft, got ${refused}`);
   // C: Frank is new and came in by a correction, so the latest version is held for his
   // Confirm: nothing goes to Erin, nor to Frank unconfirmed.
   assert(sends.length === before, `nothing goes out before Confirm, got ${sends.length - before}`);
@@ -627,8 +629,8 @@ async function tapConfirmFor(id: number, data = latestConfirm(id)): Promise<stri
     turnIn(chat, `email ${address} on ${SEND_DAY} at 10am about the plan`),
   );
   const row = listOpenScheduledSends().sort((left, right) => right.id - left.id)[0]!;
-  duringWrite = () => {
-    const turn = editScheduledEmail({ subject: "Revised plan" }, turnIn(chat, "Change the subject to Revised plan"));
+  duringWrite = async () => {
+    const turn = await editScheduledEmail({ subject: "Revised plan" }, turnIn(chat, "Change the subject to Revised plan"));
     assert(/^Updated the scheduled email/.test(turn) && !/Too late/.test(turn), `a subject change while writing is accepted, got ${turn}`);
   };
   const writes = writerCalls.length;
@@ -709,7 +711,7 @@ async function tapConfirmFor(id: number, data = latestConfirm(id)): Promise<stri
   const before = sends.length;
   await fire();
   assert(replies.length === 6, "every correction was tried after the claim");
-  const lateSchedule = editScheduledEmail({ target: "Hari", subject: "Contract v3" }, turnIn(chat, "Change the subject to Contract v3"));
+  const lateSchedule = await editScheduledEmail({ target: "Hari", subject: "Contract v3" }, turnIn(chat, "Change the subject to Contract v3"));
   assert(/Too late|update_draft|Nothing changed/.test(lateSchedule) && !/^Updated/.test(lateSchedule), `edit_scheduled_email changes nothing after the claim, got ${lateSchedule}`);
   for (const reply of replies) {
     assert(/^Too late/.test(reply), `a late correction is refused, got ${reply}`);
@@ -1017,7 +1019,7 @@ const newestOpen = () => listOpenScheduledSends().sort((left, right) => right.id
   {
     const chat = 152;
     const row = await scheduleReply(chat);
-    const changed = editScheduledEmail({ subject: "Dialer and KYC Automation Proposal" }, turnIn(chat, "Change the subject to Dialer and KYC Automation Proposal"));
+    const changed = await editScheduledEmail({ subject: "Dialer and KYC Automation Proposal" }, turnIn(chat, "Change the subject to Dialer and KYC Automation Proposal"));
     assert(/Dialer and KYC Automation Proposal/.test(changed) && /new conversation/.test(changed), `he is told it starts a new conversation, got ${changed}`);
     assert(itemSubject(row) === "Dialer and KYC Automation Proposal", "the scheduled item shows the new subject");
     assert(getTask(row.task_id)!.text === getScheduledSend(row.id)!.item_text, "and so does the task");

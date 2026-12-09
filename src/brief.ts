@@ -153,6 +153,8 @@ async function sendLongMessage(api: Api, text: string): Promise<void> {
 
 export async function buildMorningBrief(): Promise<string> {
   const brief = await runAgent(briefInstruction(), {
+    // A scheduled brief: no words of his authorize anything in it.
+    guardText: "",
     saveUserMessage: false,
     saveAssistantMessage: false,
     task: "brief",

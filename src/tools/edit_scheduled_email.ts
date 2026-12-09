@@ -1,7 +1,7 @@
 import type { LlmTool } from "../llm.js";
 import { config } from "../config.js";
 import { editScheduledSendFromTool } from "../scheduled_sends.js";
-import { parseRecipientNameClaims, recipientNamesField, requestedGreetingField } from "../email_grounding.js";
+import { greetingField, parseRecipientNameClaims, recipientNamesField, requestedGreetingField } from "../email_grounding.js";
 import type { ToolTurn } from "./index.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
@@ -22,6 +22,10 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
         description: `${recipientNamesField.description} Needed when To or Cc change and the greeting names someone, or when the body's greeting names someone new.`,
       },
       requested_greeting: requestedGreetingField,
+      greeting: {
+        ...greetingField,
+        description: `${greetingField.description} Only together with body, which is then the body without its greeting. Omit both to keep the greeting as it is.`,
+      },
     },
     required: [],
   },
@@ -30,7 +34,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 const strings = (value: unknown): string[] | undefined =>
   Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : undefined;
 
-export function handler(input: unknown, turn: ToolTurn): string {
+export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   if (!config.sendOnCommandEnabled) {
     return "Not changed: send-on-command is switched off, so there are no scheduled emails to change.";
   }
@@ -47,6 +51,7 @@ export function handler(input: unknown, turn: ToolTurn): string {
       cc: strings(values.cc),
       recipientNames: parseRecipientNameClaims(values.recipient_names),
       requestedGreeting: typeof values.requested_greeting === "string" ? values.requested_greeting : undefined,
+      greeting: typeof values.greeting === "string" ? values.greeting : undefined,
     },
     turn,
   );

@@ -1,5 +1,7 @@
 import { Resolver } from "node:dns/promises";
+import type { gmail_v1 } from "googleapis";
 import { listCanonicalContacts, listDocuments, listSequenceProspects, type CanonicalContactRow } from "./db.js";
+import { isSelfEmail } from "./mom_logic.js";
 import { parseAddressList } from "./mail_helpers.js";
 import { assertTestSeam } from "./test_seam.js";
 
@@ -11,7 +13,6 @@ const GENERIC_LOCAL = new Set([
 const FREE_MAIL = new Set([
   "gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "icloud.com", "rediffmail.com",
 ]);
-const PERSON = "[\\p{Lu}][\\p{L}'-]{1,}";
 const CACHE_MS = 24 * 60 * 60 * 1000;
 const LOOKUP_MS = 4000;
 
@@ -140,24 +141,6 @@ export function neutralGreeting(email: string, ocrText?: string): string {
   return company ? `Hi ${company} team,` : "Hi,";
 }
 
-export function nameBesideAddress(ocrText: string | undefined, email: string): string | undefined {
-  if (!ocrText || !ocrText.toLowerCase().includes(email.toLowerCase())) {
-    return undefined;
-  }
-  const lines = ocrText.split(/\n/).map((line) => line.trim()).filter(Boolean);
-  const at = lines.findIndex((line) => line.toLowerCase().includes(email.toLowerCase()));
-  const nearby = lines.slice(Math.max(0, at - 4), at + 5);
-  for (const line of nearby) {
-    if (/@|\d|pvt|ltd|inc|llc|www\./i.test(line)) {
-      continue;
-    }
-    if (new RegExp(`^${PERSON}(?:\\s+${PERSON}){0,2}$`, "u").test(line)) {
-      return line;
-    }
-  }
-  return undefined;
-}
-
 function usableContactName(name: string | undefined, email: string): string | undefined {
   const clean = name?.trim() ?? "";
   const local = email.split("@")[0]?.toLowerCase() ?? "";
@@ -241,8 +224,11 @@ export function prospectNameForAddress(email: string): string | undefined {
   return usableContactName(prospect?.name, email);
 }
 
-export function contactNameForAddress(email: string): string | undefined {
+/** Names stored contacts give this exact address: those he confirmed, and the others whose
+ *  names came from a record. */
+export function contactNamesForAddress(email: string): { confirmed: string[]; recorded: string[] } {
   const want = email.toLowerCase();
+  const found = { confirmed: [] as string[], recorded: [] as string[] };
   for (const row of listCanonicalContacts()) {
     let emails: unknown;
     try {
@@ -258,10 +244,10 @@ export function contactNameForAddress(email: string): string | undefined {
     }
     const usable = usableContactName(row.display_name, email);
     if (usable) {
-      return usable;
+      (row.confirmed === 1 ? found.confirmed : found.recorded).push(usable);
     }
   }
-  return undefined;
+  return found;
 }
 
 // ---------------------------------------------------------------- greetings
@@ -269,10 +255,11 @@ export function contactNameForAddress(email: string): string | undefined {
 // Who an address is, and what to call them, is the model's reading of the thread and the
 // contact records, passed as structured recipient_names. Code never reads a name out of his
 // wording, and a name he only typed is not proof of who an address is. A greeting name must
-// be on a record for that exact address: a contact he confirmed, a contact named by Gmail,
-// the calendar or an account, a sequence prospect, the document the address came from, or
-// the thread's own headers. Otherwise the greeting is neutral, unless he dictated it word for
-// word (requested_greeting). Then the email's own first line is checked against all that.
+// be on a record for that exact address: a contact he confirmed (which comes first), or else
+// a contact named by Gmail, the calendar or an account, a sequence prospect, or the thread's
+// own headers. Documents give no names: OCR text holds no stated tie between a name and an
+// address, and a line near an address is not one. Records that disagree give no name. Then
+// the greeting is neutral, unless he dictated it word for word (requested_greeting).
 
 /** The model's claim: greet the person at this address by this name. */
 export interface RecipientNameClaim {
@@ -292,6 +279,12 @@ export const recipientNamesField = {
     },
     required: ["email", "name"],
   },
+} as const;
+
+export const greetingField = {
+  type: "string",
+  description:
+    'The greeting line on its own, exactly as the email should open ("Hi Priya,", "Hi all,"), or "" for no greeting. Keep it out of body: body starts after the greeting. Code checks this whole line against the recipients and puts it at the top.',
 } as const;
 
 export const requestedGreetingField = {
@@ -346,31 +339,45 @@ function nameMatches(candidate: string, known: readonly string[]): boolean {
   });
 }
 
-function recordNames(email: string, headerNames?: ReadonlyMap<string, readonly string[]>): string[] {
-  const found = [
-    nameBesideAddress(ocrTextForAddress(email), email),
-    contactNameForAddress(email),
-    prospectNameForAddress(email),
-    ...(headerNames?.get(email) ?? []),
-  ].map((name) => usableContactName(name, email)).filter((name): name is string => Boolean(name));
-  return [...new Set(found)];
+interface AddressRecords {
+  names: string[];
+  /** The disagreeing names, when the records don't agree on who this is. */
+  conflict?: string;
+}
+
+/** A contact he confirmed outranks every other record; otherwise every address-bound record
+ *  counts, and records naming different people (different first names) give no name. */
+function recordNames(email: string, headerNames?: ReadonlyMap<string, readonly string[]>): AddressRecords {
+  const agreed = (candidates: readonly (string | undefined)[]): AddressRecords => {
+    const names = [...new Set(candidates.map((name) => usableContactName(name, email)).filter((name): name is string => Boolean(name)))];
+    const people = new Set(names.map((name) => folded(name).split(" ")[0]));
+    return people.size > 1 ? { names: [], conflict: names.join(" / ") } : { names };
+  };
+  const contacts = contactNamesForAddress(email);
+  if (contacts.confirmed.length > 0) {
+    return agreed(contacts.confirmed);
+  }
+  return agreed([...contacts.recorded, prospectNameForAddress(email), ...(headerNames?.get(email) ?? [])]);
 }
 
 function recipientsOf(evidence: GreetingEvidence): { recipients: VerifiedRecipient[]; rejected: string[] } {
   const addresses = [...new Set([...evidence.to, ...evidence.cc].map((email) => email.trim().toLowerCase()).filter(Boolean))];
   const records = new Map(addresses.map((email) => [email, recordNames(email, evidence.headerNames)]));
   const recipients: VerifiedRecipient[] = addresses.map((email) => {
-    const names = [...records.get(email)!];
+    const names = [...records.get(email)!.names];
     return { email, names, ...(names[0] ? { greet: names[0].split(" ")[0]! } : {}) };
   });
   const rejected: string[] = [];
   for (const claim of evidence.claims ?? []) {
     const recipient = recipients.find((item) => item.email === claim.email);
-    const known = records.get(claim.email) ?? [];
+    const record = records.get(claim.email);
+    const known = record?.names ?? [];
     if (!recipient) {
       rejected.push(`${claim.name}: ${claim.email} is not a recipient of this email`);
     } else if (/[@\d]/.test(claim.name) || claim.name.length > 60) {
       rejected.push(`${claim.name}: not a name`);
+    } else if (record?.conflict) {
+      rejected.push(`${claim.name}: the records for ${claim.email} disagree (${record.conflict})`);
     } else if (known.length === 0) {
       rejected.push(`${claim.name}: no contact, thread or other record names ${claim.email}`);
     } else if (!nameMatches(claim.name, known)) {
@@ -417,10 +424,18 @@ export type GreetingCheck =
  * no greeting, a nameless one ("Hi all,") or the greeting he asked for word for word passes.
  */
 export function checkGreeting(body: string, evidence: GreetingEvidence): GreetingCheck {
+  return checkLine(body.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim() ?? "", evidence, false);
+}
+
+/**
+ * One greeting line. From a body (structured false) a line counts as a greeting only when it
+ * opens with a salutation; a greeting passed on its own (structured true) is a greeting by
+ * construction, so a bare name ("Priya,") is checked as one, and nothing in the body is read.
+ */
+function checkLine(current: string, evidence: GreetingEvidence, structured: boolean): GreetingCheck {
   const { recipients, rejected } = recipientsOf(evidence);
-  const current = body.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim() ?? "";
   const salutation = SALUTATION.exec(current);
-  if (!salutation) {
+  if (!current || (!salutation && !structured)) {
     return { ok: true, rejected };
   }
   const requested = evidence.requestedGreeting?.trim();
@@ -428,7 +443,7 @@ export function checkGreeting(body: string, evidence: GreetingEvidence): Greetin
   if (requested && folded(evidence.ownWords).includes(folded(requested)) && plain(current) === plain(requested)) {
     return { ok: true, rejected };
   }
-  const rest = salutation[2]!.replace(/[,.!:;\s]+$/g, "").trim();
+  const rest = (salutation ? salutation[2]! : current).replace(/[,.!:;\s]+$/g, "").trim();
   if (!rest) {
     return { ok: true, rejected };
   }
@@ -481,6 +496,92 @@ export function greetingRefusal(body: string, evidence: GreetingEvidence): strin
     return undefined;
   }
   return `Nothing changed: the greeting "${check.line}" names ${check.unverified.join(", ")}, who isn't verified as a recipient of this email (${evidence.to.join(", ")}).${check.rejected.length > 0 ? ` ${check.rejected.join("; ")}.` : ""} Change the greeting in the same call (for example to "${check.replacement}"), pass recipient_names when the thread or a contact record names that address, or pass requested_greeting when he dictated the greeting.`;
+}
+
+export type ComposedGreeting = { ok: true; body: string; note?: string } | { ok: false; refusal: string };
+
+/**
+ * The body with its greeting, from the structured greeting field when the model passed one:
+ * that line is checked whole and placed first, and body is taken as content after it. A new
+ * email ("replace") gets an unverified greeting replaced and reported; a revision ("refuse")
+ * is refused. "" means no greeting, by choice. With no greeting field, the body's own first
+ * line is checked as before.
+ */
+export function composeGreeting(
+  greeting: string | undefined,
+  body: string,
+  evidence: GreetingEvidence,
+  mode: "replace" | "refuse",
+): ComposedGreeting {
+  if (greeting === undefined) {
+    if (mode === "refuse") {
+      const refusal = greetingRefusal(body, evidence);
+      return refusal ? { ok: false, refusal } : { ok: true, body };
+    }
+    return { ok: true, ...enforceGreeting(body, evidence) };
+  }
+  const line = greeting.replace(/\s+/g, " ").trim();
+  const content = body.replace(/^\s*\n/, "");
+  if (!line) {
+    return { ok: true, body: content };
+  }
+  const check = checkLine(line, evidence, true);
+  const rejectedNote = check.rejected.length > 0 ? ` Names not used: ${check.rejected.join("; ")}.` : "";
+  if (check.ok) {
+    return { ok: true, body: `${line}\n\n${content}`, ...(rejectedNote ? { note: rejectedNote.trim() } : {}) };
+  }
+  if (mode === "refuse") {
+    return {
+      ok: false,
+      refusal: `Nothing changed: the greeting "${line}" names ${check.unverified.join(", ")}, who isn't verified as a recipient of this email (${evidence.to.join(", ")}).${check.rejected.length > 0 ? ` ${check.rejected.join("; ")}.` : ""} Pass greeting "${check.replacement}" (or "" for none), recipient_names when the thread or a contact record names that address, or requested_greeting when he dictated the greeting.`,
+    };
+  }
+  return {
+    ok: true,
+    body: `${check.replacement}\n\n${content}`,
+    note: `Greeting changed from "${line}" to "${check.replacement}": ${check.unverified.join(", ")} isn't verified as a recipient of this email.${rejectedNote}`,
+  };
+}
+
+/**
+ * Names the thread's own headers give addresses, from messages that aren't drafts: each
+ * sender's display name for its own address, and the To and Cc names on mail others sent.
+ * Names on mail from his own mailbox were written on his side, possibly by Aadi, so they
+ * aren't evidence of who an address is.
+ */
+export function headerIdentityNames(messages: readonly { from: string; to: string; cc: string }[]): Map<string, string[]> {
+  const names = new Map<string, string[]>();
+  const add = (box: { email: string; name?: string }) => {
+    const name = box.name?.trim();
+    if (!name || name.includes("@")) return;
+    const email = box.email.toLowerCase();
+    names.set(email, [...new Set([...(names.get(email) ?? []), name])]);
+  };
+  for (const message of messages) {
+    const senders = parseAddressList(message.from);
+    senders.forEach(add);
+    if (senders.length > 0 && senders.every((box) => !isSelfEmail(box.email))) {
+      [...parseAddressList(message.to), ...parseAddressList(message.cc)].forEach(add);
+    }
+  }
+  return names;
+}
+
+/** headerIdentityNames for one thread of one mailbox: a single metadata read of that thread. */
+export async function threadIdentityNames(gmail: gmail_v1.Gmail, threadId: string): Promise<Map<string, string[]>> {
+  const { data } = await gmail.users.threads.get({
+    userId: "me",
+    id: threadId,
+    format: "metadata",
+    metadataHeaders: ["From", "To", "Cc"],
+  });
+  const value = (message: gmail_v1.Schema$Message, name: string) =>
+    message.payload?.headers?.find((item) => item.name?.toLowerCase() === name.toLowerCase())?.value ?? "";
+  return headerIdentityNames(
+    (data.messages ?? [])
+      .filter((message) => !message.labelIds?.includes("DRAFT"))
+      .map((message) => ({ from: value(message, "From"), to: value(message, "To"), cc: value(message, "Cc") })),
+  );
 }
 
 function levenshtein(left: string, right: string): number {

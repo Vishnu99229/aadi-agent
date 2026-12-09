@@ -155,7 +155,7 @@ log("- parity: every old slash command's capability is a tool the model can call
   // A schedule-only email's edits (once read from his words by the pre-route) are a structured tool.
   check(toolOwnership("edit_scheduled_email")?.owner === "email" && toolOwnership("edit_scheduled_email")?.effect === "external" && !(FORWARDED_TOOLS as readonly string[]).includes("edit_scheduled_email"),
     "edit_scheduled_email: the Email Agent's, an external effect (own turn only), never offered on a forward");
-  const noConfirmation = tools.edit_scheduled_email!.handler({ subject: "x" }, { ...ownTurn("change the subject to x"), confirmation: undefined }) as string;
+  const noConfirmation = await tools.edit_scheduled_email!.handler({ subject: "x" }, { ...ownTurn("change the subject to x"), confirmation: undefined }) as string;
   check(/only Vishnu's own message/.test(noConfirmation), "without his own message it changes nothing");
 }
 

@@ -52,7 +52,7 @@ import { addressIn } from "./command_logic.js";
 
 const TYPED_ADDRESS = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
 import { sameConversation } from "./subject_logic.js";
-import { greetingNames, greetingRefusal, type RecipientNameClaim } from "./email_grounding.js";
+import { composeGreeting, greetingNames, threadIdentityNames, type RecipientNameClaim } from "./email_grounding.js";
 
 const TICK_INTERVAL_MS = 60 * 1000;
 const TICK_TIMEOUT_MS = 5 * 60 * 1000;
@@ -461,25 +461,52 @@ export function cancelScheduledSendFromTool(
  * the change in one write, or reports it as too late. A new address is still held for his
  * Confirm at send time. Nothing is sent here.
  */
-export function editScheduledSendFromTool(
-  input: {
-    target?: string;
-    subject?: string;
-    body?: string;
-    to?: readonly string[];
-    cc?: readonly string[];
-    recipientNames?: readonly RecipientNameClaim[];
-    /** The greeting he dictated in this message, copied exactly. */
-    requestedGreeting?: string;
-  },
+export async function editScheduledSendFromTool(
+  input: ScheduledEditInput,
   turn: Pick<ToolTurn, "confirmation" | "userText">,
-): string {
+): Promise<string> {
+  const first = editScheduledSend(input, turn);
+  if (typeof first === "string") return first;
+  // The greeting check needs the reply's thread: read once, in that email's own mailbox,
+  // then the edit is decided again from the current rows, so nothing is written before it.
+  let names = new Map<string, string[]>();
+  try {
+    names = await threadIdentityNames(gmailClient(await getGoogleAccount(first.account)), first.threadId);
+  } catch (error) {
+    console.log(`edit_scheduled_email: thread names unavailable (${error instanceof Error ? error.name : "UnknownError"})`);
+  }
+  const second = editScheduledSend(input, turn, names);
+  return typeof second === "string" ? second : toolOutcome("failed", "Nothing changed: the scheduled email could not be checked. Try again.");
+}
+
+interface ScheduledEditInput {
+  target?: string;
+  subject?: string;
+  body?: string;
+  to?: readonly string[];
+  cc?: readonly string[];
+  recipientNames?: readonly RecipientNameClaim[];
+  /** The greeting he dictated in this message, copied exactly. */
+  requestedGreeting?: string;
+  /** The greeting line on its own, with body as the email after it; "" for none. */
+  greeting?: string;
+}
+
+/** The edit itself, or the thread it must read first when the greeting check needs names. */
+function editScheduledSend(
+  input: ScheduledEditInput,
+  turn: Pick<ToolTurn, "confirmation" | "userText">,
+  threadNames?: Map<string, string[]>,
+): string | { account: CommandRequest["account"]; threadId: string } {
   allowOwnerChatCancelScheduledSend(turn.confirmation);
   const chatId = turn.confirmation!.chatId;
   const subject = input.subject?.trim() || undefined;
-  const body = input.body?.trim() ? input.body : undefined;
+  let body = input.body?.trim() ? input.body : undefined;
   if (!subject && !body && !input.to?.length && !input.cc) {
     return toolOutcome("refused", "Nothing changed: give subject, body, to or cc.");
+  }
+  if (input.greeting !== undefined && !body) {
+    return toolOutcome("refused", "Nothing changed: pass greeting together with body (the body without its greeting).");
   }
   const rows = listOpenScheduledSends();
   const list = (items: readonly ScheduledSendRecord[]) => items.map((row) => `- ${row.item_text}`).join("\n");
@@ -526,7 +553,7 @@ export function editScheduledSendFromTool(
   if (typeof cc === "string") return toolOutcome("refused", cc);
   if (to && to.length === 0) return toolOutcome("refused", "Nothing changed: a scheduled email needs at least one recipient.");
   // A finished copy goes out as written, so its greeting is checked here, when what it
-  // depends on changes: the recipients, or the greeting line itself.
+  // depends on changes: the recipients, or the greeting itself.
   const saved = request as CommandRequest & { finalBody?: unknown };
   const previous = typeof saved.finalBody === "string" ? saved.finalBody : "";
   const finished = body ?? previous;
@@ -539,20 +566,25 @@ export function editScheduledSendFromTool(
     const same = (left: readonly string[], right: readonly string[]) => [...left].sort().join(",") === [...right].sort().join(",");
     const recipientsChanged = !same(beforeTo, nextTo) || !same(beforeCc, nextCc);
     const firstLine = (text: string) => text.split(/\r?\n/).find((line) => line.trim())?.trim() ?? "";
-    if (recipientsChanged || firstLine(finished) !== firstLine(previous)) {
+    if (input.greeting !== undefined || recipientsChanged || firstLine(finished) !== firstLine(previous)) {
+      if (request.threadId && !threadNames) {
+        return { account: request.account, threadId: request.threadId };
+      }
       const slotClaims = [...(request.to ?? []), ...(request.cc ?? [])].flatMap((slot) =>
         slot.mailbox?.email && slot.mailbox.name && !slot.mailbox.name.includes("@")
           ? [{ email: slot.mailbox.email.toLowerCase(), name: slot.mailbox.name }]
           : []);
-      const refusal = greetingRefusal(finished, {
+      const composed = composeGreeting(input.greeting, finished, {
         to: nextTo,
         cc: nextCc,
         ownWords: `${request.ownWords ?? ""}\n${turn.userText ?? ""}`,
         claims: [...(input.recipientNames ?? []), ...(request.recipientNameClaims ?? []), ...slotClaims],
+        ...(threadNames ? { headerNames: threadNames } : {}),
         keptNames: recipientsChanged ? [] : greetingNames(previous),
         ...(input.requestedGreeting?.trim() ? { requestedGreeting: input.requestedGreeting.trim() } : {}),
-      });
-      if (refusal) return toolOutcome("refused", refusal);
+      }, "refuse");
+      if (!composed.ok) return toolOutcome("refused", composed.refusal);
+      if (body !== undefined) body = composed.body;
     }
   }
   const sync = applyToSchedule(row.id, {

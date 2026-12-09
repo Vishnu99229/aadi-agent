@@ -18,7 +18,7 @@ import { photoRecipientForNewEmail } from "../email_references.js";
 import { dropSelf, toAddressList } from "./draft_reply.js";
 import type { ToolTurn } from "./index.js";
 import { emailProviderRead, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget } from "../email_outcomes.js";
-import { enforceGreeting, parseRecipientNameClaims, recipientNamesField, requestedGreetingField } from "../email_grounding.js";
+import { composeGreeting, greetingField, parseRecipientNameClaims, recipientNamesField, requestedGreetingField } from "../email_grounding.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -65,6 +65,10 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
           "True only when Vishnu explicitly asked to send this email in this chat turn (for example 'send an email to X' or 'email X saying Y'). Omit or false when he asked to draft it first.",
       },
       recipient_names: recipientNamesField,
+      greeting: {
+        ...greetingField,
+        description: `${greetingField.description} Always pass it (or "") rather than writing a greeting into body. For an exact recreation the card is used as it was, greeting included.`,
+      },
       requested_greeting: requestedGreetingField,
     },
     required: ["to", "subject", "body"],
@@ -84,6 +88,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     recreate_discarded_draft?: unknown;
     recipient_names?: unknown;
     requested_greeting?: unknown;
+    greeting?: unknown;
   };
   const closed = sentEmailBoundary(turn);
   if (closed) return closed;
@@ -98,7 +103,11 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   if (values.recreate_discarded_draft !== undefined) {
     const bound = recreationBoundary(turn, values.recreate_discarded_draft, {
       to: selectedTo, cc: values.cc === undefined ? undefined : copyHeaders,
-      subject: values.subject, body: values.body, account: values.account === "personal" ? "personal" : "work",
+      subject: values.subject,
+      body: typeof values.greeting === "string" && values.greeting.trim() && typeof values.body === "string"
+        ? `${values.greeting.trim()}\n\n${values.body}`
+        : values.body,
+      account: values.account === "personal" ? "personal" : "work",
     });
     if ("refused" in bound) return bound.refused;
     recreation = bound.bound;
@@ -161,13 +170,14 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   // recipients verified for these addresses.
   let greetingNote = "";
   if (!recreation) {
-    const grounded = enforceGreeting(body, {
+    const grounded = composeGreeting(typeof values.greeting === "string" ? values.greeting : undefined, body, {
       to: parseAddressList(toHeader).map((box) => box.email),
       cc: parseAddressList(ccHeader).map((box) => box.email),
       ownWords: turn.userText ?? "",
       claims: parseRecipientNameClaims(values.recipient_names),
       ...(typeof values.requested_greeting === "string" ? { requestedGreeting: values.requested_greeting } : {}),
-    });
+    }, "replace");
+    if (!grounded.ok) throw new Error(grounded.refusal);
     body = grounded.body;
     greetingNote = grounded.note ?? "";
     noteEmailNotice(greetingNote);

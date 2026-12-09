@@ -208,6 +208,8 @@ ${note.content}
 People involved: ${note.people}`;
 
   const reply = await runAgent(instruction, {
+    // A button tap with notes as data: the notes never count as his instruction or consent.
+    guardText: "",
     saveUserMessage: false,
     task: "drafting",
     modelRole: JOB.notes,
