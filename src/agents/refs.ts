@@ -141,6 +141,14 @@ export function fromContextRef(ref: ContextRef): ResourceRef | undefined {
 
 const EMAIL_ID = /\b(?:id|message[_ ]id)["':\s]+([0-9a-f]{12,20})\b/gi;
 const ACCOUNT_TAG = /\[(work|personal)\]/i;
+/** One message record's mailbox and id: "account" before "id" within the same JSON object. */
+const EMAIL_RECORD = /"account"\s*:\s*"(work|personal)"[^{}]*?"id"\s*:\s*"([0-9a-f]{12,20})"/gi;
+/**
+ * read_email's own header, written before the sender's headers (From onward) and the body:
+ * its mailbox tag, its message record and the thread. The first match is the real one; a
+ * copy quoted in the body comes after it.
+ */
+const READ_EMAIL_HEADER = /^Account: [^\n]*\nTag: (work|personal)\nMessage record: (\{[^\n]*\})\n(?:Thread ID: ([^\n]*)\n)?From: /m;
 const DOCUMENT_ID = /\bdocument(?:[_ ]id)?["':\s#]+(\d{1,9})\b/gi;
 const BUILD_ID = /\bbuild(?:[_ ]id)?["':\s#]+(\d{1,9})\b/gi;
 const DRAFT_ID = /\bdraft[_ ]id["':\s]+([A-Za-z0-9_-]{6,40})\b/gi;
@@ -152,9 +160,17 @@ const DRAFT_ID = /\bdraft[_ ]id["':\s]+([A-Za-z0-9_-]{6,40})\b/gi;
  */
 export function extractRefs(text: string, limit = 12): ResourceRef[] {
   const out = new Set<ResourceRef>();
-  const account = ACCOUNT_TAG.exec(text)?.[1]?.toLowerCase() ?? "work";
+  // search_emails and read_email give each message's mailbox in its own record, not as a
+  // [tag]; without it a personal message became email:work:…, which read_email can't open.
+  const mailboxes = emailMailboxes(text);
+  // An id with no record of its own (one mentioned in an email's text) takes the one
+  // mailbox the records agree on, before any [tag] in the text, which could be the body's.
+  const recorded = new Set(mailboxes.values());
+  const account = recorded.size === 1
+    ? [...recorded][0]!
+    : ACCOUNT_TAG.exec(text)?.[1]?.toLowerCase() ?? "work";
   for (const match of text.matchAll(EMAIL_ID)) {
-    out.add(makeRef("email", match[1]!, { account }));
+    out.add(makeRef("email", match[1]!, { account: mailboxes.get(match[1]!) ?? account }));
   }
   for (const match of text.matchAll(DOCUMENT_ID)) {
     out.add(makeRef("document", match[1]!));
@@ -166,6 +182,62 @@ export function extractRefs(text: string, limit = 12): ResourceRef[] {
     out.add(makeRef("draft", match[1]!));
   }
   return [...out].slice(0, limit);
+}
+
+/**
+ * The mailbox of each message id, from the tool's own records. A read_email result is read
+ * from its header alone (READ_EMAIL_HEADER): the message and its thread take the header's
+ * mailbox, and nothing after it, such as records quoted in the body, is read. Otherwise a
+ * result that is JSON (search_emails' list) is read as data, where text inside a field
+ * can't pose as a field. Only when neither gives a mailbox is the text matched by pattern.
+ * The first mailbox found for an id stands, so later text never replaces it.
+ */
+function emailMailboxes(text: string): Map<string, string> {
+  const mailboxes = new Map<string, string>();
+  const note = (record: unknown): void => {
+    if (!record || typeof record !== "object") {
+      return;
+    }
+    const { id, account } = record as { id?: unknown; account?: unknown };
+    if (typeof id === "string" && typeof account === "string" && /^(work|personal)$/i.test(account) && !mailboxes.has(id)) {
+      mailboxes.set(id, account.toLowerCase());
+    }
+  };
+  const header = READ_EMAIL_HEADER.exec(text);
+  if (header) {
+    const record = parseJson(header[2]!) as { id?: unknown; account?: unknown } | undefined;
+    // The record's account is read_email's own mailbox id; the Tag line says the same.
+    const account = typeof record?.account === "string" && /^(work|personal)$/i.test(record.account)
+      ? record.account
+      : header[1]!;
+    note({ id: record?.id, account });
+    const thread = header[3]?.trim();
+    if (thread && /^[0-9a-f]{12,20}$/i.test(thread)) {
+      note({ id: thread, account });
+    }
+    return mailboxes;
+  }
+  const trimmed = text.trim();
+  if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+    const whole = parseJson(trimmed);
+    for (const record of Array.isArray(whole) ? whole : [whole]) {
+      note(record);
+    }
+  }
+  if (mailboxes.size === 0) {
+    for (const match of text.matchAll(EMAIL_RECORD)) {
+      note({ account: match[1], id: match[2] });
+    }
+  }
+  return mailboxes;
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
 }
 
 /** How a reference is shown to an agent: what it is and, if allowed, how to open it. */

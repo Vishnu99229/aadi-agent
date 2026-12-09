@@ -100,7 +100,25 @@ DeepSeek reports cache-read tokens; Gemini cache rates are zero in config. Tool 
 
 `planHistoryWindow` in `src/chat_history.ts` then shrinks that window until `remaining.length <= keepMax` **and** estimated tokens `<= 8000`, taking up to `HISTORY_FOLD` (10) oldest remaining rows per block and always leaving at least one. So the **raw** turns in the LLM request are at most 30 messages **and** under ~8000 estimated tokens (4 chars ≈ 1 token). Already-folded ids (`conversation_summary_until_id`) are excluded via `message.id > untilId` before that loop. Tool rows longer than `TOOL_STUB_MIN_CHARS` (1500) are stubbed unless two or fewer user messages follow them.
 
-**(b) Fold behaviour — re-folded (summary-of-summary), not truncated.** `summariseOlderMessages` in `src/agent.ts` summarises each successful block **together with the previous stored summary** (`buildSummarizerInput` in `src/chat_history.ts` prefixes `Previous summary:` when one exists, then `New turns:`), then the result **replaces** `conversation_summary` and advances `conversation_summary_until_id`. Older raw rows are not truncated in place; they stay in `messages` but are skipped on later turns by `until_id`. Before summarising, `buildSummarizerInput` caps each message at `TOOL_STUB_MIN_CHARS` (1500) characters and applies `redactAllSecrets` per message and to the joined input; the summary output is also passed through `redactAllSecrets`. The merged summary is injected as `Earlier conversation summary:` in `system.dynamic`. If a fold LLM call fails, later blocks in that turn are skipped (`break`); already-written summary/`until_id` stay.
+**(b) Fold behaviour — re-folded (summary-of-summary), not truncated.** `summariseOlderMessages` in `src/agent.ts` summarises each successful block **together with the previous stored summary** (`buildSummarizerInput` in `src/chat_history.ts` prefixes `Previous summary:` when one exists, then `New turns:`), then the result **replaces** `conversation_summary` and advances `conversation_summary_until_id`. Older raw rows are not truncated in place; they stay in `messages` but are skipped on later turns by `until_id`. Before summarising, each tool row becomes its call line, with no result text (`summarizerTurns`, PR #70). Then `buildSummarizerInput` caps each message at `TOOL_STUB_MIN_CHARS` (1500) characters and applies `redactAllSecrets` per message and to the joined input; the summary output is also passed through `redactAllSecrets`. The merged summary is injected as `Earlier conversation summary:` in `system.dynamic`. If a fold LLM call fails, later blocks in that turn are skipped (`break`); already-written summary/`until_id` stay.
+
+**(d) Tool rows are records, not replies (PR #70).** A `tool` row is the stored result of a tool call (`saveMessage("tool", …)` in the loop), not something Aadi said.
+- `storedToLlmMessages` in `src/agent.ts` gives the model only his messages and the replies he was shown.
+- `system.dynamic` gets a code-written log of the window's tool calls (`toolRecordsContext` in `src/chat_history.ts`, built in `historyForAgent` from the stored rows). Each line has the tool, when it ran, the time tag of the message of his it came after, and the ids `extractRefs` finds (`email:`, `draft:`, `document:`, `build:`).
+- No result text is shown. A result can be outside text (an email, a web page), and the system context carries the weight of Aadi's own instructions.
+- Content needed now is opened with a tool this turn, so it returns as a tool result. Specialists and the recent-upload line already work this way.
+- Before this, a tool row was merged into the next assistant turn. On 9 Dec 2026, DeepSeek copied a stored `update_memory` result (`{"id":59,"updated":true,…}`) into a reply as `{"id":61,"updated":true}`.
+- Specialists' windows already dropped tool rows for references (`historyForSpecialist`). Since PR #70 their references come from the stored rows, before any stub. A hand-off keeps that window and its references.
+- Summaries follow the same rule. `summariseOlderMessages` writes from `summarizerTurns(block)`:
+  - his messages and the replies he saw, as stored, with their confirmation lines and draft cards;
+  - each tool row as its log line with references, never its result.
+- The fold uses the stored rows, so references survive stubbing.
+- `extractRefs` takes each email's mailbox from the tool's own metadata:
+  - for `read_email`, its header alone (`Account`, `Tag`, `Message record`, `Thread ID`, before From and the body), for the message and its thread;
+  - for `search_emails`, its JSON;
+  - otherwise a pattern.
+- Records quoted in a body never affect it. Before, every email reference said `work`.
+- What can still be retrieved, and what is no longer available: `docs/PR70_HISTORICAL_CONTEXT.md`.
 
 **(c) `messages` is not searchable.** Runtime reads of the `messages` table go only through `getRecentMessages` (agent lookback; outbound last-assistant check). There is no SQL search, FTS, or tool that queries chat history. `search_memories` / `search_notes` / `search_qa_bank` hit other tables. Clearing the conversation history (`run_maintenance` `clear_conversation_history`, on his tap; `clearMessages`) deletes all `messages` rows and the two summary settings.
 
