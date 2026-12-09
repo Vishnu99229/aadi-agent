@@ -263,8 +263,8 @@ Termux:Boot starts the phone's services after a reboot. The only file it may fin
 ~/.termux/
   boot/start-aadi.sh     the only file here (scripts/phone-boot.sh)
   boot-logs/             boot.log (rotated once to boot.log.1 at 1 MB), tailscale-reconnect.lock
-  boot-backups/<time>/   what the installer or the migration replaced or moved out of boot/
-  boot-staging/          the installer's upload, checked before it is moved into boot/
+  boot-backups/<time>.<random>/   what an install replaced or moved out of boot/
+  boot-staging/          install.lock, one mktemp file per install, the Mac's upload.<random>/
 ```
 
 On every boot, `start-aadi.sh`:
@@ -289,13 +289,31 @@ npm run phone:install-boot                    # Mac
 npm run phone:install-boot -- --move-unknown  # also move entries it does not know
 ```
 
-1. It checks the repo's `scripts/phone-boot.sh` (`sh -n`) and refuses one that still starts `~/aadi-agent`. Then it prints the diff against the phone's copy.
-2. It uploads to `~/.termux/boot-staging/`, never into `boot/`, and checks the sha256 and syntax there.
-3. It looks at every entry in `boot/`, dotfiles included. Leftovers of earlier installs (`start-aadi.sh.*`, such as `start-aadi.sh.bak.<time>`, and the old `tailscale-am.log`) are moved to `boot-backups/<time>/`. Any other entry stops the install before anything changes, unless `--move-unknown` is given.
-4. If the installed `start-aadi.sh` already has the same sha256, it is left as it is and no backup is made. Otherwise the old one is copied to `boot-backups/<time>/` and the new one replaces it with a single `mv` on the same filesystem. A reboot at any moment sees either the whole old file or the whole new one.
-5. It confirms `boot/` holds only `start-aadi.sh`.
+The Mac checks the repo's `scripts/phone-boot.sh` (`sh -n`), refuses one that still starts
+`~/aadi-agent`, and prints the diff against the phone's copy. It uploads the script and
+`scripts/phone/install-boot.sh` into a fresh `mktemp -d` folder,
+`boot-staging/upload.<random>/`, runs the installer there, and removes the folder
+afterwards whatever the outcome. The migration runs the same `install-boot.sh` on the
+release's `scripts/phone-boot.sh` (below). `install-boot.sh`:
 
-Running it again with nothing changed prints "Nothing changed" and writes nothing.
+1. Refuses, changing nothing in `boot/`, when any of these hold:
+   - `flock`, `sha256sum`, `mktemp`, `df` or `awk` is missing;
+   - `boot-staging/` and `boot/` are not on one filesystem, so the final rename would not be atomic;
+   - another install holds `boot-staging/install.lock` for more than 30 s.
+2. Holding that lock, it copies the source into its own `mktemp` file in `boot-staging/`, so two installs, or an interrupted one, never share a staging file. It checks the copy's sha256 against the one the caller computed, then `sh -n` and the `~/aadi-agent` guard. A failed copy (for example a full disk) is a refusal. The staging file is removed on every exit, including a hang-up or interrupt.
+3. It looks at every entry in `boot/`, dotfiles included. Any entry it does not know refuses the install before anything changes, unless `--move-unknown` is given. Leftovers of earlier installs are moved to a new `boot-backups/<time>.<random>/`: `start-aadi.sh.*` (such as `start-aadi.sh.bak.<time>` or the migration's old `start-aadi.sh.new`) and the old `tailscale-am.log`.
+4. If the installed `start-aadi.sh` is a regular file with the same sha256, it is left as it is, with no backup. Otherwise the old one is copied into the backup folder, then the staged file replaces it with one `mv` (a rename on one filesystem), with `sync` before and after. A reboot at any moment sees either the whole old file or the whole new one. A failure after a change says what was already moved and where. Running it again goes on from there.
+5. It verifies the result: `start-aadi.sh` is a regular file with the expected sha256, and `boot/` holds nothing else.
+
+Running it again with nothing changed prints "Nothing changed" and changes nothing in
+`boot/` or `boot-backups/`.
+
+### Starting Aadi by hand
+
+`npm run phone:resume` starts `~/aadi/current/scripts/phone/supervise.sh` in tmux session
+`aadi`, unless the session exists. Like the boot script, it has no fallback to
+`~/aadi-agent`. It refuses, starting nothing, when tmux is missing or `~/aadi/current` has
+no `supervise.sh` or `dist/index.js`, and it says so when `supervisor/hold` is set.
 
 ### Why removing the execute permission is not enough
 
@@ -331,7 +349,7 @@ quiet moment, exactly as every deploy before this layout did:
 1. **One-time owner step:** with no message of yours being handled and no scheduled send or sequence step due in the next minutes, run `npm run phone:pause`. It closes tmux session `aadi`, and the hangup ends the old loop and Aadi.
 2. `npm run deploy -- --migrate <sha>`. While anything of the old Aadi runs, it refuses, touching nothing, and names this step. Otherwise:
    1. It takes `deploy.lock` for the whole run, and builds `releases/<sha>` (reused if already built).
-   2. It installs the release-aware boot script, keeping the old one in `~/.termux/boot-backups/migration-<time>/` (outside the boot folder; see "Boot"). After that, no reboot can start the old folder on its older database. Before the switch a reboot starts no Aadi at all.
+   2. It installs the release-aware boot script with `install-boot.sh` (see "Boot"). It compares the installed file's sha256 with the release's `scripts/phone-boot.sh`, not merely whether it mentions the supervisor. The old script and every leftover boot file go to `~/.termux/boot-backups/`, and the install is refused if `boot/` holds anything unknown. After that, no reboot can start the old folder on its older database. Before the switch a reboot starts no Aadi at all.
    3. It copies every runtime file and compares checksums: `.env*`, the Google credential and token files, the heartbeat, and the old deploy result files. The originals are kept.
    4. It moves `aadi.db` only through SQLite's backup API, then compares `integrity_check` and the row count of every table. A hot journal left by the stop is recovered by SQLite first, as the old Aadi's next start would. A copy from an earlier attempt of an older database is set aside as `aadi.db.unused-<time>`, never deleted.
    5. The release checks a copy of the database, as in a deploy: unresolved writes are reported, and it refuses only if the release would repeat one.

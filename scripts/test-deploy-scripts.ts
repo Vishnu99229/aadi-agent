@@ -929,8 +929,12 @@ await section("the migration refuses on a token-file mismatch", () => {
   rmSync(join(lab.data, "aadi.db"));
   const sha = "c".repeat(40);
   fakeRelease(lab, sha, [0, 1], new Date());
-  const boot = join(lab.dir, "start-aadi.sh");
-  writeFileSync(boot, "sh $HOME/aadi/current/scripts/phone/supervise.sh\n");
+  // The release-aware boot script is already installed, alone in its folder.
+  mkdirSync(join(lab.releases, sha, "scripts"));
+  copyFileSync(join(ROOT, "scripts/phone-boot.sh"), join(lab.releases, sha, "scripts/phone-boot.sh"));
+  mkdirSync(join(lab.dir, "boot"));
+  const boot = join(lab.dir, "boot/start-aadi.sh");
+  copyFileSync(join(ROOT, "scripts/phone-boot.sh"), boot);
   const migrateBin = join(lab.dir, "migrate-bin");
   mkdirSync(migrateBin);
   // No old tmux session and no old process: nothing to stop.
