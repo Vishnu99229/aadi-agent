@@ -1,4 +1,6 @@
 import type { LlmTool } from "../llm.js";
+import { confirmAction } from "../receipt.js";
+import { quoted } from "../confirm_text.js";
 import {
   getReminder,
   transitionReminderStatus,
@@ -51,6 +53,7 @@ export function handler(input: unknown): string {
   }
 
   console.log(`Reminder ${reminder.id}: status -> cancelled`);
+  confirmAction(`Reminder cancelled: ${quoted(reminder.text)}.`);
   return JSON.stringify({
     id: reminder.id,
     tag: reminder.tag,

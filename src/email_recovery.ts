@@ -11,6 +11,7 @@ import {
   type EmailExecutionFacts, type EmailExecutionTarget, type EmailFailureReason, type EmailTurnOutcomes,
 } from "./email_outcomes.js";
 import type { ToolTurn } from "./tools/index.js";
+import { failureLine } from "./turn_outcomes.js";
 
 /** @deprecated Prefer EmailExecutionTarget. */
 export type EmailExecutionRecord = EmailExecutionTarget;
@@ -285,6 +286,26 @@ function legacyFailure(message: string): EmailFailureReason | undefined {
   return "refused";
 }
 
+/**
+ * Failure reasons whose plain-text tool results are written for the model (an argument to
+ * pass, a draft id it got wrong, another tool to use), not for him. He is shown a plain
+ * line for these; the model still gets the tool's own text.
+ */
+const MODEL_FACING_REASONS: ReadonlySet<EmailFailureReason> = new Set(["input_needed", "draft_missing", "refused"]);
+
+/**
+ * What he is shown for a failed email write. A designed EmailOperationError message as
+ * written. Otherwise the tool's own text, except when it is a crash (the dispatcher's
+ * "Tool failed: <exception>") or written for the model: then a plain line for the action.
+ */
+function ownerMessage(tool: string, reason: EmailFailureReason, content: string, failure?: EmailOperationError, isError?: boolean): string {
+  if (failure) return failure.message;
+  const crashed = Boolean(isError) && content.startsWith("Tool failed:");
+  if (!crashed && !MODEL_FACING_REASONS.has(reason) && content.trim()) return content;
+  return failureLine({ name: tool, effect: "external", status: reason === "write_unconfirmed" ? "uncertain" : "refused" })
+    ?? "One of the changes I tried didn't go through.";
+}
+
 export function emailRecoveryFor(
   tool: string,
   input: unknown,
@@ -297,7 +318,10 @@ export function emailRecoveryFor(
   if (!hasEmailRecovery(tool)) return undefined;
   const reason = failure?.reason ?? (isError && !content.trim() ? "input_needed" : legacyFailure(content));
   if (!reason) return undefined;
-  const userMessage = failure?.message ?? content;
+  /** The tool's own words, for the model's next step. */
+  const detail = failure?.message ?? content;
+  /** What he is shown. */
+  const userMessage = ownerMessage(tool, reason, content, failure, isError);
   // A refused grant must not disclose records for identifiers guessed by a caller.
   if (reason === "not_authorized") return {
     reason, state: { status: "not_authorized", tool }, terminal: true, read_only: false,
@@ -380,7 +404,7 @@ export function emailRecoveryFor(
   if (readOnly) next = draftId && tool === "update_draft" && !uncertainty ? readDraft : search;
   else if (reason === "approval_required") next = { owner_input: tool === "start_sequence" ? "Wait for Vishnu to tap Start." : "Wait for Vishnu to tap Send or Confirm on the shown card." };
   else if (reason === "choice_required" && choice) next = { owner_input: "Wait for Vishnu to choose the intended address on the posted card." };
-  else if (reason === "choice_required" || reason === "input_needed") next = { owner_input: userMessage.replace(/\bTry again\./gi, "").trim() };
+  else if (reason === "choice_required" || reason === "input_needed") next = { owner_input: detail.replace(/\bTry again\./gi, "").trim() };
   else if (reason === "card_not_shown" && draftId) next = draft?.telegram_message_id
     ? { tool: "resend_draft_card", arguments: { draft_id: draftId } }
     : readDraft;
@@ -388,7 +412,7 @@ export function emailRecoveryFor(
   else if ((reason === "provider_read_failed" || reason === "provider_rejected" || reason === "body_not_read") && draftId && status !== "superseded" && status !== "discarded") next = readDraft;
   else if (reason === "refused" || reason === "excluded" || reason === "already_handled") {
     next = { owner_input: reason === "excluded" ? "A different eligible thread in work Sent mail is required."
-      : reason === "already_handled" ? "No further confirmation is needed for this command." : userMessage };
+      : reason === "already_handled" ? "No further confirmation is needed for this command." : detail };
   } else next = search;
   return {
     reason, state, next, read_only: readOnly,

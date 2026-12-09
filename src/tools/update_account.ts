@@ -1,4 +1,5 @@
 import type { LlmTool } from "../llm.js";
+import { confirmAction } from "../receipt.js";
 import { getAccount, updateAccount } from "../db.js";
 import {
   accountRelationshipAndStage,
@@ -160,6 +161,7 @@ export function handler(input: unknown, turn?: ToolTurn): string {
     viaPartnerId,
   });
   console.log(`Account ${id}: updated`);
+  if (updated) confirmAction(`Account updated: ${updated.name}.`);
   return JSON.stringify({
     id: updated?.id,
     name: updated?.name,

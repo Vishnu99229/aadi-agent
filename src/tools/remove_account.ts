@@ -1,4 +1,5 @@
 import type { LlmTool } from "../llm.js";
+import { confirmAction } from "../receipt.js";
 import { getAccount, removeAccount } from "../db.js";
 import { findAccountByName, formatAccountListLine } from "../account_logic.js";
 import { decodedAccounts } from "../accounts.js";
@@ -22,7 +23,8 @@ export function handler(input: unknown): string {
   const values = input as { id?: unknown; name?: unknown };
 
   if (typeof values.id === "number" && Number.isSafeInteger(values.id) && values.id > 0) {
-    if (!getAccount(values.id)) {
+    const existing = getAccount(values.id);
+    if (!existing) {
       return JSON.stringify({
         removed: false,
         reason: "not_found",
@@ -31,6 +33,7 @@ export function handler(input: unknown): string {
     }
     removeAccount(values.id);
     console.log(`Account ${values.id}: removed`);
+    confirmAction(`Account removed: ${existing.name}.`);
     return JSON.stringify({ id: values.id, removed: true });
   }
 
@@ -58,5 +61,6 @@ export function handler(input: unknown): string {
   const id = matches[0]!.id;
   removeAccount(id);
   console.log(`Account ${id}: removed`);
+  confirmAction(`Account removed: ${matches[0]!.name}.`);
   return JSON.stringify({ id, name: matches[0]!.name, removed: true });
 }

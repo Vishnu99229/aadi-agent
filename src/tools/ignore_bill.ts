@@ -19,7 +19,7 @@ import {
 } from "../ignore_pending.js";
 import { addOneMonthYmd } from "../bill_cycle.js";
 import type { ToolTurn } from "./index.js";
-import { toolOutcome } from "../receipt.js";
+import { confirmAction, toolOutcome } from "../receipt.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -198,17 +198,19 @@ function skipCurrentCycle(query: string): string {
     console.log(
       `Bill ${bill.id}: next-cycle row for ${bill.biller} on ${nextDue} already exists; skip only.`,
     );
-    return (
+    const line =
       `Skipped ${bill.biller} for this month. It is not marked paid; ` +
-      `the next cycle (${nextDue}) is already tracked.`
-    );
+      `the next cycle (${nextDue}) is already tracked.`;
+    confirmAction(line);
+    return line;
   }
   console.log(
     `Bill ${bill.id}: next cycle created as bill ${nextBill.id} due ${nextDue}.`,
   );
-  return (
+  const line =
     `Skipped ${bill.biller} for this month. ` +
     `It will appear again on ${nextDue}. ` +
-    `This does not mark it as paid.`
-  );
+    `This does not mark it as paid.`;
+  confirmAction(line);
+  return line;
 }

@@ -257,18 +257,6 @@ function lockedRow(row: ScheduledSendRecord | undefined): LockedSchedule | undef
     : undefined;
 }
 
-/**
- * The email is, or is bound to, a scheduled send that has not gone out: by its own record,
- * or by any open scheduled row made from its Gmail draft.
- */
-export function emailIsScheduled(email: Pick<PendingEmailState, "draftId" | "account" | "scheduledSendId">): boolean {
-  if (email.scheduledSendId) {
-    return true;
-  }
-  return Boolean(email.draftId) && listScheduledSendsForDraft(email.draftId!, email.account)
-    .some((row) => row.status === "scheduled" || row.status === "held" || row.status === "sending");
-}
-
 /** Before a draft edit: the scheduled email this draft was scheduled as, when it can no
  *  longer change. Only the binding made at scheduling counts. */
 export function lockedScheduleForDraft(draftId: string, account: string): LockedSchedule | undefined {

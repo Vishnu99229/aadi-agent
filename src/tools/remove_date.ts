@@ -1,4 +1,6 @@
 import type { LlmTool } from "../llm.js";
+import { confirmAction } from "../receipt.js";
+import { dateLabel } from "../confirm_text.js";
 import {
   getImportantDate,
   getImportantDates,
@@ -44,7 +46,8 @@ export function handler(input: unknown): string {
     Number.isSafeInteger(values.id) &&
     values.id > 0
   ) {
-    if (!getImportantDate(values.id)) {
+    const record = getImportantDate(values.id);
+    if (!record) {
       return JSON.stringify({
         removed: false,
         reason: "not_found",
@@ -53,6 +56,7 @@ export function handler(input: unknown): string {
     }
     removeImportantDate(values.id);
     console.log(`Important date ${values.id}: removed`);
+    confirmAction(`Removed: ${dateLabel(record)}.`);
     return JSON.stringify({ id: values.id, removed: true });
   }
 
@@ -90,6 +94,7 @@ export function handler(input: unknown): string {
     removeImportantDate(id);
     console.log(`Important date ${id}: removed`);
   }
+  confirmAction(`Removed: ${dateLabel(first)}.`);
   return JSON.stringify({
     id: first.id,
     ids,

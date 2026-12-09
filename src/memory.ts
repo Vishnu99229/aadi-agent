@@ -1,4 +1,6 @@
 import { deliveryApi } from "./telegram_transport.js";
+import { confirmAction } from "./receipt.js";
+import { quoted } from "./confirm_text.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import { getRoleModel, JOB } from "./model_settings.js";
 import { config } from "./config.js";
@@ -770,6 +772,7 @@ export async function forgetMemoriesFromTool(input: {
     if (removed.length === 0) {
       return "Not deleted: those memories were already gone. Nothing was changed.";
     }
+    confirmAction(`Forgotten: ${found.filter((memory) => removed.includes(memory.id)).map((memory) => quoted(memory.content)).join(" and ")}.`);
     return JSON.stringify({
       forgotten: removed,
       ...(missing.length > 0 ? { already_gone: missing } : {}),
@@ -850,6 +853,9 @@ export async function saveMemoryFromTool(input: {
   noteSavedThisTurn(input.confirmation, memory.id);
   const line = confirmationLine("Noted", memory.content, memory.tag);
   if (similar.length > 0) {
+    // Saved: confirmed now. If the model merges it into a similar memory, update_memory
+    // removes this save and withdraws this line (withdrawConfirmation).
+    confirmAction(line);
     return JSON.stringify({
       id: memory.id,
       saved_as: "new",
@@ -863,6 +869,9 @@ export async function saveMemoryFromTool(input: {
   // The reminder button only when no update can still replace this save.
   const keyboard = offerKeyboard(memory);
   const posted = keyboard ? await showMemoryCard(input.confirmation.chatId, line, keyboard) : false;
+  // Saved and final (no similar memory an update could merge it into): its confirmation,
+  // unless the card with the reminder button already shows the same line.
+  if (!posted) confirmAction(line);
   return JSON.stringify({
     id: memory.id,
     saved_as: "new",

@@ -1,4 +1,5 @@
 import type { LlmTool } from "../llm.js";
+import { confirmAction } from "../receipt.js";
 import { getBill, transitionBillStatus } from "../db.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
@@ -34,5 +35,6 @@ export function handler(input: unknown): string {
     throw new Error(`Bill ${bill.id} could not be marked paid.`);
   }
   console.log(`Bill ${bill.id}: status -> paid`);
+  confirmAction(`Marked paid: ${bill.biller}.`);
   return JSON.stringify({ id: bill.id, status: "paid" });
 }

@@ -1,4 +1,6 @@
 import type { LlmTool } from "../llm.js";
+import { confirmAction } from "../receipt.js";
+import { quoted } from "../confirm_text.js";
 import { getTask, markTaskDone } from "../db.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
@@ -45,5 +47,6 @@ export function handler(input: unknown): string {
   }
 
   console.log(`Task ${task.id}: status -> done`);
+  confirmAction(`Marked done: ${quoted(task.text)}.`);
   return JSON.stringify({ id: task.id, tag: task.tag, status: "done" });
 }

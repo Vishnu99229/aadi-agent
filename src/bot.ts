@@ -460,6 +460,13 @@ async function handleForwardedContent(ctx: Context, content: string): Promise<vo
   );
 }
 
+/** A handler that failed outright: plain words for him, the error itself for the log. */
+const SOMETHING_BROKE_TEXT = "Sorry, something went wrong there. Please try again.";
+async function replySomethingBroke(ctx: Context, error: unknown): Promise<unknown> {
+  console.error(`Handler error: ${shortError(error)}`);
+  return ctx.reply(SOMETHING_BROKE_TEXT);
+}
+
 function shortError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   return (
@@ -657,7 +664,7 @@ async function sendNextMeeting(ctx: Context): Promise<void> {
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Next meeting brief failed (${errorType}).`);
-    await ctx.reply(`Something broke: ${shortError(error)}`);
+    await replySomethingBroke(ctx, error);
   }
 }
 
@@ -987,7 +994,7 @@ bot.callbackQuery(/^build:/, async (ctx) => {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Build callback failed (${errorType}).`);
     await ctx.answerCallbackQuery().catch(() => undefined);
-    await ctx.reply(`Something broke: ${shortError(error)}`).catch(() => undefined);
+    await replySomethingBroke(ctx, error).catch(() => undefined);
   }
 });
 
@@ -1033,7 +1040,7 @@ bot.callbackQuery(/^menu:(model|brief|sequences|outbox|settings|bills|tasks|keyb
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Menu action failed (${errorType}).`);
-    await ctx.reply(`Something broke: ${shortError(error)}`);
+    await replySomethingBroke(ctx, error);
   }
   await sendMenu(ctx);
 });
@@ -1379,7 +1386,7 @@ bot.on("message:voice", async (ctx) => {
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Voice agent request failed (${errorType}).`);
-    await ctx.reply(`Something broke: ${shortError(error)}`);
+    await replySomethingBroke(ctx, error);
   }
 });
 

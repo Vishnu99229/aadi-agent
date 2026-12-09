@@ -13,7 +13,7 @@ import {
 } from "./security/send_approval.js";
 import { routeMiss, type PreRouteResult } from "./pre_route.js";
 import { assertTestSeam } from "./test_seam.js";
-import { toolOutcome } from "./receipt.js";
+import { confirmAction, toolOutcome } from "./receipt.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 
@@ -795,6 +795,7 @@ async function tryUpdateEventAttendees(input: AttendeeUpdate): Promise<PreRouteR
     console.log(`calendar attendee update failed (${errorType})`);
     return routeMiss(`Not changed: Google Calendar refused the update to ${input.event.title}.`, { scope: "read_only" });
   }
+  confirmAction(`Updated ${input.event.title}. Attendees: ${expected.join(", ")}.`);
   return { kind: "handled", text: `Updated ${input.event.title}. Attendees: ${expected.join(", ")}. ${policy.note}` };
 }
 
@@ -976,7 +977,9 @@ export async function deleteOwnerCalendarEvent(input: {
     console.log(`delete_calendar_event: delete failed (${errorType})`);
     return "Not deleted: Google Calendar refused the delete. Nothing was changed.";
   }
-  return `Deleted event: ${event.title} on ${formatEventDate(event.start)}.`;
+  const deleted = `Deleted event: ${event.title} on ${formatEventDate(event.start)}.`;
+  confirmAction(deleted);
+  return deleted;
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -1169,6 +1172,7 @@ export async function addOwnerCalendarAttendee(input: {
     return failedAdd(email, event.title, error);
   }
   console.log(`add_calendar_attendee: patched eventId=${event.eventId}`);
+  confirmAction(`Added ${email} to ${event.title}.`);
   return toolOutcome("ok", `Added ${email} to ${event.title}.`);
 }
 
@@ -1266,5 +1270,7 @@ export async function moveOwnerCalendarEvent(input: {
     minute: "2-digit",
     hour12: true,
   }).format(newStart);
-  return `Moved ${event.title} to ${clock} IST.${event.attendeeCount > 0 ? " Attendees were told." : ""}`;
+  const moved = `Moved ${event.title} to ${clock} IST.${event.attendeeCount > 0 ? " Attendees were told." : ""}`;
+  confirmAction(moved);
+  return moved;
 }

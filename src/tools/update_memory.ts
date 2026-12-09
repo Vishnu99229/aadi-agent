@@ -1,4 +1,6 @@
 import type { LlmTool } from "../llm.js";
+import { confirmAction, withdrawConfirmation } from "../receipt.js";
+import { confirmationLine } from "../memory_logic.js";
 import { getMemory, memoryHistory, updateMemory } from "../db.js";
 import { isMemoryCategory, isSensitiveMemoryText } from "../memory_logic.js";
 import { dropSavedThisTurn, OWN_MESSAGE_ONLY, SENSITIVE_REFUSAL } from "../memory.js";
@@ -87,8 +89,12 @@ export function handler(input: unknown, turn: ToolTurn): string {
     throw new Error(`Memory ${values.id} was not found.`);
   }
   // Only a save from this same turn can be removed; any other id is left alone.
+  const replaced = typeof replaces === "number" ? getMemory(replaces) : undefined;
   const removed = typeof replaces === "number" ? dropSavedThisTurn(turn.confirmation, replaces) : false;
+  // The removed save is no longer a change he should see confirmed: this update holds it.
+  if (removed && replaced) withdrawConfirmation(confirmationLine("Noted", replaced.content, replaced.tag));
   const kept = memoryHistory(updated.id)[0];
+  confirmAction(confirmationLine("Updated", updated.content, updated.tag));
   return JSON.stringify({
     id: updated.id,
     updated: true,

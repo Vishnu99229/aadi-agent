@@ -18,6 +18,7 @@ import {
 import { isSelfEmail } from "./mom_logic.js";
 import { allowOwnerChatCreateEvent } from "./security/send_approval.js";
 import { assertTestSeam } from "./test_seam.js";
+import { confirmAction } from "./receipt.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 const WORK_SEARCH = "-in:chats";
@@ -382,6 +383,7 @@ export async function createOwnerMeeting(
     lines.push("No Meet link came back from Google.");
   }
   lines.push("Invite emailed to the attendee.");
+  confirmAction(lines.join("\n"));
   return lines.join("\n");
 }
 
@@ -633,7 +635,9 @@ export async function createOwnerCalendarEvent(input: {
   if (!result.ok) {
     return `Not created: ${result.text}`;
   }
-  return [`Created: ${title}`, `When: ${when}`, "Nobody was invited.", ...result.clash].join("\n");
+  const created = [`Created: ${title}`, `When: ${when}`, "Nobody was invited."];
+  confirmAction(created.join("\n"));
+  return [...created, ...result.clash].join("\n");
 }
 
 /** Called only once every attendee is resolved to exactly one address. */
@@ -669,15 +673,17 @@ export async function bookResolvedMeeting(input: {
   if (!result.ok) {
     return { text: `Not booked: ${result.text}`, booked: false };
   }
+  const booked = [
+    `Booked: ${title}`,
+    `When: ${formatWhen(input.startIso, input.endIso)}`,
+    `Attendees: ${input.attendees.map(formatMailboxOption).join(", ")}`,
+    result.hangoutLink ? `Meet: ${result.hangoutLink}` : "No Meet link came back from Google.",
+    "Invite emailed.",
+  ];
+  // Outside a dispatched tool call (a card tap) this records nothing: that path shows its own text.
+  confirmAction(booked.join("\n"));
   return {
-    text: [
-      `Booked: ${title}`,
-      `When: ${formatWhen(input.startIso, input.endIso)}`,
-      `Attendees: ${input.attendees.map(formatMailboxOption).join(", ")}`,
-      result.hangoutLink ? `Meet: ${result.hangoutLink}` : "No Meet link came back from Google.",
-      "Invite emailed.",
-      ...result.clash,
-    ].join("\n"),
+    text: [...booked, ...result.clash].join("\n"),
     booked: true,
     eventId: result.eventId,
   };

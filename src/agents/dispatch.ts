@@ -49,8 +49,13 @@ const PREVIEW_CHARS = 200;
 export interface ToolOutcome {
   content: string;
   /** How the call ended, as the tool or this dispatcher recorded it (F05). Authoritative
-   *  for de-duplication, caching, receipts and the reply check; never read from content. */
+   *  for de-duplication, caching, receipts and outcome lines; never read from content. */
   status: ToolStatus;
+  /** What Vishnu is shown for a change this call completed, recorded by the tool from its
+   *  own write (confirmAction). Only on an ok status: never for a card awaiting his tap. */
+  confirmation?: string;
+  /** Confirmations of earlier calls this turn that this call undid (withdrawConfirmation). Only on an ok status. */
+  withdrawn?: string[];
   isError?: boolean;
   /** Turn-wide execution identity for recoveries (not the provider tool-call id). */
   executionId?: string;
@@ -418,7 +423,7 @@ async function runCall(
     }
     // The status the tool recorded (toolOutcome) is the call's status. A plain-text result
     // from a tool that records none falls back to the historical convention.
-    const { value: content, status } = intercepted !== undefined ? { value: intercepted, status: undefined } : await runToolCall(() =>
+    const { value: content, status, confirmation, withdrawn } = intercepted !== undefined ? { value: intercepted, status: undefined, confirmation: undefined, withdrawn: undefined } : await runToolCall(() =>
       withEmailTurn(ctx.emailTurn, () =>
         observeEmailTool(observation, () => {
           if (!repeatable && ctx.emailTurn.uncertain) {
@@ -429,6 +434,12 @@ async function runCall(
       ),
     );
     outcome = { content, status: status ?? legacyToolStatus(content) };
+    if (confirmation && outcome.status === "ok") {
+      outcome.confirmation = confirmation;
+    }
+    if (withdrawn?.length && outcome.status === "ok") {
+      outcome.withdrawn = withdrawn;
+    }
     if (!outcome.isError) {
       notePresentedFromTool(call.name, outcome.content, turn.confirmation?.chatId ?? ctx.chatId);
     }

@@ -26,7 +26,6 @@ import {
   setRoleModel,
 } from "../src/model_settings.ts";
 import { handleModelSettingsCallback, handleTypedModelInput, sendModelSettingsPanel } from "../src/model_settings_panel.ts";
-import { NOT_CHECKED_LABEL, NOTHING_CHANGED_TEXT, setReplyCheckerForTests } from "../src/reply_checker.ts";
 import { clearMessages, CONVERSATION_SUMMARY_UNTIL_KEY, getSetting, saveMessage, setSetting } from "../src/db.ts";
 import { setHistoryLimitsForTests } from "../src/chat_history.ts";
 import { setModelFromCommand } from "../src/set_model.ts";
@@ -42,7 +41,7 @@ let count = 0;
 async function test(name: string, run: () => void | Promise<void>): Promise<void> {
   try { await run(); count++; originalLog(`PASS ${name}`); }
   catch (error) { failures.push(name); originalLog(`FAIL ${name}: ${error instanceof Error ? error.message : String(error)}`); }
-  finally { setCompleteForTests(undefined); setReplyCheckerForTests(undefined); setModelCatalogForTests(undefined); }
+  finally { setCompleteForTests(undefined); setModelCatalogForTests(undefined); }
 }
 
 /** A Telegram context in the owner's chat that records what the panel shows. */
@@ -86,7 +85,7 @@ await test("with no role set, the panel still opens and works, with no model cal
   for (const role of MODEL_ROLES.filter((item) => item.group === "jobs")) {
     assert.ok(jobs.shown.edits[0]!.includes(`• ${role.label}: empty — ${role.empty}`.slice(0, 109)), `${role.label} shows what stops working`);
   }
-  assert.match(jobs.shown.edits[0]!, /• Reply checker, main: empty — replies go out marked Not double-checked/);
+  assert.doesNotMatch(jobs.shown.edits[0]!, /Reply checker|Not double-checked/, "there is no reply checker to set");
   const group = ownerCtx("mset:g:agents");
   await handleModelSettingsCallback(group.ctx);
   assert.match(group.shown.edits[0]!, /• Aadi Orchestrator, main: empty — /);
@@ -222,25 +221,20 @@ await test("scripts/set-model.ts saves an exact id through the same validated, l
   assert.equal(Object.keys(JOB).length > 0 && (await setModelFromCommand(JOB.notes, "test-model-a", { provider: "anthropic" })).ok, true);
 });
 
-await test("with no checker model, the reply goes out under \"Not double-checked:\"", async () => {
+await test("a reply goes out as the model wrote it: no checker role, label or call", async () => {
   setRoleModel(AADI, "anthropic", "test-model-y", "test");
-  clearRoleModel("checker.primary", "test");
-  setRoleModel("checker.fallback", "gemini", "test-model-a", "test");
-  const checkerCalls: string[] = [];
+  assert.ok(!MODEL_ROLES.some((item) => item.id.startsWith("checker.")), "no checker role is offered");
+  const tasks: string[] = [];
   setCompleteForTests(async (params: CompleteParams) => {
-    if (params.task === "reply_check") {
-      checkerCalls.push(params.route?.models[0]?.key ?? "none");
-      return modelReply({ text: '{"verdict":"ok","issues":[]}' });
-    }
+    tasks.push(String(params.task ?? "agent"));
     return modelReply({ text: "Here is the answer." });
   });
-  setReplyCheckerForTests("model");
   const reply = await runAgent("a question", {
     skipHistory: true, saveUserMessage: false, saveAssistantMessage: false,
     sendConfirmation: { chatId: 1, messageId: 7001 },
   });
-  assert.equal(reply, `${NOTHING_CHANGED_TEXT}\n\n${NOT_CHECKED_LABEL}\nHere is the answer.`);
-  assert.deepEqual(checkerCalls, [], "the checker's fallback never stands in for an unset primary");
+  assert.equal(reply, "Here is the answer.");
+  assert.ok(!tasks.includes("reply_check"), `no reply-check call (${tasks.join(", ")})`);
 });
 
 await test("an unset agent answers in code before its history is folded: no model call of any kind", async () => {
@@ -260,7 +254,7 @@ await test("an unset agent answers in code before its history is folded: no mode
     const until = getSetting(CONVERSATION_SUMMARY_UNTIL_KEY);
     const reply = await runAgent("what did we decide?", { saveUserMessage: false, saveAssistantMessage: false });
     assert.equal(reply, noModelMessage(AADI));
-    assert.deepEqual(calls, [], "no summary, checker or agent call");
+    assert.deepEqual(calls, [], "no summary or agent call");
     assert.equal(getSetting(CONVERSATION_SUMMARY_UNTIL_KEY), until, "the long history was not folded");
     // The same history with Aadi set is folded first, so the check above means something.
     setRoleModel(AADI, "anthropic", "test-model-y", "test");

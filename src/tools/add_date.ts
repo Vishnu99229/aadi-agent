@@ -1,4 +1,6 @@
 import type { LlmTool } from "../llm.js";
+import { confirmAction } from "../receipt.js";
+import { dateLabel } from "../confirm_text.js";
 import {
   createImportantDate,
   type ImportantDateType,
@@ -67,6 +69,7 @@ export function handler(input: unknown): string {
     typeof values.note === "string" ? values.note.trim() : "",
   );
   console.log(`Important date ${record.id}: stored`);
+  confirmAction(`Saved: ${dateLabel(record)}.`);
   return JSON.stringify({
     id: record.id,
     person: record.person,

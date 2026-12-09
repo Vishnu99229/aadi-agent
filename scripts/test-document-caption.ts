@@ -12,7 +12,6 @@ import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import { runAgent, setToolInterceptorForTests } from "../src/agent.ts";
 import { createDocument, getDocument } from "../src/db.ts";
 import { ingestDocumentBytes } from "../src/documents.ts";
-import { setReplyCheckerForTests } from "../src/reply_checker.ts";
 import { setCompleteForTests, type CompleteResult } from "../src/llm.ts";
 import {
   RECENT_UPLOAD_WINDOW_MS,
@@ -132,6 +131,7 @@ async function buildTextPdf(marker: string): Promise<Uint8Array> {
 
   let readCalled = false;
   let sawCheckRetry = false;
+  let agentCalls = 0;
   setToolInterceptorForTests((call) => {
     if (call.name === "read_document") {
       readCalled = true;
@@ -141,49 +141,39 @@ async function buildTextPdf(marker: string): Promise<Uint8Array> {
     }
     throw new Error(`unexpected tool ${call.name}`);
   });
+  // There is no reply checker: nothing in code forces a re-read or retries a reply. The
+  // model reads the recent upload (the prompt's rule) and its rewrite is the reply.
   setCompleteForTests(async (params) => {
     if (params.tools.length === 0) {
       return modelReply({ text: '{"facts":[]}' });
     }
+    agentCalls += 1;
     const last = params.messages.at(-1);
-    if (
-      last?.role === "user" &&
-      typeof last.content === "string" &&
-      last.content.startsWith("A check of your reply")
-    ) {
+    if (last?.role === "user" && typeof last.content === "string" && last.content.startsWith("A check of your reply")) {
       sawCheckRetry = true;
-      return modelReply({
-        text: "",
-        tools: [{ name: "read_document", input: { id: doc.id, question: "make it concise" } }],
-      });
     }
     if (last?.role === "tool") {
       return modelReply({ text: rewritten });
     }
-    // First attempt: lazy copy of prior reply, no tool.
-    return modelReply({ text: prior });
+    return modelReply({
+      text: "",
+      tools: [{ name: "read_document", input: { id: doc.id, question: "make it concise" } }],
+    });
   });
 
-  // The checker, not a word rule, finds the copied reply incomplete: read_document was there and unused.
-  setReplyCheckerForTests((input) => {
-    const read = input.tools.some((tool) => tool.name === "read_document" && tool.status === "ok");
-    return read || !input.availableLookups.includes("read_document")
-      ? { status: "checked", verdict: "ok", issues: [], model: "test", ms: 0 }
-      : { status: "checked", verdict: "incomplete", issues: ["It copies the old summary without reading the document."], model: "test", ms: 0 };
-  });
   const reply = await runAgent("make it concise", {
     saveUserMessage: false,
     saveAssistantMessage: false,
     skipHistory: true,
   });
-  setReplyCheckerForTests(undefined);
-  assert(sawCheckRetry, "the checker's incomplete verdict sent one retry");
-  assert(readCalled, "make it concise forces read_document");
+  assert(!sawCheckRetry, "no checker retry prompt is ever sent");
+  assert(agentCalls === 2, `one call to read, one to answer: no extra inference call (${agentCalls})`);
+  assert(readCalled, "the recent upload is read by id");
   assert(reply === rewritten, `got rewritten text, not prior: ${reply.slice(0, 80)}`);
   assert(reply !== prior, "reply is not identical to the previous assistant message");
   setCompleteForTests(undefined);
   setToolInterceptorForTests(undefined);
-  console.log("make it concise forces read_document: ok");
+  console.log("make it concise reads the document: ok");
 }
 
 console.log("test-document-caption: all passed");

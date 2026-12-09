@@ -1,90 +1,122 @@
 /**
- * Delivery grounding from records: the data the reply checker is given. What a
- * reply's words claim is the checker's call (test-reply-checker.ts), never a
- * pattern here.
+ * Tool-call records: how a call ended and the confirmation it left, as the tool itself
+ * recorded them. Code-written lines are built from these records, never from a reply's
+ * words; there is no reply checker.
  */
 import assert from "node:assert/strict";
-import { setToolInterceptorForTests } from "../src/agent.ts";
-import { createScheduledSend, db, recordScheduledSendSent, saveMessage } from "../src/db.ts";
-import { setCompleteForTests } from "../src/llm.ts";
-import { isDeliveryTool, isSuccessfulToolResult } from "../src/receipt.ts";
-import { confirmedSentReads, deliveryReadsFromTool, recordedReceipt } from "../src/receipt_records.ts";
+import { confirmAction, isDeliveryTool, isSuccessfulToolResult, legacyToolStatus, runToolCall, toolOutcome } from "../src/receipt.ts";
+import { didNotFinish, failureLine, failureLines, isSilentTool, markRetried, stillUnfinished, type TurnTool } from "../src/turn_outcomes.ts";
 
 assert.equal(process.env.AADI_DB_PATH, ":memory:");
 assert.equal(process.env.DOTENV_CONFIG_PATH, "scripts/fixtures/test.env");
 
-const ADDRESS = "alice@example.test";
-const SENT = "2026-11-25 18:45:29";
 const originalLog = console.log;
 console.log = () => undefined;
 const failures: string[] = [];
 let count = 0;
 
-function reset(): void {
-  db.exec("DELETE FROM messages; DELETE FROM pending_actions; DELETE FROM command_sends; DELETE FROM scheduled_sends;");
-}
-
-function incident(): void {
-  db.prepare(`INSERT INTO pending_actions
-    (id,type,draft_id,status,to_header,cc_header,telegram_message_id,command_key,google_account,sent_message_id,created_at,updated_at)
-    VALUES (42,'send_draft','draft42','pending',?,'',1946,?,'work',NULL,?,?),
-           (43,'send_draft','draft43','sent',?,'ashwini@example.test',1949,?,'work','sent43',?,?)`)
-    .run(ADDRESS, `msg:1:1945:${ADDRESS}`, SENT, SENT, ADDRESS, `msg:1:1948:${ADDRESS}`, SENT, SENT);
-  db.prepare(`INSERT INTO command_sends (idem_key,status,account,thread_id,sent_message_id,created_at,sent_at)
-    VALUES (?,'sent','work','thread43','sent43',?,?)`).run(`msg:1:1948:${ADDRESS}`, SENT, SENT);
-  saveMessage("assistant", `Sent to ${ADDRESS} with Ashwini in Cc.`);
-}
-
 async function test(name: string, run: () => void | Promise<void>): Promise<void> {
-  reset();
   try { await run(); count++; originalLog(`PASS ${name}`); }
   catch (error) { failures.push(name); originalLog(`FAIL ${name}: ${error instanceof Error ? error.message : String(error)}`); }
-  finally { setCompleteForTests(undefined); setToolInterceptorForTests(undefined); }
 }
 
-await test("delivery receipts require an exact sent message in its mailbox", () => {
-  incident();
-  const check = (content: object) => recordedReceipt({
-    outcomeIds: [],
-    reads: deliveryReadsFromTool("search_emails", JSON.stringify([content])),
-    deliveryAttempted: false, writeFailed: false,
+await test("a completed change leaves its confirmation and status on the call's record", async () => {
+  const result = await runToolCall(() => {
+    confirmAction("Task added (work):   \"Call  Ravi\".");
+    return toolOutcome("ok", "{\"id\":7}");
   });
-  assert.equal(check({ account: "work", id: "sent43" }), true);
-  assert.equal(check({ account: "personal", id: "sent43" }), false);
-  assert.equal(check({ account: "work", id: "draft42", threadId: "thread43" }), false);
-  assert.equal(check({ account: "work", id: "gmail-only", sent: true }), true);
+  assert.equal(result.value, "{\"id\":7}");
+  assert.equal(result.status, "ok");
+  assert.equal(result.confirmation, "Task added (work): \"Call Ravi\".", "whitespace is folded; the record's words are kept");
 });
 
-await test("a schedule provides current delivery evidence only after it is marked sent", () => {
-  const schedule = createScheduledSend({
-    key: "msg:1:8:other@example.com:future", sendAt: "2030-01-01T09:00:00Z", itemText: "Email",
-    tag: "work", request: JSON.stringify({ account: "work", draftId: "schedule-draft", to: [{ mailbox: { email: "other@example.com" } }] }),
-    confirmChat: 1, confirmMessage: 8,
-  })!;
-  const context = { outcomeIds: ["send:work:delivered-schedule"], reads: [], deliveryAttempted: true, writeFailed: false };
-  assert.equal(recordedReceipt(context), false);
-  recordScheduledSendSent(schedule.id, "delivered-schedule");
-  assert.equal(recordedReceipt(context), true);
+await test("a call that changes several things keeps a line for each, a repeated line once", async () => {
+  const result = await runToolCall(async () => {
+    confirmAction("Forgotten: \"a\".");
+    confirmAction("Forgotten: \"a\".");
+    confirmAction("Forgotten: \"b\".");
+    return "done";
+  });
+  assert.equal(result.confirmation, "Forgotten: \"a\".\nForgotten: \"b\".");
 });
 
-await test("a lookup's sent messages reach the checker only when the records confirm them", () => {
-  incident();
-  const reads = deliveryReadsFromTool("search_emails", JSON.stringify([
-    { account: "work", id: "sent43" },
-    { account: "work", id: "sent43" },
-    { account: "work", id: "draft42" },
-    { account: "personal", id: "gmail-sent", sent: true },
-  ]));
-  assert.deepEqual(confirmedSentReads(reads), [{ account: "work", id: "sent43" }, { account: "personal", id: "gmail-sent" }]);
-  assert.deepEqual(deliveryReadsFromTool("search_emails", "Found 2 emails: Alice wrote ..."), [], "prose carries no record");
+await test("a call that recorded no change leaves no confirmation", async () => {
+  const refused = await runToolCall(() => toolOutcome("refused", "Not changed: which one?"));
+  assert.equal(refused.confirmation, undefined);
+  assert.equal(refused.status, "refused");
+  const blank = await runToolCall(() => { confirmAction("   "); return "x"; });
+  assert.equal(blank.confirmation, undefined, "an empty line records nothing");
+});
+
+await test("outside a dispatched call, confirmAction and toolOutcome record nothing", async () => {
+  confirmAction("Reminder set.");
+  assert.equal(toolOutcome("ok", "text"), "text");
+  const next = await runToolCall(() => "plain");
+  assert.equal(next.confirmation, undefined, "nothing leaks from outside into the next call");
+  assert.equal(next.status, undefined);
+});
+
+await test("a nested call keeps its own record", async () => {
+  const outer = await runToolCall(async () => {
+    const inner = await runToolCall(() => { confirmAction("Inner change."); return toolOutcome("ok", "inner"); });
+    assert.equal(inner.confirmation, "Inner change.");
+    return "outer";
+  });
+  assert.equal(outer.confirmation, undefined, "the inner call's line belongs to the inner call");
+  assert.equal(outer.status, undefined);
 });
 
 await test("tool results and delivery tools are read from records, not wording", () => {
   assert.equal(isSuccessfulToolResult("Not sent: missing draft_id."), false);
   assert.equal(isSuccessfulToolResult("Sent to alice@example.test."), true);
   assert.equal(isSuccessfulToolResult("Sent.", true), false);
+  assert.equal(legacyToolStatus("Tool failed: boom"), "failed");
   assert.equal(isDeliveryTool("send_email") && isDeliveryTool("confirm_send_pending_draft"), true);
   assert.equal(isDeliveryTool("search_emails"), false);
+});
+
+const tool = (name: string, status: TurnTool["status"], effect = "write"): TurnTool => ({ name, effect, status, records: [] });
+
+await test("failure lines are plain words from the records, never a tool name", () => {
+  const lines = failureLines([
+    tool("set_reminder", "failed"),
+    tool("set_reminder", "failed"),
+    tool("move_event", "uncertain", "external"),
+    tool("some_new_tool", "refused"),
+    tool("search_emails", "failed", "read"),
+  ]);
+  assert.deepEqual(lines, [
+    "I couldn't set the reminder.",
+    "I can't confirm I managed to move the event, so please check before trying again.",
+    "One of the changes I tried hasn't gone through yet.",
+    "I couldn't look something up just now, so part of this may be missing.",
+  ]);
+  assert.equal(failureLine(tool("change_meeting_attendees", "refused", "external")), "I haven't been able to change the attendees yet.",
+    "a refusal (or a question first) is said so it fits both: nothing changed yet");
+  for (const line of lines) assert.doesNotMatch(line, /[a-z]+_[a-z]+/, "no snake_case tool name reaches him");
+  assert.equal(failureLine(tool("complete_task", "no_op")), undefined, "a no-op is not a failure");
+  assert.equal(didNotFinish(tool("complete_task", "no_op")), false);
+});
+
+await test("an emoji reaction is silent, done or not", () => {
+  assert.equal(isSilentTool("react_to_message"), true);
+  assert.equal(failureLine(tool("react_to_message", "failed")), undefined);
+  assert.deepEqual(failureLines([tool("react_to_message", "refused")]), []);
+});
+
+await test("a later completed call of the same tool withdraws an earlier failure, never an uncertain one", () => {
+  const failed = tool("complete_task", "failed");
+  const uncertain = tool("complete_task", "uncertain");
+  const other = tool("add_task", "refused");
+  const tools = [failed, uncertain, other];
+  assert.deepEqual(markRetried(tools, "complete_task"), [failed]);
+  assert.equal(stillUnfinished(failed), false);
+  assert.equal(stillUnfinished(uncertain), true, "it may have happened outside: still shown");
+  assert.equal(stillUnfinished(other), true, "a different tool is untouched");
+  assert.deepEqual(failureLines(tools), [
+    "I can't confirm I managed to complete the task, so please check before trying again.",
+    "I haven't been able to add the task yet.",
+  ]);
 });
 
 console.log = originalLog;

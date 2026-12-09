@@ -46,7 +46,7 @@ import { recipientFingerprint } from "./security/send_decision.js";
 import { cardRecipientsForMessage, recentSendWarningsForMessage } from "./db.js";
 import { postConfirmCard, scheduleCardKey, type ConfirmCardSpec } from "./confirm_cards.js";
 import type { ToolTurn } from "./tools/index.js";
-import { toolOutcome } from "./receipt.js";
+import { confirmAction, toolOutcome } from "./receipt.js";
 import { applyToSchedule, getPendingAction, savePendingAction, scheduledEmailCopy, scheduleSyncNotice } from "./action_context.js";
 import { addressIn } from "./command_logic.js";
 
@@ -448,6 +448,7 @@ export function cancelScheduledSendFromTool(
   }
   const cancelled = matched.filter(cancelRow);
   if (cancelled.length > 0) {
+    confirmAction(`Cancelled, and nothing will be sent:\n${list(cancelled)}`);
     return toolOutcome("ok", `Cancelled, and nothing will be sent:\n${list(cancelled)}`);
   }
   return matched.length === 1 ? tooLateToCancel(matched[0]!) : toolOutcome("no_op", "Nothing cancelled: those have already gone out or ended.");
@@ -613,7 +614,9 @@ function editScheduledSend(
   // A reply whose subject no longer matches its thread goes out as a new conversation.
   const thread = request as CommandRequest & { threadSubject?: unknown };
   const leaves = subject !== undefined && typeof thread.threadId === "string" && typeof thread.threadSubject === "string" && !sameConversation(subject, thread.threadSubject);
-  return toolOutcome("ok", `Updated the scheduled email (${changed}). It still goes out at the scheduled time; nothing was sent now.${leaves ? " It will go out as a new conversation, not as a reply in the original thread." : ""} (${getScheduledSend(row.id)?.item_text ?? row.item_text})`);
+  const updated = `Updated the scheduled email (${changed}). It still goes out at the scheduled time; nothing was sent now.${leaves ? " It will go out as a new conversation, not as a reply in the original thread." : ""} (${getScheduledSend(row.id)?.item_text ?? row.item_text})`;
+  confirmAction(updated);
+  return toolOutcome("ok", updated);
 }
 
 /** Why a cancel changed nothing, from the row's status now: it lost the race to delivery. */
