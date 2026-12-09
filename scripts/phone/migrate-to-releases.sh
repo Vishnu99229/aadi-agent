@@ -91,17 +91,22 @@ copy_verified() {
 }
 
 # The release-aware boot script: a reboot starts the supervisor once ~/aadi/current
-# exists, and the old loop until then. Installed before the switch, so no reboot after it
-# can start the old folder on its older database.
+# exists, and no Aadi at all until then. Installed before the switch, so no reboot after
+# it can start the old folder on its older database. Termux:Boot runs every file in the
+# boot folder, so the backup and the temp file stay outside it (docs/DEPLOY.md, "Boot").
 install_boot() {
   if [ -f "$BOOT_SCRIPT" ] && grep -q "scripts/phone/supervise.sh" "$BOOT_SCRIPT"; then
     return 0
   fi
-  mkdir -p "$(dirname "$BOOT_SCRIPT")"
+  _boot_dir="$(dirname "$BOOT_SCRIPT")"
+  _outside="$(dirname "$_boot_dir")"
+  _backup="$_outside/boot-backups/migration-$(date -u +%Y%m%dT%H%M%SZ)"
+  mkdir -p "$_boot_dir" "$_outside/boot-staging" || fail "could not create $_boot_dir"
   if [ -f "$BOOT_SCRIPT" ]; then
-    cp -p "$BOOT_SCRIPT" "$BOOT_SCRIPT.bak.$(date -u +%Y%m%dT%H%M%SZ)" || fail "could not back up $BOOT_SCRIPT"
+    mkdir -p "$_backup" && cp -p "$BOOT_SCRIPT" "$_backup/$(basename "$BOOT_SCRIPT")" || fail "could not back up $BOOT_SCRIPT"
   fi
-  cp "$REL/scripts/phone-boot.sh" "$BOOT_SCRIPT.new" && chmod 700 "$BOOT_SCRIPT.new" && mv "$BOOT_SCRIPT.new" "$BOOT_SCRIPT" ||
+  _staged="$_outside/boot-staging/$(basename "$BOOT_SCRIPT").incoming"
+  cp "$REL/scripts/phone-boot.sh" "$_staged" && chmod 700 "$_staged" && mv -f "$_staged" "$BOOT_SCRIPT" ||
     fail "could not install the boot script $BOOT_SCRIPT"
   say "Installed the release-aware boot script at $BOOT_SCRIPT"
 }

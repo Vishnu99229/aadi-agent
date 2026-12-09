@@ -250,9 +250,68 @@ The supervisor and the deploy only ever send `SIGTERM`.
 - **Crash limit.** After `CRASH_LIMIT` crashes within `CRASH_WINDOW_S` it writes `supervisor/stopped` with the reason and exits.
 
 A deploy, `--resume` and `--rollback` start it when it is not running. The boot script
-(`scripts/phone-boot.sh`) and `npm run phone:resume` start it too. `npm run phone:pause`
+(`scripts/phone-boot.sh`, below) and `npm run phone:resume` start it too. `npm run phone:pause`
 closes the tmux session, and Aadi shuts down gracefully on the hangup; the next deploy
 starts it again.
+
+## Boot
+
+Termux:Boot starts the phone's services after a reboot. The only file it may find is
+`~/.termux/boot/start-aadi.sh`, a copy of `scripts/phone-boot.sh`.
+
+```
+~/.termux/
+  boot/start-aadi.sh     the only file here (scripts/phone-boot.sh)
+  boot-logs/             boot.log (rotated once to boot.log.1 at 1 MB), tailscale-reconnect.lock
+  boot-backups/<time>/   what the installer or the migration replaced or moved out of boot/
+  boot-staging/          the installer's upload, checked before it is moved into boot/
+```
+
+On every boot, `start-aadi.sh`:
+
+1. Takes the Termux wake lock and starts `sshd` (unless it already runs). SSH never waits for the network or for Aadi.
+2. Waits 20 s, sends Tailscale `CONNECT_VPN` and opens its main activity, exactly as before.
+3. Starts one reconnect loop that sends `CONNECT_VPN` every 10 minutes. The loop runs under `flock -n` on `boot-logs/tailscale-reconnect.lock` for its whole life, so a second run of the script cannot start another loop. Without `flock` it starts none and logs why.
+4. Starts `~/aadi/current/scripts/phone/supervise.sh` in tmux session `aadi`, unless that session already exists. The supervisor's own lock still keeps it to one instance.
+
+There is no fallback to the old `~/aadi-agent` folder. Its database is older than
+`~/aadi/shared/aadi.db`, so starting it would answer from stale state and could repeat
+writes. If `~/aadi/current` has no `supervise.sh` or `dist/index.js`, or tmux is missing,
+the script logs `ERROR: ... Aadi was NOT started` to `~/.termux/boot-logs/boot.log` and
+exits. sshd and Tailscale are already up, so the phone stays reachable, and
+`npm run deploy -- <sha>` repairs it. The database location (`~/aadi/shared/aadi.db`),
+SSH (port 8022) and Tailscale behave as before.
+
+### Installing it
+
+```sh
+npm run phone:install-boot                    # Mac
+npm run phone:install-boot -- --move-unknown  # also move entries it does not know
+```
+
+1. It checks the repo's `scripts/phone-boot.sh` (`sh -n`) and refuses one that still starts `~/aadi-agent`. Then it prints the diff against the phone's copy.
+2. It uploads to `~/.termux/boot-staging/`, never into `boot/`, and checks the sha256 and syntax there.
+3. It looks at every entry in `boot/`, dotfiles included. Leftovers of earlier installs (`start-aadi.sh.*`, such as `start-aadi.sh.bak.<time>`, and the old `tailscale-am.log`) are moved to `boot-backups/<time>/`. Any other entry stops the install before anything changes, unless `--move-unknown` is given.
+4. If the installed `start-aadi.sh` already has the same sha256, it is left as it is and no backup is made. Otherwise the old one is copied to `boot-backups/<time>/` and the new one replaces it with a single `mv` on the same filesystem. A reboot at any moment sees either the whole old file or the whole new one.
+5. It confirms `boot/` holds only `start-aadi.sh`.
+
+Running it again with nothing changed prints "Nothing changed" and writes nothing.
+
+### Why removing the execute permission is not enough
+
+Earlier installers kept their backups next to the script, as
+`~/.termux/boot/start-aadi.sh.bak.<time>`, and logged Tailscale to
+`~/.termux/boot/tailscale-am.log`. Termux:Boot's `BootReceiver` (termux-boot `a8493bd`)
+lists every entry of `~/.termux/boot/`, sorts the names, skips only directories, and
+schedules each regular file as its own job. Before it schedules a file it calls
+`ensureFileReadableAndExecutable`, which sets the execute bit again when it is missing.
+So `chmod -x start-aadi.sh.bak.*` lasts only until the next boot. Then each old backup
+runs next to the current script: an old one starts the `~/aadi-agent` loop on its stale
+database, and each one starts another Tailscale reconnect loop. Renaming does not help
+either, because the name is not checked; `.bak`, `.old` and `.disabled` files all run.
+
+The only reliable way to disable a boot file is to move it out of `~/.termux/boot/`.
+That is why backups, staging and logs now live beside it, never in it.
 
 ## Migration (one time)
 
@@ -272,7 +331,7 @@ quiet moment, exactly as every deploy before this layout did:
 1. **One-time owner step:** with no message of yours being handled and no scheduled send or sequence step due in the next minutes, run `npm run phone:pause`. It closes tmux session `aadi`, and the hangup ends the old loop and Aadi.
 2. `npm run deploy -- --migrate <sha>`. While anything of the old Aadi runs, it refuses, touching nothing, and names this step. Otherwise:
    1. It takes `deploy.lock` for the whole run, and builds `releases/<sha>` (reused if already built).
-   2. It installs the release-aware boot script (the old one is kept as `.bak.<time>`), so no reboot can start the old folder on its older database.
+   2. It installs the release-aware boot script, keeping the old one in `~/.termux/boot-backups/migration-<time>/` (outside the boot folder; see "Boot"). After that, no reboot can start the old folder on its older database. Before the switch a reboot starts no Aadi at all.
    3. It copies every runtime file and compares checksums: `.env*`, the Google credential and token files, the heartbeat, and the old deploy result files. The originals are kept.
    4. It moves `aadi.db` only through SQLite's backup API, then compares `integrity_check` and the row count of every table. A hot journal left by the stop is recovered by SQLite first, as the old Aadi's next start would. A copy from an earlier attempt of an older database is set aside as `aadi.db.unused-<time>`, never deleted.
    5. The release checks a copy of the database, as in a deploy: unresolved writes are reported, and it refuses only if the release would repeat one.
@@ -319,4 +378,5 @@ folder). None of it ever lives inside a release.
 (`aadiRelease`), `RELEASE_SHA` and `VERSION`.
 
 **Outside both folders:** temporary voice, document, backup and speech files in the
-system temp folder, deleted after use.
+system temp folder, deleted after use. The boot script, its log and its backups live
+under `~/.termux/` (see "Boot").
