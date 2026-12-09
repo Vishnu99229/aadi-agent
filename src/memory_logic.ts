@@ -104,9 +104,6 @@ export function buildRelationshipFact(input: {
   return `${who} is ${phrase}. Thread topic: ${topic}.`;
 }
 
-/** Below this many characters ("ok", "thanks", "send it") there is no fact to keep. */
-export const AUTO_CAPTURE_MIN_CHARS = 12;
-
 /**
  * The memory tools that write. A turn that ran one already had the model decide what to
  * keep, change or forget from his message (and a forgotten fact must not be saved again
@@ -132,16 +129,18 @@ export interface CaptureTurn {
   memoryWriteRan: boolean;
 }
 
-export type CaptureSkip = "not_own_message" | "short" | "memory_write_ran";
+export type CaptureSkip = "not_own_message" | "empty" | "memory_write_ran";
 
 /** Why auto-capture leaves a message alone, from structure only: whose message it
- *  is, its shape and what already ran. Nothing here reads the words. */
+ *  is, whether it has any text, and what already ran. Nothing here reads the words, and
+ *  length is no test: a short message ("make it 90k") can correct a saved fact, so the
+ *  autosave model judges it like any other. */
 export function autoCaptureSkip(text: string, turn: CaptureTurn): CaptureSkip | undefined {
   if (!turn.ownMessage) {
     return "not_own_message";
   }
-  if (text.trim().length < AUTO_CAPTURE_MIN_CHARS) {
-    return "short";
+  if (!text.trim()) {
+    return "empty";
   }
   if (turn.memoryWriteRan) {
     return "memory_write_ran";

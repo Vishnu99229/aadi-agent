@@ -391,6 +391,42 @@ async function extractFactsFromMessage(
 }
 
 /**
+ * The order of memory decisions in this process. Each autosave takes a number when it is
+ * queued, which is his message order: owner turns run one at a time and each queues its
+ * autosave before the next begins. Each deliberate change (a memory tool on his turn, a
+ * card tap, Forget all) takes the next number when it is made. Memory only: an autosave
+ * does not outlive a restart either.
+ */
+let memoryOrder = 0;
+/** For each memory, the order of the decision that last wrote it. */
+const lastWrittenBy = new Map<number, number>();
+/** The order of the latest deliberate forget. */
+let lastForgetOrder = 0;
+
+function nextMemoryOrder(): number {
+  memoryOrder += 1;
+  return memoryOrder;
+}
+
+/** A save or update he made himself (save_memory, update_memory, a Yes on a card): an
+ *  autosave of an earlier message never overwrites it. */
+export function noteDeliberateMemoryWrite(id: number): void {
+  lastWrittenBy.set(id, nextMemoryOrder());
+}
+
+/** A forget he made himself: an autosave of an earlier message saves nothing new after it,
+ *  so what he said before forgetting a fact never brings it back. */
+export function noteDeliberateForget(ids: readonly number[]): void {
+  const order = nextMemoryOrder();
+  lastForgetOrder = order;
+  for (const id of ids) lastWrittenBy.set(id, order);
+}
+
+/** Autosaves run one at a time, in the order they were queued, so a later message's
+ *  correction is always decided after, and on top of, an earlier message's fact. */
+let autosaveQueue: Promise<void> = Promise.resolve();
+
+/**
  * Background capture after one of his chat turns. Silent: it saves at most two
  * facts and never messages Vishnu; a wrong one is undone from the memories panel or by
  * asking Aadi to forget it. It runs only on his own message, skips by structure
@@ -412,11 +448,20 @@ export async function captureFromUserMessage(userText: string, turn: CaptureTurn
   // Read now, before the background run: the conversation as it stands right after this
   // turn (his message and Aadi's reply), not whatever has arrived by the time it runs.
   const recent = captureContext();
+  const order = nextMemoryOrder();
+  const run = autosaveQueue.then(() => runCapture(userText, recent, order));
+  autosaveQueue = run.catch(() => undefined);
+  await run;
+}
+
+async function runCapture(userText: string, recent: readonly StoredMessage[], order: number): Promise<void> {
+  if (isShuttingDown()) return;
+  // The time budget starts when this autosave's turn in the queue comes, not while it waits.
   const budget = new ExecutionBudget(milliseconds("MEMORY_AUTOSAVE_TIMEOUT_MS", 30_000), { externalWrites: false });
   await trackJobWork(runDetachedPriority("background", () => budget.run(async () => {
     trace("memory.autosave.start");
     try {
-      await captureFacts(userText, recent);
+      await captureFacts(userText, recent, order);
     } finally {
       trace(budget.controller.signal.aborted ? "memory.autosave.expired" : "memory.autosave.settle");
       budget.close();
@@ -432,7 +477,22 @@ function unchangedMemory(memory: MemoryRecord, fact: ExtractedFact): boolean {
     memory.event_date === fact.event_date;
 }
 
-async function captureFacts(userText: string, recent: readonly StoredMessage[]): Promise<void> {
+/**
+ * Why an autosave of an earlier message must not write this fact, from the order of
+ * decisions alone: the memory it would update was forgotten, or was written by a newer
+ * decision (his own change, or a later message's autosave); or a new fact would come after
+ * he deliberately forgot something, which it might restate.
+ */
+function supersededBy(fact: ExtractedFact, target: number | undefined, order: number): string | undefined {
+  if (target !== undefined) {
+    if (!getMemory(target)) return `memory ${target} was forgotten`;
+    if ((lastWrittenBy.get(target) ?? 0) > order) return `memory ${target} has a newer change`;
+    return undefined;
+  }
+  return lastForgetOrder > order ? "a memory was forgotten after this message" : undefined;
+}
+
+async function captureFacts(userText: string, recent: readonly StoredMessage[], order: number): Promise<void> {
   // The same kind of candidates save_memory shows the model, with their ids, found for his
   // message both on its own and in the conversation around it.
   const { memories: candidates } = await memoryCandidates(userText, recent);
@@ -449,6 +509,7 @@ async function captureFacts(userText: string, recent: readonly StoredMessage[]):
   // and keeps the write bounded.
   const toSave = facts.filter((item) => !isSensitiveMemoryText(item.content)).slice(0, 2);
   if (isShuttingDown()) return;
+  // Checked and written with no await in between, so no change can land in the gap.
   for (const fact of toSave) {
     checkExecution();
     // An update only of a memory it was shown; any other id is saved as new.
@@ -456,12 +517,18 @@ async function captureFacts(userText: string, recent: readonly StoredMessage[]):
     if (fact.action === "update" && target === undefined) {
       console.log(`Memory capture: update_of_id was not a candidate; saving as new`);
     }
+    const superseded = supersededBy(fact, target, order);
+    if (superseded) {
+      console.log(`Memory capture: not written (${superseded})`);
+      continue;
+    }
     const current = target === undefined ? undefined : getMemory(target);
     if (current && unchangedMemory(current, fact)) {
       console.log(`Memory ${current.id}: auto-unchanged`);
       continue;
     }
     const saved = persistFact(fact, "auto", target);
+    if (saved.outcome !== "duplicate") lastWrittenBy.set(saved.memory.id, order);
     console.log(`Memory ${saved.memory.id}: auto-${saved.outcome}`);
   }
 }
@@ -546,6 +613,7 @@ export async function handleMemoryConfirmCallback(
   };
   // The card he said Yes to named the memory it updates, if any; nothing else is merged.
   const saved = persistFact(fact, "confirmed", pending.update_of_id ?? undefined);
+  if (saved.outcome !== "duplicate") noteDeliberateMemoryWrite(saved.memory.id);
   // Memory writes are silent: his tap is answered on the button itself, with no message.
   await ctx.answerCallbackQuery(saved.outcome === "duplicate" ? "Already saved" : "Saved");
 }
@@ -555,6 +623,7 @@ export async function handleMemoryForgetCallback(
   memoryId: number,
 ): Promise<void> {
   const existed = deleteMemory(memoryId);
+  if (existed) noteDeliberateForget([memoryId]);
   dropFromShownForget(ctx.chat?.id, [memoryId]);
   await ctx.answerCallbackQuery(existed ? "Forgotten" : "Already gone");
   if (existed) {
@@ -574,6 +643,7 @@ export async function handleForgetAllCallback(
     return;
   }
   const count = deleteAllMemories();
+  if (count > 0) noteDeliberateForget([]);
   await ctx.answerCallbackQuery("Forgotten");
   await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(
     () => undefined,
@@ -795,6 +865,7 @@ export async function forgetMemoriesFromTool(input: {
   const fromCard = shown !== undefined && found.every((memory) => shown.has(memory.id));
   if (found.length === 1 || fromCard) {
     const removed = found.filter((memory) => deleteMemory(memory.id)).map((memory) => memory.id);
+    if (removed.length > 0) noteDeliberateForget(removed);
     dropFromShownForget(input.chatId, removed);
     if (removed.length === 0) {
       return "Not deleted: those memories were already gone. Nothing was changed.";
@@ -878,6 +949,7 @@ export async function saveMemoryFromTool(input: {
     source: "explicit",
   });
   noteSavedThisTurn(input.confirmation, memory.id);
+  noteDeliberateMemoryWrite(memory.id);
   // Memory writes are silent: no confirmation line or card is shown to him (no
   // confirmAction). He asked for this one, so the model acknowledges it in its own words.
   const quiet = "Saved quietly: nothing was shown to him. He asked you to keep it, so a few natural words are enough (\"Got it.\"); don't quote the saved text, its tag or its id.";

@@ -1,7 +1,7 @@
 import type { LlmTool } from "../llm.js";
 import { getMemory, memoryHistory, updateMemory } from "../db.js";
 import { isMemoryCategory, isSensitiveMemoryText } from "../memory_logic.js";
-import { dropSavedThisTurn, OWN_MESSAGE_ONLY, SENSITIVE_REFUSAL } from "../memory.js";
+import { dropSavedThisTurn, noteDeliberateMemoryWrite, OWN_MESSAGE_ONLY, SENSITIVE_REFUSAL } from "../memory.js";
 import type { ToolTurn } from "./index.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
@@ -86,6 +86,8 @@ export function handler(input: unknown, turn: ToolTurn): string {
   if (!updated) {
     throw new Error(`Memory ${values.id} was not found.`);
   }
+  // His own change: an autosave of an earlier message never overwrites it.
+  noteDeliberateMemoryWrite(updated.id);
   // Only a save from this same turn can be removed; any other id is left alone.
   const removed = typeof replaces === "number" ? dropSavedThisTurn(turn.confirmation, replaces) : false;
   const kept = memoryHistory(updated.id)[0];

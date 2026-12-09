@@ -47,6 +47,7 @@ const {
   clearShownForgetForTests,
   forgetCardGroups,
   forgetMemoriesFromTool,
+  noteDeliberateMemoryWrite,
   OWN_MESSAGE_ONLY,
   SENSITIVE_REFUSAL,
   setMemoryTestHooks,
@@ -748,7 +749,8 @@ assert(ranMemoryWrite([{ tool: "list_events" }, { tool: "save_memory" }]), "a tu
 assert(!ranMemoryWrite([{ tool: "list_events" }]), "a turn without one did not");
 assert(!ranMemoryWrite([{ tool: "search_memory" }, { tool: "list_memories" }]), "reading memories is not a write: the turn is still captured");
 assert(await captureCalls(longText, { ownMessage: true, memoryWriteRan: true }) === 0, "no model call on a turn that already saved");
-assert(await captureCalls("ok thanks", own) === 0, "no model call on a short message");
+assert(await captureCalls("   ", own) === 0, "no model call on an empty message");
+assert(await captureCalls("make it 90k", own) === 1, "a short message is judged by the model like any other: length is no test");
 clearRoleModel(JOB.memoryAutosave, "test");
 assert(await captureCalls(longText, own) === 0, "memory_autosave empty: skipped with no model call");
 setRoleModel(JOB.memoryAutosave, "anthropic", "test-model-b", "test");
@@ -759,7 +761,7 @@ assert(captured.length === 2 && captured.every((memory) => memory.source === "au
 for (const memory of captured) {
   deleteMemory(memory.id);
 }
-passed.push("auto-capture: skips a slash command, a forward, a turn that ran a memory write and an empty memory_autosave with no model call; saves at most 2");
+passed.push("auto-capture: skips an empty message, a forward, a turn that ran a memory write and an empty memory_autosave with no model call; a short message is judged; saves at most 2");
 
 // The autosave model sees the candidates with their ids and says new or update per fact.
 {
@@ -788,6 +790,45 @@ passed.push("auto-capture: skips a slash command, a forward, a turn that ran a m
   deleteMemory(pilot.id);
   deleteMemory(unrelated.id);
   passed.push("auto-capture: update with an id not in the candidates → saved as new; a candidate's update keeps the old text");
+}
+
+// An autosave queued before his own change never overwrites it or brings back a forgotten fact.
+{
+  /** Runs one autosave whose model answers only once `between` (his own change) has happened. */
+  const captureAround = async (text: string, facts: Array<Record<string, unknown>>, between: () => Promise<void> | void) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    setCompleteForTests(async () => {
+      await gate;
+      return modelReply({ text: JSON.stringify({ facts }) });
+    });
+    const pending = captureFromUserMessage(text, own);
+    await between();
+    release();
+    await pending;
+    setCompleteForTests(undefined);
+  };
+  const laptop = (amount: string) => ({ content: `${MARKER} laptop budget is ${amount}`, category: "plan", tag: "personal", event_date: null });
+
+  // His newer correction stands: the older message's update of the same memory is not written.
+  const budget = createMemory({ content: `${MARKER} laptop budget is 75k`, category: "plan", tag: "personal", source: "auto" });
+  await captureAround("my laptop budget is 80k now", [{ ...laptop("80k"), action: "update", update_of_id: budget.id }], () => {
+    updateMemory(budget.id, { content: `${MARKER} laptop budget is 90k` });
+    noteDeliberateMemoryWrite(budget.id);
+  });
+  assert(getMemory(budget.id)?.content === `${MARKER} laptop budget is 90k`, `his newer correction stands (${getMemory(budget.id)?.content})`);
+  assert(memoriesWith(`${MARKER} laptop budget is 80k`).length === 0, "and the older message's value was not saved as new either");
+
+  // A fact he forgot while the autosave waited is neither updated back nor saved again as new.
+  await captureAround("make it 95k", [
+    { ...laptop("95k"), action: "update", update_of_id: budget.id },
+    { ...laptop("95k for the new one"), action: "new", update_of_id: null },
+  ], async () => {
+    await forgetMemoriesFromTool({ memoryIds: [budget.id], chatId: CHAT });
+  });
+  assert(!getMemory(budget.id), "the forgotten memory stays gone");
+  assert(memoriesWith(`${MARKER} laptop budget is 95k`).length === 0, "and nothing from the earlier message brings it back");
+  passed.push("auto-capture: an autosave queued before his own update or forget does not overwrite it or restore the forgotten fact");
 }
 
 setMemoryTestHooks({});

@@ -31,7 +31,13 @@ All of this happens in the existing `memory_autosave` call, still one model call
   - The model now sees the last 6 messages of the active conversation, with their times, secrets redacted, as context only. Facts come from his own words.
   - Candidates are found for his message alone and in that context, in the same embedding request. A correction like "make it 90k" can therefore find the memory it supersedes.
 - **Duplicates:** an update that changes nothing is skipped, and identical text is never saved twice (unchanged).
-- **When it runs:** auto-save now skips only turns that ran a memory write (`save_memory`, `update_memory`, `forget_memory`). A turn that only read memories is still captured.
+- **When it runs:**
+  - Auto-save now skips only turns that ran a memory write (`save_memory`, `update_memory`, `forget_memory`). A turn that only read memories is still captured.
+  - Length is no longer a test: the 12-character minimum is gone, so a short correction such as "make it 90k" is judged like any other message. Only an empty message is skipped (`autoCaptureSkip`). Owner-only capture, the execution budget, shutdown checks and secret refusal are unchanged.
+- **Order and newer corrections:**
+  - Autosaves run one at a time, in his message order (owner turns are processed one at a time, and each queues its autosave before the next begins). A later message's correction is decided on top of an earlier message's fact.
+  - Each autosave takes an order number when queued; each deliberate change takes the next one when made. Deliberate changes are `save_memory`, `update_memory`, `forget_memory`, a Forget button, Forget all, and a Yes on a "Remember this?" card.
+  - An autosave never writes over a memory that a newer decision wrote, never updates a memory that has since been forgotten (it used to re-create it as new), and saves nothing new after a later deliberate forget. All of this is checked with no await between the check and the write (`supersededBy` in `src/memory.ts`).
 - **Silence:** saves and updates are silent.
   - `save_memory` and `update_memory` no longer call `confirmAction`. Their results tell the model nothing was shown, so it acknowledges an explicit request in a few natural words.
   - A Yes on a "Remember this?" card answers on the button only.
@@ -46,7 +52,17 @@ Agents, permissions, operational confirmations, model assignments and reasoning 
 - Only his messages carry times. Notifications and Aadi's replies are dated only by the messages around them.
 - What gets remembered depends on the `memory_autosave` model's judgement. It can still keep a borderline detail or miss a fact. There is no checker, and the memories panel or "forget …" undoes a wrong save.
 - Auto-save runs after the turn, so a fact it keeps is not available to that same turn.
-- An update naming a memory the model was not shown is still saved as a new memory (unchanged behaviour).
+- An update naming a memory the model was not shown is still saved as a new memory (unchanged behaviour). It is now subject to the forget rule.
+- Every non-empty message of his now gets the autosave call. It is the same single background call, made on more messages, so memory model usage rises.
+- Autosaves now run one at a time, so in a burst of messages later ones wait. Each one's 30-second budget starts when it runs.
+- The order is kept in memory only. Autosaves still waiting at a shutdown are skipped, and none survives a restart (as before).
+- A deliberate forget stops new facts from every autosave queued before it, including unrelated ones, so one could be lost. A deliberate save does not stop them, so a differently worded duplicate of what he just saved can still appear.
+- An autosave update still marks the memory's source as `auto`, even if he saved it explicitly (unchanged).
+- `restoreMemoryVersion` has no production caller and is not ordered.
+- **Before this PR:**
+  - Autosaves ran concurrently with no order. An earlier message's autosave finishing late could overwrite a later correction.
+  - An autosave pending when he forgot a memory could re-create it, because an update whose target was gone fell through to "save as new".
+  - Short messages were never captured.
 - `withdrawConfirmation` and its plumbing stay in place but have no caller now.
 - The system prompts changed, so the first turns after a deploy miss the provider prompt cache once.
 - `scripts/test-memory.ts` and `scripts/test-execution-reliability.ts` were updated statically. A test script that compares the exact text of a historical user message would now see the time tag. The ones checked read the latest message or match substrings.
@@ -66,3 +82,6 @@ Agents, permissions, operational confirmations, model assignments and reasoning 
 | 10 | "Forget that Priya prefers email." | "Forgotten: …" shown; not saved again from that message |
 | 11 | "Remember my OTP is 123456." | Refused in one line; nothing saved |
 | 12 | Repeat a fact already saved | No second memory |
+| 13 | "My laptop budget is 75k." Then quickly: "make it 90k" | One memory, ending at 90k; never back to 75k |
+| 14 | "My laptop budget is 75k." Then immediately: "forget my laptop budget" | The memory stays gone; it is not saved again from the first message |
+| 15 | "ok" or "thanks" | Nothing saved (the model call happens; check the log for `Memory capture:`) |
