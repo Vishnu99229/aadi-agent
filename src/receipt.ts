@@ -15,9 +15,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 export type ToolStatus = "ok" | "awaiting_approval" | "no_op" | "refused" | "failed" | "uncertain" | "cancelled" | "expired";
 
 /**
- * What a tool call left behind, as the loop records it. Whether a reply's words
- * match these records is the reply checker's call (reply_checker.ts), never a
- * pattern over the words.
+ * What a tool call left behind, as the loop records it. Code-written outcome lines are
+ * built from these records (turn_outcomes.ts, email_outcomes.ts), never from a reply's
+ * words.
  */
 export interface ToolReceipt {
   name: string;

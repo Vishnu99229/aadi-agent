@@ -708,7 +708,6 @@ function mergeReport(into: RunReport, from: RunReport): void {
   into.servedModels.push(...from.servedModels);
   into.fallbacks += from.fallbacks;
   into.tools.push(...from.tools);
-  into.replyChecks = [...(into.replyChecks ?? []), ...(from.replyChecks ?? [])];
   into.modelAgent = from.modelAgent;
   into.succeeded = from.succeeded;
   into.widened = from.widened;

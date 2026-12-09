@@ -22,7 +22,6 @@ import {
 import { assertTestSeam } from "../test_seam.js";
 import { tools as toolRegistry, type ToolTurn } from "../tools/index.js";
 import { authorize, type AuthGrant } from "./auth.js";
-import { admitRecoveryCall, type DraftRecoveryBoundary } from "../draft_claim_recovery.js";
 import { toolOwnership } from "./registry.js";
 import {
   beginInlineTask,
@@ -141,9 +140,6 @@ export interface TurnContext {
   inflight: Map<string, Promise<ToolOutcome>>;
   emailFailures: Map<string, ToolOutcome>;
   emailTurn: EmailTurnOutcomes;
-  /** Set for the rest of the turn once a draft-only recovery begins (draft_claim_recovery.ts):
-   *  reads and one draft write attempt, checked here before any call runs. */
-  draftRecovery?: DraftRecoveryBoundary;
 }
 
 /** His own chat turn: an owner_chat grant with his confirmation, at the top level of
@@ -283,16 +279,6 @@ export async function dispatchTool(
   const ownership = toolOwnership(call.name);
   if (!tool || !ownership) {
     return { content: `Unknown tool: ${call.name}`, status: "refused", isError: true };
-  }
-  // A draft-only recovery: decided on the call's name and its own arguments, before every
-  // other check and before anything awaits, so parallel calls cannot share the one slot.
-  if (ctx.draftRecovery) {
-    const refusal = admitRecoveryCall(ctx.draftRecovery, { name: call.name, effect: ownership.effect, input });
-    if (refusal) {
-      ctx.refused += 1;
-      console.log(`agent dispatch: recovery refused capability=${call.name}`);
-      return deny(refusal, "not_authorized");
-    }
   }
   // Under another agent's request, only a tool that is itself open to other agents runs.
   const decision = authorize(ctx.grant, {

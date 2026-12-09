@@ -31,12 +31,11 @@ import {
   formatPendingDraftContext,
   type SendConfirmation,
 } from "./approvals.js";
-import { activeEditableEmail, emailIsScheduled, getPendingAction as getChatPendingAction } from "./action_context.js";
+import { activeEditableEmail, getPendingAction as getChatPendingAction } from "./action_context.js";
 import { issueGrant, revokeGrant, type AuthGrant } from "./agents/auth.js";
 import {
   closeTurnContext,
   dispatchTool,
-  isOwnChatTurn,
   newTurnContext,
   type TurnContext,
 } from "./agents/dispatch.js";
@@ -44,32 +43,13 @@ import { specialistFor } from "./agents/index.js";
 import { toolOwnership } from "./agents/registry.js";
 import { AgentTaskError } from "./agents/types.js";
 import type { ReactionSession } from "./contextual_react.js";
-import { isDeliveryTool, legacyToolStatus, toolSucceeded, type ToolReceipt, type ToolStatus } from "./receipt.js";
-import { confirmedSentReads, deliveryReadsFromTool, recordedReceipt } from "./receipt_records.js";
+import { legacyToolStatus, toolSucceeded, type ToolReceipt, type ToolStatus } from "./receipt.js";
 import { emailRecoveryForModel, hasEmailRecovery, recordEmailRecovery, type EmailRecovery } from "./email_recovery.js";
 import {
   addEmailOutcomes, currentEmailTurn, hasEmailOutcomeLines, newEmailTurn, ownerVisibleOutcomes, renderEmailOutcomes,
   withEmailTurn,
 } from "./email_outcomes.js";
-import {
-  agentCanDraft,
-  draftClaimRecovery,
-  isDraftRecoveryTool,
-} from "./draft_claim_recovery.js";
-import {
-  changeLines,
-  checkReply,
-  failureLines,
-  checkRetryPrompt,
-  NOT_CHECKED_LABEL,
-  NOTHING_CHANGED_TEXT,
-  UNCONFIRMED_TEXT,
-  type CheckedTool,
-  type CheckedToolStatus,
-  type CheckInput,
-  type CheckResult,
-  type ReplyCheckRecord,
-} from "./reply_checker.js";
+import { changeLines, failureLines, mayWrite, type TurnTool, type TurnToolStatus } from "./turn_outcomes.js";
 import { FORMAT_PROBLEM_TEXT, isRawPayload } from "./raw_text_guard.js";
 import type { WorkflowToolRun } from "./agents/dispatch.js";
 import {
@@ -167,7 +147,7 @@ export interface MetaToolResult {
   stop?: string;
   /**
    * Tools that other agents ran while carrying this out. They are this turn's
-   * records exactly as if called here, for the outcome lines and the reply check.
+   * records exactly as if called here, for the turn's code-written outcome lines.
    */
   toolsRun?: readonly WorkflowToolRun[];
   /** The work is paused for Vishnu's answer or still running elsewhere. */
@@ -186,8 +166,6 @@ export interface MetaTool {
 
 /** Filled in by runAgent so the caller can see what the turn did and cost. */
 export interface RunReport {
-  /** Each reply check this run, and what the loop did after it. */
-  replyChecks?: ReplyCheckRecord[];
   agentId: string;
   llmCalls: number;
   costUsd: number;
@@ -265,8 +243,6 @@ function sendIntentContext(confirmation: SendConfirmation | undefined): string {
 
 /** What this loop may call and how each call is carried out. */
 interface ToolScope {
-  /** Set by a failed reply check: only these tools on the retry. */
-  retryToolAllowed?: (name: string) => boolean;
   turnContext: TurnContext;
   meta: Map<string, MetaTool>;
   widen: () => void;
@@ -314,12 +290,6 @@ async function runTool(
   turn: ToolTurn,
   state: ToolScope,
 ): Promise<AgentToolResult> {
-  if (state.retryToolAllowed && (state.meta.has(call.name) || !state.retryToolAllowed(call.name))) {
-    const content = state.turnContext.draftRecovery && !state.turnContext.draftRecovery.used
-      ? "Not done: while the reply is being corrected, only read tools and one draft change are available."
-      : "Not done: only read tools are available while the reply is being corrected.";
-    return { role: "tool", toolCallId: call.id, content, isError: true };
-  }
   const meta = state.meta.get(call.name);
   if (meta) {
     if (state.turnContext.emailTurn.uncertain) {
@@ -368,13 +338,13 @@ async function runTool(
   };
 }
 
-/** A tool's status for the reply check, from the call's own records. */
-function toolStatus(status: ToolStatus, recovery: EmailRecovery | undefined): CheckedToolStatus {
+/** A tool's outcome for the turn's code-written lines, from the call's own records. */
+function toolStatus(status: ToolStatus, recovery: EmailRecovery | undefined): TurnToolStatus {
   const reason = recovery?.reason;
   if (reason === "write_unconfirmed") {
     return "uncertain";
   }
-  // A card waiting on his tap is a finished draft-effect call; the checker reads the effect.
+  // A card waiting on his tap is a finished draft-effect call.
   if (toolSucceeded(status) && !recovery) {
     return "ok";
   }
@@ -393,9 +363,11 @@ function toolStatus(status: ToolStatus, recovery: EmailRecovery | undefined): Ch
   return status === "failed" || status === "expired" ? "failed" : "refused";
 }
 
-function statusLine(content: string): string {
-  return (content.trim().split("\n", 1)[0] ?? "").slice(0, 160);
-}
+/** Under a reply cut short by a step limit: that it is partial, in his words, not the loop's. */
+const PARTIAL_REPLY_NOTE = "I couldn't get through all of that in one go, so this may be incomplete.";
+
+/** Instead of a reply the model never wrote, when no code-written line covers the turn. */
+const NO_ANSWER_TEXT = "Sorry, I couldn't put an answer together for that. Could you ask again?";
 
 const FORMAT_RETRY_PROMPT =
   "Your last reply was raw data (JSON, or a tool call written out as text), so it was not sent and nothing in it was run. To use a tool, make a real tool call. Otherwise answer Vishnu in plain words.";
@@ -586,15 +558,8 @@ function usageTaskForAgent(task: ModelTask | undefined): UsageTask {
   }
 }
 
-/** Lines added under a reply that the laptop model was meant to answer but didn't. */
-const LOCAL_NOTES = {
-  unreachable: "(answered by cloud: laptop unreachable)",
-  slow: "(answered by cloud: laptop too slow)",
-  error: "(answered by cloud: laptop model error)",
-  memory: "(answered by cloud: needed a memory write)",
-  tool: "(answered by cloud: needed a tool the laptop model can't use)",
-} as const;
-type LocalNote = keyof typeof LOCAL_NOTES;
+/** Why a laptop-model run fell back to cloud. Logged for diagnostics, never added to his reply. */
+type LocalNote = "unreachable" | "slow" | "error" | "memory" | "tool";
 
 /** A specialist's run on the laptop model: its own read tools only, one deadline for the whole run. */
 interface LocalRun {
@@ -612,10 +577,6 @@ class LocalRunAbort extends Error {
     super(`the local run called ${tool}`);
     this.name = "LocalRunAbort";
   }
-}
-
-function withLine(reply: string, line: string): string {
-  return reply.trim() ? `${reply}\n\n${line}` : reply;
 }
 
 /**
@@ -646,7 +607,7 @@ function localPlan(
  * One agent turn. An agent switched to the laptop model (Knowledge only; see
  * local_agent_models.ts) answers there first with its read tools. If the laptop
  * can't be reached, is too slow, or the turn needs anything else, the same turn
- * runs on the agent's cloud models with its normal tools, and the reply says why.
+ * runs on the agent's cloud models with its normal tools; why is logged, not added to the reply.
  */
 export async function runAgent(
   userText: string,
@@ -689,7 +650,7 @@ export async function runAgent(
     }
     const ms = Date.now() - startedAt;
     console.log(`local model: agent=${options.modelAgent} model=${plan.model.model} answered ms=${ms}`);
-    return withLine(reply, `(${plan.model.model}, local, ${Math.round(ms / 1000)}s)`);
+    return reply;
   } catch (error) {
     const note: LocalNote | undefined =
       error instanceof LocalModelUnavailable || error instanceof LocalRunAbort ? error.reason : undefined;
@@ -699,7 +660,7 @@ export async function runAgent(
     console.log(
       `local model: agent=${options.modelAgent} model=${plan.model.model} fell back to cloud reason=${note} ms=${Date.now() - startedAt}`,
     );
-    return withLine(await runAgentLoop(userText, options), LOCAL_NOTES[note]);
+    return runAgentLoop(userText, options);
   }
 }
 
@@ -1034,26 +995,16 @@ async function runAgentLoop(
   };
   let succeeded = false;
   let toolFailed = false;
-  /**
-   * One retry per turn after a failed reply check: read tools only after a claim
-   * the records don't support; draft tools once when an authorized draft write was
-   * never attempted; the normal tools when the reply was incomplete.
-   */
-  let checkRetry: "none" | "read_only" | "draft_once" | "tools" = "none";
   let formatRetryUsed = false;
-  const receipts: ToolReceipt[] = [];
-  /** This turn's tools as the reply checker sees them: records only, no bodies. */
-  const checkedTools: CheckedTool[] = [];
-  const receiptReads: ReturnType<typeof deliveryReadsFromTool> = [];
-  let writeFailed = false;
+  /** This turn's tools as the dispatcher recorded them: the source of every code-written line. */
+  const turnTools: TurnTool[] = [];
   /**
    * Tools this turn that did not finish as asked (failed, refused or uncertain) and whose
    * outcome no code-written line shows Vishnu: a failed read, a refusal that exists only in
    * the tool's own result, a write without a recorded recovery. Counted from the dispatch
-   * records, never from any reply's words. While one remains, the reply has to come from
-   * the model and go through the reply check, and a reply no check could confirm names them.
+   * records, never from any reply's words.
    */
-  const unreportedFailures: CheckedTool[] = [];
+  const unreportedFailures: TurnTool[] = [];
   function noteToolReceipt(
     receipt: ToolReceipt,
     extra: {
@@ -1064,15 +1015,10 @@ async function runAgentLoop(
       recoveryRecorded?: boolean;
     } = {},
   ): void {
-    receipts.push(receipt);
     const effect = toolOwnership(receipt.name)?.effect;
     const status = toolStatus(receipt.status, extra.recovery);
     let shownByCode = Boolean(extra.recovery && extra.recoveryRecorded);
-    if (effect === "read" && receipt.success && receipt.content !== undefined) {
-      receiptReads.push(...deliveryReadsFromTool(receipt.name, receipt.content));
-    }
     if (effect && effect !== "read" && (!receipt.success || extra.recovery)) {
-      writeFailed = true;
       // Email write failures live in recoveries (keyed by execution). Do not also
       // park them in the unkeyed notices set — that collapses distinct ops and
       // leaves stale lines after a same-key acknowledge.
@@ -1087,17 +1033,15 @@ async function runAgentLoop(
     if (effect && effect !== "read" && receipt.success && !extra.recovery) {
       turnContext.emailTurn.changed.add(receipt.name);
     }
-    const writes = effect === "draft" || effect === "write" || effect === "external";
-    const checked: CheckedTool = {
+    const tool: TurnTool = {
       name: receipt.name,
       effect: effect ?? (metaTools.has(receipt.name) ? "task" : "unknown"),
       status,
       records: [...(extra.recordIds ?? [])],
-      ...(writes && receipt.content ? { note: statusLine(receipt.content) } : {}),
     };
-    checkedTools.push(checked);
+    turnTools.push(tool);
     if (status !== "ok" && !shownByCode) {
-      unreportedFailures.push(checked);
+      unreportedFailures.push(tool);
     }
   }
   const draftBodies: string[] = [];
@@ -1106,80 +1050,37 @@ async function runAgentLoop(
   let releaseSources: SearchHit[] = [];
 
   const journal = turnContext.emailTurn;
-  // Every model-written reply that goes to Vishnu is checked. A delegated step goes
-  // back to Aadi's own loop (whose reply is checked), and the morning brief is a
-  // scheduled report started by code or show_panel, not a reply.
-  const checksReplies = !options.delegation && options.task !== "brief";
-  /** Code-written lines for writes the email journal has no line for, then one for each
-   *  tool that did not finish and that no code-written line shows: from the records, for a
-   *  reply no check could confirm. */
-  const fallbackLead = (nothingLine: boolean): string[] => {
-    const lines = changeLines(checkedTools, (tool) => tool.records.length > 0 || hasEmailRecovery(tool.name));
-    const lead = lines.length > 0 || hasEmailOutcomeLines(journal) || !nothingLine ? lines : [NOTHING_CHANGED_TEXT];
-    return [...lead, ...failureLines(unreportedFailures)];
-  };
-  /** The reply as the checker sees it: his words, the draft, and this turn's records. */
-  const checkInputFor = (reply: string): CheckInput => ({
-    ownerMessage: guardText,
-    reply,
-    tools: checkedTools,
-    recordedOutcomes: [...journal.writes.values()].map(({ id, line }) => ({ id, line })),
-    deliveryGrounded: recordedReceipt({
-      outcomeIds: journal.writes.keys(),
-      reads: receiptReads,
-      deliveryAttempted: receipts.some((receipt) => isDeliveryTool(receipt.name)),
-      writeFailed,
-    }),
-    sendsFoundByLookup: confirmedSentReads(receiptReads),
-    availableLookups: activeTools.flatMap((tool) =>
-      tool.type === "function" && toolOwnership(tool.name)?.effect === "read" ? [tool.name] : [],
-    ),
-  });
-  const recordCheck = (result: CheckResult | "raw_payload" | "step_limit", action: ReplyCheckRecord["action"]): void => {
-    const entry: ReplyCheckRecord =
-      result === "raw_payload"
-        ? { verdict: "raw_payload", issues: [], ms: 0, action }
-        : result === "step_limit"
-          ? { verdict: "unavailable", issues: [], reason: "step limit before a corrected reply", ms: 0, action }
-          : result.status === "checked"
-          ? { verdict: result.verdict, issues: result.issues, model: result.model, ms: result.ms, action }
-          : { verdict: "unavailable", issues: [], reason: result.reason, ms: result.ms, action };
-    if (report) {
-      (report.replyChecks ??= []).push(entry);
-    }
-    console.log(
-      `reply check: verdict=${entry.verdict} action=${action}${entry.model ? ` model=${entry.model}` : ""}${entry.reason ? ` reason=${entry.reason}` : ""} ms=${entry.ms}`,
-    );
-  };
-  /** Outcome lines first, then the reply under a label: never blocked silently. With no
-   *  reply of the model's own, the records' lines stand alone, not a stock sentence. */
-  const unchecked = (reply: string | undefined): string =>
-    [...fallbackLead(true), ...(reply ? [`${NOT_CHECKED_LABEL}\n${reply}`] : [])].join("\n\n");
-  const withheld = (): string => [...fallbackLead(true), UNCONFIRMED_TEXT].join("\n\n");
-  const formatProblem = (): string => [...fallbackLead(false), FORMAT_PROBLEM_TEXT].join("\n\n");
-  /** A model-written reply the loop can't retry any more: one check, then send, label or withhold. */
-  const finishOnce = async (reply: string): Promise<string> => {
+  /**
+   * Execution is stated from records, never from a model's claim. The email journal's lines
+   * (cards, deliveries, notices, recoveries) go above every reply (saveReply). These are the
+   * rest, for a turn whose own reply can't be used or never came: each write that went
+   * through with no line of its own, then each tool that did not finish and no line shows.
+   */
+  const recordLines = (): string[] => [
+    ...changeLines(turnTools, (tool) => tool.records.length > 0 || hasEmailRecovery(tool.name)),
+    ...failureLines(unreportedFailures),
+  ];
+  /**
+   * A write that did not finish and that no code-written line shows: stated from the records
+   * above any reply, so a failed write never rests on the model's words. A failed read is the
+   * model's to explain from the error result it was given.
+   */
+  const unreportedWriteLines = (): string[] => failureLines(unreportedFailures.filter(mayWrite));
+  const formatProblem = (): string => [...recordLines(), FORMAT_PROBLEM_TEXT].join("\n\n");
+  /** The reply of a run cut short (a step or continuation limit): what the model wrote, marked as partial. */
+  const finishPartial = (): string => {
+    const text = collectedText.join("\n\n");
     if (options.delegation) {
-      return reply;
+      return `${text || "I couldn't finish the request."}\n\n${PARTIAL_REPLY_NOTE}`;
     }
-    if (isRawPayload(reply)) {
-      recordCheck("raw_payload", "format_withheld");
+    if (text && isRawPayload(text)) {
+      console.log("agent loop: partial reply was raw data; not sent");
       return formatProblem();
     }
-    if (!checksReplies) {
-      return reply;
+    if (!text) {
+      return [...recordLines(), PARTIAL_REPLY_NOTE].join("\n\n");
     }
-    const result = await checkReply(checkInputFor(reply));
-    if (result.status === "unavailable") {
-      recordCheck(result, "sent_unchecked");
-      return unchecked(reply);
-    }
-    if (result.verdict !== "ok") {
-      recordCheck(result, "withheld");
-      return withheld();
-    }
-    recordCheck(result, "sent");
-    return reply;
+    return [...unreportedWriteLines(), `${text}\n\n${PARTIAL_REPLY_NOTE}`].join("\n\n");
   };
 
   const maxIterations = Math.max(1, Math.min(MAX_ITERATIONS, options.maxIterations ?? MAX_ITERATIONS));
@@ -1207,13 +1108,9 @@ async function runAgentLoop(
         uncertain: turnContext.trace.some((entry) => entry.ok),
       });
     }
-    const canUseRetryTool = allowedTools.retryToolAllowed;
-    const scopedTools = canUseRetryTool
-      ? activeTools.filter(tool => tool.type === "function" && !metaTools.has(tool.name) && canUseRetryTool(tool.name))
-      : activeTools;
     const iterationTools = turnContext.emailTurn.uncertain
-      ? scopedTools.filter(tool => tool.type === "function" && toolOwnership(tool.name)?.effect === "read")
-      : scopedTools;
+      ? activeTools.filter(tool => tool.type === "function" && toolOwnership(tool.name)?.effect === "read")
+      : activeTools;
     const response = local
       ? await completeOnLocalModel({
           system,
@@ -1334,11 +1231,6 @@ async function runAgentLoop(
         narrowTarget = undefined;
         await narrowToSpecialist(target);
       }
-      // The recovery's one draft write was attempted: the rest of the turn is offered reads
-      // only. dispatchTool refuses any further write either way (draftRecovery.used).
-      if (checkRetry === "draft_once" && turnContext.draftRecovery?.used) {
-        allowedTools.retryToolAllowed = (name) => toolOwnership(name)?.effect === "read";
-      }
       if (toolResults.some((result) => result.isError)) {
         toolFailed = true;
       }
@@ -1401,144 +1293,56 @@ async function runAgentLoop(
     }
 
     if (response.stopReason === "pause_turn") {
-      const partialReply =
-        collectedText.join("\n\n") || "I couldn't finish the request.";
+      console.log("agent loop: provider continuation limit reached; reply is partial");
       succeeded = !toolFailed;
-      return saveReply(
-        await finishOnce(`${partialReply}\n\nNote: the server-side tool continuation limit was reached.`),
-        saveAssistantMessage,
-      );
+      return saveReply(finishPartial(), saveAssistantMessage);
     }
 
-    // Code already showed this turn's recorded outcomes (a card, a delivery line). A model
-    // with nothing to add says nothing: the outcomes are the reply, not an empty turn.
-    // Only when they are the whole story: every tool finished, or its failure has a
-    // code-written line; nothing is unconfirmed or still running. Otherwise the empty
-    // reply goes on to the reply check below, whose hides_failure verdict makes the
-    // model say what did not happen.
-    const outcomesAreComplete =
-      unreportedFailures.length === 0 && !journal.uncertain && journal.inFlight === 0;
-    if (
-      !responseText && collectedText.length === 0 && !options.delegation && journal.writes.size > 0 &&
-      checkRetry === "none" && outcomesAreComplete
-    ) {
+    // The model wrote nothing: code-written lines are the reply. The email journal's (a card,
+    // a delivery line, a notice; saveReply puts them in) and, from the records, any write with
+    // no line of its own and any tool that did not finish. With none, a plain line.
+    if (!responseText && collectedText.length === 0 && !options.delegation) {
       succeeded = !toolFailed;
-      return saveReply(DRAFT_CARD_ONLY, saveAssistantMessage);
+      const lines = recordLines();
+      if (lines.length > 0) {
+        return saveReply(lines.join("\n\n"), saveAssistantMessage);
+      }
+      if (hasEmailOutcomeLines(journal)) {
+        return saveReply(DRAFT_CARD_ONLY, saveAssistantMessage);
+      }
+      if (toolsUsed.has("react_to_message")) {
+        return "";
+      }
+      return saveReply(NO_ANSWER_TEXT, saveAssistantMessage);
     }
-    const reacted = toolsUsed.has("react_to_message");
-    const finalReply =
-      responseText ||
-      collectedText.at(-1) ||
-      (reacted ? "" : "I couldn't produce a text response.");
-    if (!finalReply) {
-      succeeded = !toolFailed;
-      return "";
-    }
+    const finalReply = responseText || collectedText.at(-1) || "I couldn't produce a text response.";
     if (!options.delegation) {
       // Raw data is never a reply, and a tool call written as text is never run.
       if (isRawPayload(finalReply)) {
         if (!formatRetryUsed) {
           formatRetryUsed = true;
-          recordCheck("raw_payload", "format_retry");
+          console.log("agent loop: reply was raw data; asked once for plain words");
           messages.push({ role: "assistant", textParts: response.textParts, toolCalls: [] });
           messages.push({ role: "user", content: FORMAT_RETRY_PROMPT });
           continue;
         }
-        recordCheck("raw_payload", "format_withheld");
+        console.log("agent loop: reply was raw data again; not sent");
         succeeded = false;
         return saveReply(formatProblem(), saveAssistantMessage);
       }
     }
-    if (checksReplies) {
-      // Whether the reply is true to this turn's records is the checker's call.
-      const input = checkInputFor(finalReply);
-      const result = await checkReply(input);
-      if (result.status === "unavailable") {
-        recordCheck(result, "sent_unchecked");
-        succeeded = !toolFailed;
-        // The model wrote nothing and something did not finish: say what, from the records.
-        const modelWroteNothing = !responseText && collectedText.length === 0;
-        return saveReply(
-          unchecked(modelWroteNothing && unreportedFailures.length > 0 ? undefined : finalReply),
-          saveAssistantMessage,
-        );
-      }
-      if (result.verdict !== "ok") {
-        if (checkRetry === "none") {
-          if (result.verdict === "incomplete") {
-            checkRetry = "tools";
-            recordCheck(result, "retry_tools");
-          } else {
-            // unsupported_claim / hides_failure: the retry is read-only. One exception, from
-            // records, his grant and the checker's structured claim kinds only
-            // (draft_claim_recovery.ts): an unsupported draft claim on his own chat turn, with
-            // nothing failed and no draft or external write attempted, may also make one draft
-            // change, enforced in dispatchTool. Whether his message asks for it is the model's
-            // reading on this same retry; no words are parsed here.
-            const open = options.sendConfirmation
-              ? activeEditableEmail(getChatPendingAction(options.sendConfirmation.chatId))
-              : undefined;
-            const recovery = draftClaimRecovery({
-              verdict: result.verdict,
-              claims: result.claims ?? [],
-              ownTurn: isOwnChatTurn(turnContext, options.sendConfirmation),
-              tools: checkedTools,
-              emailUnsettled: journal.uncertain || journal.inFlight > 0,
-              openEmail: open ? { draftId: open.draftId, scheduled: emailIsScheduled(open) } : undefined,
-            });
-            if (recovery.kind === "draft_once" && !agentCanDraft(turnContext.allowed)) {
-              await widenToAadi();
-            }
-            if (recovery.kind === "draft_once" && agentCanDraft(turnContext.allowed)) {
-              const boundary = { openDraftId: recovery.updateDraftId, allowCreate: recovery.allowCreate };
-              turnContext.draftRecovery = { ...boundary, used: false };
-              checkRetry = "draft_once";
-              recordCheck(result, "retry_draft_once");
-              allowedTools.retryToolAllowed = (name) => isDraftRecoveryTool(name);
-              messages.push({ role: "assistant", textParts: response.textParts, toolCalls: [] });
-              messages.push({ role: "user", content: checkRetryPrompt(result, input, { draftRecovery: boundary }) });
-              continue;
-            }
-            if (recovery.kind === "none") {
-              console.log(`reply check: no draft recovery (${recovery.reason})`);
-            }
-            checkRetry = "read_only";
-            recordCheck(result, "retry_read_only");
-            allowedTools.retryToolAllowed = (name) => toolOwnership(name)?.effect === "read";
-          }
-          messages.push({ role: "assistant", textParts: response.textParts, toolCalls: [] });
-          messages.push({ role: "user", content: checkRetryPrompt(result, input) });
-          continue;
-        }
-        recordCheck(result, "withheld");
-        succeeded = false;
-        return saveReply(withheld(), saveAssistantMessage);
-      }
-      recordCheck(result, "sent");
-    }
     succeeded = !toolFailed;
-    return saveReply(
-      // Sources come from the search tool's own results, never from the reply's words.
-      // When the release list itself was read, it is the source.
-      withSearchCitations(
-        turnContext.emailTurn.writes.size > 0 ? finalReply : shortenDraftReply(finalReply, draftBodies),
-        releaseSources.length > 0 ? releaseSources : searchSources,
-      ),
-      saveAssistantMessage,
+    // Sources come from the search tool's own results, never from the reply's words.
+    // When the release list itself was read, it is the source.
+    const reply = withSearchCitations(
+      turnContext.emailTurn.writes.size > 0 ? finalReply : shortenDraftReply(finalReply, draftBodies),
+      releaseSources.length > 0 ? releaseSources : searchSources,
     );
+    return saveReply(options.delegation ? reply : [...unreportedWriteLines(), reply].join("\n\n"), saveAssistantMessage);
   }
 
-  if (checkRetry !== "none") {
-    // The corrected reply never arrived within the step limit.
-    recordCheck("step_limit", "withheld");
-    return saveReply(withheld(), saveAssistantMessage);
-  }
-  const partialReply =
-    collectedText.join("\n\n") || "I couldn't finish the request.";
-  return saveReply(
-    await finishOnce(`${partialReply}\n\nNote: I hit the ${maxIterations}-iteration safety limit.`),
-    saveAssistantMessage,
-  );
+  console.log(`agent loop: stopped at the ${maxIterations}-iteration limit; reply is partial`);
+  return saveReply(finishPartial(), saveAssistantMessage);
   } finally {
     if (report) {
       report.tools = turnContext.trace;

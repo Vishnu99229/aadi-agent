@@ -174,6 +174,7 @@ import {
   closeTurn,
   failureCause,
   formatTurnFailure,
+  turnFailureDetail,
   markTurnForwarded,
   retryKeyboard,
   retryTextFor,
@@ -290,6 +291,7 @@ async function sendTurnFailure(
   changed: boolean,
 ): Promise<void> {
   const text = formatTurnFailure(cause, changed);
+  console.log(`Turn failure: ${turnFailureDetail(cause)} may_have_changed=${changed}`);
   try {
     await ctx.reply(text, { reply_markup: retryKeyboard(gate.id) });
   } catch (error) {

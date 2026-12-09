@@ -89,10 +89,14 @@ export const recoverInbox = db.transaction(() => {
   db.prepare("UPDATE telegram_inbox SET state='uncertain',payload=NULL WHERE state='running'").run();
   db.prepare("UPDATE chat_turns SET outcome='failed',ended_at=CURRENT_TIMESTAMP WHERE outcome='running' AND id IN (SELECT turn_id FROM telegram_inbox WHERE state='uncertain' OR delivery='uncertain')").run();
 });
+/** The turn ran out of time part-way, so part of it may have gone through: said plainly, in
+ *  the same words as formatTurnFailure (turns.ts imports this module, so it is not shared). */
+const TIMEOUT_NOTICE =
+  "Sorry, that took too long and I couldn't finish it. Part of it may already have gone through, so please check before trying again.";
 export function queueTimeoutNotice(row: InboxRow): void {
   db.prepare(`UPDATE telegram_inbox SET delivery='queued',response=?,chat_id=?,generated=?
     WHERE seq=? AND response IS NULL AND delivery='none'`)
-    .run("This request timed out. Check its status before trying again.", row.chat_id, Date.now(), row.seq);
+    .run(TIMEOUT_NOTICE, row.chat_id, Date.now(), row.seq);
 }
 export function pruneInbox(): void {
   db.prepare("DELETE FROM telegram_inbox WHERE received < ? AND payload IS NULL AND response IS NULL").run(Date.now()-48*3600_000);

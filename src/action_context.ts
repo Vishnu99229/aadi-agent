@@ -259,8 +259,7 @@ function lockedRow(row: ScheduledSendRecord | undefined): LockedSchedule | undef
 
 /**
  * The email is, or is bound to, a scheduled send that has not gone out: by its own record,
- * or by any open scheduled row made from its Gmail draft. A reply-check recovery may not
- * change such an email (draft_claim_recovery.ts).
+ * or by any open scheduled row made from its Gmail draft.
  */
 export function emailIsScheduled(email: Pick<PendingEmailState, "draftId" | "account" | "scheduledSendId">): boolean {
   if (email.scheduledSendId) {

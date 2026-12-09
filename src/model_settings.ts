@@ -71,8 +71,6 @@ export function voiceTtsRole(lang: VoiceTtsLang): string {
   return `voice.tts.${lang}`;
 }
 
-export const CHECKER_PRIMARY_ROLE = "checker.primary";
-export const CHECKER_FALLBACK_ROLE = "checker.fallback";
 export const WEB_SEARCH_ROLE = "web_search";
 export const EMBEDDINGS_ROLE = "embeddings";
 export const VOICE_STT_ROLE = "voice.stt";
@@ -116,8 +114,6 @@ const job = (id: string, label: string, empty: string, providers: readonly Model
 });
 
 export const MODEL_ROLES: readonly ModelRoleDef[] = [
-  job(CHECKER_PRIMARY_ROLE, "Reply checker, main", "replies go out marked Not double-checked"),
-  job(CHECKER_FALLBACK_ROLE, "Reply checker, backup", "no second checker when the main one fails"),
   job(JOB.conversationSummary, "Conversation summary", "older chat isn't folded into the summary"),
   job(JOB.memoryAutosave, "Memory auto-save", "facts in your messages aren't saved on their own"),
   job(JOB.followupWriting, "Follow-up writing", "follow-up emails aren't written or sent"),
@@ -558,12 +554,6 @@ export function planEnvSeed(env: Env, picks: OldAgentPicks = {}): { roles: SeedE
       add(agentFallbackRole(agent), fallback.provider, fallback.modelId, [from, fallback.env]);
       used.push(fallback);
     }
-  }
-  const checker = envValue(env, "CHECKER_MODEL");
-  const checkerModel = checker ? slotModel(env, checker) : undefined;
-  if (checkerModel) {
-    add(CHECKER_PRIMARY_ROLE, checkerModel.provider, checkerModel.modelId, ["CHECKER_MODEL", checkerModel.env]);
-    used.push(checkerModel);
   }
   const search = slotModel(env, "gemini:flash");
   if (search) {

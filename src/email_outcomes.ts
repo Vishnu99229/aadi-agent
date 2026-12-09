@@ -183,7 +183,7 @@ export function outcomeShownByCard(outcome: EmailOutcome): boolean {
  *   line for it is left out.
  * - A draft with no confirmed card keeps its "created" line, so a failed card never hides
  *   that the draft exists. Deliveries, schedules and anything without a draft record are
- *   shown as recorded. The journal itself keeps every outcome for the checker.
+ *   shown as recorded. The journal itself keeps every outcome.
  */
 export function presentedOutcomeLines(outcomes: Iterable<EmailOutcome>): string[] {
   const all = [...outcomes];

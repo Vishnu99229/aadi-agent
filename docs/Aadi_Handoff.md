@@ -313,7 +313,8 @@ Send-path inventory, enforced by `test-security.ts`:
 
 **Tool status (Phase 5, F05).**
 - How a tool call ended is recorded by the code that knows it, using `toolOutcome(status, text)` in `src/receipt.ts`. The statuses are ok, awaiting_approval, no_op, refused, failed, uncertain, cancelled and expired.
-- The dispatcher carries it as `ToolOutcome.status`. De-duplication, caching, receipts and the reply checker's statuses all come from it.
+- The dispatcher carries it as `ToolOutcome.status`. De-duplication, caching, receipts and the turn's code-written outcome lines (`src/turn_outcomes.ts`) all come from it.
+- There is no reply checker. The model's reply is sent as written. Execution confirmations come from records: the email journal's lines, cards and notices go above every reply (`renderEmailOutcomes`), and failed writes that no other line shows are listed from the dispatch records (`src/turn_outcomes.ts`). Nothing reads the reply's words to judge them. `metric_turns.reply_checks_json` keeps earlier turns' checks; new turns leave it at `[]`.
 - The old prefix convention ("Not …", "Tool failed…", "Unknown tool…") is now only a fallback, for plain text from a tool that records no status.
 - `test-tool-outcomes` includes a static guard: a not-done wording returned in a tool path must record its status.
 - Email write tools keep the B09 recovery classification.
