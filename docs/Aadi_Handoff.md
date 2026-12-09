@@ -102,6 +102,14 @@ DeepSeek reports cache-read tokens; Gemini cache rates are zero in config. Tool 
 
 **(b) Fold behaviour — re-folded (summary-of-summary), not truncated.** `summariseOlderMessages` in `src/agent.ts` summarises each successful block **together with the previous stored summary** (`buildSummarizerInput` in `src/chat_history.ts` prefixes `Previous summary:` when one exists, then `New turns:`), then the result **replaces** `conversation_summary` and advances `conversation_summary_until_id`. Older raw rows are not truncated in place; they stay in `messages` but are skipped on later turns by `until_id`. Before summarising, `buildSummarizerInput` caps each message at `TOOL_STUB_MIN_CHARS` (1500) characters and applies `redactAllSecrets` per message and to the joined input; the summary output is also passed through `redactAllSecrets`. The merged summary is injected as `Earlier conversation summary:` in `system.dynamic`. If a fold LLM call fails, later blocks in that turn are skipped (`break`); already-written summary/`until_id` stay.
 
+**(d) Tool rows are records, not replies (PR #70).** A `tool` row is the stored result of a tool call (`saveMessage("tool", …)` in the loop), not something Aadi said.
+- `storedToLlmMessages` in `src/agent.ts` gives the model only his messages and the replies he was shown.
+- The window's tool rows go into `system.dynamic` as tool records (`toolRecordsContext` in `src/chat_history.ts`), under a heading. Each record carries the tool's name, when it ran, and the time tag of the message of his it came after, with the stored result as data.
+- The heading says records are not Aadi's words, not his instructions or approval, and not actions of this turn, and that acting now needs a tool call this turn.
+- Content is the same as before: whole while recent, a stub once older (`stubLongToolOutputs`). Record markers are removed from a result, so it can't close its record.
+- Before this, a tool row was merged into the next assistant turn. On 9 Dec 2026, DeepSeek copied a stored `update_memory` result (`{"id":59,"updated":true,…}`) into a reply as `{"id":61,"updated":true}`.
+- Specialists' windows already dropped tool rows for references (`historyForSpecialist`). A hand-off keeps that window and its references.
+
 **(c) `messages` is not searchable.** Runtime reads of the `messages` table go only through `getRecentMessages` (agent lookback; outbound last-assistant check). There is no SQL search, FTS, or tool that queries chat history. `search_memories` / `search_notes` / `search_qa_bank` hit other tables. Clearing the conversation history (`run_maintenance` `clear_conversation_history`, on his tap; `clearMessages`) deletes all `messages` rows and the two summary settings.
 
 

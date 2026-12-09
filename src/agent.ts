@@ -67,6 +67,7 @@ import {
   planHistoryWindow,
   redactAllSecrets,
   stubLongToolOutputs,
+  toolRecordsContext,
 } from "./chat_history.js";
 import { saveOwnerMessageFirst } from "./conversation_record.js";
 import { maybeShadowFoldSummary } from "./local_model.js";
@@ -497,12 +498,17 @@ async function summariseOlderMessages(
   return { summary, input, cloudBackend, cloudModel };
 }
 
-/** Earlier conversation for the model. His messages carry the time he sent them
- *  (messageTimeTag), so how old a question or detail is can be read; this turn's own
- *  message is added by the caller without one. */
+/** Earlier conversation for the model: his messages and the replies he was shown, nothing
+ *  else. His messages carry the time he sent them (messageTimeTag), so how old a question
+ *  or detail is can be read; this turn's own message is added by the caller without one. */
 function storedToLlmMessages(stored: StoredMessage[]): LlmMessage[] {
   const out: LlmMessage[] = [];
   for (const message of stored) {
+    // A stored tool result is the system's record of a call, not Aadi's words: it goes in
+    // the dynamic context as a tool record (toolRecordsContext), never into a reply turn.
+    if (message.role === "tool") {
+      continue;
+    }
     if (message.role === "user") {
       const tag = messageTimeTag(message.created_at);
       out.push({ role: "user", content: tag ? `${tag} ${message.content}` : message.content });
@@ -811,7 +817,9 @@ async function runAgentLoop(
     : undefined;
   const memories = await memoriesPending;
   saveTurnOpening(userText, saveUserMessage, saveAssistantMessage);
-  const dynamicContext = (summary: string, refs: readonly string[], agent = specialist): string => [
+  // records: the window's stored tool results (toolRecordsContext). Only Aadi's own window
+  // holds tool rows; a specialist's window, also after a hand-off, has references instead.
+  const dynamicContext = (summary: string, refs: readonly string[], agent = specialist, records = ""): string => [
       `Current date and time in ${TIME_ZONE}: ${formatCurrentTime()}`,
       sendIntentContext(options.sendConfirmation),
       "Report a delivery as new only after a send succeeded in this turn. When a mail lookup shows an earlier delivery, answer about that message and its date.",
@@ -832,13 +840,17 @@ async function runAgentLoop(
       summary
         ? `Summary of older conversation, before the recent messages. It is history: a task, draft or question in it is not open unless the current state above lists it, and the recent messages and current records come first when they differ:\n${summary}`
         : "",
+      records,
       refs.length > 0
         ? `Earlier tool results referenced (open with your tools if needed): ${refs.join(", ")}`
         : "",
     ]
       .filter(Boolean)
       .join("\n");
-  const system = { cacheable: basePrompt.trim(), dynamic: dynamicContext(history.summary, historyRefs) };
+  const system = {
+    cacheable: basePrompt.trim(),
+    dynamic: dynamicContext(history.summary, historyRefs, specialist, toolRecordsContext(history.messages)),
+  };
 
   const messages: LlmMessage[] = storedToLlmMessages(history.messages);
   /** How many of the messages are earlier conversation, before this turn's own message. */
