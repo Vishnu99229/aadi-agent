@@ -6,10 +6,7 @@ import "dotenv/config";
 import type { gmail_v1 } from "googleapis";
 import { runAgent, setToolInterceptorForTests } from "../src/agent.ts";
 import type { ChatBackend } from "../src/chat_backend.ts";
-import {
-  notAnEventCommand,
-  referencesAttachment,
-} from "../src/command_logic.ts";
+import { referencesAttachment } from "../src/command_logic.ts";
 import { writeCommandEmail } from "../src/command_writer.ts";
 import { config } from "../src/config.ts";
 
@@ -79,10 +76,7 @@ for (const backend of backends) {
         return later ? "Scheduled: Send email to Selvaraj K. It's on his task list. Answer in one short line." : "Sent to Selvaraj K <s@example.test>.\nSubject: Hi\nVishnu has already been shown the full email. Answer in one short line and don't repeat it.";
       }
       if (WRITE_TOOLS.has(call.name)) {
-        const refused = notAnEventCommand(text);
-        if (refused) {
-          return `Not done: ${refused}.`;
-        }
+        // No code gate reads his words: whether to act is the model's call alone.
         acted.add(call.name);
         return "Done.";
       }

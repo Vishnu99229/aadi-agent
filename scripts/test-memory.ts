@@ -24,9 +24,10 @@ const {
   normalizedMemoryText,
   parseExtractedFacts,
   ranMemoryTool,
-  rankMemoryCandidates,
   validUpdateTarget,
 } = await import("../src/memory_logic.ts");
+const { MEMORY_RECENCY_WEIGHT, rankMemoryHits } = await import("../src/memory_retrieval.ts");
+const { EMBED_DIMS, floatsToBlob, memoryContentHash } = await import("../src/embeddings.ts");
 const {
   clearMessages,
   countMemories,
@@ -107,9 +108,31 @@ function testCandidatesOnlyRank(): void {
       updated_at: "",
     },
   ];
-  const ranked = rankMemoryCandidates("Eternal demo moved to 23 Oct 2026", pool);
-  assert(ranked.map((item) => item.id).join(",") === "1", "overlap ranks the Eternal demo as the candidate, not the MSA");
-  assert(rankMemoryCandidates("Amma visits Bangalore in December", pool).length === 0, "nothing shared, no candidate");
+  // Vectors stand in for the embedding model: the query points along axis 0.
+  const axis = (weights: Record<number, number>): number[] => {
+    const vector = new Array<number>(EMBED_DIMS).fill(0);
+    for (const [index, value] of Object.entries(weights)) vector[Number(index)] = value;
+    return vector;
+  };
+  const row = (memory: (typeof pool)[number], vector: number[], overrides: { hash?: string; dims?: number; updated_at?: string } = {}) => ({
+    ...memory,
+    updated_at: overrides.updated_at ?? "2026-10-01 00:00:00",
+    content_hash: overrides.hash ?? memoryContentHash(memory.content),
+    dims: overrides.dims ?? EMBED_DIMS,
+    vector: floatsToBlob(vector),
+  });
+  const query = [axis({ 0: 1 })];
+  const now = new Date("2026-10-02T00:00:00Z");
+  const ranked = rankMemoryHits(query, [row(pool[0]!, axis({ 0: 0.9, 1: 0.1 })), row(pool[1]!, axis({ 1: 1 }))], { minScore: 0.6, limit: 5, now });
+  assert(ranked.map((hit) => hit.memory.id).join(",") === "1", "similarity ranks the Eternal demo as the candidate, not the MSA");
+  assert(rankMemoryHits([axis({ 2: 1 })], [row(pool[0]!, axis({ 0: 1 })), row(pool[1]!, axis({ 1: 1 }))], { minScore: 0.6, limit: 5, now }).length === 0, "nothing similar, no candidate");
+  assert(rankMemoryHits(query, [row(pool[0]!, axis({ 0: 1 }), { hash: "stale" })], { minScore: 0.6, limit: 5, now }).length === 0, "a vector of earlier text is never matched");
+  assert(rankMemoryHits(query, [row(pool[0]!, axis({ 0: 1 }), { dims: 256 })], { minScore: 0.6, limit: 5, now }).length === 0, "a vector of another size is never compared");
+  const older = row(pool[1]!, axis({ 0: 0.8, 1: 0.6 }), { updated_at: "2020-01-01 00:00:00" });
+  const recent = row(pool[0]!, axis({ 0: 0.8, 1: 0.6 }));
+  assert(rankMemoryHits(query, [older, recent], { minScore: 0.6, limit: 5, now }).map((hit) => hit.memory.id).join(",") === "1,2", "recency orders equally similar memories");
+  const barely = row(pool[0]!, axis({ 0: 0.59, 1: 0.807 }));
+  assert(MEMORY_RECENCY_WEIGHT < 0.05 && rankMemoryHits(query, [barely], { minScore: 0.6, limit: 5, now }).length === 0, "recency never lifts a memory over the floor");
   assert(
     normalizedMemoryText("  sharath PREFERS evening   calls. ") === normalizedMemoryText("Sharath prefers evening calls"),
     "case, spacing and a closing full stop don't make a new fact",
@@ -121,7 +144,7 @@ function testCandidatesOnlyRank(): void {
   assert(validUpdateTarget({ action: "update", update_of_id: 7 }, new Set([7])) === 7, "an update of a candidate is allowed");
   assert(validUpdateTarget({ action: "update", update_of_id: 9 }, new Set([7])) === undefined, "an id it wasn't shown is not");
   assert(validUpdateTarget({ action: "new", update_of_id: 7 }, new Set([7])) === undefined, "and new stays new");
-  passed.push("duplicates: word overlap only ranks candidates; identical text is the one structural duplicate");
+  passed.push("duplicates: similarity by meaning only ranks candidates; identical text is the one structural duplicate");
 }
 
 function testStoreSearchAndReset(): void {
@@ -720,8 +743,7 @@ async function captureCalls(
 const own = { ownMessage: true, memoryToolRan: false };
 const longText = `${MARKER} the Shriram pilot kicks off in January with three branches`;
 setRoleModel(JOB.memoryAutosave, "anthropic", "test-model-b", "test");
-assert(autoCaptureSkip("/memory show me everything", own) === "slash_command", "a slash command is skipped");
-assert(await captureCalls("/memory show me everything you have", own) === 0, "no model call on a slash command");
+assert(autoCaptureSkip(`/${longText}`, own) === undefined, "a leading slash is ordinary text: there are no slash commands");
 assert(await captureCalls(wrapForwardedContent(longText), { ownMessage: false, memoryToolRan: false }) === 0, "no model call on a forwarded email");
 assert(ranMemoryTool([{ tool: "list_events" }, { tool: "save_memory" }]), "a turn that saved ran a memory tool");
 assert(!ranMemoryTool([{ tool: "list_events" }]), "a turn without one did not");

@@ -651,7 +651,7 @@ export function turnTotals(fromIso: string, toIso: string): TurnTotals {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/** /agents (last 24 hours) and /agents week (last 7 days). */
+/** The agent report: last 24 hours, or the last 7 days (show_panel agent_report_day / _week). */
 export function formatAgentsReport(window: "day" | "week", now = new Date()): string {
   const toIso = new Date(now.getTime() + 1).toISOString();
   const fromIso = new Date(now.getTime() - (window === "week" ? 7 : 1) * DAY_MS).toISOString();

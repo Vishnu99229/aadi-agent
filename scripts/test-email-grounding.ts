@@ -5,7 +5,6 @@ import type { gmail_v1 } from "googleapis";
 import { setApprovalsTestHooks } from "../src/approvals.ts";
 import { sendEmailFromTool, setCommandEmailTestHooks } from "../src/command_email.ts";
 import { writeCommandEmail } from "../src/command_writer.ts";
-import { composeWithEmailAgent } from "../src/context_draft.ts";
 import { createDocument, createMemory, listOpenScheduledSends, recordKnownRecipient } from "../src/db.ts";
 import {
   fromNameForAddress,
@@ -139,11 +138,57 @@ rememberContactChoice("Jeff", { name: "Jeff Comstock", emails: ["jeff@example.co
 }
 
 {
+  // A name he only typed is not a record of who the address is: the greeting stays neutral.
   const sent = await sendEmailFromTool(
-    { to: ["priya@example.com"], instruction: "the deck is ready" },
+    { to: ["priya@example.com"], instruction: "the deck is ready", recipient_names: [{ email: "priya@example.com", name: "Priya" }] },
     {
       userText: "Tell Priya at priya@example.com that the deck is ready",
       confirmation: { chatId: 1, messageId: 3 }, ownTurn: true,
+    },
+  );
+  assert.match(sent, /Sent to/i);
+  assert.doesNotMatch(lastBody, /Hi Priya/);
+  assert.doesNotMatch(lastBody, /Hi Nithish/);
+  assert.match(lastPrompt, /RECIPIENT NAME: none, use a neutral greeting/);
+}
+
+{
+  // A name only from the topic, claimed for the address: rejected, and the greeting is neutral.
+  const sent = await sendEmailFromTool(
+    { to: ["priya@example.com"], instruction: "the deck is ready", recipient_names: [{ email: "priya@example.com", name: "Nithish" }] },
+    {
+      userText: "Tell priya@example.com that the deck is ready",
+      confirmation: { chatId: 1, messageId: 40 }, ownTurn: true,
+    },
+  );
+  assert.match(sent, /Sent to/i);
+  assert.doesNotMatch(lastBody, /Hi Nithish/);
+  assert.doesNotMatch(lastBody, /Hi Priya/);
+}
+
+recordKnownRecipient("ravi.kumar@example.com", "test");
+// "Confirmed" with a name made from the address itself: still not a record of the person.
+rememberContactChoice("ravi kumar", { name: "ravi kumar", emails: ["ravi.kumar@example.com"], sources: ["known"] });
+{
+  const sent = await sendEmailFromTool(
+    { to: ["ravi.kumar@example.com"], instruction: "the deck is ready", recipient_names: [{ email: "ravi.kumar@example.com", name: "Ravi" }] },
+    {
+      userText: "Tell ravi.kumar@example.com that the deck is ready",
+      confirmation: { chatId: 1, messageId: 41 }, ownTurn: true,
+    },
+  );
+  assert.match(sent, /Sent to/i);
+  assert.doesNotMatch(lastBody, /Hi Ravi/i);
+}
+
+// His confirmed answer to "which Priya?" is a mapping for that address: now she is greeted by name.
+rememberContactChoice("Priya", { name: "Priya Rao", emails: ["priya@example.com"], sources: ["known"] });
+{
+  const sent = await sendEmailFromTool(
+    { to: ["priya@example.com"], instruction: "the deck is ready", recipient_names: [{ email: "priya@example.com", name: "Priya" }] },
+    {
+      userText: "Tell Priya that the deck is ready",
+      confirmation: { chatId: 1, messageId: 42 }, ownTurn: true,
     },
   );
   assert.match(sent, /Sent to/i);
@@ -186,19 +231,6 @@ createDocument("card.jpg", "work", "contact@sargvision.com\nSARGVISION INTELLIGE
   assert.equal(sends, before + 1);
 }
 
-{
-  const draft = await composeWithEmailAgent(
-    "Write one email. To: contact@sargvision.com\nInstruction: we met at the Bangalore tech event",
-    {
-      ownWords: "Draft an email to contact@sargvision.com saying we met at the Bangalore tech event",
-      toEmail: "contact@sargvision.com",
-    },
-  );
-  assert.match(draft.body, /^Hi Sargvision team,/);
-  assert.doesNotMatch(draft.body, /Hi Nithish/);
-  assert.match(lastPrompt, /RECIPIENT NAME: none, use a neutral greeting/);
-}
-
 assert.equal(fromNameForAddress(["Jeff Comstock <jeff@acme.com>", "Other Person <other@acme.com>"], "jeff@acme.com"), "Jeff Comstock");
 assert.equal(fromNameForAddress(["Vishnu Rajan <vishnu@epicode.in>"], "jeff@acme.com"), undefined);
 for (const domain of ["gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "icloud.com", "rediffmail.com"]) {
@@ -216,7 +248,7 @@ assert.equal(neutralGreeting("contact@sargvision.com"), "Hi Sargvision team,");
     threadId: "thread-jeff",
     now: new Date("2026-11-20T08:00:00Z"),
   });
-  assert.match(written.body, /^Hi Jeff Comstock,/);
+  assert.match(written.body, /^Hi Jeff,/);
   assert.doesNotMatch(written.body, /Hi Nithish/);
   assert.match(lastPrompt, /RECIPIENT NAME: Jeff Comstock/);
 }
@@ -236,7 +268,7 @@ assert.equal(neutralGreeting("contact@sargvision.com"), "Hi Sargvision team,");
   );
   gmail.users.drafts.create = previous;
   assert.match(created, /reply-draft/);
-  assert.match(drafted, /^Hi Jeff Comstock,/);
+  assert.match(drafted, /^Hi Jeff,/);
   assert.doesNotMatch(drafted, /Hi Nithish/);
 }
 

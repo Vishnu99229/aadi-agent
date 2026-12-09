@@ -25,14 +25,6 @@ export const buildAgent: SpecialistDefinition = {
     { name: "prepare_build", effect: "draft", retry: "never" },
   ],
   sharedTools: ["get_current_time", "list_ignored", "ignore_item", "resume_item"],
-  routing: {
-    patterns: [
-      /\b(?:deploy(?:s|ed|ing|ment)?|codebase|builds?|pull\s+requests?|cursor|repo(?:sitory)?|merge[sd]?\s+(?:the\s+)?(?:pr|pull)|ci\s+(?:run|check|fail\w*)|(?:failing|failed)\s+(?:tests?|checks?))\b/i,
-      /\bPRs?\b/,
-      /\b(?:aadi(?:'s|’s)?|the|my|your)\s+code\b|\bcode\s+(?:change|problem|issue|fix)\w*\b/i,
-    ],
-    commandKinds: [],
-  },
   capabilities: [
     {
       name: "request_build",
@@ -57,7 +49,7 @@ export const buildAgent: SpecialistDefinition = {
         }
         const task = String(input.task).trim();
         if (!task) {
-          return { text: "Send /build plus what you want changed.", output: { ready: false } };
+          return { text: "Tell me what you want changed in the code.", output: { ready: false } };
         }
         const { createBuild } = await import("../../db.js");
         const build = createBuild(task);
@@ -84,7 +76,6 @@ export const buildAgent: SpecialistDefinition = {
       usesLlm: false,
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
       examples: ["Show my builds."],
-      triggers: [/^(?:show|list)\s+(?:me\s+)?(?:my\s+|the\s+)?(?:recent\s+)?(?:cursor\s+)?builds[.?!]*$/i],
       handler: async () => {
         const { formatRecentBuilds } = await import("../../builds.js");
         return { text: formatRecentBuilds() };
@@ -104,9 +95,6 @@ export const buildAgent: SpecialistDefinition = {
         additionalProperties: false,
       },
       examples: ["Show my latest Cursor build.", "How is the build going?"],
-      triggers: [
-        /^(?:show|what(?:'s|’s| is))\s+(?:me\s+)?(?:my\s+|the\s+)?(?:latest|last|most\s+recent)\s+(?:cursor\s+)?build(?:\s+status)?[.?!]*$/i,
-      ],
       handler: async (input) => {
         const { getBuild, listBuilds } = await import("../../db.js");
         const { formatBuildStatus, protectedAreasTouched } = await import("../../build_logic.js");

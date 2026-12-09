@@ -446,7 +446,7 @@ function block(title: string, stats: PairStats): string[] {
   ];
 }
 
-/** The text for /agents recommendations. Buttons are added by the bot, one pair per recommendation. */
+/** The text for the agent recommendations panel. Buttons are added by the bot, one pair per recommendation. */
 export function formatRecommendations(recommendations: Recommendation[]): string {
   if (recommendations.length === 0) {
     return `Model recommendations\n\nNone right now. A recommendation needs at least ${envNumber("RECOMMEND_MIN_RUNS", 5)} runs of the current model and of an alternative on the same agent in the last ${envNumber("RECOMMEND_WINDOW_DAYS", 7)} days. Nothing is ever changed without your tap.`;

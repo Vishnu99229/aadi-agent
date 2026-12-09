@@ -1,4 +1,3 @@
-import { notAnEventCommand } from "../command_logic.js";
 import { config } from "../config.js";
 import type { LlmTool } from "../llm.js";
 import { createOwnerCalendarEvent } from "../owner_meeting.js";
@@ -8,7 +7,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "create_event",
   description:
-    "Put an event on Vishnu's work calendar now, with no card, when he tells you to: \"create an event\", \"block my calendar\", \"add X to my calendar\". Nobody is invited or emailed. If he names someone to meet with, use book_meeting.",
+    "Put an event on Vishnu's work calendar now, with no card, when he wants an event created or time blocked. Nobody is invited or emailed. If he names someone to meet with, use book_meeting. Call it only when, reading his message and the conversation, he wants this done now: not when he says not to, asks whether he should, describes his own plan, asks to be reminded, or asks to propose or park it.",
   inputSchema: {
     type: "object",
     properties: {
@@ -31,10 +30,6 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   if (!config.sendOnCommandEnabled) {
     return "Not created: this is switched off. Use propose_calendar_event.";
-  }
-  const reason = notAnEventCommand(turn.userText ?? "");
-  if (reason) {
-    return `Not created: ${reason}. Use the right tool, or ask him if he wants it created now.`;
   }
   const values = (input ?? {}) as Record<string, unknown>;
   const text = (key: string) => (typeof values[key] === "string" ? (values[key] as string) : undefined);

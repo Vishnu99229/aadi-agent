@@ -17,14 +17,12 @@ import {
 } from "../src/db.ts";
 import { authorize, issueGrant } from "../src/agents/auth.ts";
 import { billsForBrief, scheduleBillReminders, trackPayableBill } from "../src/bills.ts";
-import { commandIntents } from "../src/command_intent.ts";
 import {
   applyIgnore,
   billIsIgnored,
   invalidateIgnoreCache,
   isIgnored,
   matchingIgnoreRule,
-  parseIgnoreDuration,
   resolveIgnoreTarget,
   resumeIgnore,
   taskIsIgnored,
@@ -107,7 +105,7 @@ createReminder(
 // 3. Ignoring an existing task
 {
   const result = ignoreItem(
-    { query: "electricity bill task" },
+    { query: "electricity bill", entity_type: "task" },
     ownerTurn("Ignore the electricity bill task."),
   );
   assert.match(result, /stop tracking and reminding/i, result);
@@ -225,7 +223,9 @@ createReminder(
 
 // 11. Handling ambiguous sources safely
 {
-  const resolved = resolveIgnoreTarget("Ignore Axis Bank Alerts.");
+  // "Ignore Axis Bank alerts": the model reads alerts (a notification) and names Axis Bank;
+  // code sees tracked Axis Bank bills under that name and asks which is meant.
+  const resolved = resolveIgnoreTarget({ name: "Axis Bank", entityType: "notification" });
   assert.equal(resolved.kind, "clarify", JSON.stringify(resolved));
   if (resolved.kind === "clarify") {
     assert.match(resolved.question, /bill reminders or all Axis Bank notification emails/i);
@@ -294,9 +294,12 @@ createReminder(
     "expired temporary rule does not suppress",
   );
   assert.equal(created.rule.duration, "temporary");
-  const parsed = parseIgnoreDuration("Ignore this reminder just for today.");
-  assert.equal(parsed.duration, "temporary");
-  assert.ok(parsed.expiresAt);
+  // A duration is the model's expires_at argument, not parsed from his words.
+  const today = resolveIgnoreTarget({ name: "standup ping", entityType: "reminder", expiresAt: "2099-01-01T00:00:00.000Z" });
+  if (today.kind === "apply") {
+    assert.equal(today.input.duration, "temporary");
+    assert.equal(today.input.expiresAt, "2099-01-01T00:00:00.000Z");
+  }
 }
 
 // 14. Ignored items remain accessible when explicitly requested
@@ -411,21 +414,16 @@ createReminder(
       userText: "Summarise my inbox",
     },
   );
-  assert.match(suggestion, /own instruction/i, suggestion);
+  // Whether his message asks for an ignore is the model's reading; code still refuses a
+  // target that names no particular item (validation of the argument, not of his words).
+  assert.match(suggestion, /Which item or source|couldn't tell|too broad/i, suggestion);
+  for (const query of ["bills", "everything", "all of them", "notifications"]) {
+    const broad = ignoreItem({ query }, ownerTurn(`ignore ${query}`));
+    assert.match(broad, /Which item or source|couldn't tell|too broad/i, `${query}: ${broad}`);
+  }
 }
 
 {
-  assert.equal(commandIntents("Ignore my LinkedIn bills").includes("ignore"), true);
-  assert.equal(commandIntents("Ignore the electricity bill task").includes("ignore"), true);
-  assert.equal(commandIntents("Ignore the electricity bill task").includes("task"), false);
-  assert.equal(
-    commandIntents("Start tracking LinkedIn bills again").includes("resume"),
-    true,
-  );
-  assert.equal(
-    commandIntents("What have I asked you to ignore?").includes("ignore_list"),
-    true,
-  );
   assert.match(ignoredItemsCaption(), /Ignored Items/);
 }
 

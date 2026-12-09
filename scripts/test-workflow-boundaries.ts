@@ -9,7 +9,6 @@ import type { gmail_v1 } from "googleapis";
 import {
   AUTH_TTL_MS,
   authorizationWords,
-  explicitEmailField,
   matchOwnerSupplied,
   rememberScheduledSend,
   savePendingAction,
@@ -32,7 +31,7 @@ import {
 import { setGoogleAccountForTests, type LoadedGoogleAccount } from "../src/google/auth.ts";
 import { setGmailClientForTests } from "../src/google/mail.ts";
 import { setCompleteForTests } from "../src/llm.ts";
-import { noteCalendarReference, setOwnerCalendarTestHooks, type OwnerCalendarEvent } from "../src/owner_calendar.ts";
+import { setOwnerCalendarTestHooks, type OwnerCalendarEvent } from "../src/owner_calendar.ts";
 import { fireScheduledSend } from "../src/scheduled_sends.ts";
 import { handler as draftNewEmail } from "../src/tools/draft_new_email.ts";
 import { modelReply, nextMessageId } from "./fakes.ts";
@@ -347,9 +346,6 @@ async function tap(operation: "send" | "discard" | "edit", actionId: number): Pr
   return answers;
 }
 
-assert.deepEqual(explicitEmailField("Add bob@example.com to Cc"), { field: "cc", person: "bob@example.com" });
-assert.equal(explicitEmailField("Add Bob to yesterday's meeting with Nithish"), undefined);
-
 const open = await draft("alice@example.com", "Hello", "Hello Alice, the proposal is attached.");
 const beforeMeeting = JSON.stringify(drafts.get(open.id));
 await say("Add bob@example.com to yesterday's meeting with Nithish.");
@@ -623,10 +619,10 @@ await fireScheduledSend(closedSchedule, new Date());
 assert.equal(messageSends.length, messagesBeforeClosed);
 assert.equal(getScheduledSend(closedSchedule.id)?.status, "scheduled");
 
-// Phase 5 (F04): no lookup is started from his wording before the model; a task never
-// touches the calendar either.
+// Phase 5 (F04): no lookup is started from his wording before the model; a whole turn in
+// which the model calls no tool never touches the calendar.
 const listsBefore = calendarLists;
-await noteCalendarReference({ chatId: 1, text: "Add a task about reviewing the proposal" });
+await say("Add a task about reviewing the proposal");
 assert.equal(calendarLists, listsBefore);
 
 rememberContactChoice("Hardik", { name: "Hardik", emails: ["hardik@pinnacle.example"], sources: ["known"] });

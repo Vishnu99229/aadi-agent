@@ -66,14 +66,17 @@ export interface OpenItemLine {
   text: string;
 }
 
-const STAGE_WORDS: Array<{ pattern: RegExp; stage: string }> = [
-  { pattern: /\bwon\b/i, stage: "won" },
-  { pattern: /\blost\b/i, stage: "lost" },
-  { pattern: /\bon hold\b/i, stage: "on hold" },
-  { pattern: /\bnegotiat/i, stage: "negotiation" },
-  { pattern: /\bproposal\b/i, stage: "proposal" },
-  { pattern: /\bdiscussion\b/i, stage: "discussion" },
-];
+/** The deal stages a wrap-up may suggest. The notes model picks one; code only checks it is on this list. */
+export const DEAL_STAGES = ["discussion", "proposal", "negotiation", "on hold", "won", "lost"] as const;
+export type DealStage = (typeof DEAL_STAGES)[number];
+
+export function parseDealStage(value: unknown): DealStage | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const stage = value.trim().toLowerCase();
+  return (DEAL_STAGES as readonly string[]).includes(stage) ? (stage as DealStage) : undefined;
+}
 
 export function parseWaitingOn(value: unknown): WaitingOn {
   if (value === "me" || value === "them" || value === "nobody") {
@@ -90,31 +93,21 @@ export function parseRelationship(value: unknown): AccountRelationship {
 }
 
 /**
- * "Sales prospect" is an end client at stage Prospect, not a partner.
- * His words win over a relationship the model guessed. A named partner
- * ("partner", and not a prospect) stays a partner.
+ * The relationship and stage the model read from his message, checked structurally: a
+ * sales prospect is an end client at stage Prospect, never a partner, so stage "Prospect"
+ * forces end_client. Nothing here reads his wording.
  */
-export function accountFromOwnerWords(
-  userText: string,
+export function accountRelationshipAndStage(
   given: { relationship?: unknown; stage?: unknown } = {},
 ): { relationship: AccountRelationship; stage: string; prospect: boolean } {
-  const text = userText.trim();
-  const prospect = /\b(?:sales\s+)?prospects?\b/i.test(text);
-  const saysPartner = /\bpartners?\b/i.test(text);
-  const saysEndClient = /\bend[\s-]?clients?\b/i.test(text);
-  let relationship: AccountRelationship;
-  if (prospect || (saysEndClient && !saysPartner)) {
-    relationship = "end_client";
-  } else if (saysPartner && !prospect) {
-    relationship = "partner";
-  } else if (given.relationship === "end_client" || given.relationship === "partner") {
-    relationship = given.relationship;
-  } else {
-    relationship = "partner";
-  }
-  const givenStage = typeof given.stage === "string" ? given.stage.trim() : "";
-  const stage = prospect && (givenStage === "" || /^prospect$/i.test(givenStage)) ? "Prospect" : givenStage;
-  return { relationship, stage, prospect };
+  const stage = typeof given.stage === "string" ? given.stage.trim() : "";
+  const prospect = /^prospect$/i.test(stage);
+  const relationship: AccountRelationship = prospect
+    ? "end_client"
+    : given.relationship === "end_client" || given.relationship === "partner"
+      ? given.relationship
+      : "partner";
+  return { relationship, stage: prospect ? "Prospect" : stage, prospect };
 }
 
 export function parseStringList(value: unknown): string[] {
@@ -329,37 +322,23 @@ export function suggestedNextStep(params: {
   return "No suggested next step from the current threads and notes.";
 }
 
-export function suggestedStageFromText(text: string): string | undefined {
-  for (const item of STAGE_WORDS) {
-    if (item.pattern.test(text)) {
-      return item.stage;
-    }
-  }
-  return undefined;
-}
-
 export interface WrapUpBits {
   title: string;
   people: string;
   content: string;
   decisions: string[];
   action_items: Array<{ text: string; owner: "vishnu" | "other" }>;
+  /** The stage the notes model read from the notes, when they state one; never inferred from words here. */
+  deal_stage?: string | null;
 }
 
 export function suggestedUpdateFromWrapUp(
   account: AccountFields,
   wrapUp: WrapUpBits,
 ): { stage: string; next_step: string; waiting_on: WaitingOn } | undefined {
-  const blob = [
-    wrapUp.title,
-    wrapUp.people,
-    wrapUp.content,
-    ...wrapUp.decisions,
-    ...wrapUp.action_items.map((item) => item.text),
-  ].join("\n");
   const mine = wrapUp.action_items.find((item) => item.owner === "vishnu");
   const theirs = wrapUp.action_items.find((item) => item.owner === "other");
-  const stage = suggestedStageFromText(blob) ?? account.stage;
+  const stage = parseDealStage(wrapUp.deal_stage) ?? account.stage;
   let next_step = account.next_step;
   let waiting_on = account.waiting_on;
   if (mine?.text.trim()) {

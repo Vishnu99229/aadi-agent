@@ -175,19 +175,6 @@ export function voiceCaption(spoken: string, cardCaptions: readonly string[]): s
   return `${said}\n\n${cards}`;
 }
 
-const WRITING_REQUEST =
-  /\b(?:note (?:it|that|this|them) down|write (?:it|that|this|them) down|(?:send|give|put) (?:it|that|this|them|me)?\s*(?:in|as)\s*(?:a\s*)?(?:text|writing|message)|in writing|text (?:it to )?me|(?:give|send) me the list)\b/i;
-const YES =
-  /^(?:yes|yeah|yep|yup|sure|ok(?:ay)?|please|go ahead|do it|please do|send it|haan|ha|ji|ho|seri|athe)\b[\s\S]{0,30}$/i;
-
-/** He asked for the answer written down, or said yes to Aadi's offer to send it. */
-export function wantsItInWriting(transcript: string, lastAssistantReply: string): boolean {
-  if (WRITING_REQUEST.test(transcript)) {
-    return true;
-  }
-  return YES.test(transcript.trim()) && lastAssistantReply.trim().endsWith(WRITING_OFFER);
-}
-
 interface SarvamTtsResponse {
   audios?: unknown;
   request_id?: unknown;

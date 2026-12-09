@@ -15,7 +15,6 @@ import {
   isBuildConfigured,
   needsApprovalText,
   oneLineError,
-  parseBuildVoice,
   protectedAreasTouched,
   shouldAutoMerge,
   shortSummary,
@@ -58,7 +57,7 @@ import {
 
 const TIME_ZONE = "Asia/Kolkata";
 const awaitingFollowup = new Map<number, number>();
-// "merged" is not polled: /build's deploy step only hands the merge commit to the Mac.
+// "merged" is not polled: a build's deploy step only hands the merge commit to the Mac.
 const ACTIVE_POLL_STATUSES = [
   "running",
   "waiting_checks",
@@ -148,7 +147,7 @@ async function notifyBuild(
 }
 
 /**
- * Prepares a build the way /build does and posts its Start / Cancel card to
+ * Prepares a build and posts its Start / Cancel card to
  * Vishnu. Nothing starts here: the Cursor agent only runs after his Start tap,
  * handled by the existing build:go callback.
  */
@@ -209,35 +208,6 @@ function reviewBody(build: BuildRecord, prefix?: string): string {
     build.pr_url ? `PR: ${build.pr_url}` : "PR: not opened yet",
   ].filter((line): line is string => Boolean(line && line.trim()));
   return lines.join("\n");
-}
-
-export async function promptBuild(ctx: Context, task: string): Promise<void> {
-  if (!buildsReady()) {
-    await ctx.reply(notSetupMessage());
-    return;
-  }
-  const trimmed = task.trim();
-  if (!trimmed) {
-    await ctx.reply("Send /build plus what you want changed.");
-    return;
-  }
-  const build = createBuild(trimmed);
-  console.log(`Build ${build.id}: status -> pending_confirm`);
-  await ctx.reply(confirmBuildText(trimmed), {
-    reply_markup: confirmKeyboard(build.id),
-  });
-}
-
-export async function handleBuildVoice(
-  ctx: Context,
-  transcript: string,
-): Promise<boolean> {
-  const task = parseBuildVoice(transcript);
-  if (!task) {
-    return false;
-  }
-  await promptBuild(ctx, task);
-  return true;
 }
 
 export function consumeBuildFollowup(userId: number): number | undefined {
@@ -303,7 +273,7 @@ export async function sendBuildsPanel(ctx: Context): Promise<void> {
 }
 
 /**
- * /build's deploy step is disabled: the phone deploys only an exact origin/main commit
+ * A build's deploy step is disabled: the phone deploys only an exact origin/main commit
  * pushed from the Mac (docs/DEPLOY.md). A merged build is handed over with the Mac
  * command for its merge commit; nothing is started on the phone.
  */
@@ -775,7 +745,7 @@ export async function handleBuildCallback(ctx: Context): Promise<void> {
     console.log(`Build ${id}: reverted on GitHub; deploy is from the Mac`);
     await editOrReply(
       ctx,
-      "Reverted on GitHub. /build no longer deploys to the phone: on the Mac, git fetch origin and run npm run deploy -- <the revert commit's sha>.",
+      "Reverted on GitHub. Builds no longer deploy to the phone: on the Mac, git fetch origin and run npm run deploy -- <the revert commit's sha>.",
     );
     return;
   }
@@ -813,7 +783,7 @@ export async function handleBuildCallback(ctx: Context): Promise<void> {
     const step = latest ? buildDeployStep(latest) : undefined;
     await editOrReply(
       ctx,
-      step?.action === "deploy_from_mac" ? step.text : "Merged. /build no longer deploys to the phone; deploy the merge commit from the Mac.",
+      step?.action === "deploy_from_mac" ? step.text : "Merged. Builds no longer deploy to the phone; deploy the merge commit from the Mac.",
     );
   }
 }

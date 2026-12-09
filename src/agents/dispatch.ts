@@ -22,6 +22,7 @@ import {
 import { assertTestSeam } from "../test_seam.js";
 import { tools as toolRegistry, type ToolTurn } from "../tools/index.js";
 import { authorize, type AuthGrant } from "./auth.js";
+import { admitRecoveryCall, type DraftRecoveryBoundary } from "../draft_claim_recovery.js";
 import { toolOwnership } from "./registry.js";
 import {
   beginInlineTask,
@@ -32,7 +33,6 @@ import {
 } from "./store.js";
 import { CORE_OWNER } from "./types.js";
 import { cacheBypassed, cacheGet, cachePut, invalidateOwner, isCacheable } from "./cache.js";
-import { CACHE_POLICIES, ownerWantsFresh, VOLATILE } from "./cache_policy.js";
 import { contactQuestionAsked, contactQuestionMark } from "../contact_questions.js";
 import { notePresentedFromTool } from "../referents.js";
 import { acquire } from "../governor.js";
@@ -141,6 +141,9 @@ export interface TurnContext {
   inflight: Map<string, Promise<ToolOutcome>>;
   emailFailures: Map<string, ToolOutcome>;
   emailTurn: EmailTurnOutcomes;
+  /** Set for the rest of the turn once a draft-only recovery begins (draft_claim_recovery.ts):
+   *  reads and one draft write attempt, checked here before any call runs. */
+  draftRecovery?: DraftRecoveryBoundary;
 }
 
 /** His own chat turn: an owner_chat grant with his confirmation, at the top level of
@@ -281,6 +284,16 @@ export async function dispatchTool(
   if (!tool || !ownership) {
     return { content: `Unknown tool: ${call.name}`, status: "refused", isError: true };
   }
+  // A draft-only recovery: decided on the call's name and its own arguments, before every
+  // other check and before anything awaits, so parallel calls cannot share the one slot.
+  if (ctx.draftRecovery) {
+    const refusal = admitRecoveryCall(ctx.draftRecovery, { name: call.name, effect: ownership.effect, input });
+    if (refusal) {
+      ctx.refused += 1;
+      console.log(`agent dispatch: recovery refused capability=${call.name}`);
+      return deny(refusal, "not_authorized");
+    }
+  }
   // Under another agent's request, only a tool that is itself open to other agents runs.
   const decision = authorize(ctx.grant, {
     effect: ownership.effect,
@@ -348,11 +361,10 @@ async function runCall(
 ): Promise<ToolOutcome> {
   const tool = toolRegistry[call.name]!;
   // The shared cache, behind every check above: only a caller allowed this tool
-  // under its own grant ever sees a cached result for it. Data that changes
-  // with his day is fetched again when his words ask for the current state.
+  // under its own grant ever sees a cached result for it. Whether he wants the current
+  // state rather than a cached copy is the model's reading, passed as `fresh`.
   const cacheable = repeatable && isCacheable(call.name, input);
-  const policy = CACHE_POLICIES[call.name];
-  const wantsFresh = fresh || (policy !== undefined && VOLATILE.has(policy.freshness) && ownerWantsFresh(turn.userText ?? ctx.grant?.ownerText));
+  const wantsFresh = fresh;
   if (cacheable && wantsFresh) {
     cacheBypassed(call.name, ctx.actor);
   } else if (cacheable) {

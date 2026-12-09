@@ -19,7 +19,7 @@ import {
 } from "./db.js";
 import { complete } from "./llm.js";
 import type { UsageTask } from "./usage.js";
-import { memoryContextLine } from "./memory.js";
+import { memoryContextBlock } from "./memory.js";
 import { recentUploadLine } from "./recent_upload.js";
 import {
   SPECIALIST_ONLY_TOOLS,
@@ -31,11 +31,12 @@ import {
   formatPendingDraftContext,
   type SendConfirmation,
 } from "./approvals.js";
-import { activeEditableEmail, getPendingAction as getChatPendingAction } from "./action_context.js";
+import { activeEditableEmail, emailIsScheduled, getPendingAction as getChatPendingAction } from "./action_context.js";
 import { issueGrant, revokeGrant, type AuthGrant } from "./agents/auth.js";
 import {
   closeTurnContext,
   dispatchTool,
+  isOwnChatTurn,
   newTurnContext,
   type TurnContext,
 } from "./agents/dispatch.js";
@@ -50,6 +51,11 @@ import {
   addEmailOutcomes, currentEmailTurn, hasEmailOutcomeLines, newEmailTurn, ownerVisibleOutcomes, renderEmailOutcomes,
   withEmailTurn,
 } from "./email_outcomes.js";
+import {
+  agentCanDraft,
+  draftClaimRecovery,
+  isDraftRecoveryTool,
+} from "./draft_claim_recovery.js";
 import {
   changeLines,
   checkReply,
@@ -97,12 +103,18 @@ export type ModelTask =
   | "vision";
 const MAX_ITERATIONS = 8;
 
+/** The meta tool Aadi uses to hand a whole turn to one specialist (agents/orchestrator.ts). */
+export const HAND_OFF_TOOL = "hand_off_to_agent";
+/** Aadi's own meta tools for handing out work. A specialist the turn was handed to has none. */
+const ORCHESTRATION_TOOLS = [HAND_OFF_TOOL, "delegate_tasks", "continue_task", "cancel_task"] as const;
+
 const COMMAND_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "send_email",
   "create_event",
   "book_meeting",
   "move_event",
   "cancel_scheduled_send",
+  "edit_scheduled_email",
 ]);
 
 /** Off leaves the tool list exactly as it was, so nothing changes for the cached prefix. */
@@ -122,8 +134,12 @@ const SPOKEN_ANSWER_NOTE =
 const WRITTEN_ANSWER_NOTE =
   "Vishnu sent this as a voice note but wants the answer in writing. Give the full, detailed text answer. If he's saying yes to your offer to send something in writing, write out in full what you summarised before.";
 
+/** A voice turn: spoken by default; the model, reading what he said, may switch the answer
+ *  to writing with answer_in_writing. No phrase list decides it. */
+const VOICE_ANSWER_NOTE = `${SPOKEN_ANSWER_NOTE} If he asks for the answer in writing (as text, written down, as a list he can keep), or says yes to your earlier offer to send something in writing, call answer_in_writing first and then give the full written answer instead: ${WRITTEN_ANSWER_NOTE}`;
+
 const SEND_ON_COMMAND_NOTE =
-  "Sending email: when Vishnu tells you in this message, in any language, to send an email or to reply to someone, call send_email straight away with the names as he said them. It finds the address and writes the email, so never ask him for an address or for wording first, and don't look the address up yourself. For a reply, find the thread with search_emails and pass thread_id. Ask him only when send_email tells you to. Use confirm_send_pending_draft for delivery of an existing draft. A bare affirmation can confirm only the live card the current message replies to. Resolve references to an existing email against its delivery record. Report a completed delivery when asked to act on that same email. Only a distinct owner request for another delivery can authorize composing again. When the owner asks for follow-ups on this turn’s delivery, call start_sequence with source current_send after the send tool returns. Pass follow-up count, interval, CTA and Cc policy as structured arguments. draft_new_email and draft_reply are for when he says draft, write or prepare. \"Remind me to email X\" stays set_reminder, and \"follow up on my email to X\" or \"remind me to follow up with X\" is start_sequence. Calendar: when he tells you to create an event, block his calendar or add something to it, call create_event right away, on the work calendar and 30 minutes unless he said otherwise, and don't ask which calendar or how long; to meet with someone, call book_meeting with the names as he said them; to delete, cancel or move an event, call delete_calendar_event or move_event. None of these needs a card or a tap, and create_meeting is unavailable. Use propose_calendar_event only when he says propose or park. For add_calendar_attendee, pass the name as he said it in attendee_email. Sending later: when he says send on Monday or a date or time, call send_email with send_on (and send_time if he gave one), and a short subject for a new email; these timers do exist. To schedule a Gmail draft he means, also pass its draft_id; never pass a draft_id for a different email, even one to the same person. A date inside what the email should say isn't a send date. To cancel one, call cancel_scheduled_send.";
+  "Sending email: when Vishnu tells you in this message, in any language, to send an email or to reply to someone, call send_email straight away with the names as he said them. It finds the address and writes the email, so never ask him for an address or for wording first, and don't look the address up yourself. For a reply, find the thread with search_emails and pass thread_id. Ask him only when send_email tells you to. Use confirm_send_pending_draft for delivery of an existing draft. A bare affirmation can confirm only the live card the current message replies to. Resolve references to an existing email against its delivery record. Report a completed delivery when asked to act on that same email. Only a distinct owner request for another delivery can authorize composing again. When the owner asks for follow-ups on this turn’s delivery, call start_sequence with source current_send after the send tool returns. Pass follow-up count, interval, CTA and Cc policy as structured arguments. draft_new_email and draft_reply are for when he says draft, write or prepare. \"Remind me to email X\" stays set_reminder, and \"follow up on my email to X\" or \"remind me to follow up with X\" is start_sequence. Calendar: when he tells you to create an event, block his calendar or add something to it, call create_event right away, on the work calendar and 30 minutes unless he said otherwise, and don't ask which calendar or how long; to meet with someone, call book_meeting with the names as he said them; to delete, cancel or move an event, call delete_calendar_event or move_event. None of these needs a card or a tap, and create_meeting is unavailable. Use propose_calendar_event only when he says propose or park. For add_calendar_attendee, pass the name as he said it in attendee_email. Sending later: when he says send on Monday or a date or time, call send_email with send_on (and send_time if he gave one), and a short subject for a new email; these timers do exist. To schedule a Gmail draft he means, also pass its draft_id; never pass a draft_id for a different email, even one to the same person. A date inside what the email should say isn't a send date. To cancel one, call cancel_scheduled_send; to change one that has no Gmail draft, call edit_scheduled_email (one scheduled from a draft changes with update_draft).";
 
 function formatCurrentTime(): string {
   return new Intl.DateTimeFormat("en-IN", {
@@ -141,6 +157,12 @@ export interface MetaToolResult {
   isError?: boolean;
   /** Give the loop Aadi's own prompt and every tool from here on. */
   widen?: boolean;
+  /**
+   * Aadi handed the whole turn to one specialist (hand_off_to_agent): the loop
+   * carries on as that agent, with its prompt, model setting and tools, plus
+   * these meta tools (handing the turn back). The reverse of widen.
+   */
+  narrow?: { agentId: string; metaTools: readonly MetaTool[] };
   /** End the loop now with this as the reply. */
   stop?: string;
   /**
@@ -196,6 +218,8 @@ export interface RunReport {
   /** The run ended with a checked answer and no failed tool. */
   succeeded?: boolean;
   widened: boolean;
+  /** Aadi handed this turn to a specialist, which answered it. */
+  handedOffTo?: string;
   stopped?: string;
   /** The stop was "which person do you mean?": Vishnu's answer re-runs his request. */
   contactQuestion?: boolean;
@@ -246,6 +270,7 @@ interface ToolScope {
   turnContext: TurnContext;
   meta: Map<string, MetaTool>;
   widen: () => void;
+  narrow: (target: { agentId: string; metaTools: readonly MetaTool[] }) => void;
   stop: (reply: string) => void;
   /** Records tools that ran on this loop's behalf inside a delegated job. */
   credit: (runs: readonly WorkflowToolRun[]) => void;
@@ -290,7 +315,10 @@ async function runTool(
   state: ToolScope,
 ): Promise<AgentToolResult> {
   if (state.retryToolAllowed && (state.meta.has(call.name) || !state.retryToolAllowed(call.name))) {
-    return { role: "tool", toolCallId: call.id, content: "Not done: only read tools are available while the reply is being corrected.", isError: true };
+    const content = state.turnContext.draftRecovery && !state.turnContext.draftRecovery.used
+      ? "Not done: while the reply is being corrected, only read tools and one draft change are available."
+      : "Not done: only read tools are available while the reply is being corrected.";
+    return { role: "tool", toolCallId: call.id, content, isError: true };
   }
   const meta = state.meta.get(call.name);
   if (meta) {
@@ -301,6 +329,9 @@ async function runTool(
       const result = await meta.handler(call.input, turn);
       if (result.widen) {
         state.widen();
+      }
+      if (result.narrow) {
+        state.narrow(result.narrow);
       }
       if (result.stop !== undefined) {
         state.stop(result.stop);
@@ -379,7 +410,7 @@ function saveAssistantReply(reply: string, saveAssistantMessage: boolean): strin
 export interface RunAgentOptions {
   saveUserMessage?: boolean;
   saveAssistantMessage?: boolean;
-  /** Persisted /model task. Omitted = chat. */
+  /** Persisted model task. Omitted = chat. */
   task?: ModelTask;
   /** usage_log task. Omitted = derived from task. */
   usageTask?: UsageTask;
@@ -394,7 +425,7 @@ export interface RunAgentOptions {
   /** Parallel 👀 / 👍 on Vishnu's message when this turn uses tools. */
   reactions?: ReactionSession;
   /** A voice note from Vishnu: answer as speech, or in full writing when he asked. */
-  voiceAnswer?: "spoken" | "written";
+  voiceAnswer?: "voice" | "spoken" | "written";
   /** When set, only these tools are offered and executed. */
   toolNames?: readonly string[];
   /** Run as this specialist: its own prompt and only its own tools. */
@@ -694,7 +725,11 @@ async function runAgentLoop(
   const saveReply = (reply: string, save: boolean): string => {
     if (save) {
       const journal = currentEmailTurn();
-      saveAssistantReply(journal && !options.delegation ? renderEmailOutcomes(journal, reply) : reply, true);
+      const text = journal && !options.delegation ? renderEmailOutcomes(journal, reply) : reply;
+      // An empty stop (a hand-off rerun) leaves no empty assistant row.
+      if (text.trim()) {
+        saveAssistantReply(text, true);
+      }
     }
     return reply;
   };
@@ -737,23 +772,31 @@ async function runAgentLoop(
   }
   const basePrompt = specialist ? await specialist.prompt() : await readAadiPrompt();
   const recentUpload = recentUploadLine();
-  const memories = memoryContextLine(userText);
+  // Read before this turn is saved, so the recent turns are the ones before his message;
+  // the query embedding overlaps loading history and never fails the turn.
+  const memoriesPending = memoryContextBlock(
+    userText,
+    getRecentMessages(6).filter((message) => !message.tool_name),
+  ).catch((error: unknown) => {
+    console.error(`memory-retrieval: failed (${error instanceof Error ? error.name : "UnknownError"}).`);
+    return "Memory search failed for this message, so saved memories weren't searched. If he asks about something saved, say memory search is degraded.";
+  });
   // A specialist's own turn gets the same bounded recent window whatever the request
   // says, with earlier tool output as references. Aadi keeps its full folded window.
   let history: { summary: string; messages: StoredMessage[] };
   let historyRefs: string[] = [];
-  if (specialist && !options.delegation && options.skipHistory !== true) {
+  /** A specialist's bounded window, read before this turn's own message is saved. */
+  const specialistWindow = () => {
     const compressStarted = Date.now();
     const storedUntil = Number(getSetting(CONVERSATION_SUMMARY_UNTIL_KEY) ?? 0);
     const recent = stubLongToolOutputs(
       getRecentMessages(historyLimits().keepMax).filter((message) => message.id > storedUntil),
     );
-    const compressed = historyForSpecialist(
-      options.guardText ?? userText,
-      recent,
-      getSetting(CONVERSATION_SUMMARY_KEY) ?? "",
-      compressStarted,
-    );
+    return historyForSpecialist(options.guardText ?? userText, recent, getSetting(CONVERSATION_SUMMARY_KEY) ?? "", compressStarted);
+  };
+  const historyLoaded = !options.delegation && options.skipHistory !== true;
+  if (specialist && historyLoaded) {
+    const compressed = specialistWindow();
     history = { summary: compressed.summary, messages: compressed.messages };
     historyRefs = compressed.refs;
     if (report) {
@@ -762,18 +805,23 @@ async function runAgentLoop(
   } else {
     history = await historyForAgent(options.skipHistory === true);
   }
+  // Read now, while it matches what Aadi was given: the window a hand-off narrows to.
+  const handOffWindow = !specialist && historyLoaded && options.metaTools?.some((tool) => tool.definition.name === HAND_OFF_TOOL)
+    ? specialistWindow()
+    : undefined;
+  const memories = await memoriesPending;
   saveTurnOpening(userText, saveUserMessage, saveAssistantMessage);
-  const system = {
-    cacheable: basePrompt.trim(),
-    dynamic: [
+  const dynamicContext = (summary: string, refs: readonly string[], agent = specialist): string => [
       `Current date and time in ${TIME_ZONE}: ${formatCurrentTime()}`,
       sendIntentContext(options.sendConfirmation),
       "Report a delivery as new only after a send succeeded in this turn. When a mail lookup shows an earlier delivery, answer about that message and its date.",
-      config.sendOnCommandEnabled && (!specialist || specialist.usesCommandTools())
+      config.sendOnCommandEnabled && (!agent || agent.usesCommandTools())
         ? SEND_ON_COMMAND_NOTE
         : "",
       options.extraContext ?? "",
-      options.voiceAnswer === "spoken"
+      options.voiceAnswer === "voice"
+        ? VOICE_ANSWER_NOTE
+        : options.voiceAnswer === "spoken"
         ? SPOKEN_ANSWER_NOTE
         : options.voiceAnswer === "written"
           ? WRITTEN_ANSWER_NOTE
@@ -781,18 +829,20 @@ async function runAgentLoop(
       recentUpload,
       "If Vishnu asked a specific question about a document or photo, answer only that question. Do not dump a full summary unless he asked for a summary.",
       memories,
-      history.summary
-        ? `Summary of older conversation, before the recent messages (the recent messages and current records come first when they differ):\n${history.summary}`
+      summary
+        ? `Summary of older conversation, before the recent messages (the recent messages and current records come first when they differ):\n${summary}`
         : "",
-      historyRefs.length > 0
-        ? `Earlier tool results referenced (open with your tools if needed): ${historyRefs.join(", ")}`
+      refs.length > 0
+        ? `Earlier tool results referenced (open with your tools if needed): ${refs.join(", ")}`
         : "",
     ]
       .filter(Boolean)
-      .join("\n"),
-  };
+      .join("\n");
+  const system = { cacheable: basePrompt.trim(), dynamic: dynamicContext(history.summary, historyRefs) };
 
   const messages: LlmMessage[] = storedToLlmMessages(history.messages);
+  /** How many of the messages are earlier conversation, before this turn's own message. */
+  let historyCount = messages.length;
   messages.push({ role: "user", content: userText });
 
   const collectedText: string[] = [];
@@ -865,12 +915,18 @@ async function runAgentLoop(
   const askChatId = (options.delegation?.grant?.confirmation ?? options.sendConfirmation)?.chatId;
   const contactMark = contactQuestionMark(askChatId);
   let widened = false;
+  let narrowTarget: { agentId: string; metaTools: readonly MetaTool[] } | undefined;
+  /** The specialist whose prompt, model and tools the loop runs with now. */
+  let activeSpecialist = specialist;
   let aadiPrompt: string | undefined;
   const allowedTools: ToolScope = {
     turnContext,
     meta: metaTools,
     widen: () => {
       widened = true;
+    },
+    narrow: (target) => {
+      narrowTarget = target;
     },
     stop: (reply) => {
       stoppedReply = reply;
@@ -893,9 +949,11 @@ async function runAgentLoop(
   };
   /** A specialist that needs another domain hands the turn back to Aadi. */
   const widenToAadi = async (): Promise<void> => {
-    if (!specialist || turnContext.allowed === undefined || options.delegation || options.toolNames) {
+    if (!activeSpecialist || turnContext.allowed === undefined || options.delegation || options.toolNames) {
       return;
     }
+    const handedBack = activeSpecialist;
+    activeSpecialist = undefined;
     aadiPrompt ??= await readAadiPrompt();
     system.cacheable = aadiPrompt;
     // Aadi carries on with Aadi's own model, as on any of Aadi's turns.
@@ -908,24 +966,80 @@ async function runAgentLoop(
         report.modelAgent = "aadi";
       }
     }
+    // Back with Aadi for the rest of the turn: no second hand-off.
+    metaTools.delete("escalate_to_aadi");
+    metaTools.delete(HAND_OFF_TOOL);
     activeTools = [
       ...toolDefinitions,
-      ...metaDefinitions.filter((tool) => tool.type === "function" && tool.name !== "escalate_to_aadi"),
+      ...[...metaTools.values()].map((tool) => tool.definition),
     ];
     turnContext.allowed = undefined;
     turnContext.actor = "aadi";
     if (report) {
       report.widened = true;
     }
-    console.log(`agent routing: ${specialist.definition.id} handed the turn back to Aadi`);
+    console.log(`agent routing: ${handedBack.definition.id} handed the turn back to Aadi`);
+  };
+  /**
+   * Aadi handed the whole turn to one specialist, from its own reading of his message
+   * (hand_off_to_agent). Nothing in his wording chooses the agent. The loop keeps the
+   * conversation it has and goes on with that agent's prompt, model setting and tools.
+   */
+  const narrowToSpecialist = async (target: { agentId: string; metaTools: readonly MetaTool[] }): Promise<boolean> => {
+    const next = specialistFor(target.agentId);
+    if (!next || activeSpecialist || turnContext.allowed !== undefined || options.delegation || options.toolNames || local) {
+      return false;
+    }
+    activeSpecialist = next;
+    system.cacheable = (await next.prompt()).trim();
+    // The specialist works from its own bounded window, as on a turn it took directly:
+    // the earlier conversation is swapped for it; this turn's message and the hand-off stay.
+    if (handOffWindow) {
+      const window = storedToLlmMessages(handOffWindow.messages);
+      messages.splice(0, historyCount, ...window);
+      historyCount = window.length;
+      system.dynamic = dynamicContext(handOffWindow.summary, handOffWindow.refs, next);
+      if (report) {
+        report.context = handOffWindow.measure;
+      }
+    }
+    resolved = resolveAgentModel(next.definition.id, { tier: options.modelTier });
+    route = routeFor(resolved);
+    primaryKey = route.models[0]?.key ?? resolved.primaryRole;
+    effort = resolved.effort;
+    const scope = [
+      ...defaults.filter((name) => next.toolNames().includes(name)),
+      ...SPECIALIST_ONLY_TOOLS.filter((name) => next.toolNames().includes(name)),
+    ];
+    // Aadi's orchestration tools stay with Aadi; a turn-level one (answer_in_writing) stays.
+    for (const name of ORCHESTRATION_TOOLS) {
+      metaTools.delete(name);
+    }
+    for (const tool of target.metaTools) {
+      metaTools.set(tool.definition.name, tool);
+    }
+    activeTools = [
+      ...scope.map((name) => customTools[name]!.definition),
+      ...[...metaTools.values()].map((tool) => tool.definition),
+    ];
+    turnContext.allowed = new Set(scope);
+    turnContext.actor = next.definition.id;
+    turnContext.notAllowedMessage = "That tool belongs to another agent. Call escalate_to_aadi if the request needs it.";
+    if (report) {
+      report.modelAgent = next.definition.id;
+      report.handedOffTo = next.definition.id;
+    }
+    console.log(`agent routing: Aadi handed the turn to ${next.definition.id}`);
+    return true;
   };
   let succeeded = false;
   let toolFailed = false;
   /**
    * One retry per turn after a failed reply check: read tools only after a claim
-   * the records don't support, the normal tools when the reply was incomplete.
+   * the records don't support; draft tools once when an authorized draft write was
+   * never attempted; the normal tools when the reply was incomplete.
    */
-  let checkRetry: "none" | "read_only" | "tools" = "none";
+  let checkRetry: "none" | "read_only" | "draft_once" | "tools" = "none";
   let formatRetryUsed = false;
   const receipts: ToolReceipt[] = [];
   /** This turn's tools as the reply checker sees them: records only, no bodies. */
@@ -994,7 +1108,7 @@ async function runAgentLoop(
   const journal = turnContext.emailTurn;
   // Every model-written reply that goes to Vishnu is checked. A delegated step goes
   // back to Aadi's own loop (whose reply is checked), and the morning brief is a
-  // scheduled report started by code or /brief, not a reply.
+  // scheduled report started by code or show_panel, not a reply.
   const checksReplies = !options.delegation && options.task !== "brief";
   /** Code-written lines for writes the email journal has no line for, then one for each
    *  tool that did not finish and that no code-written line shows: from the records, for a
@@ -1121,7 +1235,7 @@ async function runAgentLoop(
       // Checked before anything runs: a write the laptop model reaches for is never made by it.
       const outside = response.toolCalls.find((call) => !localAllowed.has(call.name));
       if (outside) {
-        const ownWrite = specialist?.definition.tools.some((tool) => tool.name === outside.name && tool.effect !== "read");
+        const ownWrite = activeSpecialist?.definition.tools.some((tool) => tool.name === outside.name && tool.effect !== "read");
         throw new LocalRunAbort(ownWrite ? "memory" : "tool", outside.name);
       }
     }
@@ -1214,6 +1328,16 @@ async function runAgentLoop(
       if (widened) {
         widened = false;
         await widenToAadi();
+      }
+      if (narrowTarget) {
+        const target = narrowTarget;
+        narrowTarget = undefined;
+        await narrowToSpecialist(target);
+      }
+      // The recovery's one draft write was attempted: the rest of the turn is offered reads
+      // only. dispatchTool refuses any further write either way (draftRecovery.used).
+      if (checkRetry === "draft_once" && turnContext.draftRecovery?.used) {
+        allowedTools.retryToolAllowed = (name) => toolOwnership(name)?.effect === "read";
       }
       if (toolResults.some((result) => result.isError)) {
         toolFailed = true;
@@ -1341,9 +1465,45 @@ async function runAgentLoop(
       }
       if (result.verdict !== "ok") {
         if (checkRetry === "none") {
-          checkRetry = result.verdict === "incomplete" ? "tools" : "read_only";
-          recordCheck(result, checkRetry === "tools" ? "retry_tools" : "retry_read_only");
-          if (checkRetry === "read_only") {
+          if (result.verdict === "incomplete") {
+            checkRetry = "tools";
+            recordCheck(result, "retry_tools");
+          } else {
+            // unsupported_claim / hides_failure: the retry is read-only. One exception, from
+            // records, his grant and the checker's structured claim kinds only
+            // (draft_claim_recovery.ts): an unsupported draft claim on his own chat turn, with
+            // nothing failed and no draft or external write attempted, may also make one draft
+            // change, enforced in dispatchTool. Whether his message asks for it is the model's
+            // reading on this same retry; no words are parsed here.
+            const open = options.sendConfirmation
+              ? activeEditableEmail(getChatPendingAction(options.sendConfirmation.chatId))
+              : undefined;
+            const recovery = draftClaimRecovery({
+              verdict: result.verdict,
+              claims: result.claims ?? [],
+              ownTurn: isOwnChatTurn(turnContext, options.sendConfirmation),
+              tools: checkedTools,
+              emailUnsettled: journal.uncertain || journal.inFlight > 0,
+              openEmail: open ? { draftId: open.draftId, scheduled: emailIsScheduled(open) } : undefined,
+            });
+            if (recovery.kind === "draft_once" && !agentCanDraft(turnContext.allowed)) {
+              await widenToAadi();
+            }
+            if (recovery.kind === "draft_once" && agentCanDraft(turnContext.allowed)) {
+              const boundary = { openDraftId: recovery.updateDraftId, allowCreate: recovery.allowCreate };
+              turnContext.draftRecovery = { ...boundary, used: false };
+              checkRetry = "draft_once";
+              recordCheck(result, "retry_draft_once");
+              allowedTools.retryToolAllowed = (name) => isDraftRecoveryTool(name);
+              messages.push({ role: "assistant", textParts: response.textParts, toolCalls: [] });
+              messages.push({ role: "user", content: checkRetryPrompt(result, input, { draftRecovery: boundary }) });
+              continue;
+            }
+            if (recovery.kind === "none") {
+              console.log(`reply check: no draft recovery (${recovery.reason})`);
+            }
+            checkRetry = "read_only";
+            recordCheck(result, "retry_read_only");
             allowedTools.retryToolAllowed = (name) => toolOwnership(name)?.effect === "read";
           }
           messages.push({ role: "assistant", textParts: response.textParts, toolCalls: [] });

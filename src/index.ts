@@ -166,40 +166,6 @@ a2aServer = config.a2aServerEnabled
   : undefined;
 await applyPendingDeployResult();
 
-/** The commands shown in Telegram's menu. Older names still work but aren't listed. */
-const MENU_COMMANDS = [
-  { command: "start", description: "Say hello and see what Aadi can do" },
-  { command: "menu", description: "Quick actions" },
-  { command: "brief", description: "Send the morning brief now" },
-  { command: "weekly", description: "Send the weekly review now" },
-  { command: "meetings", description: "Meeting threads, next brief, wrap-up notes" },
-  { command: "accounts", description: "List tracked accounts, stale first" },
-  { command: "outbox", description: "Scheduled emails and follow-up sequences" },
-  { command: "memory", description: "List saved memories and forget any" },
-  { command: "settings", description: "Agent models, voice replies and keyboard" },
-  { command: "agents", description: "Agent and model measurements (add week)" },
-  { command: "jobs", description: "Big jobs, code builds and agent workflows" },
-  { command: "build", description: "Ask a Cursor agent to change Aadi's code" },
-  { command: "cost", description: "Model spend so far" },
-  { command: "health", description: "Show scheduled job last-run times" },
-  { command: "backup", description: "Send an encrypted database backup" },
-  { command: "reset", description: "Clear conversation history" },
-] as const;
-
-const COMMAND_SCOPES = [
-  { type: "default" },
-  { type: "all_private_chats" },
-  { type: "all_group_chats" },
-  { type: "all_chat_administrators" },
-] as const;
-
-async function replaceBotCommandMenu(): Promise<void> {
-  for (const scope of COMMAND_SCOPES) {
-    await bot.api.deleteMyCommands({ scope });
-  }
-  await bot.api.setMyCommands(MENU_COMMANDS);
-}
-
 await logGoogleAccounts();
 logStartup("google_auth");
 {
@@ -226,17 +192,16 @@ if (isShuttingDown()) {
 polling = isShuttingDown() ? Promise.resolve() : telegram.start(async () => {
     logStartup("telegram_init");
     try {
-      await replaceBotCommandMenu();
+      const { clearBotCommandMenu } = await import("./telegram_commands.js");
+      const scopes = await clearBotCommandMenu(bot.api, config.ownerTelegramId);
+      console.log(`Telegram commands: none registered; cleared ${scopes} scopes.`);
       if (await refreshReplyKeyboardOnce(bot.api)) {
         console.log("Reply keyboard refreshed: Sequences replaces Waiting on.");
       }
     } catch (error) {
       const errorType = error instanceof Error ? error.name : "UnknownError";
-      console.error(`Telegram menu or keyboard refresh failed (${errorType}); it will retry next start.`);
+      console.error(`Telegram command clearing or keyboard refresh failed (${errorType}); it will retry next start.`);
     }
-    console.log(
-      `Telegram / menu: ${MENU_COMMANDS.map((item) => `/${item.command}`).join(", ")}`,
-    );
     console.log("Aadi is running with Telegram long polling.");
     writeHeartbeat();
   });

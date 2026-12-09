@@ -7,13 +7,12 @@
  *
  * Run it once per mode to compare:
  *   AGENT_ROUTING=off  npm run live:agent-routing   (one agent with every tool)
- *   AGENT_ROUTING=full npm run live:agent-routing   (direct answers, specialists, delegation)
+ *   AGENT_ROUTING=full npm run live:agent-routing   (hand-offs to specialists, delegation)
  */
 import { writeFileSync } from "node:fs";
-import { setToolInterceptorForTests } from "../src/agent.ts";
-import { issueGrant } from "../src/agents/auth.ts";
+import { setToolInterceptorForTests, type RunReport } from "../src/agent.ts";
 import { localSpecialists } from "../src/agents/index.ts";
-import { runOwnerTurn, tryDirectAnswer, type Route } from "../src/agents/orchestrator.ts";
+import { runOwnerTurn, type Route } from "../src/agents/orchestrator.ts";
 import { config } from "../src/config.ts";
 import { db } from "../src/db.ts";
 import { setGoogleAccountForTests } from "../src/google/auth.ts";
@@ -118,31 +117,25 @@ async function turn(phrase: string): Promise<Measured> {
   const before = lastUsageId();
   const confirmation = { chatId: 1, messageId: (messageId += 1) };
   const startedAt = Date.now();
-  let route = "aadi";
-  let reply: string;
-  const grant = issueGrant({ source: "owner_chat", confirmation, ownerText: phrase });
-  const direct = await tryDirectAnswer(phrase, { chatId: 1, grant });
-  if (direct) {
-    route = "direct (no model)";
-    reply = direct.text;
-  } else {
-    const picked: { value?: Route; report?: { widened: boolean } } = {};
-    reply = await runOwnerTurn(phrase, {
-      ownerText: phrase,
-      guardText: phrase,
-      chatId: 1,
-      sendConfirmation: confirmation,
-      postCard: async () => undefined,
-      route: picked,
-    });
-    const value = picked.value;
-    route =
-      value?.kind === "specialist"
-        ? `${value.agentId} agent${picked.report?.widened ? " -> handed back to Aadi" : ""}`
+  const picked: { value?: Route; report?: RunReport } = {};
+  const reply = await runOwnerTurn(phrase, {
+    ownerText: phrase,
+    guardText: phrase,
+    chatId: 1,
+    sendConfirmation: confirmation,
+    postCard: async () => undefined,
+    route: picked,
+  });
+  const value = picked.value;
+  const handedTo = picked.report?.handedOffTo;
+  const route =
+    value?.kind === "specialist"
+      ? `aadi -> ${value.agentId} agent`
+      : handedTo
+        ? `aadi -> ${handedTo} agent -> handed back to Aadi`
         : toolCalls.length > 0 && config.agentRouting === "full" && phrase.startsWith("Check if")
           ? "aadi -> delegated"
           : "aadi";
-  }
   const ms = Date.now() - startedAt;
   const usage = usageSince(before);
   const sum = (pick: (row: UsageRow) => number) => usage.reduce((total, row) => total + pick(row), 0);

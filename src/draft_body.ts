@@ -67,10 +67,12 @@ export interface BodyEdit {
  * exact passage of this body that occurs in it once; the passages may not overlap. Every
  * character outside the selected passages is kept as it is, so the rest of the body (including
  * what earlier revisions removed or changed) stays as Gmail holds it, and no line nobody asked
- * about is dropped. What this does not guarantee: the `replace` text is the model's, and
- * nothing here stops it from reintroducing wording an earlier revision removed. A passage
- * copied from an older version, or reworded, is not in the body: then nothing is changed.
- * Line endings are normalized as draftBodyVersion normalizes them.
+ * about is dropped. What this does not guarantee (model-dependent): how wide a `find` the model
+ * chooses, and the wording of `replace` — including reintroducing text an earlier revision
+ * removed, or applying an earlier ask that never landed. Prompts tell it to keep finds narrow
+ * and to ignore refused/cancelled asks unless he repeats them; code does not parse that meaning.
+ * A passage copied from an older version, or reworded, is not in the body: then nothing is
+ * changed. Line endings are normalized as draftBodyVersion normalizes them.
  */
 export function applyBodyEdits(
   body: string,

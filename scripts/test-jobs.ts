@@ -19,21 +19,17 @@ import {
   evaluateDoneCheck,
   extractNumberedQuestions,
   formatFinalMessage,
-  isStandaloneEmailDraft,
-  looksLikeBigJob,
-  parseJobCommand,
-  referencesDocument,
   sanitizePlan,
   withoutDocumentExtraction,
 } from "../src/job_logic.ts";
 import { planJobFromOwnerMessage } from "../src/job_plan.ts";
 import {
-  handleJobChatCommand,
+  changeBigJob,
   nudgeJobWorker,
   persistPlannedJob,
   processNextJobStep,
   setJobExecutorForTests,
-  tryStartBigJob,
+  startBigJob,
 } from "../src/job_worker.ts";
 import { recordRecentUpload, setRecentUploadsForTests } from "../src/recent_upload.ts";
 import { setCompleteForTests } from "../src/llm.ts";
@@ -48,25 +44,8 @@ function assert(condition: boolean, message: string): void {
 }
 
 function testDetectAndSanitize(): void {
-  assert(
-    looksLikeBigJob(
-      "Review this RFP, answer every question from the QA bank, and draft a summary to Sendhil",
-    ),
-    "multi-deliverable RFP is a big job",
-  );
-  assert(
-    !looksLikeBigJob("What's the deadline in this email?"),
-    "a single email question is not a big job",
-  );
-  const dictated =
-    'Draft an email to vishnu.rajan@epicode.in with the subject "Aadi Batch 2 Test" and the message "Testing Aadi\'s new Email Agent." Show me the draft for review. Do not send it.';
-  assert(isStandaloneEmailDraft(dictated), "a dictated email is not a document job");
-  assert(!referencesDocument(dictated), "for review does not reference a document");
-  assert(!looksLikeBigJob(dictated), "draft for review does not start extraction");
-  assert(!looksLikeBigJob(dictated, 40), "a stale long upload does not turn a dictated email into extraction");
-  const attached =
-    "Review the attached RFP, answer every question, and draft an email to Priya summarising it.";
-  assert(referencesDocument(attached) && looksLikeBigJob(attached), "an attached document plus a draft is still a job");
+  // Whether a message is a big job, and whether it refers to an uploaded document, is the
+  // model's reading (manage_big_job with use_recent_upload); code only enforces the result.
   const dropped = withoutDocumentExtraction(
     {
       title: "Job",
@@ -382,31 +361,11 @@ async function testDocumentCannotInjectSteps(): Promise<void> {
   setCompleteForTests(undefined);
 }
 
-async function testDictatedEmailSkipsTheJob(): Promise<void> {
-  const dictated =
-    'Draft an email to vishnu.rajan@epicode.in with the subject "Aadi Batch 2 Test" and the message "Testing Aadi\'s new Email Agent." Show me the draft for review. Do not send it.';
-  setRecentUploadsForTests([
-    { documentId: 999, fileName: "old-rfp.pdf", kind: "pdf", uploadedAt: Date.now() },
-  ]);
-  let announced = false;
-  const started = await tryStartBigJob({
-    ownerText: dictated,
-    chatId: 1,
-    api: {
-      sendMessage: async () => {
-        announced = true;
-        return { message_id: 1 };
-      },
-    } as never,
-  });
-  assert(started === undefined && !announced, "a dictated email does not start a job");
-  assert(
-    !listJobs(20).some((job) => job.owner_text === dictated),
-    "no extract/draft job is stored for a dictated email",
-  );
-
-  const document = createDocument("rfp.pdf", "work", "Q1. What is the deadline?\n", null);
-  recordRecentUpload(document.id, "rfp.pdf", "pdf");
+async function testStaleUploadNeedsTheModelsReading(): Promise<void> {
+  // A dictated email is not a job: the model does not call manage_big_job. If it starts
+  // a job without use_recent_upload, a stale upload is not read and nothing is extracted.
+  const stale = createDocument("old-rfp.pdf", "work", "Q1. Old question?\n", null);
+  recordRecentUpload(stale.id, "old-rfp.pdf", "pdf");
   setCompleteForTests(async () =>
     modelReply({
       text: JSON.stringify({
@@ -419,13 +378,18 @@ async function testDictatedEmailSkipsTheJob(): Promise<void> {
     }),
   );
   setJobExecutorForTests(async () => ({ items: ["deadline"] }));
+  const noFile = "Draft Priya a summary of where the RFP stands.";
+  const withoutUpload = await startBigJob({ ownerText: noFile, chatId: 1, api: { sendMessage: async () => ({ message_id: 1 }) } as never, useRecentUpload: false });
+  const plain = listJobs(20).find((row) => row.owner_text === noFile);
+  assert(/^Started job/.test(withoutUpload) && plain !== undefined, `a job without the upload starts (${withoutUpload})`);
+  assert(!listJobSteps(plain!.job_id).some((step) => step.type === "extract"), "and extracts nothing: the stale upload is not read");
+  updateJob(plain!.job_id, { status: "cancelled" });
+
+  const document = createDocument("rfp.pdf", "work", "Q1. What is the deadline?\n", null);
+  recordRecentUpload(document.id, "rfp.pdf", "pdf");
   const withFile = "Review the attached RFP, answer every question, and draft an email to Priya summarising it.";
-  const announcement = await tryStartBigJob({
-    ownerText: withFile,
-    chatId: 1,
-    api: { sendMessage: async () => ({ message_id: 2 }) } as never,
-  });
-  assert(typeof announcement === "string", "a request that names an attached document still starts a job");
+  const announcement = await startBigJob({ ownerText: withFile, chatId: 1, api: { sendMessage: async () => ({ message_id: 2 }) } as never, useRecentUpload: true });
+  assert(/^Started job/.test(announcement), "a job the model reads as about the attached document starts");
   const job = listJobs(20).find((row) => row.owner_text === withFile);
   assert(job !== undefined, "the attachment job is stored");
   assert(
@@ -433,15 +397,14 @@ async function testDictatedEmailSkipsTheJob(): Promise<void> {
     "extraction runs only because a document was provided",
   );
   updateJob(job!.job_id, { status: "cancelled" });
+  // startBigJob nudged the worker in the background; let that drain finish here.
+  await nudgeJobWorker();
   setCompleteForTests(undefined);
   setJobExecutorForTests(undefined);
   setRecentUploadsForTests([]);
 }
 
-function testCancelParse(): void {
-  const parsed = parseJobCommand("cancel the RFP job");
-  assert(parsed?.action === "cancel", "cancel action");
-  assert(parsed && "titleQuery" in parsed && parsed.titleQuery === "RFP", "title query");
+function testCancelById(): void {
   const job = persistPlannedJob("Review the RFP and summarise it for me please", {
     title: "RFP review",
     steps: [
@@ -454,7 +417,8 @@ function testCancelParse(): void {
       },
     ],
   });
-  const reply = handleJobChatCommand("cancel the RFP job");
+  // "cancel the RFP job": the model picks the job id from the jobs list; code cancels that one.
+  const reply = changeBigJob("cancel", job.job_id);
   assert(/Cancelled/.test(reply ?? ""), `cancel reply=${reply}`);
   assert(getJob(job.job_id)?.status === "cancelled", "job cancelled");
 }
@@ -499,8 +463,8 @@ async function main(): Promise<void> {
   await testBudgetPause();
   await testFinalMessageUnchecked();
   await testDocumentCannotInjectSteps();
-  await testDictatedEmailSkipsTheJob();
-  testCancelParse();
+  await testStaleUploadNeedsTheModelsReading();
+  testCancelById();
   await testChatNudgeOutlivesTurn();
   console.log("test-jobs: ok");
 }

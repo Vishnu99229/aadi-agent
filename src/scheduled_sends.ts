@@ -10,7 +10,7 @@ import {
   type CommandRequest,
   type RecipientSlot,
 } from "./command_email.js";
-import { nameTokens, notAnEventCommand, scheduledTargetWords } from "./command_logic.js";
+import { nameTokens, scheduledTargetWords } from "./command_logic.js";
 import { resolveRecipient } from "./command_recipients.js";
 import { config } from "./config.js";
 import {
@@ -47,6 +47,12 @@ import { cardRecipientsForMessage, recentSendWarningsForMessage } from "./db.js"
 import { postConfirmCard, scheduleCardKey, type ConfirmCardSpec } from "./confirm_cards.js";
 import type { ToolTurn } from "./tools/index.js";
 import { toolOutcome } from "./receipt.js";
+import { applyToSchedule, getPendingAction, savePendingAction, scheduledEmailCopy, scheduleSyncNotice } from "./action_context.js";
+import { addressIn } from "./command_logic.js";
+
+const TYPED_ADDRESS = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
+import { sameConversation } from "./subject_logic.js";
+import { composeGreeting, greetingNames, threadIdentityNames, type RecipientNameClaim } from "./email_grounding.js";
 
 const TICK_INTERVAL_MS = 60 * 1000;
 const TICK_TIMEOUT_MS = 5 * 60 * 1000;
@@ -415,19 +421,16 @@ function matchesTarget(row: ScheduledSendRecord, words: readonly string[]): bool
   return words.length > 0 && words.every((word) => known.has(word));
 }
 
-/** "Cancel the email to Selvaraj", typed or spoken. */
+/** Cancels a scheduled send the model read he means: by target, or every one with `all`. */
 export function cancelScheduledSendFromTool(
   target: string,
   turn: Pick<ToolTurn, "confirmation" | "userText">,
+  all = false,
 ): string {
   allowOwnerChatCancelScheduledSend(turn.confirmation);
-  const reason = notAnEventCommand(turn.userText ?? "");
-  if (reason) {
-    return `Not cancelled: ${reason}. Ask him if he wants it cancelled.`;
-  }
   const rows = listOpenScheduledSends();
   const list = (items: readonly ScheduledSendRecord[]) => items.map((row) => `- ${row.item_text}`).join("\n");
-  const everything = /^(?:all|everything|all of them|every(?:one| one)?)$/i.test(target.trim());
+  const everything = all;
   const words = scheduledTargetWords(target);
   const matched = everything ? rows : rows.filter((row) => matchesTarget(row, words));
   if (matched.length === 0) {
@@ -448,6 +451,169 @@ export function cancelScheduledSendFromTool(
     return toolOutcome("ok", `Cancelled, and nothing will be sent:\n${list(cancelled)}`);
   }
   return matched.length === 1 ? tooLateToCancel(matched[0]!) : toolOutcome("no_op", "Nothing cancelled: those have already gone out or ended.");
+}
+
+/**
+ * His change to an email scheduled with no Gmail draft (one bound to a draft changes
+ * through update_draft, so the draft and the scheduled copy stay one email). What to change
+ * is the model's reading of his message; code decides which email (the one this chat is on,
+ * or a unique target match), refuses an address he did not type in this message, and copies
+ * the change in one write, or reports it as too late. A new address is still held for his
+ * Confirm at send time. Nothing is sent here.
+ */
+export async function editScheduledSendFromTool(
+  input: ScheduledEditInput,
+  turn: Pick<ToolTurn, "confirmation" | "userText">,
+): Promise<string> {
+  const first = editScheduledSend(input, turn);
+  if (typeof first === "string") return first;
+  // The greeting check needs the reply's thread: read once, in that email's own mailbox,
+  // then the edit is decided again from the current rows, so nothing is written before it.
+  let names = new Map<string, string[]>();
+  try {
+    names = await threadIdentityNames(gmailClient(await getGoogleAccount(first.account)), first.threadId);
+  } catch (error) {
+    console.log(`edit_scheduled_email: thread names unavailable (${error instanceof Error ? error.name : "UnknownError"})`);
+  }
+  const second = editScheduledSend(input, turn, names);
+  return typeof second === "string" ? second : toolOutcome("failed", "Nothing changed: the scheduled email could not be checked. Try again.");
+}
+
+interface ScheduledEditInput {
+  target?: string;
+  subject?: string;
+  body?: string;
+  to?: readonly string[];
+  cc?: readonly string[];
+  recipientNames?: readonly RecipientNameClaim[];
+  /** The greeting he dictated in this message, copied exactly. */
+  requestedGreeting?: string;
+  /** The greeting line on its own, with body as the email after it; "" for none. */
+  greeting?: string;
+}
+
+/** The edit itself, or the thread it must read first when the greeting check needs names. */
+function editScheduledSend(
+  input: ScheduledEditInput,
+  turn: Pick<ToolTurn, "confirmation" | "userText">,
+  threadNames?: Map<string, string[]>,
+): string | { account: CommandRequest["account"]; threadId: string } {
+  allowOwnerChatCancelScheduledSend(turn.confirmation);
+  const chatId = turn.confirmation!.chatId;
+  const subject = input.subject?.trim() || undefined;
+  let body = input.body?.trim() ? input.body : undefined;
+  if (!subject && !body && !input.to?.length && !input.cc) {
+    return toolOutcome("refused", "Nothing changed: give subject, body, to or cc.");
+  }
+  if (input.greeting !== undefined && !body) {
+    return toolOutcome("refused", "Nothing changed: pass greeting together with body (the body without its greeting).");
+  }
+  const rows = listOpenScheduledSends();
+  const list = (items: readonly ScheduledSendRecord[]) => items.map((row) => `- ${row.item_text}`).join("\n");
+  const linked = getPendingAction(chatId)?.email?.scheduledSendId;
+  const words = scheduledTargetWords(input.target ?? "");
+  const matched = words.length > 0 ? rows.filter((row) => matchesTarget(row, words)) : rows.filter((row) => row.id === linked);
+  if (matched.length === 0) {
+    const claimed = listSendingScheduledSends().filter((row) => (words.length > 0 ? matchesTarget(row, words) : row.id === linked));
+    if (claimed.length > 0) {
+      return toolOutcome("failed", `Too late: that scheduled email is already being sent with the previous version, so I didn't change anything. (${claimed[0]!.item_text})`);
+    }
+    return toolOutcome("no_op", rows.length === 0
+      ? "Nothing changed: there are no scheduled emails."
+      : `Nothing changed: no scheduled email ${words.length > 0 ? `matches "${input.target}"` : "is open in this chat"}. Scheduled:\n${list(rows)}`);
+  }
+  if (matched.length > 1) {
+    return toolOutcome("refused", `Nothing changed yet: "${input.target}" matches more than one. Ask Vishnu which:\n${list(matched)}`);
+  }
+  const row = matched[0]!;
+  const request = requestOf(row) as CommandRequest & { draftId?: string };
+  if (request.draftId) {
+    return toolOutcome("refused", `Nothing changed: this scheduled email is Gmail draft ${request.draftId}. Change it with update_draft on that draft, and the scheduled copy follows.`);
+  }
+  if (body && scheduledEmailCopy(row.id)?.complete === false) {
+    return toolOutcome("refused", "Nothing changed: this scheduled email is too long to rewrite whole here without losing part of it. Its subject and recipients can still change; its body can't be changed in chat.");
+  }
+  // Provenance, not wording: a recipient is an address he typed in this message, exactly.
+  const own = new Set([...(turn.userText ?? "").matchAll(TYPED_ADDRESS)].map((match) => match[0].toLowerCase()));
+  const people = (values: readonly string[] | undefined): { name: string; email: string }[] | string | undefined => {
+    if (values === undefined) return undefined;
+    const out: { name: string; email: string }[] = [];
+    for (const value of values) {
+      const email = addressIn(value);
+      if (!email || !own.has(email)) {
+        return `Nothing changed: ${value} is not an address Vishnu typed in this message. Ask him for it.`;
+      }
+      out.push({ name: email, email });
+    }
+    return out;
+  };
+  const to = people(input.to);
+  const cc = people(input.cc);
+  if (typeof to === "string") return toolOutcome("refused", to);
+  if (typeof cc === "string") return toolOutcome("refused", cc);
+  if (to && to.length === 0) return toolOutcome("refused", "Nothing changed: a scheduled email needs at least one recipient.");
+  // A finished copy goes out as written, so its greeting is checked here, when what it
+  // depends on changes: the recipients, or the greeting itself.
+  const saved = request as CommandRequest & { finalBody?: unknown };
+  const previous = typeof saved.finalBody === "string" ? saved.finalBody : "";
+  const finished = body ?? previous;
+  if (finished) {
+    const emails = (slots: readonly RecipientSlot[] | undefined) => (slots ?? []).flatMap((slot) => slot.mailbox?.email ? [slot.mailbox.email.toLowerCase()] : []);
+    const beforeTo = emails(request.to);
+    const beforeCc = emails(request.cc);
+    const nextTo = to ? to.map((person) => person.email) : beforeTo;
+    const nextCc = cc ? cc.map((person) => person.email) : beforeCc;
+    const same = (left: readonly string[], right: readonly string[]) => [...left].sort().join(",") === [...right].sort().join(",");
+    const recipientsChanged = !same(beforeTo, nextTo) || !same(beforeCc, nextCc);
+    const firstLine = (text: string) => text.split(/\r?\n/).find((line) => line.trim())?.trim() ?? "";
+    if (input.greeting !== undefined || recipientsChanged || firstLine(finished) !== firstLine(previous)) {
+      if (request.threadId && !threadNames) {
+        return { account: request.account, threadId: request.threadId };
+      }
+      const slotClaims = [...(request.to ?? []), ...(request.cc ?? [])].flatMap((slot) =>
+        slot.mailbox?.email && slot.mailbox.name && !slot.mailbox.name.includes("@")
+          ? [{ email: slot.mailbox.email.toLowerCase(), name: slot.mailbox.name }]
+          : []);
+      const composed = composeGreeting(input.greeting, finished, {
+        to: nextTo,
+        cc: nextCc,
+        ownWords: `${request.ownWords ?? ""}\n${turn.userText ?? ""}`,
+        claims: [...(input.recipientNames ?? []), ...(request.recipientNameClaims ?? []), ...slotClaims],
+        ...(threadNames ? { headerNames: threadNames } : {}),
+        keptNames: recipientsChanged ? [] : greetingNames(previous),
+        ...(input.requestedGreeting?.trim() ? { requestedGreeting: input.requestedGreeting.trim() } : {}),
+      }, "refuse");
+      if (!composed.ok) return toolOutcome("refused", composed.refusal);
+      if (body !== undefined) body = composed.body;
+    }
+  }
+  const sync = applyToSchedule(row.id, {
+    subject,
+    body,
+    ...(to ? { to } : {}),
+    ...(cc ? { cc } : {}),
+    ...(input.recipientNames && input.recipientNames.length > 0 ? { recipientNameClaims: input.recipientNames } : {}),
+  });
+  if (sync.kind !== "synced") {
+    return toolOutcome(sync.kind === "none" ? "no_op" : "failed", scheduleSyncNotice(sync) || "Nothing changed: that scheduled email has already gone out or ended.");
+  }
+  // Keep this chat's open email in step, so the next follow-up reads the current version.
+  const pending = getPendingAction(chatId);
+  if (pending?.email?.scheduledSendId === row.id) {
+    savePendingAction(chatId, {
+      ...pending,
+      email: {
+        ...pending.email,
+        subject: subject ?? pending.email.subject,
+        ...(to ? { to: to.map((person) => ({ query: person.email, name: person.email, email: person.email, resolved: true })) } : {}),
+      },
+    });
+  }
+  const changed = [subject ? `subject "${subject}"` : "", body ? "body" : "", to ? `To ${to.map((person) => person.email).join(", ")}` : "", cc ? "Cc" : ""].filter(Boolean).join(", ");
+  // A reply whose subject no longer matches its thread goes out as a new conversation.
+  const thread = request as CommandRequest & { threadSubject?: unknown };
+  const leaves = subject !== undefined && typeof thread.threadId === "string" && typeof thread.threadSubject === "string" && !sameConversation(subject, thread.threadSubject);
+  return toolOutcome("ok", `Updated the scheduled email (${changed}). It still goes out at the scheduled time; nothing was sent now.${leaves ? " It will go out as a new conversation, not as a reply in the original thread." : ""} (${getScheduledSend(row.id)?.item_text ?? row.item_text})`);
 }
 
 /** Why a cancel changed nothing, from the row's status now: it lost the race to delivery. */

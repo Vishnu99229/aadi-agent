@@ -348,8 +348,14 @@ await test("a provider 400 with a JSON body becomes a fixed message", async () =
 });
 
 await test("verdicts are schema-checked", () => {
-  assert.deepEqual(parseVerdict('{"verdict":"ok","issues":[]}'), { verdict: "ok", issues: [] });
-  assert.deepEqual(parseVerdict("```json\n{\"verdict\":\"hides_failure\",\"issues\":[\"x\"]}\n```"), { verdict: "hides_failure", issues: ["x"] });
+  assert.deepEqual(parseVerdict('{"verdict":"ok","issues":[]}'), { verdict: "ok", issues: [], claims: [] });
+  assert.deepEqual(parseVerdict("```json\n{\"verdict\":\"hides_failure\",\"issues\":[\"x\"]}\n```"), { verdict: "hides_failure", issues: ["x"], claims: [] });
+  assert.deepEqual(
+    parseVerdict('{"verdict":"unsupported_claim","issues":["x"],"unsupported_claims":["draft_created","made_up","draft_created"]}'),
+    { verdict: "unsupported_claim", issues: ["x"], claims: ["draft_created"] },
+  );
+  assert.deepEqual(parseVerdict('{"verdict":"ok","issues":[],"unsupported_claims":["email_sent"]}')?.claims, []);
+  assert.deepEqual(parseVerdict('{"verdict":"unsupported_claim","issues":[],"unsupported_claims":"email_sent"}')?.claims, []);
   assert.equal(parseVerdict('{"verdict":"fine"}'), undefined);
   assert.equal(parseVerdict('{"verdict":"ok","issues":"none"}'), undefined);
   assert.equal(parseVerdict("ok"), undefined);

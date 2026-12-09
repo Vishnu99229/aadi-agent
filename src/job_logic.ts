@@ -21,6 +21,7 @@ const FORBIDDEN_TYPES = new Set([
   "book_meeting",
   "move_event",
   "cancel_scheduled_send",
+  "edit_scheduled_email",
   "confirm_send",
   "confirm_send_pending_draft",
   "delete_calendar_event",
@@ -33,7 +34,6 @@ export const DEFAULT_JOB_BUDGET_USD = 0.5;
 export const JOB_STUCK_MS = 10 * 60 * 1000;
 export const JOB_MAX_ATTEMPTS = 3;
 export const JOB_MAX_STEPS = 12;
-export const JOB_CHUNK_TRIGGER = 10;
 
 export type DoneCheck =
   | { kind: "chunks_processed" }
@@ -54,80 +54,6 @@ export interface PlannedStep {
 export interface PlannedJob {
   title: string;
   steps: PlannedStep[];
-}
-
-const ACTION_RES: RegExp[] = [
-  /\b(review|analyse|analyze)\b/i,
-  /\b(answer|respond to)\b.{0,60}\bquestions?\b/i,
-  /\b(draft|write)\b.{0,40}\b(email|summary|reply|note)\b/i,
-  /\b(extract|pull out)\b/i,
-  /\b(summarise|summarize)\b/i,
-  /\bcreate\b.{0,20}\btasks?\b/i,
-];
-
-/** The message points at a file, not at an email he already dictated. */
-const DOCUMENT_REFERENCE =
-  /\b(?:attach(?:ed|ment)?|uploaded|this\s+(?:document|doc|pdf|file|rfp|deck|attachment)|the\s+(?:document|pdf|rfp|attachment|uploaded\s+file)|questionnaire)\b/i;
-
-const EMAIL_DRAFT =
-  /\b(?:draft|write|compose|prepare)\b[\s\S]{0,80}\b(?:e-?mails?|reply|gmail)\b|\b(?:e-?mails?|reply|gmail)\b[\s\S]{0,40}\b(?:draft|write|compose)\b/i;
-
-export function referencesDocument(ownerText: string): boolean {
-  return DOCUMENT_REFERENCE.test(ownerText);
-}
-
-/**
- * He named the recipient and the email himself. "Show me the draft for review"
- * is that request, not a request to read a document first.
- */
-export function isStandaloneEmailDraft(ownerText: string): boolean {
-  const text = ownerText.trim();
-  if (!EMAIL_DRAFT.test(text)) {
-    return false;
-  }
-  if (referencesDocument(text)) {
-    return false;
-  }
-  if (/\b(?:every question|all (?:the )?questions|checklist)\b/i.test(text)) {
-    return false;
-  }
-  return true;
-}
-
-/** "for review" is about the draft he wants to see, not a document to analyse. */
-function textForActionHits(ownerText: string): string {
-  return ownerText
-    .replace(/\bfor review\b/gi, " ")
-    .replace(/\breview(?:ing)?\s+(?:the|that|this|my)\s+draft\b/gi, " ");
-}
-
-export function looksLikeBigJob(
-  ownerText: string,
-  chunkCount?: number,
-): boolean {
-  const text = ownerText.trim();
-  if (isStandaloneEmailDraft(text)) {
-    return false;
-  }
-  if (text.length < 24) {
-    return false;
-  }
-  const hits = ACTION_RES.filter((re) => re.test(textForActionHits(text))).length;
-  if (hits >= 2) {
-    return true;
-  }
-  if (
-    hits >= 1 &&
-    /\bevery question\b|\ball (?:the )?questions\b|\bmulti-?step\b|\bchecklist\b/i.test(
-      text,
-    )
-  ) {
-    return true;
-  }
-  if (hits >= 1 && (chunkCount ?? 0) > JOB_CHUNK_TRIGGER) {
-    return true;
-  }
-  return false;
 }
 
 export function isJobStepType(value: string): value is JobStepType {
@@ -183,43 +109,6 @@ export function withoutDocumentExtraction(plan: PlannedJob, hasDocument: boolean
       depends_on: step.depends_on.filter((id) => kept.has(id)),
     })),
   };
-}
-
-export function fallbackPlanFromOwnerMessage(
-  ownerText: string,
-  title = "Job",
-): PlannedJob {
-  const steps: PlannedStep[] = [];
-  const add = (type: JobStepType, dependsOn: string[] = []): void => {
-    const id = `s${steps.length + 1}`;
-    steps.push({
-      id,
-      type,
-      input_ref: {},
-      depends_on: dependsOn,
-      done_condition: doneCheckForType(type),
-    });
-  };
-  const lastId = (): string[] => (steps.length ? [steps.at(-1)!.id] : []);
-  if (/\b(review|read|analyse|analyze)\b/i.test(ownerText)) {
-    add("read_chunk");
-  }
-  if (/\bquestions?\b/i.test(ownerText)) {
-    add("answer_questions", lastId());
-  }
-  if (/\b(summarise|summarize|summary)\b/i.test(ownerText)) {
-    add("summarise", lastId());
-  }
-  if (/\bdraft\b/i.test(ownerText)) {
-    add("draft", lastId());
-  }
-  if (/\btasks?\b/i.test(ownerText) && /\bcreate\b/i.test(ownerText)) {
-    add("create_tasks", lastId());
-  }
-  if (steps.length === 0) {
-    add("summarise");
-  }
-  return { title, steps };
 }
 
 export function doneCheckForType(type: JobStepType): DoneCheck {
@@ -487,7 +376,7 @@ export function formatPlanMessage(plan: PlannedJob): string {
   const lines = plan.steps.map(
     (step, index) => `${index + 1}. ${step.type} (${step.id})`,
   );
-  return `${plan.steps.length} steps: ${plan.title}\n${lines.join("\n")}\nStarting now. Say stop to cancel.`;
+  return `${plan.steps.length} steps: ${plan.title}\n${lines.join("\n")}\nStarting now. Tell me if you want it stopped.`;
 }
 
 function stepMark(step: JobStepRecord, currentId?: string): string {
@@ -585,48 +474,13 @@ export function formatJobsList(jobs: JobRecord[]): string {
     .join("\n");
 }
 
-export function parseJobCommand(
-  text: string,
-):
-  | { action: "cancel"; jobId?: number; titleQuery?: string }
-  | { action: "continue"; jobId?: number; titleQuery?: string }
-  | undefined {
-  const trimmed = text.trim();
-  const cancelId = /^cancel\s+job\s+#?(\d+)\s*$/i.exec(trimmed);
-  if (cancelId) {
-    return { action: "cancel", jobId: Number(cancelId[1]) };
-  }
-  const continueId = /^(?:continue|resume)\s+job\s+#?(\d+)\s*$/i.exec(trimmed);
-  if (continueId) {
-    return { action: "continue", jobId: Number(continueId[1]) };
-  }
-  const cancelTitle =
-    /^cancel(?:\s+the)?\s+(.+?)\s+job\s*$/i.exec(trimmed) ??
-    /^stop(?:\s+the)?\s+(.+?)\s+job\s*$/i.exec(trimmed);
-  if (cancelTitle) {
-    return { action: "cancel", titleQuery: cancelTitle[1]!.trim() };
-  }
-  if (/^(?:stop|cancel)(?:\s+that)?(?:\s+job)?\s*$/i.test(trimmed)) {
-    return { action: "cancel" };
-  }
-  const continueTitle =
-    /^(?:continue|resume)(?:\s+the)?\s+(.+?)\s+job\s*$/i.exec(trimmed);
-  if (continueTitle) {
-    return { action: "continue", titleQuery: continueTitle[1]!.trim() };
-  }
-  return undefined;
-}
-
+/** The job by its id, or the only active one when no id is given. */
 export function matchJob(
   jobs: JobRecord[],
-  query: { jobId?: number; titleQuery?: string },
+  query: { jobId?: number },
 ): JobRecord | undefined {
   if (query.jobId) {
     return jobs.find((job) => job.job_id === query.jobId);
-  }
-  if (query.titleQuery) {
-    const needle = query.titleQuery.toLowerCase();
-    return jobs.find((job) => job.title.toLowerCase().includes(needle));
   }
   const active = jobs.filter(
     (job) => job.status === "running" || job.status === "paused",

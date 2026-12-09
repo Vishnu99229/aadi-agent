@@ -108,6 +108,3 @@ export function parseOwnerTime(text: string, now = new Date()): string | undefin
   return isoFromClock(now, timeThenDay[4], timeThenDay[1]!, timeThenDay[2], timeThenDay[3]);
 }
 
-export function looksLikeTimeFill(text: string): boolean {
-  return parseOwnerTime(text) !== undefined;
-}

@@ -60,53 +60,6 @@ export function resetOwnerCalendarTestHooks(): void {
 
 const NOT_A_PERSON = /@(?:resource\.)?calendar\.google\.com$|noreply|calendar-notification/i;
 
-function isEmailAboutPeople(phrase: string): boolean {
-  return /\b(?:draft|e-?mail|mail|write)\b/i.test(phrase) && !/\b(?:book|schedule)\b/i.test(phrase);
-}
-
-function isMeetingBooking(phrase: string): boolean {
-  return /\b(?:book|schedule|another meeting|new meeting|meet with)\b/i.test(phrase);
-}
-
-interface ReuseRequest {
-  title: string;
-  date?: string;
-  /** Every IST day the meeting may be on, when he named a day. */
-  days?: string[];
-  accountId?: GoogleAccountId;
-  span?: { pastDays: number; futureDays: number };
-  /** "the Friday demo" read with Friday as part of the title, if nothing is on a Friday. */
-  weekdayTitle?: string;
-}
-
-function reuseTitle(phrase: string): string {
-  const titled = /\b(?:from|at)\s+(?:the\s+)?([^?.]+)/i.exec(phrase);
-  return (titled?.[1] ?? "")
-    .replace(/\bon the\b.*$/i, "")
-    .replace(/\b(meeting|discussion|people)\b/gi, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function reuseRequest(phrase: string, now: Date): ReuseRequest | undefined {
-  if (!/\b(?:same people|everyone from)\b/i.test(phrase)) {
-    return undefined;
-  }
-  const accountId = /\bpersonal calendar\b/i.test(phrase)
-    ? "personal"
-    : /\bwork calendar\b/i.test(phrase)
-      ? "work"
-      : undefined;
-  // The day comes out of the phrase first, so "last Monday's Acme" searches for Acme on that Monday.
-  const mention = dateMention(phrase, now);
-  const days = mention.days;
-  const date = days?.length === 1 ? days[0] : undefined;
-  const span = mention.lastWeek ? { pastDays: 14, futureDays: 0 } : undefined;
-  const title = reuseTitle(mention.rest);
-  const weekdayTitle = mention.bareWeekday ? reuseTitle(phrase.replace(/\blast week(?:'s|\u2019s)?/i, " ")) : undefined;
-  return title ? { title, date, days, accountId, span, weekdayTitle } : undefined;
-}
-
 /** One attendee change, as the model read it from his message (F02): never parsed from text here. */
 export type AttendeeEdit =
   | { op: "remove"; name: string }
@@ -114,6 +67,12 @@ export type AttendeeEdit =
   | { op: "replace"; from: string; to: string };
 
 type SendUpdatesMode = "all" | "externalOnly" | "none";
+
+/**
+ * Who Google should notify, as the model read it from his message (change_meeting_attendees'
+ * notify argument). "default": a new guest is invited (all); a removal alone requests none.
+ */
+export type NotifyChoice = "default" | "all" | "external_only" | "none";
 
 interface MeetingRef {
   eventId: string;
@@ -135,18 +94,6 @@ const CAL_STOP = new Set([
   "and", "for", "our", "your", "you", "are", "next",
 ]);
 const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
-
-/**
- * The words that name a meeting, without notification wording. The guest being changed
- * is never stripped: the meeting reference is its own field now, so "the Meera meeting"
- * keeps "Meera" even when Meera is the guest being removed.
- */
-function referencePhrase(text: string): string {
-  return text
-    .replace(/\b(?:quietly|without notifying|no notifications?)\b/gi, " ")
-    .replace(/\b(?:don'?t|do not)\s+(?:notify|email|e-mail|tell)(?:\s+\w+){0,3}\b/gi, " ")
-    .replace(/\b(?:let them know|notify them|tell them|send (?:the )?(?:invitation|update))\b/gi, " ");
-}
 
 function istWeekday(now: Date): number {
   const name = new Intl.DateTimeFormat("en-US", { timeZone: TIME_ZONE, weekday: "long" }).format(now).toLowerCase();
@@ -295,12 +242,9 @@ interface MeetingCues {
   tokens: string[];
 }
 
-function meetingCues(text: string, now: Date): MeetingCues {
-  const accountId = /\bpersonal calendar\b/i.test(text)
-    ? "personal"
-    : /\bwork calendar\b/i.test(text)
-      ? "work"
-      : undefined;
+/** Title words and the day from the model's meeting argument (date parsing); the calendar
+ *  is its own structured argument, never read from words. */
+function meetingCues(text: string, now: Date, accountId?: GoogleAccountId): MeetingCues {
   const mention = dateMention(text, now);
   return {
     accountId,
@@ -513,11 +457,11 @@ function pickMeeting(scored: Array<{ ref: MeetingRef; score: number }>): Meeting
 async function resolveMeetingReference(input: {
   chatId: number;
   text: string;
+  accountId?: GoogleAccountId;
   edit?: AttendeeEdit;
   now: Date;
 }): Promise<{ kind: "none" } | { kind: "many"; question: string } | { kind: "one"; ref: MeetingRef }> {
-  const phrase = referencePhrase(input.text);
-  const cues = meetingCues(phrase, input.now);
+  const cues = meetingCues(input.text, input.now, input.accountId);
   const hint = input.edit?.op === "add" ? undefined : input.edit?.op === "replace" ? input.edit.from : input.edit?.name;
   const stored = refsFromStore(input.chatId);
   const pronoun = cues.tokens.length === 0 && !namesADay(cues);
@@ -602,26 +546,20 @@ async function pickFromCalendar(
  * is a request, not proof of silence. One call cannot invite only the new
  * person and stay silent for everyone else.
  */
-function chooseSendUpdates(text: string, added: number, removed: number): { mode: SendUpdatesMode; note: string } | { ask: string } {
-  const quiet = /\b(?:don'?t|do not)\s+(?:notify|email|e-mail|tell)\b|\bno notifications?\b|\bwithout notifying\b|\bquietly\b/i.test(text);
-  const announce = /\b(?:let them know|notify them|tell them|send (?:the )?(?:invitation|update))\b/i.test(text);
-  const external = /\bexternal guests only\b|\bonly external\b/i.test(text);
-  if ((quiet && announce) || (quiet && external) || (announce && external)) {
-    return { ask: "Not changed: say whether Google should notify the guests, notify only people outside Google Calendar, or request no notifications." };
-  }
-  if (external) {
+function chooseSendUpdates(notify: NotifyChoice, added: number, removed: number): { mode: SendUpdatesMode; note: string } {
+  if (notify === "external_only") {
     return {
       mode: "externalOnly",
       note: "I requested sendUpdates=externalOnly, so Google is asked to email only guests who are not on Google Calendar. I can't confirm who was emailed.",
     };
   }
-  if (quiet) {
+  if (notify === "none") {
     return {
       mode: "none",
       note: "You asked not to notify. I requested sendUpdates=none. That does not prove nobody was emailed, and a new guest may not receive an invitation.",
     };
   }
-  if (announce || added > 0) {
+  if (notify === "all" || added > 0) {
     const removedNote = removed > 0 ? " The person who was removed may get a cancellation, and the others may get an update." : " The other guests may get an update as well.";
     return {
       mode: "all",
@@ -632,69 +570,6 @@ function chooseSendUpdates(text: string, added: number, removed: number): { mode
     mode: "none",
     note: "I requested sendUpdates=none so the people who are staying are not sent a new invitation. The removed person may still be notified; this does not confirm either way.",
   };
-}
-
-/**
- * Names a past meeting and remembers it. Does not change the event.
- * Add, remove, and replace are handled separately.
- */
-export async function noteCalendarReference(input: {
-  chatId: number;
-  text: string;
-  now?: Date;
-}): Promise<string | undefined> {
-  const text = input.text.trim();
-  if (/^(?:add|remove|drop|replace|book|schedule)\b/i.test(text) || !/\bmeeting\b/i.test(text)) {
-    return undefined;
-  }
-  if (/\b(?:e-?mails?|inbox|draft|compose)\b/i.test(text) && !/\b(?:book|schedule)\b/i.test(text)) {
-    return undefined;
-  }
-  if (!/\b(?:remember|which|find)\b/i.test(text)) {
-    return undefined;
-  }
-  const now = input.now ?? new Date();
-  const resolved = await resolveMeetingReference({ chatId: input.chatId, text, now });
-  if (resolved.kind === "none") {
-    return undefined;
-  }
-  if (resolved.kind === "many") {
-    return resolved.question;
-  }
-  const ref = resolved.ref;
-  focusBookedMeeting(input.chatId, {
-    eventId: ref.eventId,
-    accountId: ref.accountId,
-    title: ref.title,
-    startIso: ref.startIso,
-    attendees: ref.attendees,
-  }, now);
-  const who = ref.attendees.map((person) => person.email).join(", ");
-  return `That's ${ref.title} on ${formatEventDate(ref.startIso)} on the ${ref.accountId} calendar${who ? `, with ${who}` : ""}. I haven't changed it.`;
-}
-
-/**
- * Whether the meeting he named in a removal is a booked one, and not the meeting being
- * scheduled: "Remove Meera from the Acme sync" while a new meeting with Meera is pending.
- * The same binder as change_meeting_attendees; no wording of its own. Unnamed ("from
- * it"), or named by the pending meeting's own title, it is the pending meeting.
- */
-export async function bookedMeetingNamed(
-  chatId: number,
-  phrase: string,
-  pendingTitle: string | undefined,
-  now = new Date(),
-): Promise<boolean> {
-  const cues = meetingCues(referencePhrase(phrase), now);
-  if (cues.tokens.length === 0 && !namesADay(cues)) {
-    return false;
-  }
-  const own = pendingTitle ? nameTokens(pendingTitle) : [];
-  if (!namesADay(cues) && own.length > 0 && cues.tokens.every((token) => tokenIn(own, token))) {
-    return false;
-  }
-  const resolved = await resolveMeetingReference({ chatId, text: phrase, now });
-  return resolved.kind !== "none";
 }
 
 /**
@@ -709,8 +584,10 @@ export interface MeetingAttendeeChange {
   edit: AttendeeEdit;
   /** His words naming the meeting (title, day), if he named one. */
   meeting?: string;
-  /** His own message: the notification policy reads it. */
-  ownerText: string;
+  /** Who to notify, from the model's reading of his message. */
+  notify: NotifyChoice;
+  /** The calendar he named, when he named one. */
+  accountId?: GoogleAccountId;
   confirmation: { chatId: number; messageId: number } | undefined;
   now?: Date;
 }
@@ -720,7 +597,7 @@ export async function changeMeetingAttendees(input: MeetingAttendeeChange): Prom
   const edit = input.edit;
   const text = input.meeting?.trim() ?? "";
   const pending = getPendingAction(input.chatId, now);
-  const cues = meetingCues(referencePhrase(text), now);
+  const cues = meetingCues(text, now, input.accountId);
   if (pending?.status === "open" && pending.meeting && cues.tokens.length === 0 && !namesADay(cues)) {
     const focused = refsFromStore(input.chatId).find((ref) => ref.focused);
     if (focused) {
@@ -728,12 +605,15 @@ export async function changeMeetingAttendees(input: MeetingAttendeeChange): Prom
     }
     return routeMiss("Not changed: the meeting being scheduled is not booked yet, so it has no Google Calendar guest list. Its guests are the people named when it is booked.", { scope: "read_only" });
   }
-  const resolved = await resolveMeetingReference({ chatId: input.chatId, text, edit, now });
+  const resolved = await resolveMeetingReference({ chatId: input.chatId, text, accountId: input.accountId, edit, now });
   if (resolved.kind === "many") {
     return { kind: "clarification", text: resolved.question };
   }
   if (resolved.kind === "none") {
-    return routeMiss("Not changed: no meeting is being worked on now and none was named. Ask him which meeting, by title or day.", { scope: "read_only" });
+    const missing = text
+      ? `no booked meeting matches ${JSON.stringify(text)}${pending?.status === "open" && pending.meeting ? ", and the meeting being scheduled is not booked yet, so it has no guest list to change" : ""}`
+      : "no meeting is being worked on now and none was named";
+    return routeMiss(`Not changed: ${missing}. Ask him which meeting, by title or day.`, { scope: "read_only" });
   }
   const booked = resolved.ref;
   const current = await currentAttendees(booked);
@@ -801,7 +681,7 @@ export async function changeMeetingAttendees(input: MeetingAttendeeChange): Prom
     },
     attendees: next,
     previousEmails: current.map((person) => person.email),
-    ownerText: input.ownerText,
+    notify: input.notify,
     confirmation: input.confirmation,
   });
   if (updated.kind === "handled") {
@@ -859,7 +739,7 @@ interface AttendeeUpdate {
   event: OwnerCalendarEvent;
   attendees: Array<{ email: string; name?: string }>;
   previousEmails?: readonly string[];
-  ownerText?: string;
+  notify?: NotifyChoice;
   confirmation: { chatId: number; messageId: number } | undefined;
 }
 
@@ -885,10 +765,7 @@ async function tryUpdateEventAttendees(input: AttendeeUpdate): Promise<PreRouteR
   if (added === 0 && removed === 0) {
     return { kind: "handled", text: `Updated ${input.event.title}. Attendees: ${expected.join(", ")}. The guest list was already that.` };
   }
-  const policy = chooseSendUpdates(input.ownerText ?? "", added, removed);
-  if ("ask" in policy) {
-    return { kind: "clarification", text: policy.ask };
-  }
+  const policy = chooseSendUpdates(input.notify ?? "default", added, removed);
   try {
     if (testHooks.patch) {
       await testHooks.patch({ event: input.event, attendees: next, sendUpdates: policy.mode });
@@ -919,64 +796,6 @@ async function tryUpdateEventAttendees(input: AttendeeUpdate): Promise<PreRouteR
     return routeMiss(`Not changed: Google Calendar refused the update to ${input.event.title}.`, { scope: "read_only" });
   }
   return { kind: "handled", text: `Updated ${input.event.title}. Attendees: ${expected.join(", ")}. ${policy.note}` };
-}
-
-type ReusedAttendees =
-  | { kind: "none" }
-  | { kind: "many"; question: string }
-  | { kind: "miss"; note: string }
-  | { kind: "one"; title: string; accountId: GoogleAccountId; attendees: Array<{ email: string; name: string }> };
-
-async function reusedAttendees(phrase: string, now: Date): Promise<ReusedAttendees> {
-  const request = reuseRequest(phrase, now);
-  if (!request) {
-    return { kind: "none" };
-  }
-  let matches = (await listMatchingEvents(request.title, request.date, request.accountId, request.span, now))
-    .filter((event) => titleMatches(request.title, event.title))
-    .filter((event) => !request.days || request.days.includes(eventDay(event.start)));
-  if (matches.length === 0 && request.weekdayTitle) {
-    const title = request.weekdayTitle;
-    matches = (await listMatchingEvents(title, undefined, request.accountId, undefined, now))
-      .filter((event) => titleMatches(title, event.title));
-  }
-  if (matches.length === 0) {
-    return { kind: "none" };
-  }
-  if (matches.length > 1) {
-    return { kind: "many", question: `Which meeting?\n${matches.map(formatMatch).join("\n")}` };
-  }
-  const event = matches[0]!;
-  let listed: Array<{ email?: string | null; displayName?: string | null }> | null | undefined;
-  try {
-    listed = testHooks.getAttendees
-      ? await testHooks.getAttendees(event)
-      : (await (await calendarFor(event.accountId)).events.get({
-          calendarId: "primary",
-          eventId: event.eventId,
-        })).data.attendees;
-  } catch (error) {
-    const errorType = error instanceof Error ? error.name : "UnknownError";
-    console.log(`calendar attendee read failed (${errorType})`);
-    return { kind: "miss", note: `I found ${event.title} but couldn't read its guests, so I didn't copy them.` };
-  }
-  return { kind: "one", title: event.title, accountId: event.accountId, attendees: peopleFromApi(listed) };
-}
-
-/** Attendees of the one meeting Vishnu named for a new booking. An email request is not a booking. */
-export async function attendeesForNewMeeting(phrase: string, now = new Date()): Promise<ReusedAttendees> {
-  if (!isMeetingBooking(phrase) || isEmailAboutPeople(phrase)) {
-    return { kind: "none" };
-  }
-  return reusedAttendees(phrase, now);
-}
-
-/** Attendees to put on an email about a previous meeting. Does not book anything. */
-export async function attendeesForEmailDraft(phrase: string, now = new Date()): Promise<ReusedAttendees> {
-  if (!isEmailAboutPeople(phrase) || !/\b(?:same people|everyone from)\b/i.test(phrase)) {
-    return { kind: "none" };
-  }
-  return reusedAttendees(phrase, now);
 }
 
 function istYmd(value: Date): string {

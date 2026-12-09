@@ -17,8 +17,8 @@ import { linkPublishedDraft } from "../action_context.js";
 import { parseAddressList } from "../mail_helpers.js";
 import { isSelfEmail } from "../mom_logic.js";
 import { photoOnlyRecipients } from "../email_references.js";
-import { groundGreeting, recipientGrounding } from "../email_grounding.js";
-import { emailProviderRead, EmailOperationError, noteEmailFailure, noteEmailTarget } from "../email_outcomes.js";
+import { composeGreeting, greetingField, headerIdentityNames, parseRecipientNameClaims, recipientNamesField, requestedGreetingField } from "../email_grounding.js";
+import { emailProviderRead, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget } from "../email_outcomes.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -65,6 +65,12 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
         description:
           "True only when Vishnu explicitly asked to send this reply in this chat turn. Omit or false when he asked to draft it first.",
       },
+      recipient_names: recipientNamesField,
+      greeting: {
+        ...greetingField,
+        description: `${greetingField.description} Always pass it (or "") rather than writing a greeting into body.`,
+      },
+      requested_greeting: requestedGreetingField,
     },
     required: ["email_id", "body"],
   },
@@ -118,6 +124,9 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     to?: unknown;
     cc?: unknown;
     send_immediately?: unknown;
+    recipient_names?: unknown;
+    requested_greeting?: unknown;
+    greeting?: unknown;
   };
   const closed = sentEmailBoundary(turn);
   if (closed) return closed;
@@ -180,10 +189,19 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     );
   }
   const cc = dropSelf(explicitCc);
-  const toEmail = parseAddressList(to)[0]?.email ?? "";
-  const fromName = parseAddressList(from).find((box) => box.email === toEmail)?.name;
-  const ground = toEmail ? recipientGrounding(turn.userText ?? "", toEmail, fromName) : undefined;
-  const body = ground ? groundGreeting(values.body, ground.allowedName, ground.line) : values.body;
+  // The replied-to message's own headers name its people: records, not anyone's reading.
+  const headerNames = headerIdentityNames([{ from, to: header(headers, "To"), cc: header(headers, "Cc") }]);
+  const grounded = composeGreeting(typeof values.greeting === "string" ? values.greeting : undefined, values.body, {
+    to: parseAddressList(to).map((box) => box.email),
+    cc: parseAddressList(cc).map((box) => box.email),
+    ownWords: turn.userText ?? "",
+    claims: parseRecipientNameClaims(values.recipient_names),
+    headerNames,
+    ...(typeof values.requested_greeting === "string" ? { requestedGreeting: values.requested_greeting } : {}),
+  }, "replace");
+  if (!grounded.ok) throw new Error(grounded.refusal);
+  const body = grounded.body;
+  if (grounded.note) noteEmailNotice(grounded.note);
 
   const subject = replySubject(header(headers, "Subject"));
   const sendImmediately = values.send_immediately === true;
@@ -257,5 +275,6 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     cc: cc || null,
     ...(cardNote ? { not_sent: cardNote } : {}),
     ...(replacementNotice ? { replacement_notice: replacementNotice } : {}),
+    ...(grounded.note ? { greeting: grounded.note } : {}),
   });
 }

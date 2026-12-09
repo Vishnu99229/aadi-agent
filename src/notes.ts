@@ -11,6 +11,7 @@ import {
 import { runAgent } from "./agent.js";
 import { complete } from "./llm.js";
 import { offerAccountUpdateAfterWrapUp } from "./accounts.js";
+import { DEAL_STAGES, parseDealStage, type DealStage } from "./account_logic.js";
 import { draftMomForNote } from "./mom.js";
 import {
   hasMomRecipients,
@@ -26,6 +27,7 @@ export interface WrapUpAnalysis {
   decisions: string[];
   open_questions: string[];
   action_items: NoteActionItem[];
+  deal_stage: DealStage | null;
   content: string;
 }
 
@@ -38,9 +40,11 @@ const wrapUpPrompt = `Turn Vishnu's raw call/meeting notes into structured notes
   "key_points": ["..."],
   "decisions": ["only explicit decisions"],
   "open_questions": ["..."],
-  "action_items": [{"text":"...","owner":"vishnu"|"other","owner_email":null or email,"tag":"work"|"personal","due_at":null or ISO8601}]
+  "action_items": [{"text":"...","owner":"vishnu"|"other","owner_email":null or email,"tag":"work"|"personal","due_at":null or ISO8601}],
+  "deal_stage": null or ${DEAL_STAGES.map((stage) => JSON.stringify(stage)).join(" | ")}
 }
-Never invent decisions, dates, or commitments not in the notes.`;
+deal_stage is the stage the deal discussed is now at, only when the notes say so; otherwise null.
+Never invent decisions, dates, stages, or commitments not in the notes.`;
 
 function parseWrapUp(text: string): WrapUpAnalysis {
   const start = text.indexOf("{");
@@ -52,6 +56,7 @@ function parseWrapUp(text: string): WrapUpAnalysis {
   parsed.action_items = Array.isArray(parsed.action_items)
     ? parsed.action_items
     : [];
+  parsed.deal_stage = parseDealStage(parsed.deal_stage) ?? null;
   parsed.content = formatNoteContent(parsed);
   return parsed;
 }
@@ -203,6 +208,8 @@ ${note.content}
 People involved: ${note.people}`;
 
   const reply = await runAgent(instruction, {
+    // A button tap with notes as data: the notes never count as his instruction or consent.
+    guardText: "",
     saveUserMessage: false,
     task: "drafting",
     modelRole: JOB.notes,

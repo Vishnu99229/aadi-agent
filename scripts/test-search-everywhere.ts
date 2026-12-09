@@ -9,7 +9,7 @@
  */
 import http from "node:http";
 import { runAgent, setToolInterceptorForTests } from "../src/agent.ts";
-import { pickRoute, runOwnerTurn, type Route } from "../src/agents/orchestrator.ts";
+import { runOwnerTurn, type Route } from "../src/agents/orchestrator.ts";
 import { specialistFor } from "../src/agents/index.ts";
 import { createDocument, createMemory, createNote, saveMessage, setSetting } from "../src/db.ts";
 import { setCompleteForTests, type CompleteParams, type CompleteResult } from "../src/llm.ts";
@@ -94,28 +94,6 @@ const seamsFor = (overrides: Parameters<typeof setSearchEverywhereForTests>[0] =
   });
 seamsFor();
 
-// ---------------------------------------------------------------- routing
-const route = (text: string): Route => pickRoute(text, { mode: "full" });
-const routeOf = (text: string) => {
-  const picked = route(text);
-  return picked.kind === "specialist" ? picked.agentId : picked.kind;
-};
-assert(routeOf("Can you find my notes on the Shriram brd") === "knowledge", `"find my notes on the Shriram brd" goes to Knowledge (${JSON.stringify(route("Can you find my notes on the Shriram brd"))})`);
-assert(routeOf("What did munil say about pricing") === "knowledge", `"what did munil say" goes to Knowledge (${JSON.stringify(route("What did munil say about pricing"))})`);
-assert(routeOf("Where is the SOW doc for Pinnacle") === "knowledge", "a document word goes to Knowledge");
-assert(routeOf("reply to Munil about pricing") === "email", `a reply command goes to Email (${JSON.stringify(route("reply to Munil about pricing"))})`);
-assert(routeOf("draft an email with the BRD notes") === "email", `a draft command goes to Email, not Knowledge (${JSON.stringify(route("draft an email with the BRD notes"))})`);
-assert(routeOf("remind me to read the BRD") === "operations", `a reminder goes to Operations (${JSON.stringify(route("remind me to read the BRD"))})`);
-assert(routeOf("search my inbox for the Northwind thread") === "email", "a lookup word doesn't pull an inbox search away from Email");
-const plain = "Who handles onboarding at Northwind?";
-assert(routeOf(plain) === "aadi", `with Knowledge on cloud, an unclaimed question stays with Aadi (${JSON.stringify(route(plain))})`);
-setSetting(LOCAL_AGENT_SETTING, JSON.stringify({ knowledge: MODEL }));
-assert(routeOf(plain) === "knowledge", "with Knowledge on the laptop, an unclaimed question goes to Knowledge");
-assert(routeOf("Book a call with Northwind tomorrow at 4") !== "knowledge", "a command is never sent there");
-assert(routeOf("What did Munil say about pricing and is he free Thursday?") === "aadi", "a message with a second request stays with Aadi, even with Knowledge local");
-setSetting(LOCAL_AGENT_SETTING, "{}");
-passed.push("routing: notes, document words and recall phrasing reach Knowledge; commands still win; a plain question goes to local Knowledge");
-
 // ---------------------------------------------------------------- the tool itself
 {
   assert(SEARCH_EVERYWHERE_SOURCE_TIMEOUT_MS === 10_000, "10 s per source");
@@ -170,7 +148,7 @@ passed.push("failures: a timed-out or failing source is listed as failed and the
 }
 passed.push("redaction: OTPs, codes, passwords and card numbers never appear");
 
-// ---------------------------------------------------------------- end to end on Knowledge's cloud model
+// ---------------------------------------------------------------- end to end: Aadi hands the lookup to Knowledge's cloud model
 gmail = (query) => {
   const q = query.toLowerCase();
   if (q.includes("shriram")) {
@@ -187,10 +165,15 @@ setCompleteForTests(async (params) => {
     return modelReply({ text: '{"facts":[]}' });
   }
   cloudCalls.push({ agent: params.route?.agentId ?? "?", tools: params.tools.map((tool) => ("name" in tool ? tool.name : "?")) });
+  // Aadi takes every turn first; in these turns it hands the lookup to Knowledge (its own reading, scripted here).
+  if (cloudPlay && params.route?.agentId === "aadi" && !params.messages.some((message) => message.role === "tool")) {
+    return modelReply({ tools: [{ name: "hand_off_to_agent", input: { agent: "knowledge", reason: "a lookup across his records" } }] });
+  }
   return cloudPlay?.(params) ?? modelReply({ text: "Cloud answer." });
 });
+/** The last tool result, other than Aadi's hand-off to Knowledge. */
 const lastTool = (params: CompleteParams) => {
-  const message = [...params.messages].reverse().find((item) => item.role === "tool");
+  const message = [...params.messages].reverse().find((item) => item.role === "tool" && !item.content.startsWith("You are now the"));
   return message && message.role === "tool" ? message.content : undefined;
 };
 const CHAT = 91;

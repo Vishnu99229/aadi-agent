@@ -5,7 +5,7 @@
  * Counting fakes; no Gmail or Telegram reaches the network.
  */
 import { check, finish, OWNER } from "./phase5_harness.ts";
-import { applyOwnerContextTurn } from "../src/action_context.ts";
+import { recordOwnerTypedEmailAddresses } from "../src/email_references.ts";
 import { rememberContactChoice } from "../src/contacts.ts";
 import { nameKey } from "../src/contact_logic.ts";
 import { db, upsertCanonicalContact } from "../src/db.ts";
@@ -46,7 +46,8 @@ console.log("- B02: saved contacts");
 console.log("- B02: people in this conversation");
 {
   const chat = OWNER;
-  applyOwnerContextTurn(chat, `Their addresses are ${SHAH} and ${MEHTA}.`, 50, new Date(), { deferEmailProse: true });
+  // The addresses he typed (address syntax, not wording) join this conversation's people.
+  recordOwnerTypedEmailAddresses(chat, `Their addresses are ${SHAH} and ${MEHTA}.`);
   const before = await resolvePersonFromFacts("Hardik", context("Reply to Hardik.", chat));
   check(before.kind === "many", `both are in the conversation: asked (${show(before)})`);
   rememberContactChoice("Hardik", { name: "Hardik Mehta", emails: [MEHTA], sources: ["known"] });

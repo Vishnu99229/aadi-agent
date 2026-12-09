@@ -134,9 +134,20 @@ export function normalizeIgnoreKey(value: string): string {
     .trim();
 }
 
+/**
+ * Validation of a target key (the model's query, or a stored rule key), not a reading of
+ * his message: a key made only of category or quantifier words ("bills", "all of them",
+ * "everything") names nothing in particular and would hide far more than one item.
+ */
+const NON_NAMING_TOKENS = new Set([
+  "all", "any", "every", "everything", "anything", "them", "these", "those", "the", "my", "of", "and",
+  "future", "stuff", "things", "items", "bill", "bills", "invoice", "invoices", "email", "emails", "mail",
+  "alert", "alerts", "notification", "notifications", "reminder", "reminders", "task", "tasks", "todo", "todos",
+]);
+
 export function keyIsSpecific(key: string): boolean {
   const tokens = key.split(" ").filter(Boolean);
-  return tokens.some((token) => token.length >= 3) && key.length >= 3;
+  return tokens.some((token) => token.length >= 3 && !NON_NAMING_TOKENS.has(token)) && key.length >= 3;
 }
 
 function expandAliases(key: string): string[] {
@@ -874,12 +885,12 @@ function settleSeries(group: readonly ReminderRecord[], now: Date): void {
   });
 }
 
-/** `all` resumes every match at once; resume_item sets it from his own words, not the model's query. */
+/** `all` resumes every match at once: resume_item's structured argument, never read from words. */
 export function resumeIgnoreByQuery(
   query: string,
   authRef: string,
   instruction: string,
-  all = /\ball\b/i.test(query),
+  all = false,
 ):
   | { kind: "resumed"; rules: IgnoreRuleRecord[] }
   | { kind: "clarify"; question: string }
@@ -923,7 +934,7 @@ export function resumeAllIgnoreRules(
 }
 
 export function findActiveRulesForQuery(query: string): IgnoreRuleRecord[] {
-  const key = normalizeIgnoreKey(stripIgnoreWords(query));
+  const key = normalizeIgnoreKey(query);
   if (!key) {
     return listActiveIgnoreRules();
   }
@@ -981,246 +992,27 @@ function titleCase(value: string): string {
     .join(" ");
 }
 
-export function looksLikeIgnoreInstruction(text: string): boolean {
-  const clean = text.trim();
-  if (!clean) {
-    return false;
-  }
-  if (looksLikeResumeInstruction(clean) || looksLikeListIgnoredInstruction(clean)) {
-    return false;
-  }
-  return (
-    /\bignore\b/i.test(clean) ||
-    /\bstop bothering me\b/i.test(clean) ||
-    /\bdon'?t\s+(?:remind|ping|bother|track)\b/i.test(clean) ||
-    /\bdo not\s+(?:remind|ping|bother|track)\b/i.test(clean) ||
-    /\bi don'?t want to see\b/i.test(clean) ||
-    /\bforget about this\b/i.test(clean) ||
-    /\bstop tracking\b/i.test(clean) ||
-    /\bstop reminding me\b/i.test(clean)
-  );
-}
-
-export function looksLikeResumeInstruction(text: string): boolean {
-  return (
-    /\b(?:start|resume)\s+track(?:ing)?\b/i.test(text) ||
-    /\bstart reminding me\b/i.test(text) ||
-    /\btrack\b[^.?\n]{0,40}\bagain\b/i.test(text) ||
-    /\bundo the ignore\b/i.test(text) ||
-    /\bstop ignoring\b/i.test(text) ||
-    /\bresume\b[^.?\n]{0,40}\b(?:bill|task|reminder|alert|item)/i.test(text) ||
-    /\bresume all ignored\b/i.test(text)
-  );
-}
-
-export function looksLikeListIgnoredInstruction(text: string): boolean {
-  return (
-    /\bwhat have i asked you to ignore\b/i.test(text) ||
-    /\b(?:show|list|open)\b[^.?\n]{0,20}\bignored(?:\s+items)?\b/i.test(text)
-  );
-}
-
 /**
- * Negation, the one check every ignore, skip and resume path uses. It counts only
- * when it governs the action verb: "don't / do not / never / not ignore",
- * "don't skip", "don't resume". A "-n't" or "not" elsewhere in the sentence does
- * not: "ignore the AWS alerts, I don't need them" and "can't you ignore them"
- * are requests to ignore. "Stop ignoring" means resume, so it negates ignoring.
+ * What to ignore, as the model read it from his message: the item's name, and the kind,
+ * scope and expiry when he gave them. No owner wording is parsed here; the name is
+ * matched against stored records (bills, tasks, reminders, dates, accounts).
  */
-const NEGATOR = String.raw`\b(?:don['\u2019]?t|do\s+not|never|(?<!\bwhy\s)not)(?:\s+(?:ever|even|just|really|actually|please|yet))*\s+`;
-const IGNORE_VERBS = String.raw`(?:ignor(?:e|ing)|skip(?:ping)?|mut(?:e|ing)|dismiss(?:ing)?)\b`;
-const SKIP_VERBS = String.raw`skip(?:ping)?\b`;
-const RESUME_VERBS = String.raw`(?:resum(?:e|ing)|unignor(?:e|ing)|start\s+(?:tracking|reminding)|stop\s+ignoring)\b`;
-const NEGATED_IGNORE = new RegExp(`${NEGATOR}${IGNORE_VERBS}|\\bstop\\s+ignoring\\b`, "i");
-const NEGATED_SKIP = new RegExp(`${NEGATOR}${SKIP_VERBS}`, "i");
-const NEGATED_RESUME = new RegExp(`${NEGATOR}${RESUME_VERBS}`, "i");
-
-/** His words say not to ignore (or skip, mute, dismiss). */
-export function negatesIgnore(text: string): boolean {
-  return NEGATED_IGNORE.test(text);
+export interface IgnoreTarget {
+  name: string;
+  entityType?: IgnoreEntityType;
+  tag?: IgnoreTag;
+  /** ISO 8601 end of a temporary ignore; unset for a permanent rule. */
+  expiresAt?: string | null;
 }
 
-/** His words say not to skip this cycle. */
-export function negatesSkip(text: string): boolean {
-  return NEGATED_SKIP.test(text);
-}
-
-/** His words say not to resume. */
-export function negatesResume(text: string): boolean {
-  return NEGATED_RESUME.test(text);
-}
-
-/** His words cover every match: all, every, everything, each, both. */
-export function saysAll(text: string): boolean {
-  return /\b(?:all|every|everything|each|both)\b/i.test(text);
-}
-
-export const NOTHING_IGNORED = "OK, I won't ignore anything. Nothing changed.";
-export const NOTHING_SKIPPED = "OK, I won't skip it. Nothing changed.";
-export const NOTHING_RESUMED = "OK, I won't resume anything. Nothing changed.";
-
-/**
- * The clause that asks, without the reasons around it: "ignore the AWS alerts,
- * I don't need them" asks about "ignore the AWS alerts". A plain list of names
- * ("ignore linkedin, facebook and netflix") stays whole.
- */
-const CLAUSE_BREAK =
-  /\s*(?:[.;!?]+\s+|,\s*(?=(?:i|i['\u2019]m|im|it|it['\u2019]s|its|they|we|he|she|that['\u2019]s|thats|because|since|cause|coz|cuz|so|as)\b)|\s+(?:because|since|cause|coz|cuz)\s+)/i;
-
-export function askingClause(text: string): string {
-  const clauses = text.split(CLAUSE_BREAK).filter((clause) => clause.trim());
-  if (clauses.length < 2) {
-    return text;
-  }
-  return clauses.find((clause) => IGNORE_FILLER.test(clause)) ?? clauses[0]!;
-}
-
-const IGNORE_FILLER =
-  /\b(?:aadi,?\s+|please\s+|pls\s+|kindly\s+|now\s+|just\s+)?(?:ignore|stop bothering me about|stop tracking|stop reminding me about|forget about|don'?t remind me about|do not remind me about|i don'?t want to see)\b/i;
-
-export function stripIgnoreWords(text: string): string {
-  return text
-    .replace(/\b(?:can|ca|could|would|will|wo)(?:n['\u2019]?t)?\s+you\b/gi, " ")
-    .replace(IGNORE_FILLER, " ")
-    .replace(/\bthem\b/gi, " ")
-    .replace(
-      /\b(?:the|my|this|that|these|those|a|an|all|future|again|permanently|please|pls)\b/gi,
-      " ",
-    )
-    .replace(
-      /\b(?:just for today|for today|until \w+|for a week|for \d+ days?)\b/gi,
-      " ",
-    )
-    .replace(
-      /\b(?:bills?|invoices?|renewals?|subscriptions?|tasks?|to-?dos?|reminders?|alerts?|notifications?|e-?mails?|newsletters?|follow-?ups?)\b/gi,
-      " ",
-    )
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-export function parseIgnoreDuration(
-  text: string,
-  now = new Date(),
-): { duration: IgnoreDuration; expiresAt: string | null } {
-  if (/\bpermanent(?:ly)?\b/i.test(text)) {
-    return { duration: "permanent", expiresAt: null };
-  }
-  if (/\b(?:just )?for today\b|\btoday only\b/i.test(text)) {
-    return { duration: "temporary", expiresAt: endOfKolkataDay(now) };
-  }
-  if (/\buntil tomorrow\b/i.test(text)) {
-    const startOfToday = new Date(`${kolkataYmd(now)}T00:00:00+05:30`);
-    return {
-      duration: "temporary",
-      expiresAt: new Date(startOfToday.getTime() + 86_400_000).toISOString(),
-    };
-  }
-  const untilDay = /\buntil\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i.exec(
-    text,
-  );
-  if (untilDay) {
-    return {
-      duration: "temporary",
-      expiresAt: nextWeekdayStart(now, untilDay[1]!.toLowerCase()),
-    };
-  }
-  const days = /\bfor\s+(\d+)\s+days?\b/i.exec(text);
-  if (days) {
-    const count = Number(days[1]);
-    const expires = new Date(now.getTime() + count * 86_400_000);
-    return { duration: "temporary", expiresAt: expires.toISOString() };
-  }
-  if (/\bfor a week\b/i.test(text)) {
-    return {
-      duration: "temporary",
-      expiresAt: new Date(now.getTime() + 7 * 86_400_000).toISOString(),
-    };
-  }
-  return { duration: "permanent", expiresAt: null };
-}
-
-function endOfKolkataDay(now: Date): string {
-  return new Date(`${kolkataYmd(now)}T23:59:59.999+05:30`).toISOString();
-}
-
-function nextWeekdayStart(now: Date, weekday: string): string {
-  const names = [
-    "sunday",
-    "monday",
-    "tuesday",
-    "wednesday",
-    "thursday",
-    "friday",
-    "saturday",
-  ];
-  const target = names.indexOf(weekday);
-  const current = kolkataWeekday(now);
-  let delta = (target - current + 7) % 7;
-  if (delta === 0) {
-    delta = 7;
-  }
-  const ymd = kolkataYmd(new Date(now.getTime() + delta * 86_400_000));
-  return new Date(`${ymd}T00:00:00+05:30`).toISOString();
-}
-
-function parseTagHint(text: string): IgnoreTag | undefined {
-  if (/\bwork\b/i.test(text) && !/\bpersonal\b/i.test(text)) {
-    return "work";
-  }
-  if (/\bpersonal\b/i.test(text) && !/\bwork\b/i.test(text)) {
-    return "personal";
-  }
-  return undefined;
-}
-
-function entityHint(text: string): IgnoreEntityType | "ambiguous" | undefined {
-  const bills = /\bbills?\b|\binvoices?\b|\brenewals?\b|\bsubscriptions?\b/i.test(text);
-  const tasks = /\btasks?\b|\bto-?dos?\b/i.test(text);
-  const reminders = /\breminders?\b/i.test(text);
-  const emails = /\be-?mails?\b|\bnewsletters?\b|\bsenders?\b/i.test(text);
-  const alerts = /\balerts?\b|\bnotifications?\b/i.test(text);
-  const dates = /\bbirthdays?|\banniversar(?:y|ies)\b|\bimportant dates?\b/i.test(text);
-  const accounts = /\bprospects?\b|\baccounts?\b|\bfollow-?ups?\b/i.test(text);
-  const builds = /\bbuilds?\b|\bci\b|\bpull requests?\b/i.test(text);
-  const events = /\bevents?\b|\bmeetings?\b/i.test(text);
-  if (tasks) {
-    return "task";
-  }
-  if (reminders && !bills) {
-    return "reminder";
-  }
-  if (emails && !bills) {
-    return "email_source";
-  }
-  if (bills) {
-    return "bill";
-  }
-  if (alerts) {
-    return "notification";
-  }
-  if (dates) {
-    return "date";
-  }
-  if (accounts) {
-    return "account";
-  }
-  if (builds) {
-    return "build";
-  }
-  if (events) {
-    return "calendar_event";
-  }
-  return undefined;
-}
-
-export function resolveIgnoreTarget(words: string): IgnoreResolveResult {
-  const duration = parseIgnoreDuration(words);
-  const tagHint = parseTagHint(words);
-  const text = askingClause(words);
-  const hint = entityHint(text);
-  const target = stripIgnoreWords(text);
-  const key = normalizeIgnoreKey(target);
+export function resolveIgnoreTarget(target: IgnoreTarget): IgnoreResolveResult {
+  const duration: { duration: IgnoreDuration; expiresAt: string | null } = target.expiresAt
+    ? { duration: "temporary", expiresAt: target.expiresAt }
+    : { duration: "permanent", expiresAt: null };
+  const tagHint = target.tag;
+  const hint = target.entityType;
+  const name = target.name.trim();
+  const key = normalizeIgnoreKey(name);
   if (!keyIsSpecific(key) && hint !== "task" && hint !== "reminder") {
     return {
       kind: "none",
@@ -1229,26 +1021,13 @@ export function resolveIgnoreTarget(words: string): IgnoreResolveResult {
     };
   }
 
-  if (hint === "ambiguous") {
-    return {
-      kind: "clarify",
-      question: clarifyQuestion(target),
-    };
-  }
-
-  if (hint === "bill" || (!hint && matchingBills(key).length > 0 && !/\btask\b/i.test(text))) {
-    if (/\balerts?\b|\be-?mails?\b|\bnotifications?\b/i.test(text) && !/\bbills?\b/i.test(text)) {
-      return {
-        kind: "clarify",
-        question: `Do you mean ${titleCase(key)} bill reminders or all ${titleCase(key)} notification emails?`,
-      };
-    }
+  if (hint === "bill" || (!hint && matchingBills(key).length > 0)) {
     return {
       kind: "apply",
-      label: `${titleCase(canonicalBiller(target || key))} bills`,
+      label: `${titleCase(canonicalBiller(name || key))} bills`,
       input: {
         entityType: "bill",
-        matchKey: normalizeBillerKey(canonicalBiller(target || key)),
+        matchKey: normalizeBillerKey(canonicalBiller(name || key)),
         matchScope: "source",
         tag: tagHint ?? "personal",
         duration: duration.duration,
@@ -1256,7 +1035,6 @@ export function resolveIgnoreTarget(words: string): IgnoreResolveResult {
       },
     };
   }
-
   const taskInput = (task: TaskRecord): IgnoreCandidate["input"] => ({
     entityType: "task",
     matchKey: normalizeIgnoreKey(task.text.replace(/^promise:\s*/i, "")),
@@ -1494,10 +1272,10 @@ export function resolveIgnoreTarget(words: string): IgnoreResolveResult {
   if (matchingBills(key).length > 0) {
     return {
       kind: "apply",
-      label: `${titleCase(canonicalBiller(target || key))} bills`,
+      label: `${titleCase(canonicalBiller(name || key))} bills`,
       input: {
         entityType: "bill",
-        matchKey: normalizeBillerKey(canonicalBiller(target || key)),
+        matchKey: normalizeBillerKey(canonicalBiller(name || key)),
         matchScope: "source",
         tag: tagHint ?? "personal",
         duration: duration.duration,
@@ -1546,11 +1324,6 @@ export function resolveIgnoreTarget(words: string): IgnoreResolveResult {
     kind: "none",
     message: "I couldn't tell what to ignore. Name the bill, task, reminder or source.",
   };
-}
-
-function clarifyQuestion(target: string): string {
-  const name = titleCase(normalizeIgnoreKey(target) || target);
-  return `Do you mean ${name} bill reminders or all ${name} notification emails?`;
 }
 
 function matchingBills(key: string): BillRecord[] {

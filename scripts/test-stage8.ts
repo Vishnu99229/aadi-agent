@@ -214,8 +214,26 @@ function testWrapUpConfirmIsExplicit(): void {
     content: "They asked for a proposal. Vishnu will send it Friday.",
     decisions: ["Move to proposal"],
     action_items: [{ text: "Send proposal Friday", owner: "vishnu" }],
+    deal_stage: "proposal",
   });
-  assert(offer?.stage === "proposal", "stage from explicit wrap-up wording");
+  assert(offer?.stage === "proposal", "stage from the notes model's deal_stage");
+  const worded = suggestedUpdateFromWrapUp(account, {
+    title: "We lost the thread",
+    people: "WrapCo",
+    content: "We lost the earlier thread and won some time. Proposal discussion next week.",
+    decisions: [],
+    action_items: [],
+  });
+  assert(worded === undefined, "stage words in the notes never set a stage by themselves");
+  const invented = suggestedUpdateFromWrapUp(account, {
+    title: "Review",
+    people: "WrapCo",
+    content: "Caught up.",
+    decisions: [],
+    action_items: [],
+    deal_stage: "closed-ish",
+  });
+  assert(invented === undefined, "a stage off the list is ignored");
   assert(offer?.next_step === "Send proposal Friday", "next step from action item");
   assert(offer?.waiting_on === "me", "waiting on me");
 }

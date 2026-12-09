@@ -29,7 +29,6 @@ const {
   isBuildConfigured,
   needsApprovalText,
   oneLineError,
-  parseBuildVoice,
   parsePullNumber,
   protectedAreasTouched,
   shouldAutoMerge,
@@ -60,14 +59,6 @@ assert(
   "both keys required",
 );
 assert(isBuildConfigured("key", "token"), "both keys present");
-
-assert(
-  parseBuildVoice("build: change the /start greeting") ===
-    "change the /start greeting",
-  "voice build prefix",
-);
-assert(parseBuildVoice("Build:\nfix the brief") === "fix the brief", "multiline voice");
-assert(parseBuildVoice("please build this") === undefined, "plain text is not build");
 
 const prompt = wrapBuildPrompt("change the /start greeting");
 assert(prompt.includes("change the /start greeting"), "task in prompt");

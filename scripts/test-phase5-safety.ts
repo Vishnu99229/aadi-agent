@@ -324,14 +324,19 @@ console.log("- F02 review: a removal naming a booked meeting changes that meetin
   check(pendingGuests().includes("meera@acme.example"), `the meeting being scheduled keeps Meera (${JSON.stringify(pendingGuests())})`);
   check(!named.replies.some((reply) => /pending meeting/.test(reply.text)), "no reply claims the pending meeting changed");
 
-  // Unnamed, or named by its own title, it is still the meeting being scheduled: no calendar call.
-  for (const words of ["Remove Meera", "Remove Meera from the planning call."]) {
+  // Unnamed, or named by its own title, the model's guest change can't reach a booked event:
+  // the meeting being scheduled has no calendar guest list until book_meeting names its guests.
+  for (const [words, meeting] of [["Remove Meera", undefined], ["Remove Meera from the planning call.", "planning call"]] as const) {
     pendingMeeting();
     before = counts();
-    setDecide((): Step => ({ text: "The model was not needed." }));
+    setDecide((): Step => ({ tools: [{ name: "change_meeting_attendees", input: { operation: "remove", person: "Meera", ...(meeting ? { meeting } : {}) } }] }));
+    setAfterTools((results) => ({ text: results.join("\n") }));
     const result = await say(words);
-    check(counts().patches === before.patches && !pendingGuests().includes("meera@acme.example"), `"${words}" changes only the meeting being scheduled (${JSON.stringify(pendingGuests())}, patches ${counts().patches - before.patches})`);
-    check(result.replies.some((reply) => /Removed Meera from the pending meeting/.test(reply.text)), "and says so");
+    check(result.modelCalls.length >= 1, `"${words}" is read by the model`);
+    check(counts().patches === before.patches, `"${words}" patches no booked meeting (patches ${counts().patches - before.patches})`);
+    check(calendarGuests.get("evt-acme")?.includes("meera@acme.example") === false && calendarGuests.get("evt-now")?.includes("meera@acme.example") === true, "no booked meeting's guests changed");
+    check(pendingGuests().includes("meera@acme.example"), `the tool leaves the meeting being scheduled for book_meeting to settle (${JSON.stringify(pendingGuests())})`);
+    check(!result.replies.some((reply) => /Removed Meera|Updated /i.test(reply.text)), `no reply claims a guest change (${JSON.stringify(result.replies.map((reply) => reply.text))})`);
   }
   clearPendingAction(OWNER);
 }

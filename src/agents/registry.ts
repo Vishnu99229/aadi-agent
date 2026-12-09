@@ -9,8 +9,9 @@ import {
 
 /**
  * The one place that knows which agents exist, what each can do and which agent
- * owns each tool. Aadi routes by looking things up here, so adding an agent is a
- * registration, not a change to the orchestrator.
+ * owns each tool. Aadi reads what each agent can do from here when it decides,
+ * from the meaning of his message, whether to hand work to one; adding an agent
+ * is a registration, not a change to the orchestrator.
  */
 export interface ToolOwnership {
   owner: AgentId;
@@ -20,19 +21,8 @@ export interface ToolOwnership {
   remoteExposed?: boolean;
 }
 
-/** How Aadi recognises a message as belonging to one agent, without a model call. */
-export interface RoutingHints {
-  /** Words and phrases that put a message in this agent's domain. */
-  patterns: readonly RegExp[];
-  /** Command families (command_intent.ts) this agent carries out. */
-  commandKinds: readonly string[];
-  /** Weaker phrasing ("find my notes on X"): counts only when no command and no other pattern placed the message. */
-  lookupPatterns?: readonly RegExp[];
-}
-
 interface Registration {
   handle: AgentHandle;
-  routing?: RoutingHints;
 }
 
 const agents = new Map<AgentId, Registration>();
@@ -47,6 +37,14 @@ const CORE_TOOLS: Record<string, { effect: CapabilityEffect; retry: RetryPolicy 
   list_ignored: { effect: "read", retry: "safe" },
   ignore_item: { effect: "write", retry: "never" },
   resume_item: { effect: "write", retry: "never" },
+  // Aadi's own chat surface, in place of the slash commands (owner_surface_tools.ts).
+  show_panel: { effect: "read", retry: "never" },
+  change_setting: { effect: "write", retry: "never" },
+  manage_big_job: { effect: "write", retry: "never" },
+  file_meeting_notes: { effect: "write", retry: "never" },
+  run_maintenance: { effect: "write", retry: "never" },
+  answer_contact_question: { effect: "write", retry: "never" },
+  propose_meeting_slots: { effect: "draft", retry: "never" },
 };
 
 for (const [name, detail] of Object.entries(CORE_TOOLS)) {
@@ -60,7 +58,6 @@ export function isCoreTool(name: string): boolean {
 export function registerAgent(
   handle: AgentHandle,
   options: {
-    routing?: RoutingHints;
     /** The tools this agent owns. Each tool has exactly one owner. */
     ownedTools?: ReadonlyArray<{ name: string; effect: CapabilityEffect; retry: RetryPolicy; remoteExposed?: boolean }>;
   } = {},
@@ -84,7 +81,7 @@ export function registerAgent(
       remoteExposed: tool.remoteExposed === true && tool.effect === "read",
     });
   }
-  agents.set(id, { handle, routing: options.routing });
+  agents.set(id, { handle });
 }
 
 export function unregisterAgent(id: AgentId): void {
@@ -106,10 +103,6 @@ export function listAgents(): AgentHandle[] {
 
 export function listAgentIds(): AgentId[] {
   return [...agents.keys()];
-}
-
-export function routingHints(id: AgentId): RoutingHints | undefined {
-  return agents.get(id)?.routing;
 }
 
 export function toolOwnership(tool: string): ToolOwnership | undefined {

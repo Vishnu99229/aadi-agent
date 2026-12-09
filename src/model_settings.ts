@@ -144,7 +144,7 @@ export const MODEL_ROLES: readonly ModelRoleDef[] = [
   job(JOB.taskAudit, "Task audit (Mon/Wed/Fri)", "the task audit is skipped"),
   job(JOB.reactions, "Emoji reactions", "no contextual emoji reactions"),
   job(WEB_SEARCH_ROLE, "Web search (Gemini)", "Gemini search is skipped; DeepSeek search still runs", ["gemini"]),
-  job(EMBEDDINGS_ROLE, "Message search", "past messages aren't searched by meaning", ["gemini"]),
+  job(EMBEDDINGS_ROLE, "Message and memory search", "past messages and saved memories aren't searched by meaning", ["gemini"]),
   job(VOICE_STT_ROLE, "Voice listening", "voice notes get the no-model reply", ["sarvam"]),
   ...VOICE_TTS_LANGS.map((lang) =>
     job(voiceTtsRole(lang), `Voice replies, ${TTS_LANG_LABELS[lang]}`, `${TTS_LANG_LABELS[lang]} voice notes get a text reply`, ["sarvam"]),

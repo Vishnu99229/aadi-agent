@@ -87,7 +87,6 @@ registerSpecialist({
   promptFile: "email.md",
   tools: [],
   noGoal: true,
-  routing: { patterns: [], commandKinds: [] },
   capabilities: [
     capability("find", "read", "safe", async (input, ctx) => {
       // Persist-before-dispatch: by the time any work runs, the task is on record as working.

@@ -73,7 +73,6 @@ if (mode === "engine-start" || mode === "engine-recover") {
     promptFile: "email.md",
     tools: [],
     noGoal: true,
-    routing: { patterns: [], commandKinds: [] },
     capabilities: [
       crashy("lookup", "read", "safe"),
       crashy("send_like", "external", "never"),

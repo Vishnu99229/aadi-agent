@@ -54,12 +54,19 @@ import {
   MEMORY_CANDIDATE_LIMIT,
   normalizedMemoryText,
   parseExtractedFacts,
-  rankMemoryCandidates,
   reminderAtNine,
   validUpdateTarget,
   type CaptureTurn,
   type ExtractedFact,
 } from "./memory_logic.js";
+import {
+  MEMORY_CONTEXT_MIN_SCORE,
+  MEMORY_SEARCH_MIN_SCORE,
+  memoryQueries,
+  retrieveMemories,
+  unavailableReason,
+  type ConversationTurn,
+} from "./memory_retrieval.js";
 
 /** Why the secret redaction refused a fact (memory_logic.ts isSensitiveMemoryText). */
 export const SENSITIVE_REFUSAL =
@@ -151,19 +158,35 @@ export function clearShownForgetForTests(): void {
   shownForget.clear();
 }
 
-export function memoriesForRequest(userText: string): {
-  relevant: MemoryRecord[];
-  upcoming: MemoryRecord[];
-} {
-  const today = kolkataYmd();
-  const relevant = searchMemories(userText, 15);
-  const upcoming = memoriesWithEventDateBetween(today, addDaysYmd(today, 14));
-  return { relevant, upcoming };
-}
+/** Memories shown with a turn without being asked for. */
+const CONTEXT_MEMORY_LIMIT = 12;
+/** When search by meaning is down: the most recent memories, said to be only that. */
+const DEGRADED_MEMORY_LIMIT = 8;
 
-export function memoryContextLine(userText: string): string {
-  const { relevant, upcoming } = memoriesForRequest(userText);
-  return formatMemoryContextBlock(relevant, upcoming);
+/**
+ * The memory block for one turn: memories found by meaning for his message and the last few
+ * turns, plus dated items in the next fortnight. When the query can't be embedded the block
+ * says so and holds only recent and upcoming memories; it never ranks by shared words.
+ */
+export async function memoryContextBlock(userText: string, recent: readonly ConversationTurn[]): Promise<string> {
+  const today = kolkataYmd();
+  const upcoming = memoriesWithEventDateBetween(today, addDaysYmd(today, 14));
+  const retrieval = await retrieveMemories(memoryQueries(userText, recent), {
+    limit: CONTEXT_MEMORY_LIMIT,
+    minScore: MEMORY_CONTEXT_MIN_SCORE,
+  });
+  if (retrieval.status === "unavailable") {
+    if (retrieval.reason === "empty") return formatMemoryContextBlock([], upcoming, today);
+    console.log(`memory-retrieval: unavailable (${retrieval.reason})`);
+    return formatMemoryContextBlock(retrieval.recent.slice(0, DEGRADED_MEMORY_LIMIT), upcoming, today, {
+      kind: "unavailable",
+      reason: unavailableReason(retrieval.reason),
+    });
+  }
+  return formatMemoryContextBlock(retrieval.hits.map((hit) => hit.memory), upcoming, today, {
+    kind: "semantic",
+    unindexed: retrieval.unindexed,
+  });
 }
 
 export function memoriesForBrief(): MemoryRecord[] {
@@ -171,17 +194,22 @@ export function memoriesForBrief(): MemoryRecord[] {
   return memoriesWithEventDateBetween(today, addDaysYmd(today, 14));
 }
 
-export function memoriesMatchingText(haystack: string): MemoryRecord[] {
-  if (!haystack.trim()) {
-    return [];
+/** The saved memories closest in meaning to a text, for the model to judge whether a fact is
+ *  new or changes one of them; memories not yet embedded are included, most recent first.
+ *  When search by meaning is down there are none, and the caller says the check was skipped. */
+export async function memoryCandidates(text: string): Promise<{ memories: MemoryRecord[]; checked: boolean }> {
+  const retrieval = await retrieveMemories([text], {
+    limit: MEMORY_CANDIDATE_LIMIT,
+    minScore: MEMORY_SEARCH_MIN_SCORE,
+  });
+  if (retrieval.status === "unavailable") return { memories: [], checked: false };
+  const memories = retrieval.hits.map((hit) => hit.memory);
+  const seen = new Set(memories.map((memory) => memory.id));
+  for (const memory of retrieval.unindexed) {
+    if (memories.length >= MEMORY_CANDIDATE_LIMIT + 2) break;
+    if (!seen.has(memory.id)) memories.push(memory);
   }
-  return searchMemories(haystack, 8);
-}
-
-/** The saved memories closest to a text (word overlap ranks them, nothing more),
- *  for the model to judge whether a fact is new or changes one of them. */
-export function memoryCandidates(text: string): MemoryRecord[] {
-  return rankMemoryCandidates(text, searchMemories(text, 15), MEMORY_CANDIDATE_LIMIT);
+  return { memories, checked: true };
 }
 
 /** A saved memory with exactly this text, once normalised: the one duplicate code
@@ -342,7 +370,7 @@ At most 2 facts. Prefer one. Content under 140 characters.`,
 
 /**
  * Background capture after one of his chat turns. Silent: it saves at most two
- * facts and never messages Vishnu; a wrong one is undone from /memory or by
+ * facts and never messages Vishnu; a wrong one is undone from the memories panel or by
  * asking Aadi to forget it. It runs only on his own message, skips by structure
  * alone (autoCaptureSkip), and makes no model call while memory_autosave is unset.
  */
@@ -373,7 +401,7 @@ export async function captureFromUserMessage(userText: string, turn: CaptureTurn
 
 async function captureFacts(userText: string): Promise<void> {
   // The same kind of candidates save_memory shows the model, with their ids.
-  const candidates = memoryCandidates(userText);
+  const { memories: candidates } = await memoryCandidates(userText);
   let facts: ExtractedFact[];
   try {
     facts = await extractFactsFromMessage(userText, candidates);
@@ -811,7 +839,7 @@ export async function saveMemoryFromTool(input: {
     });
   }
   // Found before the save, so the new memory is never its own candidate.
-  const similar = memoryCandidates(content);
+  const { memories: similar, checked } = await memoryCandidates(content);
   const memory = createMemory({
     content,
     category: input.category,
@@ -841,6 +869,7 @@ export async function saveMemoryFromTool(input: {
     tag: memory.tag,
     category: memory.category,
     text: line,
+    ...(checked ? {} : { similar_check: "skipped: memory search by meaning is unavailable, so an older version of this fact may still be saved" }),
     ...(posted ? { hint: "Vishnu was shown this line with a Set a reminder button. Answer in one short line and don't repeat it." } : {}),
   });
 }

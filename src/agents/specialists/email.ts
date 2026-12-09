@@ -1,4 +1,5 @@
-import { matchAnswer, whichQuestion, type Contact } from "../../contact_logic.js";
+import { whichQuestion, type Contact } from "../../contact_logic.js";
+import { addressIn } from "../../command_logic.js";
 import { resolveContact } from "../../contacts.js";
 import { buttonRows, extractFields } from "../helpers.js";
 import { JOB } from "../../model_settings.js";
@@ -28,20 +29,23 @@ const WHO_CHECKPOINT = "who_options";
 /**
  * Whose mail a name means, as a Gmail from: value. One person becomes their
  * address. Several people by that name is Vishnu's call: the task pauses with
- * the choices and resumes with his answer, and it never takes the first found.
+ * the choices and resumes with his choice, which Aadi passes as structured fields
+ * (option, the number on the list, or email, an address he typed). It never takes
+ * the first found, and nothing reads his reply's wording here.
  */
 async function senderFor(person: string, ctx: CapabilityContext): Promise<string> {
   const offered = ctx.checkpoint.get<Contact[]>(WHO_CHECKPOINT);
-  const answer = ctx.resume?.input.answer;
-  if (offered && offered.length > 0 && typeof answer === "string") {
-    const match = matchAnswer(offered, answer);
-    if (match.kind === "one") {
-      return offered[match.index]!.emails.join(" OR ");
+  if (offered && offered.length > 0 && ctx.resume) {
+    const option = ctx.resume.input.option;
+    const picked = typeof option === "number" && Number.isInteger(option) ? offered[option - 1] : undefined;
+    if (picked) {
+      return picked.emails.join(" OR ");
     }
-    if (match.kind === "address") {
-      return match.email;
+    const email = typeof ctx.resume.input.email === "string" ? addressIn(ctx.resume.input.email) : undefined;
+    if (email) {
+      return email;
     }
-    throw new InputRequiredSignal({ question: whichQuestion(person, offered), from: "user" });
+    throw new InputRequiredSignal({ question: whichQuestion(person, offered), from: "user", fields: WHO_FIELDS });
   }
   const resolution = await resolveContact(person);
   if (resolution.kind === "one") {
@@ -49,10 +53,17 @@ async function senderFor(person: string, ctx: CapabilityContext): Promise<string
   }
   if (resolution.kind === "many") {
     ctx.checkpoint.set(WHO_CHECKPOINT, resolution.options);
-    throw new InputRequiredSignal({ question: whichQuestion(person, resolution.options), from: "user" });
+    throw new InputRequiredSignal({ question: numberedWhich(person, resolution.options), from: "user", fields: WHO_FIELDS });
   }
   // Nobody known by that name: search for it as written.
   return person;
+}
+
+/** The fields Aadi fills from his answer: the option's number, or an address he typed. */
+const WHO_FIELDS = ["option", "email"];
+
+function numberedWhich(person: string, options: readonly Contact[]): string {
+  return `${whichQuestion(person, options)}\n(Options are numbered from 1 in the order shown.)`;
 }
 
 /**
@@ -82,6 +93,7 @@ export const emailAgent: SpecialistDefinition = {
     { name: "discard_pending_draft", effect: "external", retry: "never" },
     { name: "send_email", effect: "external", retry: "never" },
     { name: "cancel_scheduled_send", effect: "external", retry: "never" },
+    { name: "edit_scheduled_email", effect: "external", retry: "never" },
   ],
   sharedTools: [
     "get_current_time",
@@ -92,12 +104,6 @@ export const emailAgent: SpecialistDefinition = {
     "ignore_item",
     "resume_item",
   ],
-  routing: {
-    patterns: [
-      /\b(?:e-?mails?|inbox|gmail|mails?|mailbox|drafts?|repl(?:y|ied|ies)|follow[\s-]?ups?|sequences?|outbox|unread)\b/i,
-    ],
-    commandKinds: ["sequence", "sequence_stop", "sequence_timezone", "send", "draft", "draft_discard"],
-  },
   capabilities: [
     {
       name: "outbox",
@@ -109,9 +115,6 @@ export const emailAgent: SpecialistDefinition = {
       usesLlm: false,
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
       examples: ["Show my scheduled emails.", "What's in my outbox?", "Which follow-ups are running?"],
-      triggers: [
-        /^(?:show|list|what(?:'s|’s| is| are))\s+(?:me\s+)?(?:in\s+)?(?:my\s+|the\s+)?(?:scheduled\s+(?:e-?mails?|sends?)|outbox|(?:active\s+|running\s+)?(?:follow[\s-]?up\s+)?sequences)(?:\s+please)?[.?!]*$/i,
-      ],
       handler: async () => {
         const { outboxPanel } = await import("../../outbox.js");
         const panel = outboxPanel();

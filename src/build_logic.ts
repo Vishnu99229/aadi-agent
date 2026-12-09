@@ -11,12 +11,6 @@ export function isBuildConfigured(
   return cursorApiKey.trim() !== "" && githubToken.trim() !== "";
 }
 
-export function parseBuildVoice(text: string): string | undefined {
-  const match = text.trim().match(/^build:\s*(.+)$/is);
-  const task = match?.[1]?.trim();
-  return task || undefined;
-}
-
 export function wrapBuildPrompt(task: string): string {
   return `${task.trim()}. ${FOLLOW_UP_RULES}`;
 }
@@ -333,7 +327,7 @@ export function rollbackTelegram(params: {
 }
 
 /**
- * What /build's deploy step does with a build. It never deploys: the phone deploys
+ * What a build's deploy step does with a build. It never deploys: the phone deploys
  * only an exact commit pushed from the Mac (scripts/deploy.sh checks it is on
  * origin/main), and the phone holds no GitHub credentials for deploys. A build whose
  * pull request was merged gets the Mac command for that merge commit; anything else
@@ -356,6 +350,6 @@ export function buildDeployStep(build: { id: number; merge_sha: string | null })
     action: "deploy_from_mac",
     sha,
     command,
-    text: `Build #${build.id} is merged (${sha.slice(0, 7)}). /build no longer deploys to the phone. To deploy it, on the Mac run: ${command}`,
+    text: `Build #${build.id} is merged (${sha.slice(0, 7)}). Builds no longer deploy to the phone. To deploy it, on the Mac run: ${command}`,
   };
 }

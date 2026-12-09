@@ -2,7 +2,6 @@ import { completeForJob } from "./job_llm.js";
 import { JOB } from "./model_settings.js";
 import {
   JOB_MAX_STEPS,
-  fallbackPlanFromOwnerMessage,
   sanitizePlan,
   type PlannedJob,
 } from "./job_logic.js";
@@ -110,12 +109,10 @@ export async function planJobFromOwnerMessage(
   } catch {
     console.log(`job plan json_parse=fail chars=${rawText.length}`);
   }
-  let plan = sanitizePlan(parsed, "Job");
+  // No word-based fallback plan: a planner that returns no steps starts no job.
+  const plan = sanitizePlan(parsed, "Job");
   if (plan.steps.length === 0) {
-    plan = fallbackPlanFromOwnerMessage(ownerText, "Job");
-    console.log(
-      `job plan: fallback=1 steps=${plan.steps.length} types=${plan.steps.map((step) => step.type).join(",")}`,
-    );
+    console.log("job plan: no steps from the planner; no job started");
   }
   if (context.documentId) {
     for (const step of plan.steps) {

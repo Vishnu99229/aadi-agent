@@ -15,14 +15,13 @@ import { listPausedTasks } from "../src/agents/store.ts";
 import { bot } from "../src/bot.ts";
 import { resolveRecipient } from "../src/command_recipients.ts";
 import {
-  matchAnswer,
   optionLabels,
   peopleNamedInQuery,
   rewriteQuery,
   whichQuestion,
   type Contact,
 } from "../src/contact_logic.ts";
-import { askWhichContact, contactQuestionAsked, hasOpenContactQuestion } from "../src/contact_questions.ts";
+import { answerContactQuestion, askWhichContact, contactQuestionAsked, openContactQuestionId, type ContactChoice } from "../src/contact_questions.ts";
 import {
   clearContactCacheForTests,
   resolveContact,
@@ -286,6 +285,9 @@ const forget = () => {
 const emailsOf = (contact: Contact) => contact.emails.join(",");
 
 const HARDIK_QUESTION = "Which Hardik are you referring to?\n- Hardik Singh, Pinnacle\n- Hardik, Epicode";
+const hasOpenContactQuestion = (chatId: number) => openContactQuestionId(chatId) !== undefined;
+/** Aadi's reading of his answer to its open question, as the model's structured tool call. */
+const answer = (input: ContactChoice): Step => ({ tools: [{ name: "answer_contact_question", input }] });
 
 // =====================================================================
 // 1. The service: unique names, full names, capitals and spaces
@@ -356,20 +358,28 @@ passed.push('unknown: "Zubin" matches nobody; "Pinnacle" is recognised as a comp
 // =====================================================================
 // 3. Reading an answer: exactly one, or nothing
 // =====================================================================
-const options = hardik.options;
-const pick = (answer: string) => {
-  const match = matchAnswer(options, answer);
-  return match.kind === "one" ? options[match.index]!.emails[0] : match.kind;
+// The model reads his answer; code checks its structured choice against the open question.
+const openHardik = () =>
+  askWhichContact({ confirmation: { chatId: CHAT }, userText: "Find the latest email from Hardik" }, "Hardik", hardik as never);
+const choose = async (choice: ContactChoice, ownText = "") => {
+  forget();
+  openHardik();
+  const result = await answerContactQuestion(CHAT, choice, ownText);
+  return result.kind === "resume" ? /Vishnu chose: ([^\]]+?)\. Carry/.exec(result.note)?.[1] ?? "resume" : result.text;
 };
-assert(pick("Pinnacle") === HARDIK_P && pick("pinnacle") === HARDIK_P && pick("the Pinnacle one") === HARDIK_P, "by company");
-assert(pick("Epicode") === HARDIK_E && pick("Hardik from Epicode please") === HARDIK_E, "by the other company");
-assert(pick("Hardik Singh") === HARDIK_P && pick("  SINGH ") === HARDIK_P, "by full name");
-assert(pick("1") === HARDIK_P && pick("2") === HARDIK_E && pick("the second one") === HARDIK_E && pick("first") === HARDIK_P, "by number");
-assert(pick(HARDIK_E) === HARDIK_E, "by address");
-assert(pick("Hardik") === "several" && pick("hardik please") === "several", "an answer that fits both settles nothing");
-assert(pick("3") === "nobody" && pick("what's on my calendar tomorrow") === "nobody" && pick("") === "nobody", "anything else is not an answer");
-assert(pick("someone@new.example") === "address", "a new address is taken as given");
-passed.push('answers: "Pinnacle", "Hardik Singh", "2", "the second one" or an address pick exactly one; "Hardik" fits both and picks neither');
+assert((await choose({ option: 1 })).includes(HARDIK_P) && (await choose({ option: 2 })).includes(HARDIK_E), "option numbers pick from the list as shown");
+assert((await choose({ name: "Hardik Singh" })).includes(HARDIK_P), "a fuller name he gave picks exactly one");
+assert((await choose({ email: HARDIK_E }, `it's ${HARDIK_E}`)).includes(HARDIK_E), "an address he typed in this message");
+const untyped = await choose({ email: HARDIK_E }, "the Epicode one");
+assert(/accepted only when Vishnu typed it/.test(untyped) && hasOpenContactQuestion(CHAT), "an address he did not type is refused, and the question stays open");
+const outOfRange = await choose({ option: 3 });
+assert(/not on the list/.test(outOfRange) && hasOpenContactQuestion(CHAT), "an option not on the list chooses nobody, and the question stays open");
+const both = await choose({ name: "Hardik" });
+assert(both.startsWith("Which Hardik") && hasOpenContactQuestion(CHAT), "a name that fits both settles nothing; asked again");
+const dropAnswer = await choose({ drop: true });
+assert(!hasOpenContactQuestion(CHAT) && dropAnswer.length > 0, "drop closes it");
+forget();
+passed.push("answers: option numbers, a fuller name, or an address he typed pick exactly one; a name that fits both, an untyped address or a wrong number picks nobody and keeps the question open");
 
 const named = peopleNamedInQuery('from:hardik to:"priya nair" cc:(meera iyer) -from:bob from:x@y.com from:pinnacle.com from:me from:(a OR b) from:support is:unread');
 assert(named.map((item) => `${item.operator}:${item.name}`).join("|") === "from:hardik|to:priya nair|cc:meera iyer", `names in a query: ${JSON.stringify(named)}`);
@@ -533,22 +543,24 @@ assert(hasOpenContactQuestion(CHAT), "the question is waiting for him");
 passed.push(`duplicate: "${ASK}" ends the turn with "Which Hardik are you referring to?" and both choices; nothing was searched or read`);
 
 // "Hardik" fits both, so it settles nothing and nobody is picked.
-const vague = await say("Hardik");
-assert(vague.length === 1 && vague[0]!.text.includes(HARDIK_QUESTION) && vague[0]!.buttons.length === 3, `asked again (${texts(vague)})`);
-assert(modelCalls.length === 0 && searches().length === 0 && hasOpenContactQuestion(CHAT), "still nothing searched, and the question stays open");
+const vague = await say("Hardik", [answer({ name: "Hardik" })]);
+assert(vague.length === 1 && vague[0]!.text.includes(HARDIK_QUESTION) && vague[0]!.buttons.length === 3, `asked again, with the buttons (${texts(vague)})`);
+assert(searches().length === 0 && hasOpenContactQuestion(CHAT), "still nothing searched, and the question stays open");
 passed.push('never the first: answering "Hardik" (fits both) asks again and searches nothing');
 
 // =====================================================================
 // 6. His answer completes the original request
 // =====================================================================
 const HARDIK_SUMMARY = "Hardik Singh's latest email asks for the renewal terms by Friday.";
-const answered = await say("Pinnacle", [search("from:hardik"), read("h1"), { text: HARDIK_SUMMARY }]);
+const answered = await say("Pinnacle", [answer({ option: 1 }), search("from:hardik"), read("h1"), { text: HARDIK_SUMMARY }]);
 assert(answered.length === 1 && answered[0]!.text === HARDIK_SUMMARY, `the summary follows the answer (${texts(answered)})`);
 assert(searches().join("|") === `from:(${HARDIK_P})`, `only Hardik Singh's mail was searched (${searches().join("|")})`);
-const firstPrompt = JSON.stringify(modelCalls[0]!.messages.filter((message) => message.role === "user").at(-1));
+const questionInContext = JSON.stringify(modelCalls[0]!.system);
+assert(questionInContext.includes("Your open question from the previous turn") && questionInContext.includes("1. Hardik Singh"), "the open question and its options are in the model's context");
+const answerResult = JSON.stringify(modelCalls[1]!.messages.at(-1));
 assert(
-  firstPrompt.includes(ASK) && firstPrompt.includes(`Vishnu chose: Hardik Singh <${HARDIK_P}>, Pinnacle`),
-  `the model gets his original request and who he chose (${firstPrompt.slice(0, 300)})`,
+  answerResult.includes(ASK) && answerResult.includes(`Vishnu chose: Hardik Singh <${HARDIK_P}>, Pinnacle`),
+  `the model gets his original request and who he chose (${answerResult.slice(0, 300)})`,
 );
 assert(!hasOpenContactQuestion(CHAT), "the question is closed");
 passed.push('follow-up: after "Pinnacle" Aadi re-ran his original request, searched from:(hardik.singh@pinnacle-systems.com) and summarised it, with no repeat from him');
@@ -598,7 +610,7 @@ assert(
 );
 assert(unknown[0]!.buttons.length === 0 && modelCalls.length === 1, "one question, no guesses");
 const ZUBIN_SUMMARY = "Z. Mistry's latest email has the invoice attached.";
-const gaveAddress = await say("zm@farpoint.io", [search("from:zubin"), read("z1"), { text: ZUBIN_SUMMARY }]);
+const gaveAddress = await say("zm@farpoint.io", [answer({ email: "zm@farpoint.io" }), search("from:zubin"), read("z1"), { text: ZUBIN_SUMMARY }]);
 assert(gaveAddress.length === 1 && gaveAddress[0]!.text === ZUBIN_SUMMARY, `the address completes the request (${texts(gaveAddress)})`);
 assert(searches().join("|") === "from:(zm@farpoint.io)", `searched the address he gave (${searches().join("|")})`);
 passed.push('unknown: "Zubin" → Aadi asks for an email address or full name/company; "zm@farpoint.io" completes the original request');
@@ -606,13 +618,13 @@ passed.push('unknown: "Zubin" → Aadi asks for an email address or full name/co
 forget();
 await say("Find the latest email from Mira and summarise it", [search("from:mira")]);
 const MEERA_SUMMARY = "Meera says it looks good and has one question on pricing.";
-const gaveName = await say("Meera Iyer", [search("from:mira"), read("m2"), { text: MEERA_SUMMARY }]);
+const gaveName = await say("Meera Iyer", [answer({ name: "Meera Iyer" }), search("from:mira"), read("m2"), { text: MEERA_SUMMARY }]);
 assert(gaveName.length === 1 && gaveName[0]!.text === MEERA_SUMMARY && searches().join("|") === "from:(meera@zenith.io)", `a fuller name completes it (${texts(gaveName)} ${searches().join("|")})`);
 forget();
 await say(ZUBIN_ASK, [search("from:zubin")]);
-const stillNot = await say("Farpoint Labs");
-assert(stillNot.length === 1 && /still can't find/.test(stillNot[0]!.text) && modelCalls.length === 0, `more detail that still matches nobody asks for the address (${texts(stillNot)})`);
-const dropped = await say("never mind");
+const stillNot = await say("Farpoint Labs", [answer({ name: "Farpoint Labs" })]);
+assert(stillNot.length === 1 && /email address/.test(stillNot[0]!.text) && hasOpenContactQuestion(CHAT), `more detail that still matches nobody asks again for the address, and the question stays open (${texts(stillNot)})`);
+const dropped = await say("never mind", [answer({ drop: true }), { text: "OK, leaving that." }]);
 assert(dropped.length === 1 && /leaving that/.test(dropped[0]!.text) && !hasOpenContactQuestion(CHAT), "he can drop it");
 passed.push('unknown, more detail: "Meera Iyer" for "Mira" completes the request; detail that still matches nobody asks for the address; "never mind" drops it');
 
@@ -629,7 +641,7 @@ for (const id of ["email", "calendar", "sales"]) {
   assert(specialistFor(id)!.toolNames().includes("resolve_contact"), `the ${id} agent has resolve_contact`);
 }
 assert(toolOwnership("resolve_contact")?.owner === "aadi" && toolOwnership("resolve_contact")?.effect === "read", "it is a shared read tool");
-assert(TOOL_ORDER.at(-1) === "list_documents" && !(FORWARDED_TOOLS as readonly string[]).includes("resolve_contact"), "the tool list still ends as before");
+assert(TOOL_ORDER.indexOf("list_documents") < TOOL_ORDER.indexOf("show_panel") && !(FORWARDED_TOOLS as readonly string[]).includes("resolve_contact"), "the earlier tool list is unchanged; the tools that replaced slash commands come after it");
 
 forget();
 const met = await say("When did I last meet Rohan?", [
@@ -668,6 +680,7 @@ assert(viaAadi.length === 1 && viaAadi[0]!.text === HARDIK_QUESTION && viaAadi[0
 assert(listPausedTasks(CHAT).length === 0 && !toolsRun.includes("add_task"), "nothing is left paused and nothing else was done");
 const DONE = "Hardik Singh wants the renewal terms by Friday. Task added.";
 const viaAadiAnswered = await say("Hardik Singh", [
+  answer({ name: "Hardik Singh" }),
   search("from:hardik"),
   read("h1"),
   { tools: [{ name: "add_task", input: { title: "Chase Hardik Singh on renewal terms", tag: "work" } }] },
@@ -686,15 +699,16 @@ stubSearch = (query) => {
 };
 const grant = issueGrant({ source: "owner_chat", confirmation: { chatId: CHAT, messageId: nextMessageId() }, ownerText: "did Hardik reply about the demo?" });
 const paused = await delegate({ agentId: "email", capability: "check_reply", input: { person: "Hardik" }, chatId: CHAT, grant });
-assert(paused.state === "input-required" && paused.inputRequired?.question === HARDIK_QUESTION, `check_reply pauses on two Hardiks (${paused.state})`);
+assert(paused.state === "input-required" && paused.inputRequired?.question.startsWith(HARDIK_QUESTION) === true, `check_reply pauses on two Hardiks (${paused.state})`);
 assert(taskQueries.length === 0, "and searches nothing until he answers");
-const resumed = await continueTask(paused.taskId, { answer: "Epicode" }, grant);
+// Aadi fills the task's fields from its reading of his answer ("Epicode" → option 2).
+const resumed = await continueTask(paused.taskId, { option: 2 }, grant);
 assert(resumed?.state === "completed" && resumed.output?.replied === true, `it resumes with his answer (${resumed?.state})`);
 assert(taskQueries[0] === `from:(${HARDIK_E}) newer_than:7d`, `and checks only that Hardik (${taskQueries[0]})`);
 revokeGrant(grant.ref);
 stubSearch = undefined;
 taskQueries = [];
-passed.push('workflow: check_reply for "Hardik" pauses the task with the same question and, on "Epicode", checks from:(hardik@epicode.com) only');
+passed.push('workflow: check_reply for "Hardik" pauses the task with the same question and, on option 2 (Epicode), checks from:(hardik@epicode.com) only');
 
 // =====================================================================
 // 9. Who may ask, and who may answer

@@ -19,6 +19,7 @@ import * as markBillPaid from "./mark_bill_paid.js";
 import * as removeDate from "./remove_date.js";
 import * as cancelReminder from "./cancel_reminder.js";
 import * as cancelScheduledSend from "./cancel_scheduled_send.js";
+import * as editScheduledEmail from "./edit_scheduled_email.js";
 import * as completeTask from "./complete_task.js";
 import * as deleteCalendarEvent from "./delete_calendar_event.js";
 import * as deleteTask from "./delete_task.js";
@@ -78,6 +79,10 @@ import * as listRecentBuilds from "./list_recent_builds.js";
 import * as getBuildChecks from "./get_build_checks.js";
 import * as getRepoState from "./get_repo_state.js";
 import * as prepareBuild from "./prepare_build.js";
+import * as answerContactQuestion from "./answer_contact_question.js";
+import * as manageBigJob from "./manage_big_job.js";
+import * as proposeMeetingSlots from "./propose_meeting_slots.js";
+import { changeSetting, fileMeetingNotes, runMaintenance, showPanel } from "./owner_surface_tools.js";
 
 export interface ToolTurn {
   /** 1 = the model's first step, decided from Vishnu's message alone. */
@@ -106,6 +111,13 @@ export interface RegisteredTool {
 
 const modules = {
   account_status: accountStatus,
+  answer_contact_question: answerContactQuestion,
+  change_setting: changeSetting,
+  file_meeting_notes: fileMeetingNotes,
+  manage_big_job: manageBigJob,
+  propose_meeting_slots: proposeMeetingSlots,
+  run_maintenance: runMaintenance,
+  show_panel: showPanel,
   add_account: addAccount,
   add_sales_fact: addSalesFact,
   add_calendar_attendee: addCalendarAttendee,
@@ -115,6 +127,7 @@ const modules = {
   book_meeting: bookMeeting,
   cancel_reminder: cancelReminder,
   cancel_scheduled_send: cancelScheduledSend,
+  edit_scheduled_email: editScheduledEmail,
   complete_task: completeTask,
   confirm_send_pending_draft: confirmSendPendingDraft,
   create_event: createEvent,
@@ -256,6 +269,16 @@ export const TOOL_ORDER = [
   "latest_release",
   "change_meeting_attendees",
   "list_documents",
+  // In place of the Telegram slash commands: chosen by what he means, not by a command.
+  "show_panel",
+  "change_setting",
+  "manage_big_job",
+  "file_meeting_notes",
+  "run_maintenance",
+  "answer_contact_question",
+  "propose_meeting_slots",
+  // A schedule-only email's edits, once read from his words by the removed pre-route.
+  "edit_scheduled_email",
 ] as const;
 
 /**

@@ -30,7 +30,6 @@ import {
   synthesizeSpeech,
   voiceCaption,
   voiceRepliesEnabled,
-  wantsItInWriting,
 } from "../src/voice_reply.ts";
 import { clearRoleModel, setRoleModel } from "../src/model_settings.ts";
 
@@ -103,15 +102,12 @@ function stubOkTts(): void {
 }
 
 {
-  // Only an ask for writing, or a yes to the offer, turns a voice note into text.
-  for (const phrase of ["note it down", "send it in text", "write that down", "give me the list", "send that in writing", "can you text me the details"]) {
-    assert(wantsItInWriting(phrase, ""), `"${phrase}" asks for writing`);
-  }
-  for (const phrase of ["what's on today", "send Selvaraj an email", "tell me the list of meetings"]) {
-    assert(!wantsItInWriting(phrase, ""), `"${phrase}" doesn't`);
-  }
-  assert(wantsItInWriting("yes please", `You have five meetings. ${WRITING_OFFER}`), "yes to the offer");
-  assert(!wantsItInWriting("yes please", "You have five meetings."), "yes to something else isn't");
+  // Whether he wants the answer in writing is the model's reading of his voice note, in
+  // context (the answer_in_writing meta tool on a voice turn); no phrase list decides it.
+  const voiceModule = await import("../src/voice_reply.ts");
+  assert(!("wantsItInWriting" in voiceModule), "no phrase list for writing requests");
+  const bot = readFileSync(new URL("../src/bot.ts", import.meta.url), "utf8");
+  assert(/name: "answer_in_writing"/.test(bot) && /extraMetaTools: \[answerInWritingTool\(writing\)\]/.test(bot), "a voice turn offers answer_in_writing");
   console.log("writing requests: ok");
 }
 
@@ -306,12 +302,11 @@ function stubOkTts(): void {
   assert(/deliverVoiceTurn\(/.test(botSrc), "bot uses deliverVoiceTurn");
   assert(
     /const voiceIn = options\.voiceReply === true && !forwarded && voiceRepliesEnabled\(\);/.test(botSrc) &&
-      /voiceReply: spoken,/.test(botSrc),
-    "voice only for non-forwarded voice turns that didn't ask for writing",
+      /voiceReply: voiceIn \? \(\) => !writing\.asked : undefined,/.test(botSrc),
+    "voice only for non-forwarded voice turns where the model did not call answer_in_writing",
   );
   // Since PR #42 the reply carries its recorded outcome lines, and the turn runs in its
   // email journal; the spoken path and the card collector are the same.
-  assert(/await replyInKind\(ctx, replyFromActions\(result\.message\), spoken, userText\);/.test(botSrc), "\"send it\" is spoken on a spoken turn");
   assert(/held \? held\.run\(work\) : work\(\)/.test(botSrc), "a spoken turn collects its cards");
   assert(/installCaptionEditFallback\(bot\.api\);/.test(botSrc), "bot edits fall back to captions");
   assert(

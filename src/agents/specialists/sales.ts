@@ -31,10 +31,6 @@ export const salesAgent: SpecialistDefinition = {
     "ignore_item",
     "resume_item",
   ],
-  routing: {
-    patterns: [/\b(?:accounts?|deals?|pipeline|prospects?|sales\s+facts?|crm|where\s+are\s+we\s+with)\b/i],
-    commandKinds: ["sales_fact_add", "sales_fact_remove", "account"],
-  },
   capabilities: [
     {
       name: "pipeline",
@@ -45,7 +41,6 @@ export const salesAgent: SpecialistDefinition = {
       usesLlm: false,
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
       examples: ["Show my accounts.", "How does the pipeline look?"],
-      triggers: [/^(?:show|list)\s+(?:me\s+)?(?:my\s+|the\s+)?(?:accounts|pipeline|deals)[.?!]*$/i],
       handler: async () => {
         const { formatAccountsList } = await import("../../accounts.js");
         return { text: formatAccountsList() };

@@ -53,9 +53,7 @@ import {
 import {
   detectPitches,
   handleSequenceCallback,
-  handleSequenceCommand,
   registerSequenceDetection,
-  requestSequenceCard,
   runSequenceDetection,
   startSequenceFromTool,
 } from "../src/sequences.ts";
@@ -66,6 +64,17 @@ function assert(condition: boolean, message: string): void {
     throw new Error(message);
   }
 }
+
+/** What "/outbox <name>" did: a Start card for that person, now start_sequence with preview
+ *  on his own model-driven turn. Nothing enrols until he taps Start. */
+let previewMessage = 9000;
+const previewCard = (person: string, api: Api) =>
+  startSequenceFromTool(
+    person,
+    { confirmation: { chatId: 1, messageId: ++previewMessage }, userText: `show me a follow-up card for ${person}`, ownTurn: true, modelCalled: true },
+    api,
+    { preview: true },
+  );
 
 if (process.env.AADI_DB_PATH !== ":memory:") {
   throw new Error("test-sequences.ts must run with AADI_DB_PATH=:memory:");
@@ -584,7 +593,7 @@ modelCalls = 0;
   const before = telegram.sent.length;
   await runSequenceDetection(api);
   assert(telegram.sent.length === before, "Never blocks that person's other threads");
-  const reply = await requestSequenceCard("nev@kappa.com", api);
+  const reply = await previewCard("nev@kappa.com", api);
   assert(reply.startsWith("Not started"), "an explicit command cannot override do-not-contact");
 }
 
@@ -659,10 +668,10 @@ assert(!hasOriginalOutreach("") && !hasOriginalOutreach(null) && hasOriginalOutr
   pitch("t-explicit", "Asha Rao <asha@nu.com>", "BotCompose intro", 5);
   modelCalls = 0;
   const before = telegram.sent.length;
-  const reply = await requestSequenceCard("Asha", api);
+  const reply = await previewCard("Asha", api);
   assert(reply.startsWith("Start card sent for Asha Rao (asha@nu.com)"), `explicit card: ${reply}`);
   assert(telegram.sent.length === before + 1, "an explicit request sends one card");
-  assert(card(telegram).startsWith("Looks like a sales pitch to Asha Rao (asha@nu.com), Nu"), "same card as detection");
+  assert(card(telegram).includes("Asha Rao (asha@nu.com)"), `a Start card for that person: ${card(telegram)}`);
   assert(getSalesSequenceByThread("t-explicit")!.prospect_email === "asha@nu.com", "the card's address is the stored recipient");
   assert(modelCalls === 0, "an explicit request needs no classifier");
   const row = getSalesSequenceByThread("t-explicit")!;
@@ -671,10 +680,12 @@ assert(!hasOriginalOutreach("") && !hasOriginalOutreach(null) && hasOriginalOutr
   assert(listSalesSequenceSteps(row.id).length === 0, "no steps before Start");
 
   const log = { edits: [] as string[], replies: [] as string[] };
-  await handleSequenceCallback(callbackCtx(`seq:start:${row.id}`, log));
+  // The card's Start is bound to the message that set its settings.
+  const version = /^msg:-?\d+:(\d+)$/.exec(row.command_key ?? "")?.[1];
+  await handleSequenceCallback(callbackCtx(version ? `seq:start:${row.id}:${version}` : `seq:start:${row.id}`, log));
   assert(getSalesSequenceByThread("t-explicit")!.status === "active", "only Start enrols");
   assert(
-    (await requestSequenceCard("Asha", api)).startsWith("Not started"),
+    (await previewCard("Asha", api)).startsWith("Not started"),
     "no second card once active",
   );
 }
@@ -682,16 +693,16 @@ assert(!hasOriginalOutreach("") && !hasOriginalOutreach(null) && hasOriginalOutr
   pitch("t-amb-1", "Vik One <vik.one@xi.com>", "One");
   pitch("t-amb-2", "Vik Two <vik.two@omicron.com>", "Two");
   const before = telegram.sent.length;
-  const reply = await requestSequenceCard("Vik", api);
+  const reply = await previewCard("Vik", api);
   assert(reply.includes("Which one?"), "several people asks which");
   assert(telegram.sent.length === before, "ambiguous sends no card");
   assert(getSalesSequenceByThread("t-amb-1") === undefined, "ambiguous creates no row");
   assert(getSalesSequenceByThread("t-amb-2") === undefined, "ambiguous creates no row");
 }
 {
-  assert((await requestSequenceCard("sonal", api)).includes("partner"), "partner refused");
-  assert((await requestSequenceCard("zed", api)).includes("partner"), "end_client refused");
-  assert((await requestSequenceCard("nobody-here", api)).startsWith("Not started"), "no match refused");
+  assert((await previewCard("sonal", api)).includes("partner"), "partner refused");
+  assert((await previewCard("zed", api)).includes("partner"), "end_client refused");
+  assert((await previewCard("nobody-here", api)).startsWith("Not started"), "no match refused");
   assert(getSalesSequenceByThread("t-partner") === undefined, "no row for a partner");
 }
 {
@@ -711,7 +722,7 @@ assert(!hasOriginalOutreach("") && !hasOriginalOutreach(null) && hasOriginalOutr
   })!;
   stopProposedSalesSequence(declined.id, "declined");
   pitch("t-revive", "Ria <ria@pi.com>", "Pitch");
-  const reply = await requestSequenceCard("ria@pi.com", api);
+  const reply = await previewCard("ria@pi.com", api);
   assert(reply.startsWith("Start card sent"), "an explicit request can re-offer a declined thread");
   assert(getSalesSequenceByThread("t-revive")!.status === "proposed", "re-offering does not enrol");
   assert(listSalesSequenceSteps(declined.id).length === 0, "re-offering creates no steps");
@@ -837,7 +848,7 @@ function bumped(threadId: string, to: string, subject: string, bumps: number): v
   assert(telegram.sent.length === before, "four manual follow-ups means no card");
   assert(getSalesSequenceByThread("t-used-up") === undefined, "and no row");
   assert(
-    (await requestSequenceCard("di@alpha.com", api)).includes("all 4 follow-ups"),
+    (await previewCard("di@alpha.com", api)).includes("all 4 follow-ups"),
     "an explicit request gets the same refusal",
   );
   threads.delete("t-used-up");

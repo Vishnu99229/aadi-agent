@@ -16,7 +16,6 @@ import { searchHistory } from "./embeddings.js";
 import { messageHeader } from "./gmail_attachments.js";
 import { getGoogleAccount } from "./google/auth.js";
 import { gmailClient, plainTextBody } from "./google/mail.js";
-import { config } from "./config.js";
 import { complete, completeBackground } from "./llm.js";
 import { freeSlotsForOffer } from "./meeting_book.js";
 import { htmlFromSchedulingBody } from "./security/auto_book.js";
@@ -204,15 +203,12 @@ const ASK_SCHEMA = {
   additionalProperties: false,
 } as const;
 
-function fallbackAsk(vishnuText: string): SalesOriginalAsk {
-  if (/\b(?:partnership|partner|integration|reseller)\b/i.test(vishnuText)) {
-    return "partnership_call";
-  }
-  return /\bdemo\b/i.test(vishnuText) ? "demo" : "meeting";
-}
-
-/** A demo is only ever offered when his own words offered one, whatever the
- *  model says. */
+/**
+ * The ask comes from the model's reading of his email. With no readable answer it is the
+ * neutral "meeting"; no keyword picks it. One evidence check stays: a demo is offered only
+ * when his own sent text offered one (the word is in what he wrote), whatever the model
+ * says, so a follow-up never promises a demo he didn't.
+ */
 export function resolveOriginalAsk(
   modelAnswer: string,
   vishnuText: string,
@@ -220,9 +216,9 @@ export function resolveOriginalAsk(
   const parsed = /"ask"\s*:\s*"(demo|partnership_call|meeting)"/.exec(modelAnswer)?.[1] as
     | SalesOriginalAsk
     | undefined;
-  const ask = parsed ?? fallbackAsk(vishnuText);
+  const ask = parsed ?? "meeting";
   if (ask === "demo" && !/\bdemo\b/i.test(vishnuText)) {
-    return fallbackAsk(vishnuText);
+    return "meeting";
   }
   return ask;
 }

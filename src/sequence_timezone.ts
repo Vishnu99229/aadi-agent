@@ -10,7 +10,7 @@ export const IST_ZONE = "Asia/Kolkata";
 /** US fallback when the city or state is not clear. Send window is still 09:00-17:00 in this zone. */
 export const US_PACIFIC_ZONE = "America/Los_Angeles";
 
-/** How the zone was found, shown in /sequences. */
+/** How the zone was found, shown in the sequences panel. */
 export type TimezoneSource =
   | "email"
   | "signature"

@@ -24,7 +24,7 @@ export const SPECIALISTS: readonly SpecialistDefinition[] = [
 /** Registers one specialist that runs in this process. */
 export function registerSpecialist(definition: SpecialistDefinition): LocalSpecialist {
   const specialist = new LocalSpecialist(definition);
-  registerAgent(specialist, { routing: definition.routing, ownedTools: definition.tools });
+  registerAgent(specialist, { ownedTools: definition.tools });
   return specialist;
 }
 

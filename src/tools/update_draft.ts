@@ -29,6 +29,7 @@ import { applyBodyEdits, revisableBody, type BodyEdit } from "../draft_body.js";
 import type { ToolTurn } from "./index.js";
 import { sameConversation } from "../subject_logic.js";
 import { parseAddressList } from "../address_list.js";
+import { composeGreeting, greetingField, greetingNames, parseRecipientNameClaims, recipientNamesField, requestedGreetingField, threadIdentityNames } from "../email_grounding.js";
 import { photoOnlyRecipients } from "../email_references.js";
 import {
   emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget,
@@ -39,7 +40,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "update_draft",
   description:
-    "Revise an existing Gmail draft in place without sending it: replace its subject, To list, Cc list, plain-text body, or any combination. Pass only the fields his request changes; every field you omit stays exactly as it is in Gmail. A revision is not a new email: keep its purpose and every fact in it (people, prices, quantities, dates, deadlines, product names, commitments, and whether something is confirmed or only proposed) unless he asked to change that. The current body already carries his earlier instructions for this draft, including anything he asked to remove: keep them in every later edit unless he reverses one now, and never restore wording from an earlier version. To change part of the body, prefer body_edits, which keeps every other line exactly as it is. Refreshes the existing approval card and keeps the same draft id; the result's changed field lists what actually changed. If the draft belongs to a scheduled email, that email gets the same change; the result's scheduled_email field says what happened and must be passed on to Vishnu. Sending requires separate Telegram approval and is not available to this tool.",
+    "Revise an existing Gmail draft in place without sending it: replace its subject, To list, Cc list, plain-text body, or any combination. Pass only the fields his current message changes; every field you omit stays exactly as it is in Gmail. A revision is not a new email: keep its purpose and every fact in it (people, prices, quantities, dates, deadlines, product names, commitments, and whether something is confirmed or only proposed) unless he asked to change that now. The current Gmail body already carries every change that actually landed, including removals: keep them unless he reverses one in this message, and never restore wording from an earlier version. An earlier ask that was refused, withheld, cancelled or never written is not carried forward — only apply it if he repeats it now. To change part of the body, prefer body_edits with the smallest unique find passages from the current body so unrelated sentences stay byte-for-byte; use a whole body only when he asks to rewrite most of it. Code keeps every character outside those finds; the replace text is still yours to choose correctly. Refreshes the existing approval card and keeps the same draft id; the result's changed field lists what actually changed. If the draft belongs to a scheduled email, that email gets the same change; the result's scheduled_email field says what happened and must be passed on to Vishnu. Sending requires separate Telegram approval and is not available to this tool.",
   inputSchema: {
     type: "object",
     properties: {
@@ -67,7 +68,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       body_edits: {
         type: "array",
         description:
-          "A narrow change to the current body, instead of body: each item replaces one exact passage of the current body (find) with new text (replace, or an empty string to delete it). Everything outside those passages stays exactly as it is in Gmail, so use this when he asks to change part of it (a time, a duration, a sentence, a line to drop or add). Copy each find exactly from the current body; it must appear there once. Pass that body's version as base_version. Use body instead only when he asks to rewrite most of it.",
+          "A narrow change to the current body, instead of body: each item replaces one exact passage of the current body (find) with new text (replace, or an empty string to delete it). Everything outside those passages stays exactly as it is in Gmail. Use the smallest find that uniquely identifies what this message asks to change (a time, a duration, one sentence, one line) — do not select a whole paragraph when only one clause changes, and do not fold in other edits he asked for earlier unless he asks for them again now. Copy each find exactly from the current body; it must appear there once. Pass that body's version as base_version. Use body instead only when he asks to rewrite most of it.",
         items: {
           type: "object",
           properties: {
@@ -89,6 +90,15 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
           { type: "string" },
           { type: "array", items: { type: "string" } },
         ],
+      },
+      recipient_names: {
+        ...recipientNamesField,
+        description: `${recipientNamesField.description} Needed when To or Cc change and the greeting names someone, or when the greeting line itself changes to a new name.`,
+      },
+      requested_greeting: requestedGreetingField,
+      greeting: {
+        ...greetingField,
+        description: `${greetingField.description} Only together with body, which is then the body without its greeting. Omit both to keep the greeting as it is.`,
       },
     },
     required: ["draft_id"],
@@ -149,18 +159,6 @@ export function changedFields(
   return changed;
 }
 
-/** What Vishnu must hear about a scheduled email after an update_draft call: a refusal,
- *  or a scheduled copy that was stopped or was already going out. Undefined when it matches. */
-export function draftUpdateNotice(result: string): string | undefined {
-  try {
-    const parsed = JSON.parse(result) as { schedule?: ScheduleSync["kind"]; scheduled_email?: string; replacement_notice?: string };
-    const schedule = parsed.schedule === "stopped" || parsed.schedule === "too_late" ? parsed.scheduled_email : undefined;
-    return [schedule, parsed.replacement_notice].filter(Boolean).join("\n") || undefined;
-  } catch {
-    return result;
-  }
-}
-
 export async function handler(input: unknown, turn?: ToolTurn): Promise<string> {
   const values = (input ?? {}) as {
     draft_id?: unknown;
@@ -170,6 +168,9 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     subject?: unknown;
     base_version?: unknown;
     body_edits?: unknown;
+    recipient_names?: unknown;
+    requested_greeting?: unknown;
+    greeting?: unknown;
   };
   if (typeof values.draft_id !== "string" || !values.draft_id.trim()) {
     throw new Error("draft_id must be a non-empty Gmail draft ID.");
@@ -183,6 +184,10 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   const bodyEdits = bodyEditsFrom(values.body_edits);
   if (bodyEdits && values.body !== undefined) {
     throw new Error("Pass body or body_edits, not both.");
+  }
+  const greeting = typeof values.greeting === "string" ? values.greeting : undefined;
+  if (greeting !== undefined && typeof values.body !== "string") {
+    throw new Error("Pass greeting together with body (the body without its greeting).");
   }
   if (
     values.body === undefined &&
@@ -240,17 +245,47 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   const edited = applied?.ok && !applied.body.trim()
     ? { ok: false as const, message: "Those edits would leave the body empty, so nothing was changed." }
     : applied;
-  const body =
+  const content =
     typeof values.body === "string"
       ? stripSignature(values.body).body
       : edited?.ok ? edited.body : current.body;
-  if (!body.trim()) {
+  if (!content.trim()) {
     throw new Error("The draft has no plain-text body to keep; pass body.");
   }
   const cc =
     values.cc === undefined
       ? header(headers, "Cc")
       : dropSelf(toAddressList(values.cc).join(", "));
+  // The greeting is checked only when what it depends on changes: the recipients, or the
+  // greeting itself. A greeting he or an earlier check settled stays as it is through
+  // unrelated edits, and code never rewrites it here: an unverified one is refused (below,
+  // once the write target is recorded). Only then is the reply's thread read, in this
+  // draft's own mailbox, for the names its headers give these exact addresses.
+  const firstLine = (text: string) => text.split(/\r?\n/).find((line) => line.trim())?.trim() ?? "";
+  const recipientsChanged = addressSet(header(headers, "To")) !== addressSet(to) || addressSet(header(headers, "Cc")) !== addressSet(cc);
+  let body = content;
+  let greetingRefused: string | undefined;
+  if (greeting !== undefined || recipientsChanged || firstLine(content) !== firstLine(current.body)) {
+    let headerNames: Map<string, string[]> | undefined;
+    if (header(headers, "In-Reply-To")) {
+      try {
+        headerNames = await threadIdentityNames(gmail, threadId);
+      } catch (error) {
+        console.log(`update_draft: thread names unavailable (${error instanceof Error ? error.name : "UnknownError"})`);
+      }
+    }
+    const composed = composeGreeting(greeting, content, {
+      to: parseAddressList(to).map((box) => box.email),
+      cc: parseAddressList(cc).map((box) => box.email),
+      ownWords: turn?.userText ?? "",
+      claims: parseRecipientNameClaims(values.recipient_names),
+      ...(headerNames ? { headerNames } : {}),
+      keptNames: recipientsChanged ? [] : greetingNames(current.body),
+      ...(typeof values.requested_greeting === "string" ? { requestedGreeting: values.requested_greeting } : {}),
+    }, "refuse");
+    if (composed.ok) body = composed.body;
+    else greetingRefused = composed.refusal;
+  }
   const bcc = header(headers, "Bcc");
 
   // A reply whose subject he changes can't stay in its thread: Gmail keeps a reply there
@@ -317,6 +352,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     }
     if (edited && !edited.ok) throw new EmailOperationError(edited.message, "body_not_read", evidence);
   }
+  if (greetingRefused) throw new EmailOperationError(greetingRefused, "refused", { draftId, account: account.id, recipient: to });
   const result = await emailProviderWrite(() => gmail.users.drafts.update({
     userId: "me",
     id: draftId,

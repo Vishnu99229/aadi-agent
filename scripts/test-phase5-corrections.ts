@@ -137,7 +137,8 @@ console.log("- contract: the evidence fields and the edit mode the model is offe
   const update = updateDraftDefinition.inputSchema.properties as Record<string, { type?: string; description?: string }>;
   check(update.body_edits?.type === "array" && /Everything outside those passages stays exactly as it is/.test(update.body_edits.description ?? ""),
     "update_draft offers body_edits");
-  check(/keep them in every later edit unless he reverses one now, and never restore wording from an earlier version/.test(updateDraftDefinition.description),
+  check(/keep them unless he reverses one in this message, and never restore wording from an earlier version/.test(updateDraftDefinition.description) &&
+    /refused, withheld, cancelled or never written is not carried forward/.test(updateDraftDefinition.description),
     "update_draft says earlier instructions for the draft stay in force");
 }
 
@@ -511,7 +512,9 @@ const hardik = await draftThrough(HARDIK, "Availability tomorrow", V1);
   const given = step5.given;
   check(given?.dynamic.includes(`<active_draft_body>\n${V3}\n</active_draft_body>`) === true && Boolean(versionIn(given?.dynamic)), "step 5 input: the current body, whole, with its version");
   check(/remove the invitation promise/.test(given?.history.join("\n") ?? "") && /45 minutes/.test(given?.history.join("\n") ?? ""), "step 5 input: the removal instruction and the older 45-minute version are both in view");
-  check(/earlier versions in the conversation are superseded/.test(given?.dynamic ?? "") && /keep his earlier instructions for it unless he reverses one now/.test(given?.dynamic ?? ""),
+  check(/earlier versions in the conversation are superseded/.test(given?.dynamic ?? "") &&
+    /His earlier instructions that this body already reflects stay in force unless he reverses one/.test(given?.dynamic ?? "") &&
+    /refused, withheld, cancelled or never written is not an open instruction/.test(given?.dynamic ?? ""),
     "step 5 input: the active draft says the current body is authoritative and earlier instructions stand");
   check(given?.tools.includes("update_draft") === true, "step 5 input: update_draft (with body_edits) is offered on this route");
 
