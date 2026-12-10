@@ -1483,22 +1483,16 @@ export function eligibleDrafts(confirmation: SendConfirmation): PendingAction[] 
 }
 
 /**
- * The other drafts waiting for his approval (from the shown set) that go to any of the same
- * To addresses as this one, in either mailbox. He names emails by the people they go to; with
- * two drafts to the same person, nothing in his message's structure picks one, and code never
- * reads its words. So a send or schedule of such a draft from text waits for his tap on that
- * draft's own card, unless his message replies to that card. Drafts to different people stay
- * selectable by text, as before.
+ * The other email drafts waiting on an approval card now (cardsAwaitingApproval), whoever
+ * they go to and in either mailbox. With more than one waiting, the model's choice of draft
+ * is never the approval by itself, and code never reads his words. So while another draft
+ * waits, a send or schedule of a draft from text goes to that draft's own card for his tap,
+ * unless his message replies directly to that card.
  */
-export function draftsToSamePeople(
-  shown: readonly PendingAction[],
-  draft: { draftId: string; account: GoogleAccountId; to: string },
-): PendingAction[] {
-  const people = new Set(parseAddressList(draft.to).map(({ email }) => email.toLowerCase()));
-  if (people.size === 0) return [];
-  return shown.filter((other) =>
-    !(other.draft_id === draft.draftId && other.google_account === draft.account) &&
-    parseAddressList(other.live_to_header ?? other.to_header ?? "").some(({ email }) => people.has(email.toLowerCase())));
+export function otherDraftsAwaitingApproval(draft: { draftId: string; account: GoogleAccountId }): PendingAction[] {
+  return cardsAwaitingApproval().filter((other) =>
+    other.type === "send_draft" && Boolean(other.draft_id) &&
+    !(other.draft_id === draft.draftId && other.google_account === draft.account));
 }
 
 export function findEligibleDraft(
@@ -1613,13 +1607,12 @@ export async function sendPendingDraftByText(
   if (activeActions.has(action.id)) {
     return { ok: false, failure: "uncertain", message: "That draft is already being sent." };
   }
-  // Another draft waits for the same people and his message replies to no card: nothing in
-  // it picks this draft, so it is never sent from text. Its own card is posted again for his
-  // tap, which is the approval. A reply to this draft's card (or Edit tapped on it) is exempt.
-  const samePeople = replyDraft ? [] : draftsToSamePeople(shown, {
-    draftId: action.draft_id ?? "", account: action.google_account, to: action.live_to_header ?? action.to_header ?? "",
-  });
-  if (samePeople.length > 0) {
+  // Another draft is waiting too, and his message is not a reply to this draft's card: the
+  // model's choice of draft is never the approval by itself, so nothing is sent from text.
+  // This draft's own card is posted again, and his tap on it is the approval. Only a direct
+  // reply to this draft's card (replyDraft, checked above to be this draft) is exempt.
+  const others = replyDraft ? [] : otherDraftsAwaitingApproval({ draftId: action.draft_id ?? "", account: action.google_account });
+  if (others.length > 0) {
     const recipient = await fetchDraftRecipientLabel(action);
     const confirmed = action.draft_id ? draftRecipientsShownBefore(action.draft_id, confirmation.messageId) : undefined;
     const refreshed = await postRefreshedCard(action, confirmed);
@@ -1630,8 +1623,8 @@ export async function sendPendingDraftByText(
       return { ok: false, message, failure: refreshed.reason === "unconfirmed" ? "uncertain" : "miss" };
     }
     const subject = oneLine(action.subject?.trim() || "(no subject)");
-    const message = `Not sent: ${samePeople.length + 1} drafts to ${recipient} are waiting. Tap Send on the card for '${subject}' to send that one.`;
-    console.log(`Approval action ${action.id}: card, not sent (${samePeople.length} other pending draft(s) to the same people)`);
+    const message = `Not sent: ${others.length + 1} drafts are waiting for your approval. Tap Send on the card for '${subject}' to ${recipient} to send that one.`;
+    console.log(`Approval action ${action.id}: card, not sent (${others.length} other draft(s) awaiting approval)`);
     noteEmailNotice(message);
     return { ok: false, message };
   }

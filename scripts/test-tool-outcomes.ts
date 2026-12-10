@@ -38,7 +38,7 @@ console.log("- F05 a calendar change that failed is a failure, whatever its word
   const reply = replyOf(await say("Add priya@acme.example to the Acme review."));
   check(counts().patches === before.patches, "the calendar was not changed");
   // Code states the failure from its record, in plain words, ahead of the model's words.
-  check(reply.startsWith("I couldn't add the attendee."), `a code-written line says it failed, first (${JSON.stringify(reply.slice(0, 120))})`);
+  check(reply.startsWith("An attempt to add the attendee didn't go through."), `a code-written line says it failed, first (${JSON.stringify(reply.slice(0, 120))})`);
   check(!INTERNAL.test(reply), `no tool name, raw error or checker label (${JSON.stringify(reply.slice(0, 160))})`);
   check(!reply.includes("Added priya@acme.example to Acme review."), "and no code-written confirmation of a change that did not happen");
 }

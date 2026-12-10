@@ -82,7 +82,7 @@ import { SendNotApprovedError } from "./security/send_approval.js";
 import { installCaptionEditFallback, installOutgoingTextGuard } from "./telegram_io.js";
 import { assertTestSeam } from "./test_seam.js";
 import {
-  awaitRecipientDelivery, DRAFT_REPLACED, DRAFT_REREAD_FAILED, draftsToSamePeople, eligibleDrafts,
+  awaitRecipientDelivery, DRAFT_REPLACED, DRAFT_REREAD_FAILED, otherDraftsAwaitingApproval,
   queueDraftApproval, RECIPIENT_SEND_UNCONFIRMED, repostPendingCard,
 } from "./approvals.js";
 import { holdForVoiceNote } from "./voice_cards.js";
@@ -931,17 +931,15 @@ async function scheduleRequest(
   // Known people (or ones he tapped) are scheduled; a new address waits on his Confirm.
   const verdict = await sendVerdictFor(request, confirmation);
   const recipients = [...request.to, ...request.cc].flatMap((slot) => (slot.mailbox ? [slot.mailbox.email.toLowerCase()] : []));
-  // An existing draft while another draft waits for the same people, and his message replies
-  // to no card of this draft: nothing in it picks this one, so it waits on his Confirm
-  // (approvals.draftsToSamePeople).
+  // An existing draft while another draft waits for approval, and his message is not a
+  // reply to this draft's card: the model's choice of draft is never the approval by itself,
+  // so the schedule waits on his Confirm (approvals.otherDraftsAwaitingApproval).
   const repliedDraft = request.draftId ? repliedDraftForTurn(confirmation.chatId, confirmation.messageId) : undefined;
-  const samePeople = request.draftId &&
+  const otherDrafts = request.draftId &&
     !(repliedDraft?.draft_id === request.draftId && repliedDraft.google_account === request.account)
-    ? draftsToSamePeople(eligibleDrafts(confirmation), {
-      draftId: request.draftId, account: request.account, to: to.map(({ email }) => email).join(", "),
-    })
+    ? otherDraftsAwaitingApproval({ draftId: request.draftId, account: request.account })
     : [];
-  const held = verdict.action !== "send" || samePeople.length > 0;
+  const held = verdict.action !== "send" || otherDrafts.length > 0;
   if (!held) {
     request = { ...request, confirmedRecipients: [...new Set([...(request.confirmedRecipients ?? []), ...recipients])] };
   }
@@ -1021,8 +1019,8 @@ async function scheduleRequest(
     const heldText =
       verdict.action === "card" && verdict.newAddresses.length > 0
         ? `New address: ${verdict.newAddresses.join(", ")}. Tap Confirm to schedule for ${scheduledWhen(request.sendAt!)}.`
-        : verdict.action === "send" && samePeople.length > 0
-          ? `Ready to schedule '${shownSubject.replace(/[\r\n]+/g, " ")}' for ${scheduledWhen(request.sendAt!)}, but ${samePeople.length + 1} drafts to ${names} are waiting. Tap Confirm to schedule this one.`
+        : verdict.action === "send" && otherDrafts.length > 0
+          ? `Ready to schedule '${shownSubject.replace(/[\r\n]+/g, " ")}' to ${names} for ${scheduledWhen(request.sendAt!)}, but ${otherDrafts.length + 1} drafts are waiting for your approval. Tap Confirm to schedule this one.`
           : `Ready to schedule for ${scheduledWhen(request.sendAt!)}, but this didn't come straight from your own message. Tap Confirm to schedule it.`;
     await postConfirmCard(
       {

@@ -209,7 +209,7 @@ It prints JSON:
 |---|---|
 | `send_draft_status_counts` | Draft cards by status |
 | `pending_drafts` | Every pending draft: mailbox, draft id, To, Cc, subject, card, open schedules, and whether it is stale (expires at the next sweep) |
-| `same_people_pending_groups` | Pending drafts that share a To address, in any mailbox. Each keeps its own card. A text "send" of one of them posts its card again and waits for his tap |
+| `same_people_pending_groups` | Pending drafts that share a To address, in any mailbox. Each keeps its own card. Whenever more than one draft is pending, to anyone, a text "send" or schedule of one posts its card again (or holds it on Confirm) and waits for his tap, unless his message replies to that card |
 | `legacy_superseded_rows` | Rows closed under the earlier rule. They stay closed, and their Gmail drafts may still exist |
 | `pending_without_card` | Pending rows with no Telegram card |
 | `violations` | States the code never creates (see below) |

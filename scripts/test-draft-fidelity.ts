@@ -353,7 +353,9 @@ assert(lineFor(sendList, lee.id).includes("the ACTIVE EMAIL in this conversation
 // T08: a sent draft is not editable either.
 {
   const sentDraft = await draft("sam@delta.example", "Sent already", "One send.");
-  const sent = await sendPendingDraftByText(confirmation(), sentDraft.id, { ownTurn: true });
+  // Other drafts are still waiting (Lee's, Priya's), so his text replies to this draft's card.
+  const sent = await sendPendingDraftByText(confirmation(), sentDraft.id,
+    { ownTurn: true, replyToMessageId: getApprovalAction(sentDraft.actionId)!.telegram_message_id! });
   assert(sent.ok && sends.includes(sentDraft.id), "T08 the draft was delivered (fake Gmail)");
   assert(!activeEditableEmail(getChatAction(OWNER)), "T08 a sent draft is not the active email");
   let wrote = false;

@@ -2376,7 +2376,9 @@ await expectCancelled("delete_task", async (row) => {
     const draftB = draftsCreated.at(-1)!;
     const confirmId = Math.max(latestProcessedMessageId(), 900 + told.length) + 10_000;
     claimTelegramMessage(1, confirmId);
-    const delivered = await sendPendingDraftByText({ chatId: 1, messageId: confirmId }, draftB, { ownTurn: true });
+    // Drafts from earlier cases are still waiting, so (PR #71) only his reply to this draft's card is the approval.
+    const delivered = await sendPendingDraftByText({ chatId: 1, messageId: confirmId }, draftB,
+      { ownTurn: true, replyToMessageId: getPendingActionForDraft(draftB)!.telegram_message_id! });
     assert(delivered.ok && draftsSent.at(-1) === draftB, `"send it" sends the card's draft: ${delivered.message}`);
     assert(getCommandSendByKey(keyB)?.status === "sent", `"send it" records the command as sent: ${getCommandSendByKey(keyB)?.status}`);
     const afterSendIt = counts();
@@ -2676,10 +2678,13 @@ await expectCancelled("delete_task", async (row) => {
     const refused = await alertingTap("c-refresh");
     assert(draftsSent.length === sentBefore, "the tap is refused");
     assert(refused.some((text) => text.includes("c.newcc16@new-co.com is on the draft now")), `he's told who: ${refused.join(" | ")}`);
-    const early = await sendPendingDraftByText(ownMessage(), "c-refresh", { ownTurn: true });
+    // Drafts from earlier cases are still waiting, so (PR #71) only his reply to this draft's card is the approval.
+    const early = await sendPendingDraftByText(ownMessage(), "c-refresh",
+      { ownTurn: true, replyToMessageId: getPendingActionForDraft("c-refresh")!.telegram_message_id! });
     assert(!early.ok && draftsSent.length === sentBefore, `"send it" before the new card can't send to it: ${early.message}`);
 
     // b) The replacement card re-reads To and Cc, known-checks them, and names the new one.
+    const cardBeforeAsking = getPendingActionForDraft("c-refresh")!.telegram_message_id!;
     const asking = ownMessage();
     const postsBefore = posts();
     const resent = await resendDraftCard(asking, "c-refresh");
@@ -2688,7 +2693,7 @@ await expectCancelled("delete_task", async (row) => {
     assert(lastCardText().includes("New address: c.newcc16@new-co.com. Tap Send to confirm."), `and says it's new: ${lastCardText()}`);
     assert((getPendingActionForDraft("c-refresh")?.cc_header ?? "").includes("c.newcc16@new-co.com"), "the card's recipients are updated");
     // His "send it" in the same message that asked for the card came before it: no send.
-    const sameMessage = await sendPendingDraftByText(asking, "c-refresh", { ownTurn: true });
+    const sameMessage = await sendPendingDraftByText(asking, "c-refresh", { ownTurn: true, replyToMessageId: cardBeforeAsking });
     assert(!sameMessage.ok && draftsSent.length === sentBefore, `a "send it" from before the card still can't: ${sameMessage.message}`);
 
     // c) Tapping Send on the replacement sends once, to the refreshed people.
@@ -2771,7 +2776,8 @@ await expectCancelled("delete_task", async (row) => {
     telegramFails.send = false;
     assert(gmailCc("c-edit17").includes("c.new17@new-co.com"), `Gmail has the new Cc: ${gmailCc("c-edit17")}`);
     assert(!(getPendingActionForDraft("c-edit17")?.cc_header ?? "").includes("c.new17@new-co.com"), "the card's recipients don't take an unshown Cc");
-    const sendIt = await sendPendingDraftByText(ownMessage(), "c-edit17", { ownTurn: true });
+    // Drafts from earlier cases are still waiting, so (PR #71) only his reply to this draft's card is the approval.
+    const sendIt = await sendPendingDraftByText(ownMessage(), "c-edit17", { ownTurn: true, replyToMessageId: oldCard });
     assert(!sendIt.ok && draftsSent.length === sent0, `"send it" refuses the unshown Cc: ${sendIt.message}`);
     assert(sendIt.message.startsWith("New address: c.new17@new-co.com."), `as a new address: ${sendIt.message}`);
     const oldTap = await tapMessage(card.id, oldCard);
@@ -2859,7 +2865,9 @@ await expectCancelled("delete_task", async (row) => {
     const refusedC = await tapAlerts(noFile);
     assert(draftsSent.length === sentC, "the tap sends nothing");
     assert(refusedC.some((text) => text.includes("mentions an attachment, but the draft has none")), `and says why: ${refusedC.join(" | ")}`);
-    const textC = await sendPendingDraftByText(ownMessage(), noFile, { ownTurn: true });
+    // Drafts from earlier cases are still waiting, so (PR #71) only his reply to this draft's card is the approval.
+    const textC = await sendPendingDraftByText(ownMessage(), noFile,
+      { ownTurn: true, replyToMessageId: getPendingActionForDraft(noFile)!.telegram_message_id! });
     assert(!textC.ok && draftsSent.length === sentC && textC.message.includes("mentions an attachment, but the draft has none"), `"send it" too: ${textC.message}`);
 
     // d) The other checks, at creation.
@@ -2898,7 +2906,8 @@ await expectCancelled("delete_task", async (row) => {
       const alerts = await tapAlerts(draftId);
       assert(draftsSent.length === before, `${words}: the tap sends nothing`);
       assert(alerts.some((text) => text.includes(words)), `${words}: ${alerts.join(" | ")}`);
-      const viaText = await sendPendingDraftByText(ownMessage(), draftId, { ownTurn: true });
+      const viaText = await sendPendingDraftByText(ownMessage(), draftId,
+        { ownTurn: true, replyToMessageId: getPendingActionForDraft(draftId)!.telegram_message_id! });
       assert(!viaText.ok && draftsSent.length === before && viaText.message.includes(words), `${words}, by "send it": ${viaText.message}`);
     };
     await deliveryRefuses("c.d18a@new-co.com", (id) => setHeader(id, "Subject", ""), "has no subject");
@@ -2934,7 +2943,9 @@ await expectCancelled("delete_task", async (row) => {
     const draftId = draftsCreated.at(-1)!;
     const sentBefore = draftsSent.length;
     const activeBefore = listActiveSalesSequences().length;
-    const viaText = await sendPendingDraftByText(ownMessage(), draftId, { ownTurn: true });
+    // Drafts from earlier cases are still waiting, so (PR #71) only his reply to this draft's card is the approval.
+    const viaText = await sendPendingDraftByText(ownMessage(), draftId,
+      { ownTurn: true, replyToMessageId: getPendingActionForDraft(draftId)!.telegram_message_id! });
     assert(viaText.ok && draftsSent.length === sentBefore + 1 && draftsSent.at(-1) === draftId, `"send it" sends it once: ${viaText.message}`);
     const row = getSalesSequenceByThread(threadOf(`sent-${draftId}`));
     assert(row?.status === "proposed" && row.total_steps === 3, `then a pre-filled Start card: ${row?.status}`);
@@ -2999,7 +3010,9 @@ await expectCancelled("delete_task", async (row) => {
     const texted = await replyCard("c.r20b@new-co.com", "c-thr20b");
     await updateDraft({ draft_id: texted, subject: "Another topic" }, own("change the subject to Another topic"));
     const sentB = draftsSent.length;
-    const viaText = await sendPendingDraftByText(ownMessage(), texted, { ownTurn: true });
+    // Drafts from earlier cases are still waiting, so (PR #71) only his reply to this draft's card is the approval.
+    const viaText = await sendPendingDraftByText(ownMessage(), texted,
+      { ownTurn: true, replyToMessageId: getPendingActionForDraft(texted)!.telegram_message_id! });
     assert(viaText.ok && draftsSent.length === sentB + 1 && draftsSent.at(-1) === texted, `"send it" sends it: ${viaText.message}`);
     const textAgain = await sendPendingDraftByText(ownMessage(), texted, { ownTurn: true });
     assert(!textAgain.ok && draftsSent.length === sentB + 1, "once");
@@ -3144,7 +3157,9 @@ await expectCancelled("delete_task", async (row) => {
     draftHeaders.set(changedInGmail.draft_id!, [
       { name: "To", value: deliveredTo }, { name: "Subject", value: changedInGmail.subject! },
     ]);
-    const textRefusal = await sendPendingDraftByText(messageTurn(), changedInGmail.draft_id!, { ownTurn: true });
+    // Drafts from earlier cases are still waiting, so (PR #71) only his reply to this draft's card is the approval.
+    const textRefusal = await sendPendingDraftByText(messageTurn(), changedInGmail.draft_id!,
+      { ownTurn: true, replyToMessageId: approvalAction(changedInGmail.id)!.telegram_message_id! });
     assert(!textRefusal.ok && textRefusal.message.includes("To addresses changed"), "an out-of-band To change cannot use a card for different addresses after delivery");
     telegramFails.send = true;
     const failedRefresh = await resendDraftCard(messageTurn(), changedInGmail.draft_id!);
@@ -3152,7 +3167,8 @@ await expectCancelled("delete_task", async (row) => {
     assert(!failedRefresh.ok && approvalAction(changedInGmail.id)?.to_header === changedInGmail.to_header, "a failed refresh keeps the displayed To on the old address");
     const beforeFailedTap = draftsSent.length;
     await tapSend(changedInGmail.draft_id!);
-    const afterFailedRefresh = await sendPendingDraftByText(messageTurn(), changedInGmail.draft_id!, { ownTurn: true });
+    const afterFailedRefresh = await sendPendingDraftByText(messageTurn(), changedInGmail.draft_id!,
+      { ownTurn: true, replyToMessageId: approvalAction(changedInGmail.id)!.telegram_message_id! });
     assert(!afterFailedRefresh.ok && afterFailedRefresh.message.includes("To addresses changed") && draftsSent.length === beforeFailedTap,
       "neither a stale tap nor text can send to the unshown To after the failed refresh");
 

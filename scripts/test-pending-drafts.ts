@@ -37,6 +37,7 @@ import {
   handler as confirmHandler,
 } from "../src/tools/confirm_send_pending_draft.ts";
 import { handler as discardHandler } from "../src/tools/discard_pending_draft.ts";
+import { bindRepliedMessageForTurn } from "../src/email_references.ts";
 import { handler as resendHandler } from "../src/tools/resend_draft_card.ts";
 import type { ToolTurn } from "../src/tools/index.ts";
 
@@ -121,7 +122,9 @@ const aspirare = {
   subject: "Reminder: Epicode <> Aspirare call today at 11:30 am",
 };
 
-// Four pending: named recipient sends only the Aspirare draft.
+// Four pending, to three people. The model naming one is never the approval by itself
+// (PR #71): with other drafts waiting, a text confirmation sends nothing and posts the chosen
+// draft's card again. His reply to that card sends it, and only it.
 {
   clear();
   showDraft("sujoy-a", { to: "sujoy@x.com", subject: "One" });
@@ -132,7 +135,16 @@ const aspirare = {
     createdAt: sqliteHoursAgo(0.2),
     updatedAt: sqliteHoursAgo(0.1),
   });
+  const postsBefore = cards.sent.length;
+  const unreplied = await confirmHandler(
+    { draft_id: "satya-draft" },
+    ownerTurn(nextMessageId()),
+  );
+  assert(gmail.sent.length === 0 && unreplied.startsWith("Not sent: 4 drafts are waiting for your approval.") &&
+    unreplied.includes(`Tap Send on the card for '${aspirare.subject}'`), `a text confirmation with other drafts waiting sends nothing: ${unreplied}`);
+  assert(cards.sent.length > postsBefore && getPendingAction(satya)!.status === "pending", "the chosen draft's card is posted again");
   const messageId = nextMessageId();
+  bindRepliedMessageForTurn(chatId, messageId, getPendingAction(satya)!.telegram_message_id!);
   const result = await confirmHandler(
     { draft_id: "satya-draft" },
     ownerTurn(messageId),
@@ -180,11 +192,16 @@ const aspirare = {
     getPendingActionForDraft("edit-me")!.to_header === aspirare.to,
     "To is updated in place",
   );
+  // Another draft waits (keep-old), so a text send alone is not the approval: the edited
+  // draft's card comes back. His reply to that card sends it.
+  const unreplied = await sendPendingDraftByText({ chatId, messageId: nextMessageId() }, "edit-me", { ownTurn: true });
+  assert(!unreplied.ok && unreplied.message.startsWith("Not sent: 2 drafts are waiting for your approval.") && gmail.sent.length === 0,
+    `with another draft waiting, a text send sends nothing: ${unreplied.message}`);
   const sent = await sendPendingDraftByText({
     chatId,
     messageId: nextMessageId(),
-  }, "edit-me", { ownTurn: true });
-  assert(sent.ok && gmail.sent.at(-1) === "edit-me", `edited draft is treated as latest: ${sent.message}`);
+  }, "edit-me", { ownTurn: true, replyToMessageId: getPendingActionForDraft("edit-me")!.telegram_message_id! });
+  assert(sent.ok && gmail.sent.at(-1) === "edit-me", `the edited draft sends from a reply to its card: ${sent.message}`);
   assert(getPendingAction(older)!.status === "pending", "pre-edit sibling stays pending");
 }
 
@@ -412,10 +429,10 @@ assert(
   setGoogleAccountForTests(undefined);
 }
 
-// Each draft is its own approval (PR #71): two drafts to the same person are both offered,
-// and nothing in a text message picks one, so a text send sends neither: the chosen draft's
-// card is posted again for his tap. A reply to that card sends it, and only it. A row
-// superseded under the earlier one-draft-per-recipient rule stays closed.
+// Each draft is its own approval (PR #71): two drafts to the same person are both offered.
+// With another draft waiting, a text send sends neither: the chosen draft's card is posted
+// again for his tap. A reply to that card sends it, and only it. A row superseded under the
+// earlier one-draft-per-recipient rule stays closed.
 {
   clear();
   const first = showDraft("same-first", { to: "Mukesh <MUKESH@EXAMPLE.COM>", subject: "Earlier" });
@@ -426,8 +443,8 @@ assert(
     "both drafts to Mukesh are offered");
   const postsBefore = cards.sent.length;
   const ambiguous = await sendPendingDraftByText(confirmation, "same-second", { ownTurn: true });
-  assert(!ambiguous.ok && ambiguous.message.startsWith("Not sent: 2 drafts to ") && ambiguous.message.includes("'Latest'") &&
-    gmail.sent.length === 0, `a text send with another draft to the same person sends nothing: ${ambiguous.message}`);
+  assert(!ambiguous.ok && ambiguous.message.startsWith("Not sent: 2 drafts are waiting for your approval. Tap Send on the card for 'Latest'") &&
+    gmail.sent.length === 0, `a text send with another draft waiting sends nothing: ${ambiguous.message}`);
   assert(cards.sent.length > postsBefore && cards.sent.at(-1)!.includes("Subject: Latest"),
     "the chosen draft's card is posted again for his tap");
   assert(getPendingAction(first)?.status === "pending" && getPendingAction(second)?.status === "pending", "both drafts stay pending");

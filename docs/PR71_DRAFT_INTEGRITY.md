@@ -79,12 +79,32 @@ model only as a call log with no statuses or results.
   first paired a refusal with any later completed call automatically, then accepted a link
   when nothing the refusal named disagreed. Both are removed: a same-tool success may be a
   different email, and a refusal that named nothing checkable proves nothing.)
+- **Failure lines describe the attempt, not the request** (`failureLine` in
+  `src/turn_outcomes.ts`, and its fallback in `email_recovery.ts`). The old wording spoke for
+  the whole task ("I haven't been able to draft the email yet."), so it contradicted a later
+  call that did the job. Each line now says what happened to that one attempt:
+
+  | Status | Before | After |
+  |---|---|---|
+  | refused | I haven't been able to draft the email yet. | An attempt to draft the email stopped before it changed anything. |
+  | failed | I couldn't draft the email. | An attempt to draft the email didn't go through. |
+  | uncertain | I can't confirm I managed to draft the email, so please check before trying again. | I can't confirm an attempt to draft the email went through, so please check before trying again. |
+  | (no action words) | One of the changes I tried hasn't gone through yet. / didn't go through. | A change I tried stopped before it changed anything. / didn't go through. |
+
+  The evidence is unchanged. Every unresolved failure still gets its line from the records,
+  the line is never withdrawn without a validated link, and the failed-turn metric still
+  counts it. Only the claim the line makes changed: it no longer says the whole task is
+  undone, so it stays true beside a card or delivery that a later call produced. The
+  read-failure line ("I couldn't look something up just now, so part of this may be
+  missing.") already described its own effect and is unchanged. Nothing reads the model's
+  reply.
 - **Test 17 itself.** Its refused call named only "hardik", so it carried no target-specific
-  identifier, and **even an explicit `retry_of` does not clear it**. The "I haven't been able
-  to draft the email yet." line stays above that reply, and the turn stays recorded as failed.
-  The contradiction is now reduced at the source instead:
+  identifier, and **even an explicit `retry_of` does not clear it**. The turn stays recorded
+  as failed, and its line stays above the reply. It now reads "An attempt to draft the email
+  stopped before it changed anything.", which is true beside "Draft is ready for your review"
+  and the card. The malformed call itself is reduced at the source:
   - `email.md` and the `draft_new_email.to` description tell the model to find the address
-    before drafting, which removes the malformed call;
+    before drafting;
   - the recovery hint tells it that such a refusal is never cleared, so its reply must say
     what happened to that attempt.
 - **Retry guidance.** The recovery block and the `retry_of` description now cover a corrected
@@ -205,22 +225,35 @@ Each draft is its own approval, identified by its Gmail draft id and mailbox:
   discard, and a reply to a card confirms only that card.
 - The discard confirmation names the subject ("Discarded the draft to Hardik Singh on '…'.")
   so it says which of two drafts went.
-- **Text sends with two drafts to the same person** (`draftsToSamePeople` in
-  `src/approvals.ts`). Code never reads his words, and with two drafts to the same person,
-  nothing in a message's structure says which one he means. So when another pending draft
-  shares a To address with the chosen one, in either mailbox, a text request never delivers
-  it:
+- **Text sends and schedules while another draft is waiting** (`otherDraftsAwaitingApproval`
+  in `src/approvals.ts`). With more than one draft waiting, the model's choice of draft is
+  never the approval by itself, whoever the drafts go to. Code never reads his words. When
+  any other draft is waiting on its approval card (pending, posted and not stale, in either
+  mailbox), a text request never delivers or schedules a draft:
   - **sending** (`sendPendingDraftByText`, behind `confirm_send_pending_draft` and "edit and
-    send"): the chosen draft's own card is posted again. The reply is "Not sent: 2 drafts to …
-    are waiting. Tap Send on the card for '<subject>' to send that one.", and his tap is the
-    approval;
+    send"): the chosen draft's own card is posted again, showing its recipients and subject.
+    The reply is "Not sent: 3 drafts are waiting for your approval. Tap Send on the card for
+    '<subject>' to <recipient> to send that one.", and his tap is the approval;
   - **scheduling** an existing draft by text (`send_email` with `send_on` and `draft_id`): the
-    schedule is held on its Confirm card, which names the subject.
+    schedule is held on its Confirm card. The text reads "Ready to schedule '<subject>' to
+    <names> for <when>, but 3 drafts are waiting for your approval. Tap Confirm to schedule
+    this one.", and nothing is scheduled until his tap.
 
-  A message that replies to that draft's own card is exempt, as is Edit tapped on it: the card
-  identifies the draft. Drafts to different people stay selectable by naming the person, as
-  before ("Four pending: named recipient sends only the Aspirare draft"). No keyword rule or
-  extra stage: the check reads the pending records and the replied-to card only.
+  The only exemption is a message that is a direct Telegram reply to that draft's own card.
+  The card identifies the draft, and a reply to a different card is refused, as before. An
+  Edit tap is not a reply: an earlier revision of this document said it was exempt, but the
+  code never treated it so, and a send after an Edit still needs the tap or a reply. Taps on
+  Send and Confirm are unchanged. With one draft waiting, nothing changes.
+
+  The guard covers every path that picks an existing draft: sending and scheduling. These
+  pick none, so they are outside it:
+  - a new email composed by `send_email` (no `draft_id`);
+  - `sendCreatedDraftNow`, which sends only the draft its own `draft_new_email` or
+    `draft_reply` call just created, and only while send-on-command is off.
+
+  `editAndSendPendingDraft` passes its own card as the reply, but nothing in `src` calls it.
+  No keyword rule, reply checker or extra stage: the check reads the pending records and the
+  replied-to card only.
 
 Duplicate execution is still prevented where it really is the same operation:
 - a Telegram update is processed once (`telegram_inbox` identity), and a started turn is never
@@ -244,7 +277,8 @@ Legacy rows superseded under the old rule stay closed. A tap on such a card stil
 | Editing an older draft when a newer one exists | Older draft superseded instead of refreshed | Older draft refreshed in place |
 | Replacing a draft | Implicit, by recipient overlap | Explicit: new draft plus `discard_pending_draft` by id, only when he asks |
 | Card actions | By card's action id (unchanged) | Same; no card can be closed by another draft |
-| Text "send" or schedule of a draft while another to the same person waits | Impossible (only one could be pending in a mailbox) | Never delivered from text: the draft's card is posted again (send) or the schedule is held on Confirm; a reply to that card is exempt |
+| Text "send" or schedule of a draft while any other draft waits | Sent or scheduled if the model named it | Never from text alone: the draft's card is posted again (send) or the schedule is held on Confirm. Only a direct reply to that card is exempt |
+| Failure line beside a later success | "I haven't been able to … yet.", read as the whole task undone | "An attempt to … stopped before it changed anything." (or "didn't go through"): the attempt only, still shown, still counted |
 | A malformed email-write call later corrected | Failure line stayed, even with `retry_of` (no resolved target to compare); turn recorded failed | Resolved only when the correction names it with `retry_of`, the refusal carried a draft id, message id or address, and every identifier agrees (same tool, later step); otherwise the line stays |
 | Revision guidance | Per field ("only the fields he asks to change") | Per change: subject and body revised to agree |
 
@@ -253,20 +287,21 @@ Legacy rows superseded under the old rule stay closed. A tap on such a card stil
 | File | Change |
 |---|---|
 | `src/db.ts` | Remove recipient-overlap supersession (`supersedeOverlappingDrafts`, `olderDuplicateDrafts`, `reconcilePendingDrafts`, `supersedeDraftIfReplaced`, helpers, `draftCardMessageIds`). `registerPendingDraft` returns `{ action? }`; `settleDraftDelivery` returns `void`; lists and the delivery claim stop filtering |
-| `src/approvals.ts` | Remove `showReplacedDrafts` / reconcile calls / send-time supersede / notice plumbing; Edit-tap revision instruction; discard confirmation names the subject; `draftsToSamePeople` and the text-send guard in `sendPendingDraftByText` |
-| `src/command_email.ts` | Remove replacement-notice plumbing; scheduling an existing draft by text is held on Confirm while another draft to the same people waits |
+| `src/approvals.ts` | Remove `showReplacedDrafts` / reconcile calls / send-time supersede / notice plumbing; Edit-tap revision instruction; discard confirmation names the subject; `otherDraftsAwaitingApproval` and the text-send guard in `sendPendingDraftByText` |
+| `src/command_email.ts` | Remove replacement-notice plumbing; scheduling an existing draft by text is held on Confirm while any other draft waits, unless his message replies to that draft's card |
 | `src/security/command_send.ts` | Remove replacement-notice plumbing |
 | `src/tools/draft_new_email.ts`, `draft_reply.ts`, `update_draft.ts` | Remove replacement notices; `draft_new_email` description: separate drafts, explicit replacement, address-only `to`; `update_draft`: whole-draft revision |
-| `src/email_recovery.ts` | `UntargetedRefusal`, `untargetedRefusal`, `refusalIdentifiesTarget`, `correctsRefusal`, `clearResolvedRecoveries`; the model-facing retry hint covers corrected arguments and says a refusal with no identifier is never cleared |
+| `src/email_recovery.ts` | `UntargetedRefusal`, `untargetedRefusal`, `refusalIdentifiesTarget`, `correctsRefusal`, `clearResolvedRecoveries`; the model-facing retry hint covers corrected arguments and says a refusal with no identifier is never cleared; the owner-line fallback describes the attempt |
 | `src/agents/dispatch.ts` | Mark untargeted refusals; `linkedUntargetedRefusal` validates a `retry_of` naming one |
 | `src/agents/cache_policy.ts` | `retry_of` description covers a corrected attempt at the same email |
-| `src/tool_executions.ts`, `src/turn_outcomes.ts` | `ToolExecution.untargeted`; docs for the new resolution rule |
+| `src/tool_executions.ts` | `ToolExecution.untargeted`; docs for the new resolution rule |
+| `src/turn_outcomes.ts` | `failureLine` describes the failed attempt, not the whole request; docs for the resolution rule |
 | `src/agent.ts` | Clear resolved recoveries when delegated runs are credited; comment |
 | `src/action_context.ts` | ACTIVE EMAIL instruction: whole-draft revision; other drafts to the same people are separate |
 | `prompts/system.md`, `prompts/agents/_core.md`, `prompts/agents/email.md` | Revision, separate-draft, ambiguity and address-only guidance |
 | `docs/Aadi_Handoff.md` | Draft identity, the text-send guard and the correction rule |
 | `docs/DEPLOY.md`, `scripts/pending-draft-check.cjs` | Read-only pending-draft integrity check in the deploy checklist |
-| `scripts/test-command-send.ts`, `test-scheduled-edits.ts`, `test-selected-draft.ts`, `test-pending-drafts.ts` | Obsolete assertions updated for independent drafts (not run) |
+| `scripts/test-command-send.ts`, `test-scheduled-edits.ts`, `test-selected-draft.ts`, `test-pending-drafts.ts`, `test-draft-fidelity.ts`, `test-receipt.ts`, `test-tool-outcomes.ts` | Assertions updated for independent drafts, the text-send guard and the failure-line wording (not run) |
 
 ## Schema and migration
 
@@ -296,8 +331,8 @@ Gmail directly, or its content drafted again through Aadi.
 
 ## Limitations and risks
 
-1. **A corrected refusal is cleared only by a verifiable link.** The failure line stays, and
-   the turn is still recorded as failed, in two cases:
+1. **A corrected refusal is cleared only by a verifiable link.** The failure line stays (now
+   worded as that attempt's outcome), and the turn is still recorded as failed, in two cases:
    - the model corrects a malformed call without passing `retry_of`;
    - the refused call named no draft id, message id or address. **Test 17's name-only call is
      exactly this case**, so its line cannot be cleared even with the link.
@@ -318,19 +353,30 @@ Gmail directly, or its content drafted again through Aadi.
 4. **`read_draft` without an id** still returns the most recent pending draft. "Show me the
    draft" with several pending may need him to say which, or the model to read each from
    PENDING DRAFTS.
-5. **Test scripts were updated but not run.** The nine obsolete blocks, plus one block the
-   text-send guard affects, were rewritten for independent drafts ("Test script updates"
+5. **Test scripts were updated but not run.** The nine obsolete blocks, the blocks the
+   text-send guard affects, and the failure-line wording were updated ("Test script updates"
    below), and type-check as before. Per the constraints no test was executed, so CI's
    `npm test` is the first run. `test-draft-fidelity.ts` T17 still checks a phrase that is
    absent on `main` too, so that failure predates this PR.
 6. **Telegram card text is not stored.** The edited text of the superseded card (2689) is
    reconstructed from code, not read back.
-7. **The text-send guard is scoped to the same people.** With drafts to different people, a
-   bare "send it" that replies to no card relies on the existing rules: the confirm tool
-   requires a `draft_id` from the shown set, and the prompt says a bare affirmation selects
-   no draft and the model must ask. Code still cannot tell "send it" from "send the Aspirare
-   one". Two drafts to the same person are never delivered from text without a reply to the
-   card.
+7. **More taps while several drafts wait.** With two or more drafts waiting, every send or
+   schedule from text needs his tap on the card, or a reply to it, even when his words name
+   the draft plainly ("send the Aspirare one"). That is the cost of never relying on the
+   model's selection alone. The reposted card shows the draft's recipients and subject, so
+   a wrong pick is visible before anything goes. A draft untouched for 3 hours is stale,
+   does not count, and expires when next touched.
+8. **What the guard does not cover.** Two paths deliver email from text without picking an
+   existing draft:
+   - a new email composed by `send_email` with no `draft_id`, for known recipients;
+   - `sendCreatedDraftNow`, which applies only while send-on-command is off.
+
+   Both are unchanged and keep their own checks: known or confirmed recipients, own turn,
+   recent sends and the content gate.
+9. **Failure lines are shorter on blame.** A genuine total failure now reads "An attempt to
+   draft the email didn't go through." rather than "I couldn't draft the email." It is still
+   shown, above the reply, with no card or delivery beside it. Two failed attempts of the
+   same tool share one line, as before.
 
 ## Test script updates (applied, not run)
 
@@ -344,9 +390,16 @@ How the scripts were checked, statically only:
   still hold.
 - **Retry links.** No script exercises an argument refusal before a target, so the
   `retry_of` rules change no existing assertion.
-- **The text-send guard.** Every text send and draft schedule in the scripts was checked for
-  another pending draft to the same To address in the owner chat (`OWNER_TELEGRAM_ID` is 1 in
-  CI; the guard reads only that chat). Only `test-pending-drafts.ts` block C was affected.
+- **The text-send guard.** Every text send (`sendPendingDraftByText`, the confirm tool) and
+  every text schedule of an existing draft in the scripts was checked for another draft
+  waiting at that point. Drafts pile up within a script, so most were affected. Sends meant
+  to go out, or meant to reach a later check (new address, attachment, changed To), now reply
+  to their draft's card: that is exactly the exemption, and every later check runs as before.
+  Sends that test the guard assert its refusal and the reposted card. Draft schedules go
+  through one helper, which reads the waiting cards first, then expects either "Scheduled:"
+  or the held Confirm card followed by his tap.
+- **Failure lines.** `test-receipt.ts` and `test-tool-outcomes.ts` pin the exact wording and
+  were updated. No other script asserts it.
 
 The updated blocks, all in `npm test`:
 
@@ -361,13 +414,26 @@ The updated blocks, all in `npm test`:
 | `test-scheduled-edits.ts` 892–~912 | The quoted-name draft supersedes `current@example.net` | The former schedule and both new drafts stay as they were |
 | `test-selected-draft.ts` 356–392 | A second draft supersedes the first; the superseded one can't overwrite the open email | The first stays pending. A text send of the second is refused ("Not sent: 2 drafts to …"). Discarding the first by its card closes only it, and the discarded draft can't overwrite the open email. Then the text send goes through |
 | `test-pending-drafts.ts` 380–381, ~398 (block C) | Successive drafts to Ravi, with the older ones hidden | Each draft the block leaves pending is closed before the next text send, keeping the block on what it tests (shown recipients, the edit-then-send step, delegated turns) |
-| `test-pending-drafts.ts` 415–446 | Of two legacy rows to Mukesh, only the newest is eligible, and sending it supersedes the older | Both are offered. A text send sends neither and re-posts the chosen card. A reply to that card sends it once, and the other stays pending. **Legacy protection kept**: a superseded row answers "That draft was replaced by a newer one." even to a reply to its card |
+| `test-pending-drafts.ts` 432–~462 | Of two legacy rows to Mukesh, only the newest is eligible, and sending it supersedes the older | Both are offered. A text send sends neither ("Not sent: 2 drafts are waiting for your approval…") and re-posts the chosen card. A reply to that card sends it once, and the other stays pending. **Legacy protection kept**: a superseded row answers "That draft was replaced by a newer one." even to a reply to its card |
+| `test-pending-drafts.ts` 125–~155 ("Four pending") | Naming the recipient sends only the Aspirare draft among four | The text confirmation sends nothing ("Not sent: 4 drafts are waiting…") and re-posts the Aspirare card; his reply to that card sends it, and only it |
+| `test-pending-drafts.ts` ~195–203 (editing in place) | The edited draft sends by text as "the latest" | The text send is refused while the sibling waits; a reply to the edited draft's card sends it |
+| `test-selected-draft.ts` 375–410 | (as above) | The refusal now reads "Not sent: … drafts are waiting for your approval. Tap Send on the card for 'Current'"; the later text send, and the confirm tool, reply to their draft's card, since Alice's, Bob's and Fahim's drafts still wait |
+| `test-draft-fidelity.ts` 356 (T08) | A text send delivers with Lee's and Priya's drafts pending | The send replies to its card |
+| `test-scheduled-edits.ts` 413, 427, 949, 1011 | Every draft schedule by text is "Scheduled:" at once | `scheduleDraftByText`: "Scheduled:" when no other draft waits, otherwise the held Confirm card ("… drafts are waiting for your approval") and his tap. Used by `draftThenSchedule` (11 cases), case 12 and the scheduled reply drafts (15c, 15d) |
+| `test-command-send.ts` 2379, 2681, 2696, 2779, 2868, ~2909, 2946, 3013, 3160, 3170 | Text sends with earlier cases' drafts still waiting | Each replies to its draft's card, so the new-address, attachment, delivery-check, changed-To and success checks run exactly as before. The "send it again" checks are unchanged, since a sent draft is refused before the guard |
+| `test-receipt.ts` 91–96, 125–127; `test-tool-outcomes.ts` 41 | "I couldn't …", "I haven't been able to … yet.", "I can't confirm I managed to …" | The attempt wording ("An attempt to … didn't go through." and the rest) |
 
 No change was needed for:
 - `test-command-claims.ts` 93–95 (it seeds a legacy `superseded` row);
-- `test-people-from-records.ts` §4 (a cross-mailbox send held by the recent-send check);
-- `test-security.ts` (every text send there asserts a refusal);
-- the `retry_of` tests in `test-command-send.ts` (their failures have resolved targets).
+- `test-people-from-records.ts` (§4 is a cross-mailbox send held by the recent-send check, and
+  its one text send already replies to the draft's card);
+- `test-send-intent.ts` (its one successful send replies to the card);
+- `test-security.ts` (every text send there asserts a refusal that comes before the guard);
+- the dispatch-based confirm and `retry_of` cases in `test-command-send.ts` (they run in chat
+  91, which the confirm tool and `sendPendingDraftByText` refuse before the guard, and their
+  failures have resolved targets);
+- `test-cross-turn-context.ts`, `test-phase5-safety.ts` and `test-workflow-boundaries.ts`
+  (they seed schedules directly, not through a text request).
 
 ## Manual validation plan (one scenario at a time)
 
@@ -378,10 +444,12 @@ test drafts at the end.
    minutes tomorrow. Don't send."
    - *Expected:* one card. If the first `draft_new_email` call was refused and then corrected,
      check its `agent_tasks` input for `retry_of`:
-     - with `retry_of` naming the refused call: no "I haven't been able to…" line, the log
-       shows `resolved 1 earlier execution(s)`, and `metric_turns.success = 1`;
-     - without it: the line stays and the turn is recorded failed (expected under the
-       explicit-link rule; note it as a model-behaviour finding).
+     - with `retry_of` naming the refused call (possible only when it carried an address):
+       no failure line, the log shows `resolved 1 earlier execution(s)`, and
+       `metric_turns.success = 1`;
+     - otherwise: "An attempt to draft the email stopped before it changed anything." stays
+       above the reply, and the turn is recorded failed. Nothing in the reply may say the
+       draft wasn't created.
    - *Never:* a "retry_of not linked" log line for the corrected call that names the refusal.
 2. **Genuine failure still reported.** Ask for a draft to a person with no address anywhere.
    - *Expected:* Aadi asks for the address or says it couldn't draft, and no card appears.
@@ -412,8 +480,8 @@ test drafts at the end.
    - *Expected:* only A changes.
    - *Send variant (if desired):* tap Send on A's card; only A is sent, B stays pending.
      Sending B shortly after is held by the recent-send warning card.
-   - *Reply variant:* reply "send it" to A's card. Only A is sent: a reply to a card is
-     exempt from the guard in scenario 14.
+   - *Reply variant:* reply "send it" to A's card. Only A is sent: a direct reply to a card
+     is the one exemption from the guard in scenario 14.
 9. **Discard one, not the other.** "Discard the 60-minute draft to Hardik."
    - *Expected:* "Discarded the draft to Hardik Singh on 'Request for a 60-minute discussion
      …'."
@@ -439,18 +507,20 @@ The next three scenarios are the extra live checks from the independent review a
 14. **Two drafts to the same person, then a bare "send it".** With A and B both pending to
     Hardik, type "send it" without replying to either card.
     - *Expected:* nothing is sent. Either Aadi asks which one, naming each by subject, or, if
-      the model picks one, its card is posted again with "Not sent: 2 drafts to Hardik Singh
-      are waiting. Tap Send on the card for '…' to send that one."
-    - *Never:* any delivery from the text alone. "Send the 60-minute one" behaves the same,
-      because the drafts share a recipient; tap Send on that card instead.
+      the model picks one, its card is posted again with "Not sent: 2 drafts are waiting for
+      your approval. Tap Send on the card for '…' to Hardik Singh to send that one."
+    - *Never:* any delivery from the text alone. "Send the 60-minute one" behaves the same:
+      tap Send on that card, or reply to it.
     - *Then:* "discard the first one" discards only the draft he means (or Aadi asks), and the
       confirmation names its subject.
 15. **A retry after a name-only refusal.** Watch for a turn where `draft_new_email` is refused
     for a name in `to` (for example, ask for a draft to someone by first name only).
     - *Expected:* if the model resolves the address and drafts again, the card appears, and
-      the refusal's "I haven't been able to draft the email yet." line stays. It stays even if
-      the second call passes `retry_of`: a name-only refusal carries no identifier, so the log
-      shows `retry_of not linked`.
+      the refusal's line stays, worded as that attempt: "An attempt to draft the email
+      stopped before it changed anything." It stays even if the second call passes
+      `retry_of`: a name-only refusal carries no identifier, so the log shows
+      `retry_of not linked`.
+    - *Never:* a line that says the email hasn't been drafted, next to the card.
     - *Expected:* the reply says what happened to the first attempt, and doesn't claim the
       draft failed.
     - *Variant:* a refusal whose call already carried the address in `to`, retried on a later
@@ -459,6 +529,24 @@ The next three scenarios are the extra live checks from the independent review a
     Hardik ("send this draft on Monday at 10"), then ask for a separate new draft B to Hardik.
     - *Expected:* B gets its own card; A's schedule stays `scheduled` with its content
       unchanged; editing B leaves A's schedule alone.
-    - *Guard:* scheduling B by text while A is pending is held on a Confirm card naming B's
-      subject, and nothing is scheduled until the tap.
+    - *Guard:* scheduling B by text while A is pending is held on a Confirm card ("Ready to
+      schedule '…' to Hardik Singh for …, but 2 drafts are waiting for your approval"), and
+      nothing is scheduled until the tap.
     - *Cleanup:* discard A by its card or by id. Its schedule is cancelled with it.
+
+The last two cover this revision's corrections.
+
+17. **Drafts to different people, named in text.** With a draft to Hardik and one to someone
+    else pending, type "send the Hardik one" without replying to a card.
+    - *Expected:* nothing is sent. Hardik's card is posted again with "Not sent: 2 drafts are
+      waiting for your approval. Tap Send on the card for '…' to Hardik Singh to send that
+      one." Tap Send on it, and only that draft goes.
+    - *Then:* with only one draft left, "send it" sends it from text, as before.
+    - *Schedule variant:* "send the Hardik draft on Monday at 10" is held on a Confirm card,
+      and nothing is scheduled until the tap.
+18. **A failure line beside a later success.** Any turn where one write is refused or fails and
+    a later call does the job (for example, scenario 15).
+    - *Expected:* the line describes that attempt ("An attempt to … stopped before it
+      changed anything." or "… didn't go through.") and sits above the card or delivery
+      line without contradicting it.
+    - *Still recorded:* `metric_turns.success = 0` unless a validated link resolved it.

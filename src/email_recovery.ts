@@ -376,7 +376,7 @@ function ownerMessage(tool: string, reason: EmailFailureReason, content: string,
   const crashed = Boolean(isError) && content.startsWith("Tool failed:");
   if (!crashed && !MODEL_FACING_REASONS.has(reason) && content.trim()) return content;
   return failureLine({ name: tool, effect: "external", status: reason === "write_unconfirmed" ? "uncertain" : "refused" })
-    ?? "One of the changes I tried didn't go through.";
+    ?? "A change I tried didn't go through.";
 }
 
 export function emailRecoveryFor(

@@ -135,7 +135,12 @@ const ACTION_WORDS: Readonly<Record<string, string>> = {
   propose_meeting_slots: "suggest meeting times",
 };
 
-/** The line for one tool that did not finish, or none (a silent tool, or one that finished). */
+/**
+ * The line for one tool call that did not finish, or none (a silent tool, or one that
+ * finished). It describes that attempt only, never the whole request: another call in the
+ * same turn may still have done what he asked, and this line has to stay true beside it.
+ * The failure itself is never hidden; only a dispatcher link withdraws it (markRetried).
+ */
 export function failureLine(tool: Pick<TurnTool, "name" | "effect" | "status">): string | undefined {
   if (isSilentTool(tool.name) || !didNotFinish(tool)) {
     return undefined;
@@ -146,15 +151,15 @@ export function failureLine(tool: Pick<TurnTool, "name" | "effect" | "status">):
   const action = ACTION_WORDS[tool.name];
   if (tool.status === "uncertain") {
     return action
-      ? `I can't confirm I managed to ${action}, so please check before trying again.`
-      : "I can't confirm one of the changes went through, so please check before trying again.";
+      ? `I can't confirm an attempt to ${action} went through, so please check before trying again.`
+      : "I can't confirm a change I tried went through, so please check before trying again.";
   }
   if (tool.status === "refused") {
     // A rule stopped it or it needs his answer first (code can't tell which without reading
-    // words): nothing changed yet, said so it fits a refusal and a question alike.
-    return action ? `I haven't been able to ${action} yet.` : "One of the changes I tried hasn't gone through yet.";
+    // words): that attempt changed nothing, said so it fits a refusal and a question alike.
+    return action ? `An attempt to ${action} stopped before it changed anything.` : "A change I tried stopped before it changed anything.";
   }
-  return action ? `I couldn't ${action}.` : "One of the changes I tried didn't go through.";
+  return action ? `An attempt to ${action} didn't go through.` : "A change I tried didn't go through.";
 }
 
 /** A line for each tool that did not finish (and was not resolved), each said once. */
