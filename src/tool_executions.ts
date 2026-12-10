@@ -17,8 +17,9 @@
  * own retry_of validation (email_recovery): the same tool and resolved target or, for a
  * write refused on its arguments before it reached any target (wrote nothing, left nothing
  * in doubt), a later-step call of the same tool that names it with retry_of and completes a
- * write agreeing with every identifier the refused call carried
- * (email_recovery.correctsRefusal). Without retry_of nothing is linked.
+ * write agreeing with every identifier the refused call carried, at least one of them a draft
+ * id, message id or recipient address (email_recovery.correctsRefusal). Without retry_of, or
+ * for a refusal that named only a mailbox or a name, nothing is linked.
  */
 import { randomUUID } from "node:crypto";
 import type { UntargetedRefusal } from "./email_recovery.js";

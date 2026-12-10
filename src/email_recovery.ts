@@ -238,7 +238,9 @@ export function clearLinkedRecoverableFailure(
  * left nothing in doubt (draft_new_email given a name instead of an address, a missing
  * subject). Only the identifiers it did carry are kept, to be checked against the call that
  * names it with retry_of: never a name, subject or other description. Nothing resolves it
- * without that explicit link.
+ * without that explicit link, and nothing resolves it at all unless it carried a
+ * target-specific identifier (a draft or message id, or a recipient address): a mailbox
+ * alone, or a name, cannot show which email the later call wrote.
  */
 export interface UntargetedRefusal {
   /** The agent-loop step it ran in. */
@@ -247,7 +249,7 @@ export interface UntargetedRefusal {
   account?: "work" | "personal";
   /** The draft or message id it named, when it named one. */
   recordId?: string;
-  /** The recipient addresses it named (lower case); a name carries none. */
+  /** The recipient addresses it named (lower case, each with an @); a name carries none. */
   addresses: string[];
 }
 
@@ -256,7 +258,8 @@ export function untargetedRefusal(input: unknown, iteration: number): Untargeted
   const recordId = textField(input, "draft_id") ?? textField(input, "email_id");
   const values = input as { to?: unknown; cc?: unknown } | null;
   const headers = [...(requestedRecipients(values?.to) ?? []), ...(requestedRecipients(values?.cc) ?? [])];
-  const addresses = [...new Set(headers.flatMap((header) => parseAddressList(header).map(({ email }) => email.toLowerCase())))];
+  const addresses = [...new Set(headers.flatMap((header) => parseAddressList(header).map(({ email }) => email.toLowerCase())))]
+    .filter((email) => email.includes("@"));
   return {
     iteration,
     ...(account === "work" || account === "personal" ? { account } : {}),
@@ -265,16 +268,24 @@ export function untargetedRefusal(input: unknown, iteration: number): Untargeted
   };
 }
 
+/** Whether the refused call named something that identifies one email: a draft or message
+ *  id, or a recipient address. Its mailbox alone does not. */
+export function refusalIdentifiesTarget(refusal: UntargetedRefusal): boolean {
+  return Boolean(refusal.recordId) || refusal.addresses.length > 0;
+}
+
 /**
  * Validation for a retry_of link from a completed write to an untargeted refusal of the same
- * tool: the write ran on a later step of the same agent loop (after the model read the
- * refusal), and every identifier the refused call carried agrees with the target this call
- * wrote to: its mailbox, its draft or message id, each address it named. This only checks
- * that the claimed link is possible; the claim itself must come from retry_of.
+ * tool: the refused call named a target-specific identifier (refusalIdentifiesTarget), the
+ * write ran on a later step of the same agent loop (after the model read the refusal), and
+ * every identifier the refused call carried agrees with the target this call wrote to: its
+ * mailbox, its draft or message id, each address it named. A refusal that named none of
+ * these is never linked, so its failure line stays. This only checks that the claimed link
+ * is possible; the claim itself must come from retry_of.
  */
 export function correctsRefusal(refusal: UntargetedRefusal, iteration: number, current: EmailExecutionTarget): boolean {
   const target = current.resolved;
-  if (!target || iteration <= refusal.iteration) return false;
+  if (!target || iteration <= refusal.iteration || !refusalIdentifiesTarget(refusal)) return false;
   if (refusal.account && refusal.account !== target.account) return false;
   if (refusal.recordId && refusal.recordId !== target.draft_id && refusal.recordId !== target.email_id) return false;
   const reached = new Set([...target.to, ...target.cc, ...(target.bcc ?? [])].map((email) => email.toLowerCase()));
@@ -490,7 +501,7 @@ export function emailRecoveryForModel(recovery: EmailRecovery, operation: string
     ...(operation ? { operation } : {}),
   };
   const retryHint = operation && !recovery.read_only
-    ? ` If you call this tool again for this same email (corrected arguments included), pass retry_of=${JSON.stringify(operation)}. Only a verified link clears this failure: the same tool and target or, for an attempt refused before it reached any recipient, draft or message, the same tool on a later step with nothing it named changed. Without retry_of the failure stays.`
+    ? ` If you call this tool again for this same email (corrected arguments included), pass retry_of=${JSON.stringify(operation)}. Only a verified link clears this failure: the same tool and target or, for an attempt refused before it reached any recipient, draft or message, the same tool on a later step keeping the draft id, message id or recipient addresses that attempt named (one that named none of these is never cleared, so say in your reply what happened to it). Without retry_of the failure stays.`
     : recovery.read_only
       ? " This outcome is unconfirmed; use read-only tools to reconcile it. retry_of cannot clear it."
       : "";

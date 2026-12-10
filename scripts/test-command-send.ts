@@ -49,6 +49,7 @@ import {
   setChatTurnRetryText,
   setPendingActionDraftMeta,
   setPendingActionTelegramMessage,
+  transitionPendingAction,
   writeScheduledCopy,
   getPendingActionForDraft,
   getSalesSequenceByThread,
@@ -2408,13 +2409,19 @@ await expectCancelled("delete_task", async (row) => {
       };
       const openBefore = openCommandClaims();
 
-      // Superseded: a newer command's card for the same person replaces it.
+      // Each draft is its own approval (PR #71): a second command's card for the same person
+      // leaves the first one pending, and each command settles only with its own card.
       const older = await commandCard("c.b06sup@new-co.com");
       const newer = await commandCard("c.b06sup@new-co.com");
-      assert(approvalAction(older.action)?.status === "superseded", `the older card is replaced: ${approvalAction(older.action)?.status}`);
-      assert(claimOf(older.key) === "not_sent" && claimOf(newer.key) === "awaiting_approval",
-        `the replaced command is not_sent, the new one awaits approval: ${claimOf(older.key)} / ${claimOf(newer.key)}`);
+      assert(approvalAction(older.action)?.status === "pending" && approvalAction(newer.action)?.status === "pending",
+        `both cards stay pending: ${approvalAction(older.action)?.status} / ${approvalAction(newer.action)?.status}`);
+      assert(claimOf(older.key) === "awaiting_approval" && claimOf(newer.key) === "awaiting_approval",
+        `both commands await approval: ${claimOf(older.key)} / ${claimOf(newer.key)}`);
       await handleApprovalCallback(cardCtx(`approval:discard:${newer.action}`), "discard", newer.action);
+      assert(claimOf(newer.key) === "not_sent" && claimOf(older.key) === "awaiting_approval" && approvalAction(older.action)?.status === "pending",
+        `discarding one card settles only its own command: ${claimOf(newer.key)} / ${claimOf(older.key)}`);
+      await handleApprovalCallback(cardCtx(`approval:discard:${older.action}`), "discard", older.action);
+      assert(claimOf(older.key) === "not_sent", `and its own discard settles the other: ${claimOf(older.key)}`);
 
       // Expired: a repeat of the command finds its card stale, so the card expires.
       const stale = await commandCard("c.b06exp@new-co.com");
@@ -3077,27 +3084,31 @@ await expectCancelled("delete_task", async (row) => {
       FROM pending_actions WHERE type = 'send_draft' AND google_account = 'work' AND status = 'pending'`).all() as Array<{ id: number; header: string | null }>)
       .filter(({ header }) => parseAddressList(header ?? "").some(({ email }) => email === to))
       .map(({ id }) => id);
+    // Each draft is its own approval (PR #71): a separate command to the same person (in
+    // another case) is a second card, and the first stays pending.
     const duplicate = "incident-replace@new-co.com";
     const older = await cardFor(duplicate);
-    telegramFails.edit = true;
-    const replaced = await sendEmailFromTool({ to: [duplicate.toUpperCase()], instruction: "a separate email" }, own(`email ${duplicate} saying a separate email`));
-    telegramFails.edit = false;
+    const separate = await sendEmailFromTool({ to: [duplicate.toUpperCase()], instruction: "a separate email" }, own(`email ${duplicate} saying a separate email`));
     const newest = getPendingActionForDraft(draftsCreated.at(-1)!)!;
-    assert(newest.id !== older.id && pendingTo(duplicate).join() === String(newest.id),
-      `a separate command replaces an older draft to the normalized address: ${replaced}`);
-    assert(replaced.includes("Replaced your earlier draft to ") && approvalAction(older.id)?.status === "superseded", `the reply reports the replacement: ${replaced}`);
+    assert(newest.id !== older.id && pendingTo(duplicate).sort((left, right) => left - right).join() === [older.id, newest.id].sort((left, right) => left - right).join(),
+      `a separate command to the normalized address is a second pending card: ${separate}`);
+    assert(!separate.includes("Replaced") && approvalAction(older.id)?.status === "pending", `nothing is replaced: ${separate}`);
+    // A card closed under the earlier one-draft-per-recipient rule stays closed: its button
+    // still shows, but it can't send.
+    assert(transitionPendingAction(older.id, "pending", "superseded"), "a legacy superseded card");
     const alerts: string[] = [];
     const supersededTap = { ...cardCtx(`approval:send:${older.id}`), answerCallbackQuery: async (alert: { text: string }) => { alerts.push(alert.text); return true; } } as unknown as Context;
     const beforeTap = draftsSent.length;
     await handleApprovalCallback(supersededTap, "send", older.id);
-    assert(draftsSent.length === beforeTap && alerts.at(-1) === "That draft was replaced by a newer one.", "Telegram edit failure cannot revive a stale button");
+    assert(draftsSent.length === beforeTap && alerts.at(-1) === "That draft was replaced by a newer one.", "a legacy superseded card's button cannot send");
+    assert(approvalAction(newest.id)?.status === "pending", "and the other card is untouched");
 
     const formerRecipient = await cardFor("incident-former@new-co.com");
     const actualRecipient = await cardFor("incident-current@new-co.com");
     const quotedNameDraft = await cardFor("\"incident-former@new-co.com\" <incident-current@new-co.com>");
     assert(approvalAction(quotedNameDraft.id)?.status === "pending" && approvalAction(formerRecipient.id)?.status === "pending" &&
-      approvalAction(actualRecipient.id)?.status === "superseded",
-      "a quoted-name address stays unrelated while the actual mailbox is superseded");
+      approvalAction(actualRecipient.id)?.status === "pending",
+      "each draft stays pending, whatever address a display name quotes");
     assert(parseAddressList(approvalAction(quotedNameDraft.id)?.to_header ?? "").map(({ email }) => email).join() === "incident-current@new-co.com",
       "the command draft sends to the angle-bracket mailbox instead of an email-looking display name");
     const plainMukesh = await cardFor("mukesh@excellentcyber.in");
@@ -3111,8 +3122,8 @@ await expectCancelled("delete_task", async (row) => {
       draftId: namedMukeshDraft.data.id!, threadId: null, to: '"Mukesh" <mukesh@excellentcyber.in>',
       subject: "Named recipient", body: "Hi,\n\nA note.", googleAccount: "work",
     });
-    assert(approvalAction(plainMukesh.id)?.status === "superseded" && approvalAction(namedMukesh)?.status === "pending",
-      "plain addresses and normal display names match the same recipient");
+    assert(approvalAction(plainMukesh.id)?.status === "pending" && approvalAction(namedMukesh)?.status === "pending",
+      "a plain address and a display name for the same person stay two independent cards");
 
     const seed = (draftId: string, to: string, account: "work" | "personal" = "work") => {
       const action = createPendingAction(draftId, null, account);
@@ -3125,8 +3136,9 @@ await expectCancelled("delete_task", async (row) => {
     const personal = seed("incident-personal", deliveredTo, "personal");
     sentTo(deliveredTo);
     const delivered = await sendEmailFromTool({ to: [deliveredTo], instruction: "send a separate email" }, own(`email ${deliveredTo} saying hello`));
-    assert(delivered.startsWith("Sent to") && delivered.includes("Replaced your earlier draft to Customer."), `delivery reports retiring the pending draft: ${delivered}`);
-    assert(approvalAction(orphan)?.status === "superseded" && approvalAction(personal)?.status === "pending", "successful delivery retires overlapping To only in the same mailbox");
+    assert(delivered.startsWith("Sent to") && !delivered.includes("Replaced"), `a delivery reports only itself: ${delivered}`);
+    assert(approvalAction(orphan)?.status === "pending" && approvalAction(personal)?.status === "pending",
+      "a delivery leaves other drafts to the same person pending, in either mailbox");
 
     const changedInGmail = await cardFor("incident-gmail-edit@new-co.com");
     draftHeaders.set(changedInGmail.draft_id!, [

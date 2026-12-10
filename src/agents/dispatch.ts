@@ -253,8 +253,9 @@ function withoutDispatchControls(input: Record<string, unknown>): Record<string,
 /**
  * The untargeted refusal a completed write names with retry_of, when the link holds: that
  * execution, in this agent loop, is an untargeted refusal of the same tool, still unresolved
- * and not in doubt, and the completed write ran on a later step with every identifier the
- * refusal carried agreeing (email_recovery.correctsRefusal). Its recovery is dropped and its
+ * and not in doubt, that named a draft id, message id or recipient address, and the completed
+ * write ran on a later step with every identifier the refusal carried agreeing
+ * (email_recovery.correctsRefusal). Its recovery is dropped and its
  * execution id returned. Nothing is ever linked without retry_of: a completed write of the
  * same tool may be a different email, so an unnamed refusal keeps its failure line.
  */

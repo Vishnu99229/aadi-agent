@@ -1482,6 +1482,25 @@ export function eligibleDrafts(confirmation: SendConfirmation): PendingAction[] 
   );
 }
 
+/**
+ * The other drafts waiting for his approval (from the shown set) that go to any of the same
+ * To addresses as this one, in either mailbox. He names emails by the people they go to; with
+ * two drafts to the same person, nothing in his message's structure picks one, and code never
+ * reads its words. So a send or schedule of such a draft from text waits for his tap on that
+ * draft's own card, unless his message replies to that card. Drafts to different people stay
+ * selectable by text, as before.
+ */
+export function draftsToSamePeople(
+  shown: readonly PendingAction[],
+  draft: { draftId: string; account: GoogleAccountId; to: string },
+): PendingAction[] {
+  const people = new Set(parseAddressList(draft.to).map(({ email }) => email.toLowerCase()));
+  if (people.size === 0) return [];
+  return shown.filter((other) =>
+    !(other.draft_id === draft.draftId && other.google_account === draft.account) &&
+    parseAddressList(other.live_to_header ?? other.to_header ?? "").some(({ email }) => people.has(email.toLowerCase())));
+}
+
 export function findEligibleDraft(
   confirmation: SendConfirmation,
   draftId: string,
@@ -1593,6 +1612,28 @@ export async function sendPendingDraftByText(
   }
   if (activeActions.has(action.id)) {
     return { ok: false, failure: "uncertain", message: "That draft is already being sent." };
+  }
+  // Another draft waits for the same people and his message replies to no card: nothing in
+  // it picks this draft, so it is never sent from text. Its own card is posted again for his
+  // tap, which is the approval. A reply to this draft's card (or Edit tapped on it) is exempt.
+  const samePeople = replyDraft ? [] : draftsToSamePeople(shown, {
+    draftId: action.draft_id ?? "", account: action.google_account, to: action.live_to_header ?? action.to_header ?? "",
+  });
+  if (samePeople.length > 0) {
+    const recipient = await fetchDraftRecipientLabel(action);
+    const confirmed = action.draft_id ? draftRecipientsShownBefore(action.draft_id, confirmation.messageId) : undefined;
+    const refreshed = await postRefreshedCard(action, confirmed);
+    if (!refreshed.ok) {
+      const message = refreshed.reason === "read_failed" ? DRAFT_REREAD_FAILED
+        : refreshed.reason === "unconfirmed" ? "Telegram didn't confirm the card. Check Telegram before using it. Nothing was sent."
+          : "Telegram rejected the card, so nothing was sent.";
+      return { ok: false, message, failure: refreshed.reason === "unconfirmed" ? "uncertain" : "miss" };
+    }
+    const subject = oneLine(action.subject?.trim() || "(no subject)");
+    const message = `Not sent: ${samePeople.length + 1} drafts to ${recipient} are waiting. Tap Send on the card for '${subject}' to send that one.`;
+    console.log(`Approval action ${action.id}: card, not sent (${samePeople.length} other pending draft(s) to the same people)`);
+    noteEmailNotice(message);
+    return { ok: false, message };
   }
   activeActions.add(action.id);
   try {

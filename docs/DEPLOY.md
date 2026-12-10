@@ -179,6 +179,54 @@ Telegram updates are protected the same way: a handled update is recorded in
 To settle one, check Gmail Sent or the calendar yourself; nothing needs settling for a
 deploy. Rows stay as the record of what Aadi could not confirm.
 
+## Pending-draft integrity check (read-only)
+
+Since PR #71, each email draft is its own approval. Another draft to the same people never
+replaces, closes or hides it. A release before PR #71 hid an older pending draft to the
+same people from its lists and closed it as `superseded` when it next noticed one. Any
+such row that stayed `pending` appears again after the deploy, beside the other.
+`scripts/pending-draft-check.cjs` shows the pending set before and after, so nothing
+surfaces unexpectedly.
+
+It opens the database read-only (with `query_only` as well). It writes nothing, takes no
+lock, and is safe while Aadi runs. `deploy.sh` does not run it; the owner does, as part
+of the deploy checklist:
+
+1. Before `npm run deploy -- <sha>`, from the Mac checkout of that commit:
+   ```sh
+   . ./scripts/phone-host.sh
+   ssh -p "$PHONE_PORT" "$PHONE" 'cd ~/aadi/current && node -' < scripts/pending-draft-check.cjs
+   ```
+   It is piped in because the release being replaced may not contain the script. It runs
+   inside `~/aadi/current`, so `better-sqlite3` comes from that release.
+2. Run the same command again once the deploy reaches `stable`. A deploy changes no
+   pending row, so the `pending_drafts` list must match the first run, apart from drafts
+   created, sent, discarded or expired in between.
+
+It prints JSON:
+
+| Field | Meaning |
+|---|---|
+| `send_draft_status_counts` | Draft cards by status |
+| `pending_drafts` | Every pending draft: mailbox, draft id, To, Cc, subject, card, open schedules, and whether it is stale (expires at the next sweep) |
+| `same_people_pending_groups` | Pending drafts that share a To address, in any mailbox. Each keeps its own card. A text "send" of one of them posts its card again and waits for his tap |
+| `legacy_superseded_rows` | Rows closed under the earlier rule. They stay closed, and their Gmail drafts may still exist |
+| `pending_without_card` | Pending rows with no Telegram card |
+| `violations` | States the code never creates (see below) |
+
+The violations are:
+- more than one pending row for the same draft id and mailbox;
+- a pending row with no draft id;
+- a superseded or discarded draft whose scheduled send is still open (`held`,
+  `scheduled` or `sending`).
+
+**Exit codes.** 0 means there are no violations; 2 means at least one, and the report
+lists it. Anything else means the database could not be opened or read.
+
+The check settles nothing. Before a deploy, a violation means stop and find out why. After
+one, report it. Every group, legacy row or violation is the owner's to resolve: in Telegram
+(Send or Discard on the card), or in Gmail, never by editing the database.
+
 ## Rollback (owner-authorized only)
 
 ```sh
