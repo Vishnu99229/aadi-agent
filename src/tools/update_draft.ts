@@ -40,7 +40,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "update_draft",
   description:
-    "Revise an existing Gmail draft in place without sending it: replace its subject, To list, Cc list, plain-text body, or any combination. Pass only the fields his current message changes; every field you omit stays exactly as it is in Gmail. A revision is not a new email: keep its purpose and every fact in it (people, prices, quantities, dates, deadlines, product names, commitments, and whether something is confirmed or only proposed) unless he asked to change that now. The current Gmail body already carries every change that actually landed, including removals: keep them unless he reverses one in this message, and never restore wording from an earlier version. An earlier ask that was refused, withheld, cancelled or never written is not carried forward — only apply it if he repeats it now. To change part of the body, prefer body_edits with the smallest unique find passages from the current body so unrelated sentences stay byte-for-byte; use a whole body only when he asks to rewrite most of it. Code keeps every character outside those finds; the replace text is still yours to choose correctly. Refreshes the existing approval card and keeps the same draft id; the result's changed field lists what actually changed. If the draft belongs to a scheduled email, that email gets the same change; the result's scheduled_email field says what happened and must be passed on to Vishnu. Sending requires separate Telegram approval and is not available to this tool.",
+    "Revise an existing Gmail draft in place without sending it: replace its subject, To list, Cc list, plain-text body, or any combination. Pass every field his current message changes, and only those. His change is to the email, not to one field: when the subject states something he changes in the body (or the reverse), pass both, revised to agree; every field you omit stays exactly as it is in Gmail. A revision is not a new email: keep its purpose and every fact in it (people, prices, quantities, dates, deadlines, product names, commitments, and whether something is confirmed or only proposed) unless he asked to change that now. The current Gmail body already carries every change that actually landed, including removals: keep them unless he reverses one in this message, and never restore wording from an earlier version. An earlier ask that was refused, withheld, cancelled or never written is not carried forward — only apply it if he repeats it now. To change part of the body, prefer body_edits with the smallest unique find passages from the current body so unrelated sentences stay byte-for-byte; use a whole body only when he asks to rewrite most of it. Code keeps every character outside those finds; the replace text is still yours to choose correctly. Refreshes the existing approval card and keeps the same draft id; the result's changed field lists what actually changed. If the draft belongs to a scheduled email, that email gets the same change; the result's scheduled_email field says what happened and must be passed on to Vishnu. Sending requires separate Telegram approval and is not available to this tool.",
   inputSchema: {
     type: "object",
     properties: {
@@ -50,7 +50,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       },
       subject: {
         type: "string",
-        description: "Replacement subject. Omit to keep the current subject. A new subject does not change the body: omit body unless he also asked to change it.",
+        description: "Replacement subject. Pass it when his change alters something the subject states (for example a length or date he changed in the body), so subject and body agree; omit it to keep the current subject. A new subject does not change the body: omit body unless his change also affects it.",
       },
       to: {
         description:
@@ -413,7 +413,6 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     sync.kind === "synced" ? "The scheduled email was updated to match this draft." : scheduleSyncNotice(sync);
   noteEmailNotice(scheduleNote);
   noteEmailNotice(conversationNote);
-  let replacementNotice = "";
   await queueDraftApproval({
     draftId: savedDraftId,
     threadId: draftThread,
@@ -427,7 +426,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
       ...(conversationNote ? [conversationNote] : []),
       ...(scheduleNote ? [scheduleNote] : []),
     ],
-  }, { onReplaced: (notice) => { replacementNotice = notice; } });
+  });
   // His own edit this turn: a "send it" in the same message may now confirm this draft.
   noteDraftEditedThisTurn(turn?.confirmation, savedDraftId);
 
@@ -441,6 +440,5 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     changed,
     ...(leavesThread ? { new_conversation: conversationNote } : {}),
     ...(sync.kind === "none" ? {} : { schedule: sync.kind, scheduled_email: scheduleNote }),
-    ...(replacementNotice ? { replacement_notice: replacementNotice } : {}),
   });
 }

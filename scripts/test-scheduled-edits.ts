@@ -3,7 +3,7 @@
 import type { Api, Context } from "grammy";
 import type { gmail_v1 } from "googleapis";
 import { applyToSchedule, focusSelectedDraft, getPendingAction } from "../src/action_context.ts";
-import { handleApprovalCallback, queueDraftApproval, setApprovalsTestHooks } from "../src/approvals.ts";
+import { cardsAwaitingApproval, handleApprovalCallback, queueDraftApproval, setApprovalsTestHooks } from "../src/approvals.ts";
 import { sendEmailFromTool, setCommandEmailTestHooks } from "../src/command_email.ts";
 import { config } from "../src/config.ts";
 import { checkUnresolvedWrites } from "../src/release_check.ts";
@@ -410,14 +410,36 @@ async function draftThenSchedule(chatId: number, address: string, subject: strin
   const draftId = /draft_id:\s*(\S+)/.exec(created)?.[1];
   assert(draftId, `the draft is created, got ${created}`);
   const words = `send it to ${address} on ${SEND_DAY} at 10am`;
-  const scheduled = await sendEmailFromTool(
+  const { row } = await scheduleDraftByText(draftId, () => sendEmailFromTool(
     { to: [address], instruction: "send the proposal note", send_on: SEND_DAY, send_time: "10:00", subject, draft_id: draftId },
     turnIn(chatId, words),
-  );
-  assert(scheduled.startsWith("Scheduled:"), `it is scheduled, got ${scheduled}`);
-  const row = listOpenScheduledSends().sort((left, right) => right.id - left.id)[0]!;
-  assert(requestOf(row.id).draftId === draftId, "the schedule is bound to the draft");
+  ));
   return { draftId, row };
+}
+
+/**
+ * His text schedules an existing draft; returns what he was told and the schedule. Each
+ * draft is its own approval (PR #71): while another draft waits on its card, his text is
+ * never the approval by itself (and only a reply to the draft's card in his own chat is), so
+ * the schedule is held on a Confirm card and his tap schedules it. Earlier cases leave their
+ * drafts pending, so which way it goes is read from the records first.
+ */
+async function scheduleDraftByText(draftId: string, schedule: () => Promise<string>): Promise<{ result: string; row: ScheduledSendRecord }> {
+  const othersWaiting = cardsAwaitingApproval().some((card) => card.type === "send_draft" && card.draft_id !== draftId);
+  const result = await schedule();
+  const newest = () => listOpenScheduledSends().sort((left, right) => right.id - left.id)[0]!;
+  if (othersWaiting) {
+    assert(result.startsWith("Ready to schedule '") && result.includes("drafts are waiting for your approval. Tap Confirm to schedule this one."),
+      `with another draft waiting, the schedule waits on his Confirm, got ${result}`);
+    const held = newest();
+    assert(held.status === "held" && requestOf(held.id).draftId === draftId, "nothing is scheduled before his tap");
+    await tapConfirmFor(held.id);
+  } else {
+    assert(result.startsWith("Scheduled:"), `it is scheduled, got ${result}`);
+  }
+  const row = newest();
+  assert(row.status === "scheduled" && requestOf(row.id).draftId === draftId, "the schedule is bound to the draft");
+  return { result, row };
 }
 
 async function fire(): Promise<void> {
@@ -863,21 +885,34 @@ const newestOpen = () => listOpenScheduledSends().sort((left, right) => right.id
   transitionScheduledSend(row.id, ["scheduled"], "cancelled");
 }
 
-// Replacing a pending draft also cancels any queued delivery of that draft.
+// Each draft is its own approval (PR #71): a second draft to the same person leaves the first
+// draft and its scheduled delivery alone. Replacing it is explicit: discarding the first by
+// its id also cancels its queued delivery.
 {
   const chat = 11;
   const { draftId, row } = await draftThenSchedule(chat, "dan@example.com", "First note");
-  const replaced = await draftNewEmail(
+  const separate = await draftNewEmail(
     { to: "dan@example.com", subject: "New note", body: "Hi Dan,\n\nHere is the latest note." },
     turnIn(chat, "Draft an email to dan@example.com with the latest note"),
   );
-  assert(replaced.includes("Replaced your earlier draft to Dan."), `replacement is visible, got ${replaced}`);
-  assert(getScheduledSend(row.id)?.status === "cancelled", "the replaced draft's schedule cannot still deliver it");
-  assert((await updateDraft({ draft_id: draftId, body: "An old copy." })) === "That draft was replaced by a newer one.", "the older draft cannot be revived by editing it");
+  const secondId = /draft_id:\s*(\S+)/.exec(separate)?.[1];
+  assert(secondId && secondId !== draftId && !separate.includes("Replaced"), `a second, separate draft, got ${separate}`);
+  assert(getScheduledSend(row.id)?.status === "scheduled" && latestDraftAction(draftId, "work")?.status === "pending",
+    "the first draft and its schedule are untouched");
+  const kept = getScheduledSend(row.id)!.request;
+  const edited = await updateDraft({ draft_id: secondId!, body: "Hi Dan,\n\nHere is the newest note." });
+  assert(edited.startsWith("{") && getScheduledSend(row.id)!.request === kept, `editing the second draft leaves the first one's schedule alone, got ${edited}`);
+  const discarded = await discardPendingDraft(
+    { draft_id: draftId },
+    { ...turnIn(chat, "Replace the first note to Dan with the new one"), confirmation: { chatId: config.ownerTelegramId, messageId: 100_000 + ++messageId } },
+  );
+  assert(/^Discarded/.test(discarded), `the explicit replacement discards the first draft, got ${discarded}`);
+  assert(getScheduledSend(row.id)?.status === "cancelled", "and cancels its queued delivery");
+  assert(latestDraftAction(secondId!, "work")?.status === "pending", "the new draft stays pending");
 }
 
-// Recipient overlap uses parsed mailboxes, so an email in a display name cannot
-// cancel an unrelated scheduled delivery.
+// A new draft never cancels a scheduled delivery or another draft, even when a display name
+// quotes the scheduled recipient's address.
 {
   const chat = 11;
   const { draftId: formerDraftId, row: formerSchedule } = await draftThenSchedule(chat, "former@example.com", "Former recipient");
@@ -895,8 +930,8 @@ const newestOpen = () => listOpenScheduledSends().sort((left, right) => right.id
   const actualRecipient = await queueRawTo("current@example.net", "Current recipient");
   const quotedDraft = await queueRawTo('"former@example.com" <current@example.net>', "Quoted name");
   assert(getScheduledSend(formerSchedule.id)?.status === "scheduled" &&
-    getApprovalActionById(actualRecipient.actionId)?.status === "superseded" && getApprovalActionById(quotedDraft.actionId)?.status === "pending",
-    `parsed recipient matching keeps the former schedule and replaces current only: former schedule=${getScheduledSend(formerSchedule.id)?.status}, current=${getApprovalActionById(actualRecipient.actionId)?.status}, quoted=${getApprovalActionById(quotedDraft.actionId)?.status}`);
+    getApprovalActionById(actualRecipient.actionId)?.status === "pending" && getApprovalActionById(quotedDraft.actionId)?.status === "pending",
+    `the former schedule and both new drafts stay as they were: former schedule=${getScheduledSend(formerSchedule.id)?.status}, current=${getApprovalActionById(actualRecipient.actionId)?.status}, quoted=${getApprovalActionById(quotedDraft.actionId)?.status}`);
   transitionScheduledSend(formerSchedule.id, ["scheduled"], "cancelled");
   assert(!getPendingAction(chat)?.email && getClosedEmailContext(chat)?.scheduleId === formerSchedule.id, "cancelling a scheduled copy closes its exact chat link");
   assert(drafts.has(formerDraftId) && latestDraftAction(formerDraftId, "work")?.status === "pending", "the scheduled-copy cancel neither deletes the Gmail draft nor discards its approval");
@@ -911,12 +946,11 @@ const newestOpen = () => listOpenScheduledSends().sort((left, right) => right.id
   );
   const draftId = /draft_id:\s*(\S+)/.exec(created)![1]!;
   await updateDraft({ draft_id: draftId, subject: "Final subject", body: "Hi Esha,\n\nThe wording he settled on." });
-  const scheduled = await sendEmailFromTool(
+  const { result: scheduled, row } = await scheduleDraftByText(draftId, () => sendEmailFromTool(
     { to: ["esha@example.com"], instruction: "send the draft", send_on: SEND_DAY, send_time: "10:00", draft_id: draftId },
     turnIn(chat, `send it to esha@example.com on ${SEND_DAY} at 10am`),
-  );
+  ));
   assert(scheduled.includes("Final subject"), `the scheduled item shows the draft's subject, got ${scheduled}`);
-  const row = newestOpen();
   assert(requestOf(row.id).finalBody === "Hi Esha,\n\nThe wording he settled on.", "the copy is the edited draft");
   assert(getPendingAction(chat)?.email?.draftId === draftId && getPendingAction(chat)?.email?.scheduledSendId === row.id, "the chat's email is that draft and its schedule");
   const writes = writerCalls.length;
@@ -969,10 +1003,13 @@ const newestOpen = () => listOpenScheduledSends().sort((left, right) => right.id
 {
   const raghav = "raghavendra.kv@tenxpipe.com";
   const scheduleReply = async (chat: number, extra: Record<string, unknown> = {}) => {
-    const result = await sendEmailFromTool(
+    const schedule = () => sendEmailFromTool(
       { to: [raghav], instruction: "Reply with the integration plan.", thread_id: "voice-thread", send_on: SEND_DAY, send_time: "10:00", ...extra },
       turnIn(chat, `reply to ${raghav} on ${SEND_DAY} at 10am with the integration plan`),
     );
+    // A reply draft scheduled by its id goes the way any draft does.
+    if (typeof extra.draft_id === "string") return (await scheduleDraftByText(extra.draft_id, schedule)).row;
+    const result = await schedule();
     assert(result.startsWith("Scheduled:"), `the reply is scheduled, got ${result}`);
     return newestOpen();
   };

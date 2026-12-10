@@ -5,7 +5,6 @@ import {
   releaseCommandSend,
   markCommandSendUnconfirmed,
   settleDraftDelivery,
-  type PendingAction,
 } from "../db.js";
 import { parseAddressList } from "../address_list.js";
 import type { LoadedGoogleAccount } from "../google/auth.js";
@@ -141,7 +140,7 @@ export interface SendCommandEmailParams {
 /** The only way an email sent on Vishnu's command reaches Gmail. */
 export async function sendCommandEmail(
   params: SendCommandEmailParams,
-): Promise<{ messageId: string; replacedDrafts: PendingAction[] }> {
+): Promise<{ messageId: string }> {
   allowOwnerChatCommandSend(params.confirmation);
   try {
     assertSendDecision(params.decision, [...addresses(params.to), ...addresses(params.cc)]);
@@ -226,10 +225,10 @@ export async function sendCommandEmail(
     console.error(`${tag} status=unconfirmed`);
     throw new CommandSendUnconfirmedError();
   }
-  const replacedDrafts = settleDraftDelivery({
+  settleDraftDelivery({
     account: params.account.id, to: params.to, draftId: params.sourceDraftId,
     commandKey: params.key, sentMessageId: messageId,
   });
   console.log(`${tag} status=sent`);
-  return { messageId, replacedDrafts };
+  return { messageId };
 }

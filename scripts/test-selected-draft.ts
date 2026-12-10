@@ -13,6 +13,7 @@ import { JOB, setRoleModel } from "../src/model_settings.ts";
 // A selected-draft edit and a draft rewrite run on the draft-revision job's own model.
 setRoleModel(JOB.draftRevision, "anthropic", "test-model-a", "test");
 import { claimCommandSend, conversationParticipants, db, getClosedEmailContext, getPendingAction, reconcileClosedEmail, settleDraftDelivery, transitionPendingAction } from "../src/db.ts";
+import { bindRepliedMessageForTurn } from "../src/email_references.ts";
 import { handler as confirmDraft } from "../src/tools/confirm_send_pending_draft.ts";
 import { handler as draftNewEmail } from "../src/tools/draft_new_email.ts";
 import { modelReply, nextMessageId } from "./fakes.ts";
@@ -353,7 +354,7 @@ assert(getChatAction(1)?.email?.draftId === bob.id, "and becomes the open email"
   assert(rejected && sends.join() === draftId && drafts.has(bob.id), "a stale text confirmation reaches routing and cannot send a different pending draft");
 }
 
-// Direct text send, supersession, discard and missing Gmail each close only their draft.
+// Direct text send, explicit replacement, discard and missing Gmail each close only their draft.
 {
   const address = "lifecycle@example.com";
   const old = await draft(address, "Earlier", "Earlier wording.");
@@ -366,12 +367,32 @@ assert(getChatAction(1)?.email?.draftId === bob.id, "and becomes the open email"
   });
   try { rollback(); } catch (error) { assert((error as Error).message === "test rollback", "closure didn't cause the rollback"); }
   assert(getPendingAction(old.actionId)?.status === "pending" && getChatAction(1)?.email?.draftId === old.id, "status and closure roll back together");
+  // Each draft is its own approval (PR #71): a second draft to the same person leaves the
+  // first pending, and becomes the chat's open email.
   const current = await draft(address, "Current", "Current wording.");
-  assert(getPendingAction(old.actionId)?.status === "superseded" && getClosedEmailContext(1)?.draftId === old.id, "replacement closes only the previous draft");
+  assert(getPendingAction(old.actionId)?.status === "pending" && getChatAction(1)?.email?.draftId === current.id,
+    "a second draft leaves the first pending and is the open email");
+  // While other drafts wait (these two, and Alice's, Bob's and Fahim's from above), a text
+  // send that replies to no card is never the approval: that draft's card comes back for his tap.
+  const ambiguous = await sendPendingDraftByText({ chatId: 1, messageId: nextMessageId() }, current.id, { ownTurn: true });
+  assert(!ambiguous.ok && ambiguous.message.startsWith("Not sent: ") &&
+    ambiguous.message.includes("drafts are waiting for your approval. Tap Send on the card for 'Current'") && !sends.includes(current.id),
+    `with other drafts waiting, a text send sends nothing: ${ambiguous.message}`);
+  // Replacing the earlier one is explicit: he discards it, and only it closes.
+  await handleApprovalCallback({
+    callbackQuery: { data: `approval:discard:${old.actionId}` },
+    answerCallbackQuery: async () => true,
+    editMessageText: async () => true,
+    reply: async () => undefined,
+  } as never, "discard", old.actionId);
+  assert(getPendingAction(old.actionId)?.status === "discarded" && getPendingAction(current.actionId)?.status === "pending" &&
+    getChatAction(1)?.email?.draftId === current.id, "discarding the earlier draft closes only it");
   assert(getChatAction(81)?.email?.draftId === old.id, "an identical draft ID in another mailbox is unaffected");
   savePendingAction(1, original);
-  assert(getChatAction(1)?.email?.draftId === current.id, "the superseded draft can't overwrite its replacement");
-  const sent = await sendPendingDraftByText({ chatId: 1, messageId: nextMessageId() }, current.id, { ownTurn: true });
+  assert(getChatAction(1)?.email?.draftId === current.id, "the discarded draft can't overwrite the open one");
+  // His text replies to this draft's own card (posted again above), so it is the approval.
+  const sent = await sendPendingDraftByText({ chatId: 1, messageId: nextMessageId() }, current.id,
+    { ownTurn: true, replyToMessageId: getPendingAction(current.actionId)!.telegram_message_id! });
   assert(sent.ok && !getChatAction(1)?.email && getClosedEmailContext(1)?.status === "sent", "text delivery closes the current draft");
   const disposable = await draft(address, "To discard", "No longer needed.");
   await handleApprovalCallback({
@@ -383,6 +404,8 @@ assert(getChatAction(1)?.email?.draftId === bob.id, "and becomes the open email"
   assert(!getChatAction(1)?.email && getClosedEmailContext(1)?.status === "discarded", "discard closes the link");
   const confirmed = await draft(address, "To confirm", "One send.");
   const confirmation = { chatId: 1, messageId: nextMessageId() };
+  // Other drafts still wait, so his confirmation replies to this draft's card.
+  bindRepliedMessageForTurn(confirmation.chatId, confirmation.messageId, getPendingAction(confirmed.actionId)!.telegram_message_id!);
   const outcome = await confirmDraft({ draft_id: confirmed.id }, { iteration: 1, calledTools: [], confirmation, ownTurn: true, userText: "Send this email now." });
   assert(outcome.startsWith("Sent the draft") && !getChatAction(1)?.email, "the confirm tool closes the same chat link");
   const unknown = await draft(address, "Unknown", "Gmail draft disappears.");

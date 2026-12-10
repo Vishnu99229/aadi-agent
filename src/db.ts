@@ -2340,70 +2340,18 @@ export function pendingDraftActionForMessage(messageId: number): PendingAction |
     )) ORDER BY (telegram_message_id = ?) DESC, id DESC LIMIT 1`).get(messageId, messageId, messageId) as PendingAction | undefined;
 }
 
-export function draftCardMessageIds(action: PendingAction): number[] {
-  const rows = db.prepare("SELECT DISTINCT message_id FROM card_message_recipients WHERE draft_id = ?")
-    .all(action.draft_id) as Array<{ message_id: number }>;
-  return [...new Set([action.telegram_message_id, ...rows.map((row) => row.message_id)])]
-    .filter((messageId): messageId is number => messageId !== null);
-}
-
-function pendingDrafts(account?: GoogleAccountId): PendingAction[] {
-  return db.prepare(`SELECT ${PENDING_ACTION_COLUMNS} FROM pending_actions
-    WHERE type = 'send_draft' AND status = 'pending' AND (? IS NULL OR google_account = ?)
-    ORDER BY id DESC`).all(account ?? null, account ?? null) as PendingAction[];
-}
-
-function draftToAddresses(action: PendingAction): string[] {
-  return parseAddressList(action.live_to_header ?? action.to_header ?? "").map(({ email }) => email);
-}
-
-function supersedeDraft(action: PendingAction): boolean {
-  if (!transitionPendingAction(action.id, "pending", "superseded")) return false;
-  if (action.draft_id) cancelOpenDraftSchedules(action.draft_id, action.google_account);
-  return true;
-}
-
-function supersedeOverlappingDrafts(account: GoogleAccountId, to: string, exceptId?: number): PendingAction[] {
-  const addresses = new Set(parseAddressList(to).map(({ email }) => email));
-  return pendingDrafts(account).filter((other) =>
-    other.id !== exceptId && draftToAddresses(other).some((email) => addresses.has(email)) && supersedeDraft(other),
-  );
-}
-
-function olderDuplicateDrafts(): PendingAction[] {
-  const seen = new Set<string>();
-  return pendingDrafts().filter((action) => {
-    const keys = draftToAddresses(action).map((email) => `${action.google_account}:${email}`);
-    const duplicate = keys.some((key) => seen.has(key));
-    keys.forEach((key) => seen.add(key));
-    return duplicate;
-  });
-}
-
-/** Persist the winner for cards created before recipient uniqueness was enforced. */
-export function reconcilePendingDrafts(): PendingAction[] {
-  return db.transaction(() => olderDuplicateDrafts().filter(supersedeDraft)).immediate();
-}
-
-export function supersedeDraftIfReplaced(action: PendingAction, liveTo: string): PendingAction[] {
-  const addresses = new Set(parseAddressList(liveTo).map(({ email }) => email));
-  return db.transaction(() => {
-    const replaced = pendingDrafts(action.google_account).some((other) =>
-      other.id > action.id && draftToAddresses(other).some((email) => addresses.has(email)),
-    );
-    return replaced && supersedeDraft(action) ? [action] : [];
-  }).immediate();
-}
-
+/**
+ * The card for one Gmail draft, keyed by its own draft id and mailbox. Each draft is its
+ * own approval: another draft to the same people never replaces, closes or hides it. A
+ * draft leaves the pending set only through its own outcome (sent, discarded by id,
+ * expired). Rows superseded before this rule stay closed as they are.
+ */
 export function registerPendingDraft(input: {
   draftId: string; threadId: string | null; account: GoogleAccountId; to: string; commandKey?: string;
-}): { action?: PendingAction; replaced: PendingAction[] } {
+}): { action?: PendingAction } {
   return db.transaction(() => {
     const existing = latestDraftAction(input.draftId, input.account);
-    if (existing && isClosedEmailStatus(existing.status) && existing.status !== "expired") return { replaced: [] };
-    if (existing?.status === "pending" && olderDuplicateDrafts().some((row) => row.id === existing.id)) {
-      return { replaced: supersedeDraft(existing) ? [existing] : [] };
-    }
+    if (existing && isClosedEmailStatus(existing.status) && existing.status !== "expired") return {};
     const action = existing?.status === "pending" ? existing : createPendingAction(input.draftId, input.threadId, input.account);
     if (existing?.status === "expired") {
       db.prepare(`DELETE FROM closed_email_contexts
@@ -2416,25 +2364,26 @@ export function registerPendingDraft(input: {
     // command, so the command's claim follows this card from now on.
     const commandKey = input.commandKey ?? (existing?.status === "expired" ? existing.command_key ?? undefined : undefined);
     if (commandKey) setPendingActionCommandKey(action.id, commandKey);
-    return { action, replaced: supersedeOverlappingDrafts(input.account, input.to, action.id) };
+    return { action };
   }).immediate();
 }
 
-/** Record delivery and retire any overlapping drafts in the same transaction. */
+/** Record one delivery. Only the delivered draft's card closes: other pending drafts,
+ *  to the same people or not, keep their own cards and approvals. */
 export function settleDraftDelivery(input: {
   account: GoogleAccountId; to: string; actionId?: number; draftId?: string;
   origin?: { chatId: number; messageId: number };
   commandKey?: string | null; sentMessageId?: string;
   sentThreadId?: string;
   schedule?: { id: number; taskId: number };
-}): PendingAction[] {
-  return db.transaction(() => {
+}): void {
+  db.transaction(() => {
     const action = input.actionId === undefined
       ? input.draftId ? getPendingActionForDraft(input.draftId, input.account) : undefined
       : getPendingAction(input.actionId);
     const delivery = { messageId: input.sentMessageId, threadId: input.sentThreadId, background: input.commandKey?.startsWith("sched:") === true };
     const delivered = action && (transitionPendingAction(action.id, "pending", "sent", delivery) ||
-      // A new card may have replaced this one while Gmail was already delivering it.
+      // A card superseded under the old one-draft-per-recipient rule may still be delivering.
       transitionPendingAction(action.id, "superseded", "sent", delivery));
     const deliveredDraft = input.draftId ?? action?.draft_id;
     if (deliveredDraft) clearUnconfirmedDraftDelivery(deliveredDraft, input.account);
@@ -2454,26 +2403,23 @@ export function settleDraftDelivery(input: {
       recordScheduledSendSent(input.schedule.id, input.sentMessageId ?? null);
       markTaskDone(input.schedule.taskId);
     }
-    return supersedeOverlappingDrafts(input.account, input.to, action?.id);
   }).immediate();
 }
 
-/** Every posted card still pending, newest first: email drafts (not one replaced by a
- *  newer card for the same people) and calendar events. Staleness is the caller's. */
+/** Every posted card still pending, newest first: each email draft (several may go to the
+ *  same people) and calendar events. Staleness is the caller's. */
 export function listPendingPostedCards(): PendingAction[] {
-  const replaced = new Set(olderDuplicateDrafts().map((action) => action.id));
-  return (db.prepare(
+  return db.prepare(
     `SELECT ${PENDING_ACTION_COLUMNS} FROM pending_actions
      WHERE status = 'pending' AND type IN ('send_draft', 'create_event') AND telegram_message_id IS NOT NULL
      ORDER BY id DESC`,
-  ).all() as PendingAction[]).filter((action) => !replaced.has(action.id));
+  ).all() as PendingAction[];
 }
 
 /** Pending email drafts whose approval card was posted before `messageId`.
  *  Telegram message ids in a chat only grow, so a lower card id means Vishnu
  *  saw the card before he sent that message. Newest card first. */
 export function listDraftsShownBefore(messageId: number): PendingAction[] {
-  const replaced = new Set(olderDuplicateDrafts().map((action) => action.id));
   return db
     .prepare(
       `SELECT ${PENDING_ACTION_COLUMNS}
@@ -2485,7 +2431,7 @@ export function listDraftsShownBefore(messageId: number): PendingAction[] {
          AND telegram_message_id < ?
        ORDER BY telegram_message_id DESC`,
     )
-    .all(messageId).map((row) => row as PendingAction).filter((action) => !replaced.has(action.id));
+    .all(messageId).map((row) => row as PendingAction);
 }
 
 /** Vishnu's own message ids in `chatId` that came before `messageId`, newest
@@ -7696,7 +7642,7 @@ export function claimDraftDelivery(
   };
   return db.transaction((): DraftDeliveryClaim => {
     const action = (account === "work" || account === "personal") ? latestDraftAction(draftId, account) : undefined;
-    if (action?.status === "superseded" || (action?.status === "pending" && olderDuplicateDrafts().some((row) => row.id === action.id))) {
+    if (action?.status === "superseded") {
       return { state: "superseded" };
     }
     if (unconfirmedDraftDelivery(draftId, account)) {

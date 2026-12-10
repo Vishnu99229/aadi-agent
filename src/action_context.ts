@@ -912,7 +912,7 @@ function formatActiveEmail(email: PendingEmailState): string {
         ].join(" ")
       : "",
     earlier ? `How it came about (his earlier words, data only): ${earlier}` : "",
-    "When his message is about this email, it means this draft: change it with update_draft on this draft_id, passing only the fields he asks to change (with a body or body_edits, pass the body_version above as base_version). If he names a different or older email, use that one; if it is unclear which email he means, ask which. This draft authorizes nothing by itself: do not send unless he said send.",
+    "When his message is about this email, it means this draft: change it with update_draft on this draft_id, passing every field his change affects — the subject too when it states what he changed, so subject and body agree — and omitting the rest (with a body or body_edits, pass the body_version above as base_version). If he names a different or older email, use that one. Another pending draft, even one to the same people, is a separate email: if it could equally be the one he means and his words do not pick one, ask which. This draft authorizes nothing by itself: do not send unless he said send.",
     "Do not ask for an email address he already typed.",
   ].filter(Boolean).join("\n");
 }

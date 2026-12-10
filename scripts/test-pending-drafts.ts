@@ -37,6 +37,7 @@ import {
   handler as confirmHandler,
 } from "../src/tools/confirm_send_pending_draft.ts";
 import { handler as discardHandler } from "../src/tools/discard_pending_draft.ts";
+import { bindRepliedMessageForTurn } from "../src/email_references.ts";
 import { handler as resendHandler } from "../src/tools/resend_draft_card.ts";
 import type { ToolTurn } from "../src/tools/index.ts";
 
@@ -121,7 +122,9 @@ const aspirare = {
   subject: "Reminder: Epicode <> Aspirare call today at 11:30 am",
 };
 
-// Four pending: named recipient sends only the Aspirare draft.
+// Four pending, to three people. The model naming one is never the approval by itself
+// (PR #71): with other drafts waiting, a text confirmation sends nothing and posts the chosen
+// draft's card again. His reply to that card sends it, and only it.
 {
   clear();
   showDraft("sujoy-a", { to: "sujoy@x.com", subject: "One" });
@@ -132,7 +135,16 @@ const aspirare = {
     createdAt: sqliteHoursAgo(0.2),
     updatedAt: sqliteHoursAgo(0.1),
   });
+  const postsBefore = cards.sent.length;
+  const unreplied = await confirmHandler(
+    { draft_id: "satya-draft" },
+    ownerTurn(nextMessageId()),
+  );
+  assert(gmail.sent.length === 0 && unreplied.startsWith("Not sent: 4 drafts are waiting for your approval.") &&
+    unreplied.includes(`Tap Send on the card for '${aspirare.subject}'`), `a text confirmation with other drafts waiting sends nothing: ${unreplied}`);
+  assert(cards.sent.length > postsBefore && getPendingAction(satya)!.status === "pending", "the chosen draft's card is posted again");
   const messageId = nextMessageId();
+  bindRepliedMessageForTurn(chatId, messageId, getPendingAction(satya)!.telegram_message_id!);
   const result = await confirmHandler(
     { draft_id: "satya-draft" },
     ownerTurn(messageId),
@@ -180,11 +192,16 @@ const aspirare = {
     getPendingActionForDraft("edit-me")!.to_header === aspirare.to,
     "To is updated in place",
   );
+  // Another draft waits (keep-old), so a text send alone is not the approval: the edited
+  // draft's card comes back. His reply to that card sends it.
+  const unreplied = await sendPendingDraftByText({ chatId, messageId: nextMessageId() }, "edit-me", { ownTurn: true });
+  assert(!unreplied.ok && unreplied.message.startsWith("Not sent: 2 drafts are waiting for your approval.") && gmail.sent.length === 0,
+    `with another draft waiting, a text send sends nothing: ${unreplied.message}`);
   const sent = await sendPendingDraftByText({
     chatId,
     messageId: nextMessageId(),
-  }, "edit-me", { ownTurn: true });
-  assert(sent.ok && gmail.sent.at(-1) === "edit-me", `edited draft is treated as latest: ${sent.message}`);
+  }, "edit-me", { ownTurn: true, replyToMessageId: getPendingActionForDraft("edit-me")!.telegram_message_id! });
+  assert(sent.ok && gmail.sent.at(-1) === "edit-me", `the edited draft sends from a reply to its card: ${sent.message}`);
   assert(getPendingAction(older)!.status === "pending", "pre-edit sibling stays pending");
 }
 
@@ -377,6 +394,9 @@ assert(
   const blocked = await sendPendingDraftByText({ chatId, messageId: thisMessage }, "c-newcc", { ownTurn: true });
   assert(!blocked.ok && blocked.message.startsWith("New address: brand.new@new-co.com. Tap Send to confirm."), `the card comes back: ${blocked.message}`);
   assert(gmail.sent.at(-1) !== "c-newcc", "and nothing was sent");
+  // Each draft is its own approval (PR #71): close this one, so the next text send has no
+  // other draft to Ravi waiting (that case is covered below).
+  transitionPendingAction(edited, "pending", "discarded");
 
   // "cc Ashwini and send it": the edit adds a known address this turn, and it sends.
   const cc = showDraft("c-knowncc", { to: "Ravi <ravi@shown-co.com>", subject: "Known" });
@@ -396,9 +416,9 @@ assert(
   assert(gmail.sent.at(-1) === "c-knowncc", `the edit applies, then it sends: ${ccSent}`);
   // The same, without an edit of that draft this turn: a later step can't send.
   const other = showDraft("c-noedit", { to: "Ravi <ravi@shown-co.com>", subject: "No edit" });
-  void other;
   const noEdit = await confirmHandler({ draft_id: "c-noedit" }, { ...confirmTurn, confirmation: { chatId, messageId: nextMessageId() } } as ToolTurn);
   assert(noEdit.startsWith("Not sent") && gmail.sent.at(-1) !== "c-noedit", `a later step with no edit still refuses: ${noEdit}`);
+  transitionPendingAction(other, "pending", "discarded");
 
   // Not his own turn (a delegated goal): never sends, even what the card showed.
   showDraft("c-deleg", { to: "Ravi <ravi@shown-co.com>", subject: "Deleg" });
@@ -409,22 +429,37 @@ assert(
   setGoogleAccountForTests(undefined);
 }
 
-// Legacy rows remain readable. The newest is the only eligible one, even if
-// an older row was edited more recently or was posted before the owner turn.
+// Each draft is its own approval (PR #71): two drafts to the same person are both offered.
+// With another draft waiting, a text send sends neither: the chosen draft's card is posted
+// again for his tap. A reply to that card sends it, and only it. A row superseded under the
+// earlier one-draft-per-recipient rule stays closed.
 {
   clear();
-  const old = showDraft("legacy-older", { to: "Mukesh <MUKESH@EXAMPLE.COM>", subject: "Earlier" });
-  const latest = showDraft("legacy-newest", { to: "mukesh@example.com", subject: "Latest" });
-  setPendingActionTimestampsForTests(old, { updatedAt: sqliteHoursAgo(0.1) });
-  setPendingActionTimestampsForTests(latest, { updatedAt: sqliteHoursAgo(0.2) });
+  const first = showDraft("same-first", { to: "Mukesh <MUKESH@EXAMPLE.COM>", subject: "Earlier" });
+  const second = showDraft("same-second", { to: "mukesh@example.com", subject: "Latest" });
   const confirmation = { chatId, messageId: nextMessageId() };
   const shown = eligibleDrafts(confirmation);
-  assert(shown.length === 1 && shown[0]?.id === latest, "only the newest legacy approval is eligible");
-  const sent = await sendPendingDraftByText(confirmation, "legacy-newest", { ownTurn: true });
-  assert(sent.ok && gmail.sent.join() === "legacy-newest", "send it delivers the newest legacy draft once");
-  assert(getPendingAction(old)?.status === "superseded", "the older row is superseded permanently");
-  const after = await sendPendingDraftByText({ chatId, messageId: nextMessageId() }, "legacy-newest", { ownTurn: true });
-  assert(!after.ok && after.message.includes("No draft is waiting") && gmail.sent.length === 1, "another send it sends nothing");
+  assert(shown.length === 2 && shown.some((row) => row.id === first) && shown.some((row) => row.id === second),
+    "both drafts to Mukesh are offered");
+  const postsBefore = cards.sent.length;
+  const ambiguous = await sendPendingDraftByText(confirmation, "same-second", { ownTurn: true });
+  assert(!ambiguous.ok && ambiguous.message.startsWith("Not sent: 2 drafts are waiting for your approval. Tap Send on the card for 'Latest'") &&
+    gmail.sent.length === 0, `a text send with another draft waiting sends nothing: ${ambiguous.message}`);
+  assert(cards.sent.length > postsBefore && cards.sent.at(-1)!.includes("Subject: Latest"),
+    "the chosen draft's card is posted again for his tap");
+  assert(getPendingAction(first)?.status === "pending" && getPendingAction(second)?.status === "pending", "both drafts stay pending");
+  const card = getPendingAction(second)!.telegram_message_id!;
+  const replied = await sendPendingDraftByText({ chatId, messageId: nextMessageId() }, "same-second", { ownTurn: true, replyToMessageId: card });
+  assert(replied.ok && gmail.sent.join() === "same-second", `a reply to that draft's card sends it once: ${replied.message}`);
+  assert(getPendingAction(first)?.status === "pending", "the other draft to Mukesh stays pending");
+
+  // Legacy: a row superseded under the earlier rule can't be sent, even from a reply to its card.
+  assert(transitionPendingAction(first, "pending", "superseded"), "a legacy superseded row");
+  const legacy = await sendPendingDraftByText({ chatId, messageId: nextMessageId() }, "same-first", {
+    ownTurn: true, replyToMessageId: getPendingAction(first)!.telegram_message_id!,
+  });
+  assert(!legacy.ok && legacy.message === "That draft was replaced by a newer one." && gmail.sent.length === 1,
+    `a legacy superseded card sends nothing: ${legacy.message}`);
 }
 
 console.log("Pending draft checks passed.");

@@ -88,13 +88,13 @@ await test("failure lines are plain words from the records, never a tool name", 
     tool("search_emails", "failed", "read"),
   ]);
   assert.deepEqual(lines, [
-    "I couldn't set the reminder.",
-    "I can't confirm I managed to move the event, so please check before trying again.",
-    "One of the changes I tried hasn't gone through yet.",
+    "An attempt to set the reminder didn't go through.",
+    "I can't confirm an attempt to move the event went through, so please check before trying again.",
+    "A change I tried stopped before it changed anything.",
     "I couldn't look something up just now, so part of this may be missing.",
   ]);
-  assert.equal(failureLine(tool("change_meeting_attendees", "refused", "external")), "I haven't been able to change the attendees yet.",
-    "a refusal (or a question first) is said so it fits both: nothing changed yet");
+  assert.equal(failureLine(tool("change_meeting_attendees", "refused", "external")), "An attempt to change the attendees stopped before it changed anything.",
+    "a refusal (or a question first) is said so it fits both, about that attempt only");
   for (const line of lines) assert.doesNotMatch(line, /[a-z]+_[a-z]+/, "no snake_case tool name reaches him");
   assert.equal(failureLine(tool("complete_task", "no_op")), undefined, "a no-op is not a failure");
   assert.equal(didNotFinish(tool("complete_task", "no_op")), false);
@@ -122,9 +122,9 @@ await test("a completed call resolves only the earlier calls the dispatcher link
   assert.equal(stillUnfinished(uncertain), true, "it may have happened outside: still shown");
   assert.equal(stillUnfinished(other), true, "a different tool is untouched");
   assert.deepEqual(failureLines(tools), [
-    "I couldn't complete the task.",
-    "I can't confirm I managed to complete the task, so please check before trying again.",
-    "I haven't been able to add the task yet.",
+    "An attempt to complete the task didn't go through.",
+    "I can't confirm an attempt to complete the task went through, so please check before trying again.",
+    "An attempt to add the task stopped before it changed anything.",
   ], "the unlinked failure keeps its line");
 });
 

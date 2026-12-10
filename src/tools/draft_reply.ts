@@ -234,7 +234,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
       userText: turn.userText,
     });
     if (sent.ok) {
-      return [`Sent to ${to}.`, sent.replacementNotice].filter(Boolean).join("\n");
+      return `Sent to ${to}.`;
     }
     if (sent.reason === "unconfirmed") {
       return noteEmailFailure(new EmailOperationError(sent.message, "write_unconfirmed", { draftId, account: account.id, recipient: to, threadId, messageId: emailId }));
@@ -244,7 +244,6 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     }
   }
 
-  let replacementNotice = "";
   await queueDraftApproval({
     draftId,
     threadId,
@@ -254,7 +253,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     body,
     googleAccount: account.id,
     extraLines: cc ? [`Cc: ${cc}`] : undefined,
-  }, { onReplaced: (notice) => { replacementNotice = notice; } });
+  });
   if (turn.confirmation) {
     linkPublishedDraft({
       chatId: turn.confirmation.chatId,
@@ -274,7 +273,6 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     to,
     cc: cc || null,
     ...(cardNote ? { not_sent: cardNote } : {}),
-    ...(replacementNotice ? { replacement_notice: replacementNotice } : {}),
     ...(grounded.note ? { greeting: grounded.note } : {}),
   });
 }

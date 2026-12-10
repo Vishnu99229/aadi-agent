@@ -19,7 +19,7 @@ import {
   type ResolvedAttendee,
 } from "./action_context.js";
 import { rememberContactChoice } from "./contacts.js";
-import { photoOnlyRecipients, photoRecipientForNewEmail, repliedMessageForTurn } from "./email_references.js";
+import { photoOnlyRecipients, photoRecipientForNewEmail, repliedDraftForTurn, repliedMessageForTurn } from "./email_references.js";
 import { writeCommandEmail } from "./command_writer.js";
 import { knownRecipients, markRecipientsKnown } from "./known_recipients.js";
 import { cardReason, decideSendAction, recentSendLine, type RecentSend, type SendVerdict } from "./security/send_decision.js";
@@ -48,7 +48,6 @@ import {
   latestDraftAction,
   scheduledSendByKey,
   cardRecipientsForMessage,
-  type PendingAction,
   type RecentSendAcknowledgements,
 } from "./db.js";
 import { formatMailbox, formatMailboxList } from "./draft_recipients.js";
@@ -83,15 +82,15 @@ import { SendNotApprovedError } from "./security/send_approval.js";
 import { installCaptionEditFallback, installOutgoingTextGuard } from "./telegram_io.js";
 import { assertTestSeam } from "./test_seam.js";
 import {
-  awaitRecipientDelivery, DRAFT_REPLACED, DRAFT_REREAD_FAILED,
-  queueDraftApproval, RECIPIENT_SEND_UNCONFIRMED, repostPendingCard, showReplacedDrafts,
+  awaitRecipientDelivery, DRAFT_REPLACED, DRAFT_REREAD_FAILED, otherDraftsAwaitingApproval,
+  queueDraftApproval, RECIPIENT_SEND_UNCONFIRMED, repostPendingCard,
 } from "./approvals.js";
 import { holdForVoiceNote } from "./voice_cards.js";
 import { sameConversation } from "./subject_logic.js";
 import type { ToolTurn } from "./tools/index.js";
 import {
   emailCardAcknowledgement, emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure,
-  noteEmailNotice, noteEmailTarget, outcomeRecipient, recordEmailOutcome, requireWritableEmailTurn, sentOutcomeLine, trackEmailProviderWrite,
+  noteEmailTarget, outcomeRecipient, recordEmailOutcome, requireWritableEmailTurn, sentOutcomeLine, trackEmailProviderWrite,
 } from "./email_outcomes.js";
 
 const CHOICE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -410,7 +409,6 @@ async function showSendCard(input: {
   }
   const signature = signaturePlainText(signatureHtml);
   let actionId: number;
-  let replacementNotice = "";
   try {
     actionId = await queueDraftApproval({
       draftId,
@@ -421,7 +419,7 @@ async function showSendCard(input: {
       body: input.body,
       googleAccount: input.account.id,
       ...(signature ? { signature } : {}),
-    }, { commandKey: input.key, onReplaced: (notice) => { replacementNotice = notice; } });
+    }, { commandKey: input.key });
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Command send: card post failed (${errorType})`);
@@ -435,10 +433,10 @@ async function showSendCard(input: {
         "The draft is saved, but its card wasn't shown. Read the saved draft before requesting its card.";
     if (!uncertain && saved?.status !== "superseded") noteEmailFailure(new EmailOperationError(text, "card_not_shown",
       { draftId, account: input.account.id, recipient: input.toHeader }));
-    return { text: [text, replacementNotice].filter(Boolean).join("\n"), result: uncertain ? "unknown" : "not_sent", recoverable: saved?.status !== "superseded" };
+    return { text, result: uncertain ? "unknown" : "not_sent", recoverable: saved?.status !== "superseded" };
   }
   if (latestDraftAction(draftId, input.account.id)?.status === "superseded") {
-    return { text: [DRAFT_REPLACED, replacementNotice].filter(Boolean).join("\n"), result: "not_sent" };
+    return { text: DRAFT_REPLACED, result: "not_sent" };
   }
   if (input.confirmation) {
     linkPublishedDraft({
@@ -457,7 +455,7 @@ async function showSendCard(input: {
   noteEmailFailure(new EmailOperationError(approval, "approval_required",
     { draftId, account: input.account.id, recipient: input.toHeader }));
   return {
-    text: [approval, replacementNotice].filter(Boolean).join("\n"),
+    text: approval,
     hint: "Nothing has been sent. He has the card; answer in one short line.",
     cardActionId: actionId,
     shown: true,
@@ -668,7 +666,6 @@ export async function writeAndSend(
     return { text: "Not sent: another email to that recipient is already going out.", result: "cancelled", recoverable: true };
   }
   let messageId: string;
-  let replacedDrafts: PendingAction[];
   let unconfirmed = false;
   try {
     // Another mailbox could have delivered while this command waited.
@@ -700,7 +697,7 @@ export async function writeAndSend(
       thread_id: threadId, subject, intent: "send", draft_id: request.draftId,
     });
     unconfirmed = true;
-    ({ messageId, replacedDrafts } = await trackEmailProviderWrite(() => sendCommandEmail({
+    ({ messageId } = await trackEmailProviderWrite(() => sendCommandEmail({
       decision,
       key,
       confirmation,
@@ -766,8 +763,6 @@ export async function writeAndSend(
 
   recordEmailOutcome(`send:${account.id}:${messageId}`, sentOutcomeLine(toHeader, new Date().toISOString(), subject));
   markRecipientsKnown([...to, ...cc].map((item) => item.email));
-  const replacementNotice = await showReplacedDrafts(replacedDrafts);
-  noteEmailNotice(replacementNotice);
   const lines = [
     `Sent to ${toHeader}.`,
     ...(ccHeader ? [`Cc: ${ccHeader}`] : []),
@@ -775,7 +770,6 @@ export async function writeAndSend(
     ...(newConversation ? ["Sent as a new conversation, because the subject no longer matches the thread."] : []),
     ...(leftOff.length > 0 ? [`Left off the thread: ${formatMailboxList(leftOff)}`] : []),
     ...(options.note ? [options.note] : []),
-    ...(replacementNotice ? [replacementNotice] : []),
   ];
   const summary = lines.join("\n");
   try {
@@ -937,7 +931,15 @@ async function scheduleRequest(
   // Known people (or ones he tapped) are scheduled; a new address waits on his Confirm.
   const verdict = await sendVerdictFor(request, confirmation);
   const recipients = [...request.to, ...request.cc].flatMap((slot) => (slot.mailbox ? [slot.mailbox.email.toLowerCase()] : []));
-  const held = verdict.action !== "send";
+  // An existing draft while another draft waits for approval, and his message is not a
+  // reply to this draft's card: the model's choice of draft is never the approval by itself,
+  // so the schedule waits on his Confirm (approvals.otherDraftsAwaitingApproval).
+  const repliedDraft = request.draftId ? repliedDraftForTurn(confirmation.chatId, confirmation.messageId) : undefined;
+  const otherDrafts = request.draftId &&
+    !(repliedDraft?.draft_id === request.draftId && repliedDraft.google_account === request.account)
+    ? otherDraftsAwaitingApproval({ draftId: request.draftId, account: request.account })
+    : [];
+  const held = verdict.action !== "send" || otherDrafts.length > 0;
   if (!held) {
     request = { ...request, confirmedRecipients: [...new Set([...(request.confirmedRecipients ?? []), ...recipients])] };
   }
@@ -1017,7 +1019,9 @@ async function scheduleRequest(
     const heldText =
       verdict.action === "card" && verdict.newAddresses.length > 0
         ? `New address: ${verdict.newAddresses.join(", ")}. Tap Confirm to schedule for ${scheduledWhen(request.sendAt!)}.`
-        : `Ready to schedule for ${scheduledWhen(request.sendAt!)}, but this didn't come straight from your own message. Tap Confirm to schedule it.`;
+        : verdict.action === "send" && otherDrafts.length > 0
+          ? `Ready to schedule '${shownSubject.replace(/[\r\n]+/g, " ")}' to ${names} for ${scheduledWhen(request.sendAt!)}, but ${otherDrafts.length + 1} drafts are waiting for your approval. Tap Confirm to schedule this one.`
+          : `Ready to schedule for ${scheduledWhen(request.sendAt!)}, but this didn't come straight from your own message. Tap Confirm to schedule it.`;
     await postConfirmCard(
       {
         kind: "schedule_confirm",

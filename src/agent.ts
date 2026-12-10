@@ -45,7 +45,7 @@ import { toolOwnership } from "./agents/registry.js";
 import { AgentTaskError } from "./agents/types.js";
 import type { ReactionSession } from "./contextual_react.js";
 import { legacyToolStatus, toolSucceeded, type ToolReceipt, type ToolStatus } from "./receipt.js";
-import { emailRecoveryForModel, hasEmailRecovery, recordEmailRecovery, type EmailRecovery } from "./email_recovery.js";
+import { clearResolvedRecoveries, emailRecoveryForModel, hasEmailRecovery, recordEmailRecovery, type EmailRecovery } from "./email_recovery.js";
 import {
   addEmailOutcomes, currentEmailTurn, hasEmailOutcomeLines, newEmailTurn, ownerVisibleOutcomes, renderEmailOutcomes,
   withEmailTurn,
@@ -962,6 +962,9 @@ async function runAgentLoop(
           addEmailOutcomes(run.emailOutcomes.filter(outcome => outcome.recordedAt >= turnContext.emailTurn.startedAt));
         }
         if (run.emailRecoveryUpdate) recordEmailRecovery(turnContext.emailTurn, run.emailRecoveryUpdate);
+        // An earlier run's failure that this run resolved (its dispatcher already cleared it
+        // in the delegated journal) is cleared here too, so it is not shown as unfinished.
+        if (run.resolves?.length && hasEmailRecovery(run.tool)) clearResolvedRecoveries(turnContext.emailTurn, run.resolves);
         toolsUsed.add(run.tool);
         noteToolReceipt({ name: run.tool, success: toolSucceeded(run.status), status: run.status, content: run.content }, {
           executionId: run.executionId,
@@ -1101,8 +1104,10 @@ async function runAgentLoop(
     };
     // A completed call withdraws the line only for the earlier calls the dispatcher found it
     // resolved: the same operation on the same target (an identical re-run, or a validated
-    // retry_of link). Another call of the same tool that it did not link keeps its line, and
-    // so does an uncertain one. A line still stands while another unfinished call shares it.
+    // retry_of link, which for an email write may name one refused on its arguments before
+    // it reached any target). Another call of the same tool that it did not link keeps its
+    // line, and so does an uncertain one. A line still stands while another unfinished call
+    // shares it.
     // Email writes' lines are recoveries, which the dispatcher already cleared.
     if (status === "ok") {
       for (const earlier of markRetried(turnTools, { name: receipt.name, executionId: extra.executionId, resolves: extra.resolves })) {
