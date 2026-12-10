@@ -236,8 +236,9 @@ export function clearLinkedRecoverableFailure(
  * What an email write refused on its arguments carried, when it stopped before reaching any
  * target: the tool threw before it resolved a recipient, draft or message, wrote nothing and
  * left nothing in doubt (draft_new_email given a name instead of an address, a missing
- * subject). Such a call names no operation of its own. Only the identifiers it did carry are
- * kept, to be checked against a later call: never a name, subject or other description.
+ * subject). Only the identifiers it did carry are kept, to be checked against the call that
+ * names it with retry_of: never a name, subject or other description. Nothing resolves it
+ * without that explicit link.
  */
 export interface UntargetedRefusal {
   /** The agent-loop step it ran in. */
@@ -265,12 +266,11 @@ export function untargetedRefusal(input: unknown, iteration: number): Untargeted
 }
 
 /**
- * Whether a completed write of the same tool is the correction of an untargeted refusal: it
- * ran on a later step of the same agent loop (after the model read the refusal, so not a
- * sibling planned beside it), and every identifier the refused call carried agrees with the
- * target this call wrote to: its mailbox, its draft or message id, each address it named.
- * What the refused call never named cannot disagree. Pure: the caller pairs one refusal with
- * one completed call, oldest first.
+ * Validation for a retry_of link from a completed write to an untargeted refusal of the same
+ * tool: the write ran on a later step of the same agent loop (after the model read the
+ * refusal), and every identifier the refused call carried agrees with the target this call
+ * wrote to: its mailbox, its draft or message id, each address it named. This only checks
+ * that the claimed link is possible; the claim itself must come from retry_of.
  */
 export function correctsRefusal(refusal: UntargetedRefusal, iteration: number, current: EmailExecutionTarget): boolean {
   const target = current.resolved;
@@ -282,9 +282,9 @@ export function correctsRefusal(refusal: UntargetedRefusal, iteration: number, c
 }
 
 /**
- * Drop the recoveries of executions the dispatcher resolved (a validated retry_of link or a
- * corrected untargeted refusal), so a journal they were credited into stops showing them.
- * A recovery still in doubt (read_only) is never dropped.
+ * Drop the recoveries of executions the dispatcher resolved through a validated retry_of
+ * link, so a journal they were credited into stops showing them. A recovery still in doubt
+ * (read_only) is never dropped.
  */
 export function clearResolvedRecoveries(journal: EmailTurnOutcomes, operations: readonly string[]): void {
   for (const operation of operations) {
@@ -490,7 +490,7 @@ export function emailRecoveryForModel(recovery: EmailRecovery, operation: string
     ...(operation ? { operation } : {}),
   };
   const retryHint = operation && !recovery.read_only
-    ? ` To link a retry of the same tool and target, pass retry_of=${JSON.stringify(operation)}. A verified write clears this failure only if both attempts resolve to the same target.`
+    ? ` If you call this tool again for this same email (corrected arguments included), pass retry_of=${JSON.stringify(operation)}. Only a verified link clears this failure: the same tool and target or, for an attempt refused before it reached any recipient, draft or message, the same tool on a later step with nothing it named changed. Without retry_of the failure stays.`
     : recovery.read_only
       ? " This outcome is unconfirmed; use read-only tools to reconcile it. retry_of cannot clear it."
       : "";

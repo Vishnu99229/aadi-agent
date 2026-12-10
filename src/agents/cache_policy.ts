@@ -74,7 +74,7 @@ export const FRESH_PROPERTY = {
 export const RETRY_OF_PROPERTY = {
   type: "string",
   description:
-    "When retrying one specific failed email write from this turn, pass that failure's operation id from the Email recovery block. After this call succeeds on the same tool and target, only that failure notice is cleared. Does not grant send authority, bypass deduplication, or retry an unconfirmed write.",
+    "When this call is another attempt at one specific failed email write from this turn (the same email, corrected arguments included), pass that failure's operation id from the Email recovery block. After this call succeeds on the same tool and target, or, for an attempt refused before it reached any recipient, draft or message, on the same tool with nothing that attempt named changed, only that failure notice is cleared. Never pass it for a different email. Does not grant send authority, bypass deduplication, or retry an unconfirmed write.",
 } as const;
 
 export function ttlSeconds(tool: string): number {

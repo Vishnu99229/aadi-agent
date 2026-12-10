@@ -14,11 +14,11 @@
  * Anything else leaves the failure standing: a call identified only by a description (a
  * reminder's text, an event's title, a person or account name) is never linked. An
  * uncertain call is never resolved: it may have happened outside. Email writes keep their
- * own retry_of validation (email_recovery), and one more rule of their own: an email write
- * refused on its arguments before it reached any target (it named no operation, wrote
- * nothing, left nothing in doubt) is resolved by the first later-step call of the same tool
- * that completed a write agreeing with every identifier the refused call carried
- * (email_recovery.correctsRefusal).
+ * own retry_of validation (email_recovery): the same tool and resolved target or, for a
+ * write refused on its arguments before it reached any target (wrote nothing, left nothing
+ * in doubt), a later-step call of the same tool that names it with retry_of and completes a
+ * write agreeing with every identifier the refused call carried
+ * (email_recovery.correctsRefusal). Without retry_of nothing is linked.
  */
 import { randomUUID } from "node:crypto";
 import type { UntargetedRefusal } from "./email_recovery.js";

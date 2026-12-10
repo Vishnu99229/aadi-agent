@@ -57,17 +57,25 @@ model only as a call log with no statuses or results.
   dispatcher records it on its execution. For each such refusal it keeps the step it ran in and
   only the identifiers its input carried: the mailbox, the draft or message id, and recipient
   addresses. A name carries none.
-- **Correction** (`correctedRefusal` in `src/agents/dispatch.ts`). A later call of the same tool
-  that completes a write resolves the **oldest** unresolved untargeted refusal when all of the
-  following hold:
-  - it runs in the same agent loop, on a **later step** (after the model read the refusal, so
-    never a sibling planned beside it);
+- **Correction only by explicit link** (`linkedUntargetedRefusal` in `src/agents/dispatch.ts`).
+  The model sees the refusal's execution id and is told to pass it as `retry_of` when it calls
+  the tool again for that same email, corrected arguments included. A later call naming the
+  refusal in `retry_of` resolves it when every one of these holds:
+  - it is the same tool, in the same agent loop, on a **later step** (after the model read the
+    refusal, so never a sibling planned beside it);
+  - it completes a write;
   - every identifier the refused call carried agrees with the target this call wrote to;
-  - no email write in the turn is in doubt.
+  - the refusal is still unresolved, and no email write in the turn is in doubt.
 
-  The refusal's recovery is dropped. Its execution is marked resolved, so `markRetried` and
-  `turnSucceeded` treat the turn as done. One completed call resolves at most one refusal.
-  `retry_of` keeps working exactly as before.
+  The refusal's recovery is then dropped, and its execution is marked resolved, so
+  `markRetried` and `turnSucceeded` treat the turn as done. **Without `retry_of`, nothing is
+  linked**, and nothing is linked when the validation fails either: a completed write of the
+  same tool is never assumed to be the same email, so the failure line and the failed-turn
+  metric stay. Retry links to targeted failures work exactly as before. (The first revision of
+  this PR paired a refusal with any later completed call automatically; that was removed
+  because a same-tool success may be a different email.)
+- **Retry guidance.** The recovery block and the `retry_of` description now cover a corrected
+  attempt: pass `retry_of` for another attempt at the same email, never for a different one.
 - **Delegated runs** (`agent.ts` credit). A specialist run's resolved failures are cleared in
   Aadi's journal too (`clearResolvedRecoveries`), so a failure a delegated run resolved is no
   longer re-shown when its runs are credited back. This also applies to `retry_of` links, which
@@ -206,7 +214,7 @@ Legacy rows superseded under the old rule stay closed. A tap on such a card stil
 | Editing an older draft when a newer one exists | Older draft superseded instead of refreshed | Older draft refreshed in place |
 | Replacing a draft | Implicit, by recipient overlap | Explicit: new draft plus `discard_pending_draft` by id, only when he asks |
 | Card actions | By card's action id (unchanged) | Same; no card can be closed by another draft |
-| A malformed email-write call later corrected | Failure line stayed; turn recorded failed | Resolved by its correction (later step, identifiers agree); no line; turn succeeded |
+| A malformed email-write call later corrected | Failure line stayed, even with `retry_of` (no resolved target to compare); turn recorded failed | Resolved when the correction names it with `retry_of` (same tool, later step, identifiers agree); otherwise the line stays |
 | Revision guidance | Per field ("only the fields he asks to change") | Per change: subject and body revised to agree |
 
 ## Changed files
@@ -217,8 +225,9 @@ Legacy rows superseded under the old rule stay closed. A tap on such a card stil
 | `src/approvals.ts` | Remove `showReplacedDrafts` / reconcile calls / send-time supersede / notice plumbing; Edit-tap revision instruction; discard confirmation names the subject |
 | `src/command_email.ts`, `src/security/command_send.ts` | Remove replacement-notice plumbing |
 | `src/tools/draft_new_email.ts`, `draft_reply.ts`, `update_draft.ts` | Remove replacement notices; `draft_new_email` description: separate drafts, explicit replacement, address-only `to`; `update_draft`: whole-draft revision |
-| `src/email_recovery.ts` | `UntargetedRefusal`, `untargetedRefusal`, `correctsRefusal`, `clearResolvedRecoveries` |
-| `src/agents/dispatch.ts` | Mark untargeted refusals; `correctedRefusal` on a completed email write |
+| `src/email_recovery.ts` | `UntargetedRefusal`, `untargetedRefusal`, `correctsRefusal`, `clearResolvedRecoveries`; the model-facing retry hint covers corrected arguments |
+| `src/agents/dispatch.ts` | Mark untargeted refusals; `linkedUntargetedRefusal` validates a `retry_of` naming one |
+| `src/agents/cache_policy.ts` | `retry_of` description covers a corrected attempt at the same email |
 | `src/tool_executions.ts`, `src/turn_outcomes.ts` | `ToolExecution.untargeted`; docs for the new resolution rule |
 | `src/agent.ts` | Clear resolved recoveries when delegated runs are credited; comment |
 | `src/action_context.ts` | ACTIVE EMAIL instruction: whole-draft revision; other drafts to the same people are separate |
@@ -240,12 +249,16 @@ Gmail directly, or its content drafted again through Aadi.
 
 ## Limitations and risks
 
-1. **The correction rule pairs on identifiers, never on meaning.** Suppose a turn handles two
-   new emails, the first attempt for one carries only a name and is never corrected, and a
-   later completed call of the same tool and mailbox goes to someone else. That call then
-   withdraws the first one's line. The missing card shows it, and the model's reply must say it.
-   The rule applies only to argument refusals that never reached a target, never to a refusal
-   with a target, a policy refusal, an uncertain write, or a sibling call in the same step.
+1. **A corrected refusal is cleared only if the model links it.** If the model corrects a
+   malformed call without passing `retry_of` (as it did in Test 17), the failure line still
+   appears above the reply and the turn is still recorded as failed. That is the deliberate
+   trade-off: a same-tool success is never assumed to be the same email, so evidence of a
+   failure is never withdrawn without an explicit link. The recovery block now tells the model
+   to pass `retry_of` for a corrected attempt at the same email, but whether it does is model
+   behaviour. Even with the link, code checks only identifiers: if the model wrongly names a
+   name-only refusal while drafting a different email, the link holds as long as nothing the
+   refused call named disagrees. The link applies only to argument refusals that never reached
+   a target, never to a policy refusal, an uncertain write, or a sibling call in the same step.
 2. **Issue 2 is model guidance.** Whether the subject is revised depends on the model reading
    it; nothing in code checks the subject against the body (by design).
 3. **More cards can exist.** If the model wrongly calls `draft_new_email` for what was a
@@ -256,12 +269,50 @@ Gmail directly, or its content drafted again through Aadi.
 4. **`read_draft` without an id** still returns the most recent pending draft. "Show me the
    draft" with several pending may need him to say which, or the model to read each from
    PENDING DRAFTS.
-5. **Existing test scripts** (`scripts/test-command-send.ts`, `test-pending-drafts.ts` and others
-   that assert "Replaced your earlier draft" or one draft per recipient) encode the removed rule.
-   Per the PR constraints they were neither run nor modified. CI's `npm test` is expected to fail
-   on those assertions. `tsc --noEmit` passes.
+5. **Existing test scripts encode the removed rule.** They were not run or modified, per the
+   PR constraints, so CI's `npm test` is expected to fail on them. See "Test script
+   compatibility" below.
 6. **Telegram card text is not stored.** The edited text of the superseded card (2689) is
    reconstructed from code, not read back.
+
+## Test script compatibility (inspected, not applied)
+
+How this was checked:
+- **Types.** Every tracked `scripts/*.ts` was type-checked with a temporary config: the repo's
+  compiler options, `allowImportingTsExtensions` for the `.ts` imports that tsx accepts, and
+  nothing emitted. The same check ran on `main` (`2e40c60`, a temporary worktree outside the
+  repo). Both sides report the same 96 pre-existing errors, line for line, so **PR #71 breaks
+  no import or signature in any script**.
+- **Source-text assertions.** The ones in `test-security.ts` that read `approvals.ts`,
+  `command_email.ts` and `command_send.ts` (gate order, delivery claims, one Gmail draft send)
+  still hold.
+- **Retry links.** No script exercises an argument refusal before a target, so the new
+  `retry_of` link changes no existing assertion.
+- **update_draft wording.** The phrases `test-draft-fidelity.ts` T17 checks in the
+  `update_draft` description and `subject` field are kept. Its third phrase ("Omit it to keep
+  the current body exactly") is already absent on `main`; that failure predates this PR.
+
+Behavioural assertions that encode the removed one-draft-per-recipient rule. All are in
+`npm test`:
+
+| Script and lines | Asserts today | Needed change |
+|---|---|---|
+| `test-command-send.ts` 2411–2417 (B06 "Superseded") | A newer command card supersedes the older one; the older claim becomes `not_sent` | Both cards stay pending and both claims `awaiting_approval`. Discard both (only `newer` is discarded today), or `openCommandClaims() === openBefore` at 2425 fails too |
+| `test-command-send.ts` 3080–3093 | A separate command replaces the older draft, reports "Replaced your earlier draft to", and a tap on the old card answers "That draft was replaced by a newer one." | `pendingTo(duplicate)` returns both ids and there is no "Replaced" text. Keep the stale-button check by seeding a legacy `superseded` row directly, then tapping it |
+| `test-command-send.ts` 3094–3100 | The quoted-name draft supersedes the actual recipient's card | All three cards pending; the angle-bracket parsing assertion at 3101 stays |
+| `test-command-send.ts` 3101–3115 | Plain and display-name Mukesh drafts: the plain one is superseded | Both pending |
+| `test-command-send.ts` 3117–3129 | A delivery retires a pending draft to the same address in the same mailbox, with "Replaced your earlier draft to Customer." | The result is `Sent to …` with no notice, and `orphan` and `personal` both stay pending |
+| `test-scheduled-edits.ts` 866–877 | `draftNewEmail` to Dan replaces the scheduled draft, cancels its schedule, and editing the old draft answers "replaced" | The new draft leaves the first draft and its schedule untouched, and editing the first draft works. For replacement coverage, discard the first draft by id: discard calls `cancelOpenDraftSchedules`, so its schedule is cancelled |
+| `test-scheduled-edits.ts` 880–900 | The quoted-name draft supersedes `current@example.net` | Both pending; the former schedule and chat-link assertions stay |
+| `test-selected-draft.ts` 368–373 | A second draft to the same address supersedes the first and closes its chat link; `savePendingAction` cannot restore it | `old` stays pending with its chat link. Drop the "can't overwrite its replacement" assertion, or cover it with a seeded legacy `superseded` row |
+| `test-pending-drafts.ts` 412–428 | Of two legacy rows to Mukesh, only the newest is eligible and sending it supersedes the older | Both eligible (`shown.length === 2`). Sending one leaves the other pending; recheck the "another send it sends nothing" message, since another draft now waits |
+
+No compatibility change is needed for:
+- `test-command-claims.ts` 93–95: it seeds a legacy `superseded` row, which is still a valid
+  status.
+- `test-people-from-records.ts` §4: a cross-mailbox send, held by the recent-send check, not
+  by supersession.
+- The `retry_of` tests in `test-command-send.ts`: their failures have resolved targets.
 
 ## Manual validation plan (one scenario at a time)
 
@@ -270,12 +321,18 @@ test drafts at the end.
 
 1. **Draft creation, no contradiction.** "Draft an email to Hardik at Pinnacle asking for 20
    minutes tomorrow. Don't send."
-   - *Expected:* one card, and no "I haven't been able to…" line.
-   - *Record:* if the log shows `draft_new_email` refused then completed, it should also show
-     `corrected an earlier refusal`.
-   - *Metrics:* `metric_turns.success = 1`.
+   - *Expected:* one card. If the first `draft_new_email` call was refused and then corrected,
+     check its `agent_tasks` input for `retry_of`:
+     - with `retry_of` naming the refused call: no "I haven't been able to…" line, the log
+       shows `resolved 1 earlier execution(s)`, and `metric_turns.success = 1`;
+     - without it: the line stays and the turn is recorded failed (expected under the
+       explicit-link rule; note it as a model-behaviour finding).
+   - *Never:* a "retry_of not linked" log line for the corrected call that names the refusal.
 2. **Genuine failure still reported.** Ask for a draft to a person with no address anywhere.
    - *Expected:* Aadi asks for the address or says it couldn't draft, and no card appears.
+   - *Variant (unrelated success):* in one message, ask for a draft to a person with no address
+     and a second draft to someone with a known address. The second card appears, and the
+     first one's failure line stays: the second success does not resolve it.
 3. **Subject and body consistency.** On a draft whose subject states the duration: "Change the
    discussion to 20 minutes and remove the calendar-invite sentence. Keep everything else
    unchanged."

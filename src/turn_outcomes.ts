@@ -25,8 +25,8 @@ export interface TurnTool {
   /**
    * The execution id of a later call that resolved this failed or refused one: the
    * dispatcher established that it completed the same operation on the same target (an
-   * identical re-run, or a validated retry_of link), or that it corrected an email write
-   * refused on its arguments before it reached any target (see tool_executions). Never set
+   * identical re-run, or a validated retry_of link, which for an email write may name one
+   * refused on its arguments before it reached any target; see tool_executions). Never set
    * by tool name alone, and never on an uncertain call: it may have happened outside.
    */
   resolvedBy?: string;

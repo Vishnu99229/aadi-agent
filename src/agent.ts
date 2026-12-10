@@ -1104,10 +1104,10 @@ async function runAgentLoop(
     };
     // A completed call withdraws the line only for the earlier calls the dispatcher found it
     // resolved: the same operation on the same target (an identical re-run, or a validated
-    // retry_of link), or an email write it corrected after that write was refused on its
-    // arguments before reaching any target. Another call of the same tool that it did not
-    // link keeps its line, and so does an uncertain one. A line still stands while another
-    // unfinished call shares it.
+    // retry_of link, which for an email write may name one refused on its arguments before
+    // it reached any target). Another call of the same tool that it did not link keeps its
+    // line, and so does an uncertain one. A line still stands while another unfinished call
+    // shares it.
     // Email writes' lines are recoveries, which the dispatcher already cleared.
     if (status === "ok") {
       for (const earlier of markRetried(turnTools, { name: receipt.name, executionId: extra.executionId, resolves: extra.resolves })) {

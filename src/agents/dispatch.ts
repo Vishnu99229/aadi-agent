@@ -75,10 +75,11 @@ export interface ToolOutcome {
   /**
    * Earlier executions of this turn that this completed call resolved: the same operation
    * on the same target, established by the dispatcher (an identical re-run, or a validated
-   * retry_of link), or, for an email write, an earlier call of the same tool refused on its
-   * arguments before it reached any target, which this call corrected on a later step with
-   * every identifier the refused call carried agreeing (email_recovery.correctsRefusal).
-   * Only on an ok status. Never inferred from the tool name alone.
+   * retry_of link). For an email write the link may also name an earlier call of the same
+   * tool refused on its arguments before it reached any target, which this call corrects on
+   * a later step with every identifier the refused call carried agreeing
+   * (email_recovery.correctsRefusal). Only on an ok status. Never inferred from the tool
+   * name alone, and never without retry_of naming the earlier call.
    */
   resolves?: string[];
   emailRecovery?: EmailRecovery;
@@ -250,22 +251,24 @@ function withoutDispatchControls(input: Record<string, unknown>): Record<string,
 }
 
 /**
- * The oldest untargeted refusal of this tool, in this agent loop, that a completed write
- * corrects (email_recovery.correctsRefusal): its recovery is dropped and its execution id
- * returned, so the call that completed resolves it. One refusal per completed call; none
- * while an email write of the turn is in doubt.
+ * The untargeted refusal a completed write names with retry_of, when the link holds: that
+ * execution, in this agent loop, is an untargeted refusal of the same tool, still unresolved
+ * and not in doubt, and the completed write ran on a later step with every identifier the
+ * refusal carried agreeing (email_recovery.correctsRefusal). Its recovery is dropped and its
+ * execution id returned. Nothing is ever linked without retry_of: a completed write of the
+ * same tool may be a different email, so an unnamed refusal keeps its failure line.
  */
-function correctedRefusal(ctx: TurnContext, tool: string, iteration: number, target: EmailExecutionTarget): string | undefined {
+function linkedUntargetedRefusal(
+  ctx: TurnContext, retryOf: string, tool: string, iteration: number, target: EmailExecutionTarget,
+): string | undefined {
   if (ctx.emailTurn.uncertain) return undefined;
-  for (const prior of ctx.executions?.values() ?? []) {
-    const refusal: UntargetedRefusal | undefined = prior.untargeted;
-    if (prior.tool !== tool || !refusal || prior.resolvedBy !== undefined) continue;
-    if (ctx.emailTurn.recoveries.get(prior.id)?.read_only !== false) continue;
-    if (!correctsRefusal(refusal, iteration, target)) continue;
-    clearResolvedRecoveries(ctx.emailTurn, [prior.id]);
-    return prior.id;
-  }
-  return undefined;
+  const prior = ctx.executions?.get(retryOf);
+  const refusal: UntargetedRefusal | undefined = prior?.untargeted;
+  if (!prior || !refusal || prior.tool !== tool || prior.resolvedBy !== undefined) return undefined;
+  if (ctx.emailTurn.recoveries.get(prior.id)?.read_only !== false) return undefined;
+  if (!correctsRefusal(refusal, iteration, target)) return undefined;
+  clearResolvedRecoveries(ctx.emailTurn, [prior.id]);
+  return prior.id;
 }
 
 function recordExecution(ctx: TurnContext, execution: ToolExecution): void {
@@ -503,8 +506,8 @@ async function runCall(
   }
   if (observation.writes.length) outcome.emailOutcomes = observation.writes;
   const ok = toolSucceeded(outcome.status);
-  /** The earlier email execution this call resolved: by a validated retry_of, or as the
-   *  correction of an untargeted refusal (email_recovery). */
+  /** The earlier email execution this call's validated retry_of resolved: the same target,
+   *  or an untargeted refusal it corrects (email_recovery). */
   let emailResolved: string | undefined;
   if (tracksRecovery && !stubbed) {
     const target = executionTargetFromInput(call.name, input, observation.target);
@@ -522,22 +525,22 @@ async function runCall(
     } else if (ok && observation.writes.length > 0) {
       outcome.emailRecoveryUpdate = { operation: operationId, acknowledged: true };
       recordEmailRecovery(ctx.emailTurn, outcome.emailRecoveryUpdate);
-      // Clear a prior failure only when retry_of names a validated prior execution, or
-      // when this write is the correction of a call refused before it reached any target.
+      // Clear a prior failure only when retry_of names it and the link is validated: the
+      // same tool and resolved target, or an untargeted refusal this write corrects. Without
+      // retry_of, or when the link does not hold, the earlier failure stays on record.
       if (retryOf) {
-        emailResolved = clearLinkedRecoverableFailure(ctx.emailTurn, retryOf, target);
+        emailResolved = clearLinkedRecoverableFailure(ctx.emailTurn, retryOf, target) ??
+          linkedUntargetedRefusal(ctx, retryOf, call.name, turn.iteration, target);
         if (!emailResolved) console.log(`agent dispatch: retry_of not linked capability=${call.name} reason=email target or recovery`);
       }
-      emailResolved ??= correctedRefusal(ctx, call.name, turn.iteration, target);
-      if (emailResolved && !retryOf) console.log(`agent dispatch: capability=${call.name} corrected an earlier refusal`);
     }
   }
   // Which earlier calls this one resolved, from execution records only: never because the
-  // same tool succeeded later. Email writes are resolved only by their own validated retry_of,
-  // or as the correction of an untargeted refusal (identifiers checked, later step, one each).
+  // same tool succeeded later. Email writes are resolved only by their own validated retry_of
+  // (the same target, or an untargeted refusal it corrects); never by tool name alone.
   const execution = toolExecution(operationId, call.name, key, input, outcome.status);
   // Refused on its arguments before it reached any target: nothing was written or is in
-  // doubt, and it named no operation of its own. A later correction may resolve it.
+  // doubt. Only a later call naming it with retry_of, and validated, may resolve it.
   if (tracksRecovery && !stubbed && outcome.isError && outcome.emailRecovery && !outcome.emailRecovery.read_only &&
       outcome.emailRecovery.reason !== "not_authorized" && !observation.failure && !observation.target &&
       observation.writes.length === 0 && !ctx.emailTurn.uncertain) {
