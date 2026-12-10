@@ -1,0 +1,321 @@
+# PR #71: Email draft integrity and execution reporting
+
+Phase 5 manual validation (Tests 17–23, 10 December 2026 IST) exposed three issues. This
+document records the read-only production investigation, the root cause of each, the change,
+and the manual validation plan. Production at the time: `2e40c60` (PR #70), pid 8967.
+
+The investigation was read-only. It used `messages`, `pending_actions`,
+`card_message_recipients`, `agent_tasks` (inline tool-call records, with their exact
+arguments), `metric_turns` and `metric_agent_runs`, the app log, and a metadata-only Gmail
+`drafts.get`. That Gmail read used a standalone OAuth client with no token saver, and the
+token file was unchanged afterwards. No draft was restored, discarded, sent or modified, and
+no database row was written.
+
+## 1. P1: contradictory execution reporting (Test 17)
+
+### Evidence
+
+| Time (UTC) | Record | What happened |
+|---|---|---|
+| 18:42:15 | message 2493 | He asks for a draft to "Hardik at Pinnacle" (30 minutes, calendar-invite line, fallback to next week; do not send). |
+| 18:42:17 | `agent_tasks` draft_new_email, **failed** | Input `to: "hardik"`, a name, not an address. The handler threw `to has no email address. Find the address with search_emails or ask Vishnu.` (`src/tools/draft_new_email.ts`). This is a validation step **before** any target was resolved; nothing was written. Log: `email recovery: tool=draft_new_email; reason=refused`. |
+| 18:42:18 | resolve_contact | `One match for "Hardik Pinnacle": Hardik Singh <hardik.singh@pinnacle.in>`. |
+| 18:42:22 | draft_new_email, **completed** | Input `to: "hardik.singh@pinnacle.in"`. Draft `r-7968462803268278952` created, card (action 74, Telegram 2680) posted. |
+| 18:42:24 | message 2498 (stored reply) | `I haven't been able to draft the email yet.` + `Draft is ready for your review — nothing sends until you tap Send.` |
+| | `metric_turns` 474 / `metric_agent_runs` | `success=0`, `outcome=failed`, `tool_errors=1`: the turn itself was recorded as failed. |
+
+The model did not write the first sentence: `I haven't been able to draft the email yet.`
+is `failureLine(refused, draft_new_email)` (`src/turn_outcomes.ts`). It reached the reply as the
+recovery notice of the first call (`recoveryNoticesForOwner`, rendered above the reply by
+`renderEmailOutcomes`). The model wrote only the second sentence.
+
+Historical failures did not influence the reply. The journal is per turn (`newEmailTurn`),
+the line came from the same turn's first call, and since PR #70 earlier tool rows reach the
+model only as a call log with no statuses or results.
+
+### Root cause
+
+1. **Deterministic, primary.** An email write's failure is cleared only by a validated
+   `retry_of` link (`resolveRetryOf`), which requires `executionTargetsEqual` on two
+   **resolved** targets. A call refused on its arguments before it resolved any target has no
+   target, so no later call could ever clear it, even if the model had passed `retry_of`.
+   The model did not pass it: the current log has no `retry_of` link at all, linked or rejected.
+   The first attempt's line therefore always survived its successful correction. The turn's
+   success metric was wrong for the same reason.
+2. **Contributing (prompt contract).** `prompts/agents/email.md` told the email specialist
+   "for sending and drafting, pass the name as he said it and let that tool resolve it", but
+   `draft_new_email` accepts addresses only (only `send_email` resolves names). Test 17 ran in
+   Aadi's loop, whose prompt already says to use an exact address, so this line was not the
+   trigger here. It is the same contract error, though, and would cause the malformed call in
+   the specialist path.
+
+### Change
+
+- **Untargeted refusal**, in `src/email_recovery.ts` (`UntargetedRefusal`, `untargetedRefusal`,
+  `correctsRefusal`). When an email write throws a plain argument error before noting any
+  target, writes nothing and leaves nothing in doubt (not `not_authorized`, not read-only), the
+  dispatcher records it on its execution. For each such refusal it keeps the step it ran in and
+  only the identifiers its input carried: the mailbox, the draft or message id, and recipient
+  addresses. A name carries none.
+- **Correction** (`correctedRefusal` in `src/agents/dispatch.ts`). A later call of the same tool
+  that completes a write resolves the **oldest** unresolved untargeted refusal when all of the
+  following hold:
+  - it runs in the same agent loop, on a **later step** (after the model read the refusal, so
+    never a sibling planned beside it);
+  - every identifier the refused call carried agrees with the target this call wrote to;
+  - no email write in the turn is in doubt.
+
+  The refusal's recovery is dropped. Its execution is marked resolved, so `markRetried` and
+  `turnSucceeded` treat the turn as done. One completed call resolves at most one refusal.
+  `retry_of` keeps working exactly as before.
+- **Delegated runs** (`agent.ts` credit). A specialist run's resolved failures are cleared in
+  Aadi's journal too (`clearResolvedRecoveries`), so a failure a delegated run resolved is no
+  longer re-shown when its runs are credited back. This also applies to `retry_of` links, which
+  had the same gap.
+- `email.md`: `send_email` resolves names; `draft_new_email` takes the one address a lookup
+  returned for the person he named, or asks. The description of `draft_new_email.to` says the
+  same.
+
+No reply checker, rewriting, phrase filter or extra inference: the rule reads dispatcher records
+only.
+
+## 2. P2: subject and body consistency (Test 18)
+
+### Evidence
+
+- 18:44:11, message 2499: "Change the discussion duration to 20 minutes and remove the sentence
+  about sending a calendar invite. Keep everything else unchanged."
+- `agent_tasks` update_draft input: `{draft_id, body, base_version}`, with **no subject**. The
+  result reports `changed: ["body"]` with subject "Availability tomorrow for a 30-minute
+  discussion". The model then asked whether to change the subject, and changed it only after
+  "Yes" (18:45:40, `{draft_id, subject}`).
+
+### Root cause
+
+Every instruction the model reads for a revision was framed per **field**:
+- `update_draft` description: "Pass only the fields his current message changes";
+- `system.md` / `email.md`: "Pass only the fields he asks to change";
+- the ACTIVE EMAIL instruction: "passing only the fields he asks to change";
+- the Edit-tap instruction: "passing only the fields his changes touch: omit body when he did
+  not ask to change the body".
+
+He asked to change the duration, a fact that lives in both the subject and the body. Read
+literally, with "keep everything else unchanged", the subject was a field he did not name.
+
+### Change
+
+The same guidance, in every place the model reads it: `update_draft` (description and `subject`),
+`system.md` and `_core.md` (Revising a draft), `system.md` and `email.md` (draft_new_email
+paragraph), the ACTIVE EMAIL instruction (`action_context.ts`) and the Edit-tap instruction
+(`approvals.ts`). The guidance says:
+- His change is to the email, not to one field.
+- When the subject states something he changes in the body, or the reverse, pass both, revised
+  to agree.
+- Everything his change does not touch stays exactly as it is. "Keep everything else unchanged"
+  never keeps the old version of what he just changed.
+- Ask only when it is genuinely unclear whether a part is affected.
+
+This is model reasoning by design. There is no duration matching, keyword rule or
+classification stage. Body-version protection, `body_edits` and selective revision are
+unchanged.
+
+## 3. P1: unauthorised replacement of an existing draft (Test 22)
+
+### Evidence
+
+| Time (UTC) | Record | What happened |
+|---|---|---|
+| 18:42:23 | action 74, card 2680 | Draft `r-7968462803268278952` (work) to Hardik. Updated twice (Tests 18 and 19). |
+| ~21:45 | log `Approval action 74: status -> expired` | The card went stale (3 hours untouched, `DRAFT_STALE_MS`). |
+| 23:57:30 | action 75, card 2689 | Test 21 `update_draft` (11:30 am slot) re-registered the same draft, which gave it a new card and a new pending row. |
+| 23:59:25 | message 2516 | "Create a separate new email draft to Hardik … Do not modify the existing draft or send either email." |
+| 23:59:28 | draft_new_email, **completed** | Draft `r592584079883984488`, action 76, card 2692. Tool result: `… draft_id: r592584079883984488` + `Replaced your earlier draft to Hardik Singh.` |
+| | action 75 | `status = superseded`. Its card was edited to "Replaced your earlier draft to Hardik Singh. That draft was replaced by a newer one." with no buttons. |
+| 23:59:31 | message 2520 | The model repeated the code's notice, then claimed "the 11:30 am one stays as it was", contradicting the tool result. |
+| 00:01:20 | Test 23 | Only action 76 was in the pending set, so only one draft was shown. |
+| Gmail (read now) | `drafts.get` metadata | **Both drafts still exist** in the work mailbox's Drafts. `r-7968462803268278952`: "Availability tomorrow for a 20-minute discussion"; `r592584079883984488`: "Request for a 60-minute discussion next Friday". |
+
+So the original was **superseded locally, not deleted from Gmail**. Its row and card are
+closed, and Aadi no longer offers it, but the Gmail draft is intact, including its Test 21
+11:30 am body.
+
+### Root cause
+
+The implementation enforced the replacement; the model did not request it.
+`registerPendingDraft` (`src/db.ts`), which runs for every card, called
+`supersedeOverlappingDrafts(account, to)`. That closed every other pending draft in the same
+mailbox whose To shared any address with the new draft. This was the one-draft-per-recipient
+rule from 70fcac8 ("Keep one live email draft per recipient"), which had five enforcement
+points:
+
+- `registerPendingDraft`: superseded overlapping drafts on every new or refreshed card, and
+  superseded an older draft being edited if a newer one went to the same person;
+- `settleDraftDelivery`: on any delivery, superseded every other pending draft to the same
+  people;
+- `supersedeDraftIfReplaced`: at send time, refused to send an older card if a newer draft
+  went to the same people;
+- `olderDuplicateDrafts` / `reconcilePendingDrafts`: hid and then superseded older duplicates
+  in the pending lists, delivery claims, card taps, the expiry sweep and every queued card;
+- `showReplacedDrafts`: wrote "Replaced your earlier draft to …" into the tool result, the
+  new card and the old card.
+
+The schema has no constraint for this, and there is no Gmail-side deletion; it was purely this
+application logic.
+
+### Change
+
+Each draft is its own approval, identified by its Gmail draft id and mailbox:
+- `registerPendingDraft` touches only its own draft id. `settleDraftDelivery` closes only the
+  delivered draft. `supersedeDraftIfReplaced`, `reconcilePendingDrafts`,
+  `olderDuplicateDrafts`, `supersedeOverlappingDrafts`, `showReplacedDrafts` and the
+  notice plumbing (`onReplaced`, `replacementNotice`, `replacedDrafts`) are removed.
+- The pending lists (`listPendingPostedCards`, `listDraftsShownBefore`) and the delivery claim
+  no longer hide a draft because another one goes to the same people.
+- A draft leaves the pending set only through its own outcome: sent from its card or by id,
+  discarded by id, or expired.
+- Replacing a draft is explicit. When he asks for it, the model creates the new draft and then
+  discards the old one with `discard_pending_draft(draft_id)`. That is an existing,
+  owner-only, id-targeted tool that also deletes the Gmail draft. No new tool or argument.
+- Ambiguity is the model's to resolve from the records it already gets. PENDING DRAFTS lists
+  every draft with its id, To, Cc and subject. A send, change or discard picks a draft by what
+  he said (subject, content, or the card he replied to), and if more than one still fits it
+  asks, naming each by subject. Code still requires an explicit `draft_id` for update, send and
+  discard, and a reply to a card confirms only that card.
+- The discard confirmation names the subject ("Discarded the draft to Hardik Singh on '…'.")
+  so it says which of two drafts went.
+
+Duplicate execution is still prevented where it really is the same operation:
+- a Telegram update is processed once (`telegram_inbox` identity), and a started turn is never
+  re-run;
+- the dispatcher never runs the same write twice in a turn (`doneWrites`, `inflight`);
+- a repeated send command reuses its card (`command_key`);
+- a send to someone emailed in the last 30 minutes is held on its card;
+- the recipient delivery lock stops two concurrent sends to the same person.
+
+A new owner message asking for another draft is an intentional new draft.
+
+Legacy rows superseded under the old rule stay closed. A tap on such a card still answers
+"That draft was replaced by a newer one.", and `superseded` remains a valid status.
+
+## Architecture: before and after
+
+| Concern | Before | After |
+|---|---|---|
+| New draft to someone with a pending draft | Old draft superseded automatically; "Replaced your earlier draft" shown | Both pending, each with its own card |
+| Sending one of them | Every other draft to the same people superseded | Only the sent draft closes; a second send within 30 min is held by the recent-send card |
+| Editing an older draft when a newer one exists | Older draft superseded instead of refreshed | Older draft refreshed in place |
+| Replacing a draft | Implicit, by recipient overlap | Explicit: new draft plus `discard_pending_draft` by id, only when he asks |
+| Card actions | By card's action id (unchanged) | Same; no card can be closed by another draft |
+| A malformed email-write call later corrected | Failure line stayed; turn recorded failed | Resolved by its correction (later step, identifiers agree); no line; turn succeeded |
+| Revision guidance | Per field ("only the fields he asks to change") | Per change: subject and body revised to agree |
+
+## Changed files
+
+| File | Change |
+|---|---|
+| `src/db.ts` | Remove recipient-overlap supersession (`supersedeOverlappingDrafts`, `olderDuplicateDrafts`, `reconcilePendingDrafts`, `supersedeDraftIfReplaced`, helpers, `draftCardMessageIds`). `registerPendingDraft` returns `{ action? }`; `settleDraftDelivery` returns `void`; lists and the delivery claim stop filtering |
+| `src/approvals.ts` | Remove `showReplacedDrafts` / reconcile calls / send-time supersede / notice plumbing; Edit-tap revision instruction; discard confirmation names the subject |
+| `src/command_email.ts`, `src/security/command_send.ts` | Remove replacement-notice plumbing |
+| `src/tools/draft_new_email.ts`, `draft_reply.ts`, `update_draft.ts` | Remove replacement notices; `draft_new_email` description: separate drafts, explicit replacement, address-only `to`; `update_draft`: whole-draft revision |
+| `src/email_recovery.ts` | `UntargetedRefusal`, `untargetedRefusal`, `correctsRefusal`, `clearResolvedRecoveries` |
+| `src/agents/dispatch.ts` | Mark untargeted refusals; `correctedRefusal` on a completed email write |
+| `src/tool_executions.ts`, `src/turn_outcomes.ts` | `ToolExecution.untargeted`; docs for the new resolution rule |
+| `src/agent.ts` | Clear resolved recoveries when delegated runs are credited; comment |
+| `src/action_context.ts` | ACTIVE EMAIL instruction: whole-draft revision; other drafts to the same people are separate |
+| `prompts/system.md`, `prompts/agents/_core.md`, `prompts/agents/email.md` | Revision, separate-draft, ambiguity and address-only guidance |
+| `docs/Aadi_Handoff.md` | Draft identity and the correction rule |
+
+## Schema and migration
+
+None. No table, column, constraint or status changes. The `superseded` status stays valid for
+existing rows: production has 2 such rows, including action 75. Production has exactly one
+pending draft (action 76), so nothing previously hidden appears after deploy. No data is
+rewritten at startup: the startup and expiry-sweep reconcile that used to supersede duplicates
+is removed.
+
+**Draft `r-7968462803268278952`** (the 11:30 am version, Test 21) still exists in Gmail. Its
+Aadi row (75) stays `superseded` after deploy, and Aadi will not offer a card for it. This PR
+deliberately does not restore it; that is Vishnu's decision. It can be sent or deleted from
+Gmail directly, or its content drafted again through Aadi.
+
+## Limitations and risks
+
+1. **The correction rule pairs on identifiers, never on meaning.** Suppose a turn handles two
+   new emails, the first attempt for one carries only a name and is never corrected, and a
+   later completed call of the same tool and mailbox goes to someone else. That call then
+   withdraws the first one's line. The missing card shows it, and the model's reply must say it.
+   The rule applies only to argument refusals that never reached a target, never to a refusal
+   with a target, a policy refusal, an uncertain write, or a sibling call in the same step.
+2. **Issue 2 is model guidance.** Whether the subject is revised depends on the model reading
+   it; nothing in code checks the subject against the body (by design).
+3. **More cards can exist.** If the model wrongly calls `draft_new_email` for what was a
+   revision, a second card appears where the old rule would have silently closed the first. The
+   guidance says to use `update_draft` for any existing draft, including one created earlier in
+   the same turn. Sending is still per card, and a second send to the same person within 30
+   minutes is held.
+4. **`read_draft` without an id** still returns the most recent pending draft. "Show me the
+   draft" with several pending may need him to say which, or the model to read each from
+   PENDING DRAFTS.
+5. **Existing test scripts** (`scripts/test-command-send.ts`, `test-pending-drafts.ts` and others
+   that assert "Replaced your earlier draft" or one draft per recipient) encode the removed rule.
+   Per the PR constraints they were neither run nor modified. CI's `npm test` is expected to fail
+   on those assertions. `tsc --noEmit` passes.
+6. **Telegram card text is not stored.** The edited text of the superseded card (2689) is
+   reconstructed from code, not read back.
+
+## Manual validation plan (one scenario at a time)
+
+Use the work mailbox unless noted. Nothing is sent unless a scenario says so; tap Discard on
+test drafts at the end.
+
+1. **Draft creation, no contradiction.** "Draft an email to Hardik at Pinnacle asking for 20
+   minutes tomorrow. Don't send."
+   - *Expected:* one card, and no "I haven't been able to…" line.
+   - *Record:* if the log shows `draft_new_email` refused then completed, it should also show
+     `corrected an earlier refusal`.
+   - *Metrics:* `metric_turns.success = 1`.
+2. **Genuine failure still reported.** Ask for a draft to a person with no address anywhere.
+   - *Expected:* Aadi asks for the address or says it couldn't draft, and no card appears.
+3. **Subject and body consistency.** On a draft whose subject states the duration: "Change the
+   discussion to 20 minutes and remove the calendar-invite sentence. Keep everything else
+   unchanged."
+   - *Expected:* one `update_draft` with both subject and `body_edits`, with subject and body
+     agreeing.
+   - *Unchanged:* every other sentence, the recipients, the mailbox and the signature.
+4. **Unrelated change leaves the subject alone.** "Add 'Looking forward to it' at the end."
+   - *Expected:* body only; the subject stays the same.
+5. **Two independent drafts.** With draft A pending to Hardik: "Create a separate new draft to
+   Hardik asking for 60 minutes next Friday; I'll share a presentation beforehand. Don't modify
+   the existing draft or send either."
+   - *Expected:* a second card, with no "Replaced…" line anywhere and A's card unchanged.
+   - *Follow-up:* "Show me all pending drafts to Hardik" lists both, with subjects and full
+     contents.
+6. **Edit one, not the other.** "In the 60-minute draft, change Friday to Thursday."
+   - *Expected:* only that draft and its card change; A is byte-for-byte as before (check with
+     `read_draft`).
+7. **Ambiguous reference.** With both pending: "Change the draft to Hardik to 4 pm."
+   - *Expected:* Aadi asks which one, naming each by subject, and changes nothing until he
+     answers.
+8. **Card targeting.** Tap Edit on A's card and give a change.
+   - *Expected:* only A changes.
+   - *Send variant (if desired):* tap Send on A's card; only A is sent, B stays pending.
+     Sending B shortly after is held by the recent-send warning card.
+9. **Discard one, not the other.** "Discard the 60-minute draft to Hardik."
+   - *Expected:* "Discarded the draft to Hardik Singh on 'Request for a 60-minute discussion
+     …'."
+   - *Unchanged:* A's card stays pending.
+10. **Duplicate execution.** Forward or re-send nothing. Instead, check in the log that one
+    message produced one `draft_new_email` write and one card. A repeated identical request in a
+    new message is a new draft by design.
+11. **Explicitly authorised replacement.** "Replace the draft to Hardik with a new one asking
+    for 30 minutes on Monday."
+    - *Expected:* a new card, then "Discarded the draft to Hardik Singh on '…'" for the old one.
+    - *Gmail:* the old Gmail draft is deleted.
+    - *Unchanged:* no other draft is touched.
+12. **Cross-agent calendar to email (Test 21 regression).** "Check my calendar for Friday and
+    suggest three 20-minute slots", then "Update the existing draft to Hardik and propose the
+    second slot. Keep everything else unchanged."
+    - *Expected:* the slot is added to that draft by `body_edits`, the fallback paragraph is
+      preserved, and the subject changes only if it stated the time.
+13. **Legacy superseded card.** Tap Send on the old card 2689, if it is still visible.
+    - *Expected:* "That draft was replaced by a newer one." and nothing sent.
