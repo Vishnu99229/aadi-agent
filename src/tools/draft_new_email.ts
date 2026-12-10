@@ -24,7 +24,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "draft_new_email",
   description:
-    "Create a new standalone Gmail draft (not a reply to any thread). Set send_immediately true only when Vishnu explicitly asked to send in this chat turn; that sends now with no approval card. If he asked to draft, omit send_immediately so he gets Send / Edit / Discard. Default recipients: external (non-epicode.in) in To, epicode.in colleagues in Cc. If more than one external company is present, put the prospect (matched account or the person Vishnu named) in To and other externals in Cc. Pass cc yourself when you already split them; otherwise the tool splits a mixed To list using the subject as the hint. To recreate a draft he discarded, pass recreate_discarded_draft: the new draft always waits for his Send tap.",
+    "Create a new standalone Gmail draft (not a reply to any thread). Set send_immediately true only when Vishnu explicitly asked to send in this chat turn; that sends now with no approval card. If he asked to draft, omit send_immediately so he gets Send / Edit / Discard. Default recipients: external (non-epicode.in) in To, epicode.in colleagues in Cc. If more than one external company is present, put the prospect (matched account or the person Vishnu named) in To and other externals in Cc. Pass cc yourself when you already split them; otherwise the tool splits a mixed To list using the subject as the hint. To recreate a draft he discarded, pass recreate_discarded_draft: the new draft always waits for his Send tap. Every call is a separate new draft with its own card: it never replaces, changes or closes another draft, even one to the same people. To change an existing draft (one created earlier in this turn included), call update_draft on its draft_id instead. Replace an earlier draft only when he asks for that: create this one, then discard that one with discard_pending_draft by its draft_id.",
   inputSchema: {
     type: "object",
     properties: {
@@ -34,7 +34,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       to: {
         type: "string",
         description:
-          "Recipient email address(es), comma-separated. Use addresses Vishnu gave or that you found in his mail; never guess one.",
+          "Recipient email address(es), comma-separated. Use addresses Vishnu gave or that you found in his mail; never guess one. A name is not an address: for a person he named, find the address first (resolve_contact or search_emails) and ask him if that finds none or several.",
       },
       cc: {
         description:
@@ -219,14 +219,13 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
       cardNote = sent.message;
     }
     if (sent.ok) {
-      return [`Sent to ${toHeader}.`, sent.replacementNotice].filter(Boolean).join("\n");
+      return `Sent to ${toHeader}.`;
     }
     if (sent.reason === "unconfirmed") {
       return noteEmailFailure(new EmailOperationError(sent.message, "write_unconfirmed", { draftId, account: account.id, recipient: toHeader }));
     }
   }
 
-  let replacementNotice = "";
   await queueDraftApproval({
     draftId,
     threadId: null,
@@ -236,7 +235,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     body,
     googleAccount: account.id,
     ...(signature ? { signature } : {}),
-  }, { onReplaced: (notice) => { replacementNotice = notice; } });
+  });
   if (turn.confirmation) {
     linkPublishedDraft({
       chatId: turn.confirmation.chatId,
@@ -254,7 +253,6 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     recreation
       ? `Recreated from discarded draft ${recreation.draftId} as a new draft with its own Send card. The discarded draft and its approval stay closed.${values.send_immediately === true ? " It was not sent: a recreated draft always waits for his Send tap." : ""}`
       : "",
-    replacementNotice,
     greetingNote,
   ].filter(Boolean).join("\n");
 }

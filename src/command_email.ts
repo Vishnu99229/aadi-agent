@@ -48,7 +48,6 @@ import {
   latestDraftAction,
   scheduledSendByKey,
   cardRecipientsForMessage,
-  type PendingAction,
   type RecentSendAcknowledgements,
 } from "./db.js";
 import { formatMailbox, formatMailboxList } from "./draft_recipients.js";
@@ -84,14 +83,14 @@ import { installCaptionEditFallback, installOutgoingTextGuard } from "./telegram
 import { assertTestSeam } from "./test_seam.js";
 import {
   awaitRecipientDelivery, DRAFT_REPLACED, DRAFT_REREAD_FAILED,
-  queueDraftApproval, RECIPIENT_SEND_UNCONFIRMED, repostPendingCard, showReplacedDrafts,
+  queueDraftApproval, RECIPIENT_SEND_UNCONFIRMED, repostPendingCard,
 } from "./approvals.js";
 import { holdForVoiceNote } from "./voice_cards.js";
 import { sameConversation } from "./subject_logic.js";
 import type { ToolTurn } from "./tools/index.js";
 import {
   emailCardAcknowledgement, emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure,
-  noteEmailNotice, noteEmailTarget, outcomeRecipient, recordEmailOutcome, requireWritableEmailTurn, sentOutcomeLine, trackEmailProviderWrite,
+  noteEmailTarget, outcomeRecipient, recordEmailOutcome, requireWritableEmailTurn, sentOutcomeLine, trackEmailProviderWrite,
 } from "./email_outcomes.js";
 
 const CHOICE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -410,7 +409,6 @@ async function showSendCard(input: {
   }
   const signature = signaturePlainText(signatureHtml);
   let actionId: number;
-  let replacementNotice = "";
   try {
     actionId = await queueDraftApproval({
       draftId,
@@ -421,7 +419,7 @@ async function showSendCard(input: {
       body: input.body,
       googleAccount: input.account.id,
       ...(signature ? { signature } : {}),
-    }, { commandKey: input.key, onReplaced: (notice) => { replacementNotice = notice; } });
+    }, { commandKey: input.key });
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Command send: card post failed (${errorType})`);
@@ -435,10 +433,10 @@ async function showSendCard(input: {
         "The draft is saved, but its card wasn't shown. Read the saved draft before requesting its card.";
     if (!uncertain && saved?.status !== "superseded") noteEmailFailure(new EmailOperationError(text, "card_not_shown",
       { draftId, account: input.account.id, recipient: input.toHeader }));
-    return { text: [text, replacementNotice].filter(Boolean).join("\n"), result: uncertain ? "unknown" : "not_sent", recoverable: saved?.status !== "superseded" };
+    return { text, result: uncertain ? "unknown" : "not_sent", recoverable: saved?.status !== "superseded" };
   }
   if (latestDraftAction(draftId, input.account.id)?.status === "superseded") {
-    return { text: [DRAFT_REPLACED, replacementNotice].filter(Boolean).join("\n"), result: "not_sent" };
+    return { text: DRAFT_REPLACED, result: "not_sent" };
   }
   if (input.confirmation) {
     linkPublishedDraft({
@@ -457,7 +455,7 @@ async function showSendCard(input: {
   noteEmailFailure(new EmailOperationError(approval, "approval_required",
     { draftId, account: input.account.id, recipient: input.toHeader }));
   return {
-    text: [approval, replacementNotice].filter(Boolean).join("\n"),
+    text: approval,
     hint: "Nothing has been sent. He has the card; answer in one short line.",
     cardActionId: actionId,
     shown: true,
@@ -668,7 +666,6 @@ export async function writeAndSend(
     return { text: "Not sent: another email to that recipient is already going out.", result: "cancelled", recoverable: true };
   }
   let messageId: string;
-  let replacedDrafts: PendingAction[];
   let unconfirmed = false;
   try {
     // Another mailbox could have delivered while this command waited.
@@ -700,7 +697,7 @@ export async function writeAndSend(
       thread_id: threadId, subject, intent: "send", draft_id: request.draftId,
     });
     unconfirmed = true;
-    ({ messageId, replacedDrafts } = await trackEmailProviderWrite(() => sendCommandEmail({
+    ({ messageId } = await trackEmailProviderWrite(() => sendCommandEmail({
       decision,
       key,
       confirmation,
@@ -766,8 +763,6 @@ export async function writeAndSend(
 
   recordEmailOutcome(`send:${account.id}:${messageId}`, sentOutcomeLine(toHeader, new Date().toISOString(), subject));
   markRecipientsKnown([...to, ...cc].map((item) => item.email));
-  const replacementNotice = await showReplacedDrafts(replacedDrafts);
-  noteEmailNotice(replacementNotice);
   const lines = [
     `Sent to ${toHeader}.`,
     ...(ccHeader ? [`Cc: ${ccHeader}`] : []),
@@ -775,7 +770,6 @@ export async function writeAndSend(
     ...(newConversation ? ["Sent as a new conversation, because the subject no longer matches the thread."] : []),
     ...(leftOff.length > 0 ? [`Left off the thread: ${formatMailboxList(leftOff)}`] : []),
     ...(options.note ? [options.note] : []),
-    ...(replacementNotice ? [replacementNotice] : []),
   ];
   const summary = lines.join("\n");
   try {

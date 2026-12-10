@@ -14,9 +14,14 @@
  * Anything else leaves the failure standing: a call identified only by a description (a
  * reminder's text, an event's title, a person or account name) is never linked. An
  * uncertain call is never resolved: it may have happened outside. Email writes keep their
- * own retry_of validation (email_recovery).
+ * own retry_of validation (email_recovery), and one more rule of their own: an email write
+ * refused on its arguments before it reached any target (it named no operation, wrote
+ * nothing, left nothing in doubt) is resolved by the first later-step call of the same tool
+ * that completed a write agreeing with every identifier the refused call carried
+ * (email_recovery.correctsRefusal).
  */
 import { randomUUID } from "node:crypto";
+import type { UntargetedRefusal } from "./email_recovery.js";
 import type { ToolStatus } from "./receipt.js";
 
 /** One dispatched call, as the dispatcher recorded it. */
@@ -32,6 +37,8 @@ export interface ToolExecution {
   status: ToolStatus;
   /** The execution id of the later call that resolved this one. */
   resolvedBy?: string;
+  /** Set when an email write was refused on its arguments before reaching any target. */
+  untargeted?: UntargetedRefusal;
 }
 
 interface RetryLink {

@@ -232,6 +232,66 @@ export function clearLinkedRecoverableFailure(
   return resolved;
 }
 
+/**
+ * What an email write refused on its arguments carried, when it stopped before reaching any
+ * target: the tool threw before it resolved a recipient, draft or message, wrote nothing and
+ * left nothing in doubt (draft_new_email given a name instead of an address, a missing
+ * subject). Such a call names no operation of its own. Only the identifiers it did carry are
+ * kept, to be checked against a later call: never a name, subject or other description.
+ */
+export interface UntargetedRefusal {
+  /** The agent-loop step it ran in. */
+  iteration: number;
+  /** The mailbox it named, when it named one. */
+  account?: "work" | "personal";
+  /** The draft or message id it named, when it named one. */
+  recordId?: string;
+  /** The recipient addresses it named (lower case); a name carries none. */
+  addresses: string[];
+}
+
+export function untargetedRefusal(input: unknown, iteration: number): UntargetedRefusal {
+  const account = textField(input, "account");
+  const recordId = textField(input, "draft_id") ?? textField(input, "email_id");
+  const values = input as { to?: unknown; cc?: unknown } | null;
+  const headers = [...(requestedRecipients(values?.to) ?? []), ...(requestedRecipients(values?.cc) ?? [])];
+  const addresses = [...new Set(headers.flatMap((header) => parseAddressList(header).map(({ email }) => email.toLowerCase())))];
+  return {
+    iteration,
+    ...(account === "work" || account === "personal" ? { account } : {}),
+    ...(recordId ? { recordId } : {}),
+    addresses,
+  };
+}
+
+/**
+ * Whether a completed write of the same tool is the correction of an untargeted refusal: it
+ * ran on a later step of the same agent loop (after the model read the refusal, so not a
+ * sibling planned beside it), and every identifier the refused call carried agrees with the
+ * target this call wrote to: its mailbox, its draft or message id, each address it named.
+ * What the refused call never named cannot disagree. Pure: the caller pairs one refusal with
+ * one completed call, oldest first.
+ */
+export function correctsRefusal(refusal: UntargetedRefusal, iteration: number, current: EmailExecutionTarget): boolean {
+  const target = current.resolved;
+  if (!target || iteration <= refusal.iteration) return false;
+  if (refusal.account && refusal.account !== target.account) return false;
+  if (refusal.recordId && refusal.recordId !== target.draft_id && refusal.recordId !== target.email_id) return false;
+  const reached = new Set([...target.to, ...target.cc, ...(target.bcc ?? [])].map((email) => email.toLowerCase()));
+  return refusal.addresses.every((email) => reached.has(email));
+}
+
+/**
+ * Drop the recoveries of executions the dispatcher resolved (a validated retry_of link or a
+ * corrected untargeted refusal), so a journal they were credited into stops showing them.
+ * A recovery still in doubt (read_only) is never dropped.
+ */
+export function clearResolvedRecoveries(journal: EmailTurnOutcomes, operations: readonly string[]): void {
+  for (const operation of operations) {
+    if (journal.recoveries.get(operation)?.read_only === false) journal.recoveries.delete(operation);
+  }
+}
+
 /** Dispatch-only retry pointer: names the prior recovery operation (execution id). */
 export function retryOfFromInput(input: unknown): string | undefined {
   if (!input || typeof input !== "object") return undefined;
