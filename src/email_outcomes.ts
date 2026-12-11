@@ -287,6 +287,9 @@ export class EmailOperationError extends Error {
       choiceId?: number;
       lookup?: "sent" | "drafts";
     } = {},
+    /** What Vishnu reads when `message` is written for the model; the tool result keeps
+     *  `message`. Unset: he reads `message` as written. */
+    readonly ownerText?: string,
   ) {
     super(message);
     this.name = "EmailOperationError";

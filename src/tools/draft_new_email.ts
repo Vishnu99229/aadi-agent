@@ -1,5 +1,5 @@
 import { newEmailBoundary, newEmailIntentField, newEmailIntentProblem, sentEmailBoundary } from "../sent_email_reference.js";
-import { recreateDiscardedDraftField, recreationBoundary, recreationEvidenceRefusal, type BoundRecreation } from "../draft_recreation.js";
+import { recreateDiscardedDraftField, recreationBoundary, recreationCallText, recreationEvidenceRefusal, type BoundRecreation } from "../draft_recreation.js";
 import type { LlmTool } from "../llm.js";
 import {
   queueDraftApproval,
@@ -67,7 +67,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       recipient_names: recipientNamesField,
       greeting: {
         ...greetingField,
-        description: `${greetingField.description} Always pass it (or "") rather than writing a greeting into body. For an exact recreation the card is used as it was, greeting included.`,
+        description: `${greetingField.description} Always pass it (or "") rather than writing a greeting into body. A recreation (recreate_discarded_draft) splits the card's text the same way: its greeting line here ("" when it has none), the rest of its body in body. The new draft is the card's text exactly, greeting included.`,
       },
       requested_greeting: requestedGreetingField,
     },
@@ -104,9 +104,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     const bound = recreationBoundary(turn, values.recreate_discarded_draft, {
       to: selectedTo, cc: values.cc === undefined ? undefined : copyHeaders,
       subject: values.subject,
-      body: typeof values.greeting === "string" && values.greeting.trim() && typeof values.body === "string"
-        ? `${values.greeting.trim()}\n\n${values.body}`
-        : values.body,
+      body: recreationCallText(values.greeting, values.body),
       account: values.account === "personal" ? "personal" : "work",
     });
     if ("refused" in bound) return bound.refused;
