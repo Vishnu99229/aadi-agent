@@ -15,6 +15,7 @@ import {
   getPendingActionForDraft,
   latestDraftAction,
   listDraftsShownBefore,
+  listApprovalCardsSince,
   listPendingPostedCards,
   setPendingActionDraftMeta,
   setPendingActionTelegramMessage,
@@ -58,6 +59,7 @@ import { plainTextBody, stripSignature } from "./google/mail.js";
 import { collectAttachmentParts } from "./gmail_attachments.js";
 import { evaluateCommandSendGate } from "./security/command_send.js";
 import { assertTestSeam } from "./test_seam.js";
+import { messageTime } from "./chat_history.js";
 import {
   definitelyRejectedWrite, emailOutcomeTime, emailProviderWrite, EmailOperationError,
   currentEmailTurn, noteEmailFailure, noteEmailNotice, noteEmailTarget, oneLine, outcomeRecipient, recordEmailOutcome,
@@ -321,6 +323,37 @@ function isStale(action: PendingAction): boolean {
  *  (a stale card expires the next time it is touched). Each draft is its own card. */
 export function cardsAwaitingApproval(): PendingAction[] {
   return listPendingPostedCards().filter((action) => !isStale(action));
+}
+
+/** When a card's approval lapses by the rule isStale applies: 3 hours after a draft's last
+ *  change, 24 hours after an event card was made. */
+export function approvalLapsesAtMs(action: PendingAction): number {
+  return action.type === "create_event"
+    ? sqliteTimeMs(action.created_at) + 24 * 60 * 60 * 1000
+    : touchedAtMs(action) + DRAFT_STALE_MS;
+}
+
+const RECENT_OUTCOME_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** At most this many recent outcomes are listed: the latest ones. */
+const RECENT_OUTCOMES = 6;
+
+/**
+ * The cards made in the last day that no longer wait for his tap, from records, oldest
+ * first: sent, discarded, cancelled, replaced, created or expired, and a posted card whose
+ * approval has lapsed but is not yet swept. Only each draft's latest card: an older card of
+ * the same draft is not that draft's state now.
+ */
+export function recentlyClosedCards(now = new Date()): PendingAction[] {
+  const since = new Date(now.getTime() - RECENT_OUTCOME_WINDOW_MS).toISOString().replace("T", " ").slice(0, 19);
+  const cards = listApprovalCardsSince(since);
+  const latest = new Map<string, number>();
+  for (const card of cards) {
+    if (card.draft_id) latest.set(`${card.google_account}:${card.draft_id}`, card.id);
+  }
+  return cards.filter((card) =>
+    (!card.draft_id || latest.get(`${card.google_account}:${card.draft_id}`) === card.id) &&
+    (card.status !== "pending" || (card.telegram_message_id !== null && isStale(card))),
+  ).slice(-RECENT_OUTCOMES);
 }
 
 function callbackMessageText(ctx: Context): string {
@@ -1538,7 +1571,7 @@ export function formatPendingDraftContext(
         : "",
     ].filter(Boolean);
     const mark = marks.length > 0 ? `  [${marks.join("; ")}]` : "";
-    return `${index + 1}. draft_id=${action.draft_id ?? "unknown"}  To: ${action.to_header?.trim() || "(unknown)"}  Cc: ${action.cc_header?.trim() || "(none)"}  Subject: ${action.subject?.trim() || "(none)"}  updated: ${sqliteUtc(action.updated_at || action.created_at)}${mark}`;
+    return `${index + 1}. draft_id=${action.draft_id ?? "unknown"}  To: ${action.to_header?.trim() || "(unknown)"}  Cc: ${action.cc_header?.trim() || "(none)"}  Subject: ${action.subject?.trim() || "(none)"}  updated: ${messageTime(action.updated_at || action.created_at) || sqliteUtc(action.updated_at || action.created_at)}${mark}`;
   });
   const count = shown.length === 1 ? "1 email draft is" : `${shown.length} email drafts are`;
   const replied = repliedDraftForTurn(confirmation.chatId, confirmation.messageId);

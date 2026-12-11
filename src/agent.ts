@@ -834,12 +834,13 @@ async function runAgentLoop(
   // rows; a specialist's window, also after a hand-off, has references instead.
   const dynamicContext = (summary: string, refs: readonly string[], agent = specialist, records = ""): string => [
       `Current date and time in ${TIME_ZONE}: ${formatCurrentTime()}`,
-      sendIntentContext(options.sendConfirmation),
       "Report a delivery as new only after a send succeeded in this turn. When a mail lookup shows an earlier delivery, answer about that message and its date.",
       config.sendOnCommandEnabled && (!agent || agent.usesCommandTools())
         ? SEND_ON_COMMAND_NOTE
         : "",
       options.extraContext ?? "",
+      // The drafts' own list sits with the approvals and open email above: one current state.
+      sendIntentContext(options.sendConfirmation),
       options.voiceAnswer === "voice"
         ? VOICE_ANSWER_NOTE
         : options.voiceAnswer === "spoken"
@@ -851,7 +852,7 @@ async function runAgentLoop(
       "If Vishnu asked a specific question about a document or photo, answer only that question. Do not dump a full summary unless he asked for a summary.",
       memories,
       summary
-        ? `Summary of older conversation, before the recent messages. It is history: a task, draft or question in it is not open unless the current state above lists it, and the recent messages and current records come first when they differ:\n${summary}`
+        ? `Summary of older conversation, before the recent messages. It is history: a task, draft or question in it is not open unless the current state above lists it, an outcome recorded above (sent, discarded, expired) replaces what it says about that item, and the recent messages and current records come first when they differ:\n${summary}`
         : "",
       records,
       refs.length > 0

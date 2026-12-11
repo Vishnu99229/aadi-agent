@@ -2416,6 +2416,16 @@ export function listPendingPostedCards(): PendingAction[] {
   ).all() as PendingAction[];
 }
 
+/** Every approval card made since `since` (SQLite UTC "YYYY-MM-DD HH:MM:SS"), whatever its
+ *  status, oldest first. */
+export function listApprovalCardsSince(since: string): PendingAction[] {
+  return db.prepare(
+    `SELECT ${PENDING_ACTION_COLUMNS} FROM pending_actions
+     WHERE type IN ('send_draft', 'create_event') AND created_at >= ?
+     ORDER BY id`,
+  ).all(since) as PendingAction[];
+}
+
 /** Pending email drafts whose approval card was posted before `messageId`.
  *  Telegram message ids in a chat only grow, so a lower card id means Vishnu
  *  saw the card before he sent that message. Newest card first. */

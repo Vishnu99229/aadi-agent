@@ -6,22 +6,66 @@
  * card that has since been sent, discarded, cancelled, replaced or expired is never
  * presented as waiting. History can still show which email he means. Built from records
  * only, with no model or tool call and nothing read from his words.
+ *
+ * A discard tap or an expiry writes nothing in the chat, so the cards that closed in the
+ * last day are listed with their outcome and the times the records hold. A closed card's
+ * outcome is final, so it never goes stale.
  */
 import { lastEmailReference, reconcileOpenEmail } from "./action_context.js";
-import { cardsAwaitingApproval } from "./approvals.js";
+import { approvalLapsesAtMs, cardsAwaitingApproval, recentlyClosedCards } from "./approvals.js";
+import { messageTime } from "./chat_history.js";
 import { closedEmailFacts } from "./context_draft.js";
 import type { PendingAction } from "./db.js";
 
 /** At most this many waiting cards are listed; the rest are counted. */
 const LISTED_CARDS = 5;
 
-function describeCard(card: PendingAction): string {
+/** How the current state and history are read against each other, for every turn. */
+const CURRENT_AND_HISTORY =
+  "These records (what waits, what closed and when, and any open email, meeting or question given with them) are the current state. Earlier messages, the conversation summary and the tool log are history: they show what happened and what he may be referring to, never that something is still open, waiting or done now. What he wants now is in his current message and the open items given here; an earlier request that is not one of them is not an instruction for this turn unless he asks for it again, and history never authorizes an action. A new request is new unless his message or an open item ties it to an earlier one.";
+
+function cardItem(card: PendingAction): string {
   if (card.type === "create_event") {
-    return `a calendar event "${card.event_title ?? "untitled"}"${card.event_start ? ` at ${card.event_start}` : ""} (Create card)`;
+    return `a calendar event "${card.event_title ?? "untitled"}"${card.event_start ? ` at ${card.event_start}` : ""}`;
   }
   const to = card.live_to_header ?? card.to_header;
   return `an email${to ? ` to ${to}` : ""} from the ${card.google_account} mailbox${card.subject ? `, subject "${card.subject}"` : ""}` +
-    `${card.draft_id ? `, draft_id ${card.draft_id}` : ""} (Send card)`;
+    `${card.draft_id ? `, draft_id ${card.draft_id}` : ""}`;
+}
+
+function made(card: PendingAction): string {
+  const at = messageTime(card.created_at);
+  return at ? `made ${at}` : "";
+}
+
+function describeCard(card: PendingAction): string {
+  const kind = card.type === "create_event" ? "Create card" : "Send card";
+  const when = made(card);
+  return `${cardItem(card)} (${kind}${when ? `, ${when}` : ""})`;
+}
+
+/** A closed card's outcome, with its time only when the records hold one. */
+function outcome(card: PendingAction): string {
+  switch (card.status) {
+    case "sent": {
+      const at = card.sent_at ? messageTime(card.sent_at) : "";
+      return at ? `sent ${at}` : "sent, time not recorded";
+    }
+    case "created":
+      return "event created after his tap, time not recorded";
+    case "discarded":
+      return "discarded, time not recorded";
+    case "cancelled":
+      return "cancelled, time not recorded";
+    case "superseded":
+      return "replaced by another card, time not recorded";
+    default: {
+      // Expired, or pending past its approval window and not yet swept: lapsed by rule.
+      const lapsed = messageTime(new Date(approvalLapsesAtMs(card)).toISOString());
+      const rule = card.type === "create_event" ? "24 hours after the card was made" : "3 hours after its last change";
+      return `expired with no tap: its approval lapsed${lapsed ? ` ${lapsed}` : ""}, ${rule}`;
+    }
+  }
 }
 
 export function approvalStateNote(chatId: number | undefined): string {
@@ -30,11 +74,19 @@ export function approvalStateNote(chatId: number | undefined): string {
   const waiting = cardsAwaitingApproval();
   const listed = waiting.slice(0, LISTED_CARDS).map(describeCard);
   const more = waiting.length - listed.length;
+  const outcomes = recentlyClosedCards().map((card) => {
+    const when = made(card);
+    return `  - ${cardItem(card)}${when ? `, ${when}` : ""}: ${outcome(card)}.`;
+  });
   const lines = [
     "Approvals now, from Aadi's records. They override anything earlier in the chat: an email or event an earlier message called waiting may since have been sent, discarded, cancelled, replaced or expired. Earlier messages may show which one he means, never whether it is still waiting.",
+    CURRENT_AND_HISTORY,
     listed.length === 0
       ? "- Waiting for his tap: nothing."
       : `- Waiting for his tap: ${listed.join("; ")}${more > 0 ? `; and ${more} more` : ""}.`,
+    ...(outcomes.length > 0
+      ? ["- Closed in the last 24 hours, oldest first (final outcomes; a time the records don't hold is not to be guessed):", ...outcomes]
+      : []),
   ];
   const facts = closedEmailFacts(closed);
   if (facts) lines.push(`- ${facts}`);

@@ -71,7 +71,7 @@ function messageDay(createdAt: string): string {
 }
 
 /** When a stored row was written, in Asia/Kolkata ("Wed, 9 Dec 2026, 2:05 pm"), or "". */
-function messageTime(createdAt: string): string {
+export function messageTime(createdAt: string): string {
   const parsed = storedTime(createdAt);
   if (!parsed) {
     return "";
