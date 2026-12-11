@@ -1,6 +1,6 @@
 import { google, type calendar_v3 } from "googleapis";
 import { focusBookedMeeting, getPendingAction, matchOwnerSupplied } from "./action_context.js";
-import { rememberContactChoice } from "./contacts.js";
+import { rememberOwnerSuppliedAddress } from "./contacts.js";
 import { nameTokens } from "./command_logic.js";
 import { namesFuzzyEqual } from "./contact_logic.js";
 import { listCalendarEventRefs, type CalendarEventRefRecord } from "./db.js";
@@ -625,7 +625,7 @@ export async function changeMeetingAttendees(input: MeetingAttendeeChange): Prom
     if (typed) {
       const email = typed[0].toLowerCase();
       const local = email.split("@")[0]?.replace(/[._]+/g, " ").trim() || email;
-      rememberContactChoice(local, { name: local, emails: [email], sources: ["known"] });
+      rememberOwnerSuppliedAddress(email);
       return { email, name: local };
     }
     const found = matchOwnerSupplied(input.chatId, name, now);
