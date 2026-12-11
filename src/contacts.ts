@@ -443,6 +443,28 @@ export function rememberContactChoice(query: string, contact: Contact): void {
   rememberCanonical(query, contact, true);
 }
 
+/**
+ * Keeps an address Vishnu typed or pasted himself, named by its local part ("priya.sharma@…"
+ * as "priya sharma"), so a later turn still finds it as an address he gave. That name is not a
+ * record of who the address is, and the address is not his answer to "which one?": no contact
+ * choice is saved, and a stored contact is never changed. When a contact already holds this
+ * address or this name, nothing is written; the conversation keeps the address it was typed in.
+ */
+export function rememberOwnerSuppliedAddress(email: string): void {
+  const address = email.trim().toLowerCase();
+  const name = address.split("@")[0]?.replace(/[._]+/g, " ").trim() || address;
+  const key = nameKey(name);
+  if (!key || !address.includes("@")) {
+    return;
+  }
+  for (const row of listCanonicalContacts()) {
+    if (row.name_key === key || contactFromCanonical(row)?.emails.includes(address)) {
+      return;
+    }
+  }
+  rememberCanonical(name, { name, emails: [address], sources: ["known"] }, true);
+}
+
 function uniqueFuzzyCorrection(query: string): string | undefined {
   const tokens = nameTokens(query);
   const first = tokens[0];

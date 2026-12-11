@@ -1,7 +1,7 @@
 import { addressIn, nameTokens } from "./command_logic.js";
 import { ACTIVE_BODY_LIMIT, draftBodyPreview, draftBodyVersion } from "./draft_body.js";
 import { namesFuzzyEqual } from "./contact_logic.js";
-import { rememberContactChoice } from "./contacts.js";
+import { rememberOwnerSuppliedAddress } from "./contacts.js";
 import {
   deletePendingActionContext,
   emailDeliveryUnsettled,
@@ -824,7 +824,8 @@ export function activeEditableEmail(pending: PendingAction | undefined): Pending
  * address he gave. Recognising an address or a phone number is data parsing. What he wants
  * done with them, and every change to an open draft, meeting or reminder, is the model's
  * reading of his whole message, carried out by the owning tools with their own checks.
- * Forwarded text must not be passed here.
+ * A typed address never changes a stored contact (its name, addresses, sources or
+ * confirmation). Forwarded text must not be passed here.
  */
 export function recordOwnerSuppliedContacts(
   chatId: number,
@@ -842,8 +843,7 @@ export function recordOwnerSuppliedContacts(
     return;
   }
   for (const email of emails) {
-    const local = email.split("@")[0]?.replace(/[._]+/g, " ").trim() || email;
-    rememberContactChoice(local, { name: local, emails: [email], sources: ["known"] });
+    rememberOwnerSuppliedAddress(email);
   }
   const base = shell(chatId, now, getPendingAction(chatId, now));
   let supplied = [...(base.ownerSupplied ?? [])];
