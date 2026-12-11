@@ -25,7 +25,9 @@
  * A reference that cannot be bound safely (unknown, still pending, sent, forgotten, only
  * partly recorded, different people or content) creates nothing and says why. Each refusal
  * carries an explicit terminal reason, so the same write is not retried this turn with
- * other evidence (the dispatcher's existing rule for grounding evidence).
+ * other evidence (the dispatcher's existing rule for grounding evidence). That reason is
+ * written for the model and stays its tool result; Vishnu reads a short line of his own
+ * (the error's owner text): what did not happen and, when the records say, why.
  */
 import { parseAddressList } from "./address_list.js";
 import { cardsAwaitingApproval } from "./approvals.js";
@@ -38,7 +40,7 @@ import type { ToolTurn } from "./tools/index.js";
 
 export const recreateDiscardedDraftField = {
   type: "object",
-  description: "Only when his current message, read as a whole, asks you now to recreate (redo, restore, bring back) an email draft he discarded in this chat. Read all of it before deciding: a negation, a condition, a later correction, a hypothetical question, or someone else's words he quotes or forwards is not that request. If it is unclear whether he wants it recreated now, ask him and write nothing. It names the draft: pass the To, Cc, account, subject and body exactly as its card last showed them. It is how a recreation shows which draft and which people he means, so it needs no new_email_intent; evidence passed there as well must hold up on its own, or nothing is drafted. The old card authorizes nothing: this makes a new draft with a new Send card and never sends.",
+  description: "Only when his current message, read as a whole, asks you now to recreate (redo, restore, bring back) an email draft he discarded in this chat. Read all of it before deciding: a negation, a condition, a later correction, a hypothetical question, or someone else's words he quotes or forwards is not that request. If it is unclear whether he wants it recreated now, ask him and write nothing. It names the draft: pass the To, Cc, account and subject exactly as its card last showed them, and its text split as for any new draft: the card's greeting line as greeting (\"\" when it has none) and everything after that line, unchanged, as body. It is how a recreation shows which draft and which people he means, so it needs no new_email_intent; evidence passed there as well must hold up on its own, or nothing is drafted. The old card authorizes nothing: this makes a new draft with a new Send card and never sends.",
   properties: {
     draft_id: { type: "string", description: "The discarded draft's draft_id, as recorded with its card in this chat (\"draft <id>\") or in the most recent closed email record." },
     owner_message: { type: "string", description: "His whole current message, copied unchanged: every sentence, including any negation, condition or correction. Not an excerpt, not an earlier message, not a forwarded message, and not the earlier message he replied to. Code checks only that this is his whole current message; whether it asks for a recreation now is your reading of all of it." },
@@ -62,14 +64,30 @@ const normalLine = (text: string): string => text.replace(/\s+/g, " ").trim();
 /** A whole message, compared as text: Unicode form and whitespace aside, nothing else changes. */
 const wholeMessage = (text: string): string => normalLine(text.normalize("NFC"));
 
+/**
+ * The email text a recreation call names, composed as every new draft is: its greeting line,
+ * a blank line, then its body. When the body already opens with that same greeting line (the
+ * card's text copied whole, greeting included), it is taken as it is, so the greeting is not
+ * counted twice. Nothing else changes: the result must still equal the card exactly.
+ */
+export function recreationCallText(greeting: unknown, body: unknown): unknown {
+  if (typeof greeting !== "string" || !greeting.trim() || typeof body !== "string") return body;
+  const opening = normalBody(body).split("\n", 1)[0] ?? "";
+  return normalLine(opening) === normalLine(greeting) ? body : `${greeting.trim()}\n\n${body}`;
+}
+
+/** His line when a recreation stops on the call itself (its arguments or evidence): what
+ *  happened to that attempt. The model gets the reason as its tool result. */
+const ATTEMPT_STOPPED = "An attempt to recreate the discarded draft stopped before it changed anything.";
+
 /** Binds a model-selected reference to the discarded card it names, or says why it can't. */
 export function recreationBoundary(
   turn: RecreationTurn,
   reference: unknown,
   call: { to: string; cc: readonly string[] | undefined; subject: unknown; body: unknown; account: "work" | "personal" },
 ): { refused: string } | { bound: BoundRecreation } {
-  const refuse = (why: string) => ({
-    refused: noteEmailFailure(new EmailOperationError(`Not drafted: ${why}`, "refused", { account: call.account, recipient: call.to })),
+  const refuse = (why: string, forOwner: string = ATTEMPT_STOPPED) => ({
+    refused: noteEmailFailure(new EmailOperationError(`Not drafted: ${why}`, "refused", { account: call.account, recipient: call.to }, forOwner)),
   });
   const values = reference as { draft_id?: unknown; owner_message?: unknown } | null;
   const draftId = typeof values?.draft_id === "string" ? values.draft_id.trim() : "";
@@ -91,32 +109,40 @@ export function recreationBoundary(
     return refuse("no draft with that draft_id is on record in this chat. Ask him which draft he means.");
   }
   if (action.status === "pending") {
-    return refuse("that draft is still waiting for his Send tap, so there is nothing to recreate. Change it with update_draft instead.");
+    return refuse("that draft is still waiting for his Send tap, so there is nothing to recreate. Change it with update_draft instead.",
+      "That draft is still waiting for your Send tap, so there was nothing to recreate.");
   }
   if (action.status === "sent") {
-    return refuse("that draft was sent, not discarded. A new email to the same people needs his current instruction naming them.");
+    return refuse("that draft was sent, not discarded. A new email to the same people needs his current instruction naming them.",
+      "That draft was sent, not discarded, so it wasn't recreated.");
   }
   if (action.status !== "discarded") {
-    return refuse(`that draft was ${action.status}, not discarded by him. Ask him which draft he means.`);
+    return refuse(`that draft was ${action.status}, not discarded by him. Ask him which draft he means.`,
+      "That draft wasn't one you discarded, so it wasn't recreated.");
   }
   if (emailDeliveryUnsettled({ account: action.google_account, draftId })) {
-    return refuse("delivery of that draft is unconfirmed. Check Sent mail before drafting it again.");
+    return refuse("delivery of that draft is unconfirmed. Check Sent mail before drafting it again.",
+      "I can't confirm whether that draft went out, so I didn't recreate it. Please check Sent mail first.");
   }
   if (action.thread_id) {
-    return refuse("that draft was a reply in an email thread; draft_new_email would make it a new conversation. Draft the reply again on its thread instead.");
+    return refuse("that draft was a reply in an email thread; draft_new_email would make it a new conversation. Draft the reply again on its thread instead.",
+      "That draft was a reply in an email thread, so it wasn't recreated as a new email.");
   }
 
   // Content: the card as he last saw it, whole and not forgotten.
   const recorded = latestShownDraftCard(draftId);
   if (recorded === "forgotten") {
-    return refuse("he asked for what that draft said to be forgotten, so it can't be recreated from this chat. Tell him, and ask for the content if he wants a new draft.");
+    return refuse("he asked for what that draft said to be forgotten, so it can't be recreated from this chat. Tell him, and ask for the content if he wants a new draft.",
+      "You asked me to forget what that draft said, so I can't recreate it.");
   }
   const card = recorded ? parseShownDraft(draftId, recorded.text) : undefined;
   if (!card || card.account !== action.google_account) {
-    return refuse("that draft's card is not recorded in this chat, so it can't be recreated from it. Ask him for the recipient and content.");
+    return refuse("that draft's card is not recorded in this chat, so it can't be recreated from it. Ask him for the recipient and content.",
+      "I don't have that draft's content in this chat, so I couldn't recreate it.");
   }
   if (!card.complete) {
-    return refuse("only the start of that draft's body is recorded in this chat, so it can't be recreated exactly. Tell him, and ask for the full text if he wants it drafted again.");
+    return refuse("only the start of that draft's body is recorded in this chat, so it can't be recreated exactly. Tell him, and ask for the full text if he wants it drafted again.",
+      "I only have the start of that draft's text, so I couldn't recreate it exactly.");
   }
 
   // Identity: the same mailbox and the same people. A recreation never re-chooses them.
@@ -152,7 +178,8 @@ export function recreationBoundary(
       normalLine(other.subject) === normalLine(card.subject) && normalBody(other.body) === normalBody(card.body);
   });
   if (waiting) {
-    return refuse(`it was already recreated: draft ${waiting.draft_id} with the same recipients, subject and body is waiting for his Send tap. Point him to that card.`);
+    return refuse(`it was already recreated: draft ${waiting.draft_id} with the same recipients, subject and body is waiting for his Send tap. Point him to that card.`,
+      "That draft was already recreated and is waiting for your Send tap.");
   }
   return { bound: { draftId, card } };
 }
@@ -176,6 +203,6 @@ export function recreationEvidenceRefusal(
         : "new_email_intent does not match his current message (its action, excerpt or recipients); a recreation is a draft and never a send";
   return noteEmailFailure(new EmailOperationError(
     `Not drafted: ${why}. A recreation needs no new_email_intent, and conflicting or invented evidence stops it. Tell him what you understood and ask him to confirm.`,
-    "refused", { account: call.account, recipient: call.to },
+    "refused", { account: call.account, recipient: call.to }, ATTEMPT_STOPPED,
   ));
 }

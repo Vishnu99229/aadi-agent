@@ -367,12 +367,13 @@ function legacyFailure(message: string): EmailFailureReason | undefined {
 const MODEL_FACING_REASONS: ReadonlySet<EmailFailureReason> = new Set(["input_needed", "draft_missing", "refused"]);
 
 /**
- * What he is shown for a failed email write. A designed EmailOperationError message as
- * written. Otherwise the tool's own text, except when it is a crash (the dispatcher's
+ * What he is shown for a failed email write. A designed EmailOperationError: its owner text
+ * when it has one (its message is then written for the model), else its message as written.
+ * Otherwise the tool's own text, except when it is a crash (the dispatcher's
  * "Tool failed: <exception>") or written for the model: then a plain line for the action.
  */
 function ownerMessage(tool: string, reason: EmailFailureReason, content: string, failure?: EmailOperationError, isError?: boolean): string {
-  if (failure) return failure.message;
+  if (failure) return failure.ownerText ?? failure.message;
   const crashed = Boolean(isError) && content.startsWith("Tool failed:");
   if (!crashed && !MODEL_FACING_REASONS.has(reason) && content.trim()) return content;
   return failureLine({ name: tool, effect: "external", status: reason === "write_unconfirmed" ? "uncertain" : "refused" })
