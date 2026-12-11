@@ -18,7 +18,7 @@ import {
   setSetting,
   type StoredMessage,
 } from "./db.js";
-import { complete } from "./llm.js";
+import { complete, promptTokens } from "./llm.js";
 import type { UsageTask } from "./usage.js";
 import { memoryContextBlock } from "./memory.js";
 import { recentUploadLine } from "./recent_upload.js";
@@ -1274,16 +1274,12 @@ async function runAgentLoop(
       }
       report.llmCalls += 1;
       report.costUsd += response.usage.estimatedCostUsd;
-      report.totalInputTokens +=
-        response.usage.inputTokens +
-        (response.usage.cacheCreationInputTokens ?? 0) +
-        (response.usage.cacheReadInputTokens ?? 0);
+      // Counted the provider's way: some providers include cache tokens in input, others don't.
+      const prompt = promptTokens(response.usage);
+      report.totalInputTokens += prompt;
       report.outputTokens += response.usage.outputTokens;
       if (report.llmCalls === 1) {
-        report.inputTokens =
-          response.usage.inputTokens +
-          (response.usage.cacheCreationInputTokens ?? 0) +
-          (response.usage.cacheReadInputTokens ?? 0);
+        report.inputTokens = prompt;
       }
     }
     const cacheCreationTokens = response.usage.cacheCreationInputTokens ?? 0;

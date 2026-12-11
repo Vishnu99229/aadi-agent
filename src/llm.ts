@@ -31,6 +31,7 @@ import { assertTestSeam } from "./test_seam.js";
 import {
   estimateLlmCostUsd,
   logTokenUsage,
+  promptLengthTokens,
   type EffortLevel,
   type UsageTask,
 } from "./usage.js";
@@ -127,6 +128,24 @@ export interface LlmUsage {
   cacheCreationInputTokens?: number;
   cacheReadInputTokens?: number;
   estimatedCostUsd: number;
+  /**
+   * How the provider counts: true when inputTokens already includes the cache write and
+   * read tokens (OpenAI-compatible prompt_tokens, Responses input_tokens), false or unset
+   * when they come on top of it (Anthropic input_tokens). Set by the adapter that read
+   * the response.
+   */
+  inputIncludesCacheTokens?: boolean;
+}
+
+/** The whole prompt one call sent, cached part included, counted once whatever the provider. */
+export function promptTokens(usage: LlmUsage): number {
+  return promptLengthTokens({
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    cacheWriteTokens: usage.cacheCreationInputTokens,
+    cacheReadTokens: usage.cacheReadInputTokens,
+    inputIncludesCacheTokens: usage.inputIncludesCacheTokens,
+  });
 }
 
 export type LlmStopReason =
@@ -299,6 +318,7 @@ function withEstimatedCost(
 ): LlmUsage {
   return {
     ...usage,
+    inputIncludesCacheTokens,
     estimatedCostUsd: estimateLlmCostUsd(
       {
         inputTokens: usage.inputTokens,
