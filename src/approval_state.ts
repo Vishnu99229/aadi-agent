@@ -7,8 +7,9 @@
  * presented as waiting. History can still show which email he means. Built from records
  * only, with no model or tool call and nothing read from his words.
  *
- * A discard tap or an expiry writes nothing in the chat, so the cards that closed in the
- * last day are listed with their outcome and the times the records hold. A closed card's
+ * A discard tap or an expiry writes nothing in the chat, so the cards made in the last day
+ * that no longer wait are listed in the order they were made, with their outcome and any
+ * time the records hold (close times mostly are not recorded). A closed card's
  * outcome is final, so it never goes stale.
  */
 import { lastEmailReference, reconcileOpenEmail } from "./action_context.js";
@@ -22,7 +23,7 @@ const LISTED_CARDS = 5;
 
 /** How the current state and history are read against each other, for every turn. */
 const CURRENT_AND_HISTORY =
-  "These records (what waits, what closed and when, and any open email, meeting or question given with them) are the current state. Earlier messages, the conversation summary and the tool log are history: they show what happened and what he may be referring to, never that something is still open, waiting or done now. What he wants now is in his current message and the open items given here; an earlier request that is not one of them is not an instruction for this turn unless he asks for it again, and history never authorizes an action. A new request is new unless his message or an open item ties it to an earlier one.";
+  "These records (what waits, what has closed, and any open email, meeting or question given with them) are the current state. Earlier messages, the conversation summary and the tool log are history: they show what happened and what he may be referring to, never that something is still open, waiting or done now. What he wants now is in his current message and the open items given here; an earlier request that is not one of them is not an instruction for this turn unless he asks for it again, and history never authorizes an action. A new request is new unless his message or an open item ties it to an earlier one.";
 
 function cardItem(card: PendingAction): string {
   if (card.type === "create_event") {
@@ -63,7 +64,7 @@ function outcome(card: PendingAction): string {
       // Expired, or pending past its approval window and not yet swept: lapsed by rule.
       const lapsed = messageTime(new Date(approvalLapsesAtMs(card)).toISOString());
       const rule = card.type === "create_event" ? "24 hours after the card was made" : "3 hours after its last change";
-      return `expired with no tap: its approval lapsed${lapsed ? ` ${lapsed}` : ""}, ${rule}`;
+      return `approval expired${lapsed ? ` ${lapsed}` : ""}, ${rule}`;
     }
   }
 }
@@ -85,7 +86,7 @@ export function approvalStateNote(chatId: number | undefined): string {
       ? "- Waiting for his tap: nothing."
       : `- Waiting for his tap: ${listed.join("; ")}${more > 0 ? `; and ${more} more` : ""}.`,
     ...(outcomes.length > 0
-      ? ["- Closed in the last 24 hours, oldest first (final outcomes; a time the records don't hold is not to be guessed):", ...outcomes]
+      ? ["- No longer waiting, among the cards made in the last 24 hours, in the order the cards were made (not the order they closed, which is not recorded). Each has its final outcome; a time is shown only where the records hold one, and none is to be guessed:", ...outcomes]
       : []),
   ];
   const facts = closedEmailFacts(closed);
