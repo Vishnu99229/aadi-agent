@@ -69,7 +69,9 @@ import {
   stubLongToolOutputs,
   summarizerTurns,
   toolRecordsContext,
+  toolRowRecord,
 } from "./chat_history.js";
+import { draftOnRecord } from "./approval_state.js";
 import { saveOwnerMessageFirst } from "./conversation_record.js";
 import { maybeShadowFoldSummary } from "./local_model.js";
 import { assertTestSeam } from "./test_seam.js";
@@ -613,7 +615,8 @@ async function historyForAgent(skipHistory: boolean): Promise<{
     summary,
     messages: stubLongToolOutputs(kept),
     // From the stored rows: their ids are what the log points to, and a stub has none.
-    records: toolRecordsContext(kept),
+    // Calls on one email draft are grouped under it, with its state on record now.
+    records: toolRecordsContext(kept, draftOnRecord),
   };
 }
 
@@ -1392,7 +1395,9 @@ async function runAgentLoop(
           }
         }
         if (saveAssistantMessage) {
-          saveMessage("tool", result.content, call.name);
+          // With how the call ended (the dispatcher's status) and the draft it acted on,
+          // so the log can say later what happened to which draft (toolRowRecord).
+          saveMessage("tool", result.content + toolRowRecord(call.name, call.input, result.content, status), call.name);
         }
       }
       messages.push({

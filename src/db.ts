@@ -2416,6 +2416,14 @@ export function listPendingPostedCards(): PendingAction[] {
   ).all() as PendingAction[];
 }
 
+/** When the first approval card for this draft was made (SQLite UTC), whatever became of it. */
+export function firstDraftCardAt(draftId: string, account: string): string | undefined {
+  const row = db.prepare(
+    `SELECT MIN(created_at) AS at FROM pending_actions WHERE draft_id = ? AND google_account = ?`,
+  ).get(draftId, account) as { at: string | null } | undefined;
+  return row?.at ?? undefined;
+}
+
 /** Every approval card made since `since` (SQLite UTC "YYYY-MM-DD HH:MM:SS"), whatever its
  *  status, oldest first. */
 export function listApprovalCardsSince(since: string): PendingAction[] {
