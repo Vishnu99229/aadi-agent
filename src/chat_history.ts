@@ -11,11 +11,12 @@ export const TOOL_STUB_MIN_CHARS = 1_500;
 
 /**
  * The running summary is history. Items still open when these turns were written are
- * kept with the day they came up, because only current records (the state each turn
- * reads) say whether they are still open now.
+ * kept with the day they came up and what the turns showed, because only current records
+ * (the state each turn reads) say whether they are still open now. Each line's role says
+ * who wrote it: the owner's requests are never written as Aadi's, or the reverse.
  */
 export const SUMMARISE_SYSTEM =
-  "Summarise this Telegram chat for Aadi: key decisions and facts, keeping my latest word where I changed something; my stated preferences and how I want things done; tasks, promises, drafts and questions still open at the end of these turns, each with the day it came up and written as history (for example \"8 Dec: Aadi asked which bills to ignore; no answer in the chat\"), since only current records say whether it is still open; names, companies, dates and specifics. Lines from tool are the system's log of which tools ran, with references and no results, and how each call ended when that was recorded; only a call that ended done (or with a card for my tap) did anything, and what Aadi said is not proof that something happened. What I was told is in Aadi's lines. Calls naming the same draft id acted on one draft, made once and then changed, discarded or sent: write them as that draft's events, never as separate drafts. Keep a reference (such as draft:… or email:…) where an open item or decision needs it, and never write a tool call as something I said or asked. Plain text, under 250 words. No secrets, OTPs, passwords or account numbers.";
+  "Summarise this Telegram chat between Vishnu and his assistant Aadi, for Aadi. Lines from user are Vishnu's own messages: only they say what he asked, decided or prefers. Lines from assistant are Aadi's replies: what Aadi proposed, asked or told him, never a request of Vishnu's. Lines from tool are the system's log of which tools ran, with references and no results, and how each call ended when that was recorded; only a call that ended done (or with a card for his tap) did anything, and what Aadi said is not proof that something happened. Keep key decisions and facts, with his latest word where he changed something; his stated preferences and how he wants things done; names, companies, dates and specifics. Calls naming the same draft id acted on one draft, made once and then changed, discarded or sent: write them as that draft's events, each call once, never as separate drafts. Tasks, promises, drafts and questions still open at the end of these turns are history, not current state: write each with the day it came up and what these turns show of it (for example \"8 Dec: Aadi asked which bills to ignore; no answer in the chat\" or \"11 Dec: Vishnu asked for a reply to Priya; draft:… made for his tap, no send or discard in these turns\"), never as pending, waiting or open now, since only current records say that. A request whose outcome these turns do not show is written as asked, with no outcome shown, never as not done. When these turns show the outcome of an item in the previous summary, write the outcome in its place. Keep a reference (such as draft:… or email:…) where an open item or decision needs it, and never write a tool call as something he said or asked. Plain text, under 250 words. No secrets, OTPs, passwords or account numbers.";
 
 const DEFAULTS = {
   keepMax: HISTORY_KEEP_MAX,
@@ -514,10 +515,25 @@ export interface HistoryPlan {
 }
 
 /**
+ * Where a fold block that would end before row `end` ends instead: before his next message,
+ * so a request of his is never folded while the calls and reply that answered it stay in
+ * the window (the summary would then call a finished request open). A block only grows, by
+ * at most `fold` rows, so folds never come more often; when no message of his starts within
+ * that, or only the last row is left, it ends where it would have.
+ */
+function turnEnd(rows: readonly StoredMessage[], start: number, end: number, fold: number): number {
+  for (let at = end; at < rows.length && at - start <= fold * 2; at += 1) {
+    if (rows[at]!.role === "user") return at;
+  }
+  return end;
+}
+
+/**
  * Which of the oldest rows fold into the summary so the window fits: at most keepMax
  * messages (his and the replies; a tool row is a log line, not a message) and tokenBudget
  * tokens as the window is rendered (renderedHistoryTokens). Folds go oldest first, `fold`
- * rows at a time. The returned rows have long old tool output stubbed, as before.
+ * rows at a time, each ending before a message of his (turnEnd) so a turn is folded whole.
+ * The returned rows have long old tool output stubbed, as before.
  */
 export function planHistoryWindow(
   messages: readonly StoredMessage[],
@@ -536,8 +552,9 @@ export function planHistoryWindow(
     if (take <= 0) {
       break;
     }
-    folds.push(stubbed.slice(start, start + take));
-    start += take;
+    const end = turnEnd(stored, start, start + take, fold);
+    folds.push(stubbed.slice(start, end));
+    start = end;
   }
   return { folds, keep: stubbed.slice(start) };
 }
