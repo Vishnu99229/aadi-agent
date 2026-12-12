@@ -67,14 +67,17 @@ export const CACHEABLE_TOOLS: readonly string[] = Object.keys(CACHE_POLICIES);
 /** The extra argument a cacheable tool takes to skip the cache. */
 export const FRESH_PROPERTY = {
   type: "boolean",
-  description: "Set true when the latest data matters: something just changed, or he wants the current state (checking again, anything new). Skips Aadi's shared cache.",
+  description: "True to bypass the shared cache for the latest data: after a change, or when he asks to check again or what's new.",
 } as const;
 
-/** Email write tools take this to clear one prior recovery after a genuine retry. */
+/**
+ * Email write tools take this to clear one prior recovery after a genuine retry. The full
+ * linking rule comes with the failure itself (emailRecoveryForModel), when it is needed.
+ */
 export const RETRY_OF_PROPERTY = {
   type: "string",
   description:
-    "When this call is another attempt at one specific failed email write from this turn (the same email, corrected arguments included), pass that failure's operation id from the Email recovery block. After this call succeeds on the same tool and target, or, for an attempt refused before it reached any recipient, draft or message, on the same tool keeping the draft id, message id or recipient addresses that attempt named (a mailbox alone is not enough), only that failure notice is cleared. Never pass it for a different email. Does not grant send authority, bypass deduplication, or retry an unconfirmed write.",
+    "Only when this call is another attempt at one failed email write from this turn (the same email, corrected arguments included): that failure's operation id from its Email recovery block, whose rule says when it clears. Never for a different email. Grants no send authority and skips no check.",
 } as const;
 
 export function ttlSeconds(tool: string): number {

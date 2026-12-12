@@ -270,7 +270,7 @@ export interface RecipientNameClaim {
 export const recipientNamesField = {
   type: "array",
   description:
-    "Who the greeting addresses: one item per person greeted by name, with that person's exact address from this email's To or Cc and the name to use, as the email thread or a contact record names that address. Never a name that only appears in the email's topic, in a forwarded message, or for a different person he mentioned. Code accepts a name only when a record for that exact address (a confirmed contact, Gmail, calendar, an account, a sequence or the thread) has it; otherwise the greeting is neutral. Omit it when unsure. When he dictates the opening line, pass requested_greeting instead.",
+    "Each person the greeting names: their exact address from this email's To or Cc and the name a record for that address gives (the thread, a confirmed contact, Gmail, calendar, an account or a sequence), never a name from the topic, a forwarded message or someone else he mentioned. Code drops any other name and the greeting turns neutral. Omit when unsure; a dictated opening line goes in requested_greeting.",
   items: {
     type: "object",
     properties: {
@@ -284,13 +284,13 @@ export const recipientNamesField = {
 export const greetingField = {
   type: "string",
   description:
-    'The greeting line on its own, exactly as the email should open ("Hi Priya,", "Hi all,"), or "" for no greeting. Keep it out of body: body starts after the greeting. Code checks this whole line against the recipients and puts it at the top.',
+    'The greeting line alone, exactly as the email opens ("Hi Priya,", "Hi all,"), or "" for none; body starts after it. Code checks the line against the recipients and puts it on top.',
 } as const;
 
 export const requestedGreetingField = {
   type: "string",
   description:
-    "Only when Vishnu asked for a particular opening line: that greeting copied exactly from his current message. The body's first line must be that greeting.",
+    "Only when he dictated the opening line: that greeting, copied exactly from his current message. The body's first line must be it.",
 } as const;
 
 export function parseRecipientNameClaims(value: unknown): RecipientNameClaim[] {

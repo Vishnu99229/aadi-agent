@@ -40,7 +40,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "update_draft",
   description:
-    "Revise an existing Gmail draft in place without sending it: replace its subject, To list, Cc list, plain-text body, or any combination. Pass every field his current message changes, and only those. His change is to the email, not to one field: when the subject states something he changes in the body (or the reverse), pass both, revised to agree; every field you omit stays exactly as it is in Gmail. A revision is not a new email: keep its purpose and every fact in it (people, prices, quantities, dates, deadlines, product names, commitments, and whether something is confirmed or only proposed) unless he asked to change that now. The current Gmail body already carries every change that actually landed, including removals: keep them unless he reverses one in this message, and never restore wording from an earlier version. An earlier ask that was refused, withheld, cancelled or never written is not carried forward — only apply it if he repeats it now. To change part of the body, prefer body_edits with the smallest unique find passages from the current body so unrelated sentences stay byte-for-byte; use a whole body only when he asks to rewrite most of it. Code keeps every character outside those finds; the replace text is still yours to choose correctly. Refreshes the existing approval card and keeps the same draft id; the result's changed field lists what actually changed. If the draft belongs to a scheduled email, that email gets the same change; the result's scheduled_email field says what happened and must be passed on to Vishnu. Sending requires separate Telegram approval and is not available to this tool.",
+    "Revise an existing Gmail draft in place without sending it: its subject, To, Cc, plain-text body, or any combination. Pass every field his current message changes, and only those. His change is to the email, not to one field: when the subject states something he changes in the body (or the reverse), pass both, revised to agree; every field you omit stays exactly as it is in Gmail. A revision is not a new email: keep its purpose and every fact in it (people, prices, quantities, dates, deadlines, product names, commitments, and whether something is confirmed or only proposed) unless he changes that now. The current Gmail body already carries every change that landed, removals included: keep them unless he reverses one now, and never restore an earlier version's wording; an ask that was refused, withheld, cancelled or never written is applied only if he repeats it now. Keeps the same draft id and refreshes its approval card; the result's changed field lists what changed. If the draft belongs to a scheduled email, that email gets the same change, and the result's scheduled_email says what happened: pass it on to Vishnu. It never sends.",
   inputSchema: {
     type: "object",
     properties: {
@@ -50,11 +50,11 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       },
       subject: {
         type: "string",
-        description: "Replacement subject. Pass it when his change alters something the subject states (for example a length or date he changed in the body), so subject and body agree; omit it to keep the current subject. A new subject does not change the body: omit body unless his change also affects it.",
+        description: "Replacement subject: pass it when his change alters something the subject states (a length or date he changed in the body), so the two agree; omit it to keep the subject. A new subject does not change the body: omit body unless his change also affects it.",
       },
       to: {
         description:
-          "Replacement To list: one or more email addresses or RFC headers. Replaces the whole To line. Omit to keep the current To.",
+          "Replacement To: addresses or RFC headers, replacing the whole line. Omit to keep it.",
         oneOf: [
           { type: "string" },
           { type: "array", items: { type: "string" } },
@@ -63,12 +63,12 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       body: {
         type: "string",
         description:
-          "The complete replacement plain-text body, written as Vishnu, revised from the draft's whole current body: what read_draft returned, the active draft's body in context when it is marked complete, or the selected draft you were given. Pass that body's version as base_version. A partial preview is never the body: call read_draft first. A draft whose body read_draft cannot return whole (no body version) cannot have its body replaced here; only its subject, To or Cc can change. Omit body to keep the current body exactly, for example when only the subject, To or Cc change. When he asks for a shorter or differently worded body, cut or reword the current one: keep its purpose and every fact, and add no meeting, request, claim or commitment he did not ask for. Do not add a sign-off or name; Gmail appends the signature.",
+          "The complete replacement plain-text body, as Vishnu, revised from the draft's whole current body (what read_draft returned, the active draft's body when marked complete, or the selected draft you were given); pass that body's version as base_version. A partial preview is never the body: call read_draft first. A draft read_draft cannot return whole (no body version) keeps its body; only subject, To or Cc can change. Omit it to keep the current body exactly. A shorter or reworded body cuts or rewords the current one and adds no meeting, request, claim or commitment he did not ask for. No sign-off or name: Gmail adds his signature.",
       },
       body_edits: {
         type: "array",
         description:
-          "A narrow change to the current body, instead of body: each item replaces one exact passage of the current body (find) with new text (replace, or an empty string to delete it). Everything outside those passages stays exactly as it is in Gmail. Use the smallest find that uniquely identifies what this message asks to change (a time, a duration, one sentence, one line) — do not select a whole paragraph when only one clause changes, and do not fold in other edits he asked for earlier unless he asks for them again now. Copy each find exactly from the current body; it must appear there once. Pass that body's version as base_version. Use body instead only when he asks to rewrite most of it.",
+          "Preferred for changing part of the body, instead of body: each item replaces one exact passage of the current body (find, copied exactly and found there once) with replace (\"\" deletes it); code keeps every character outside the finds, and the replace text is yours to get right. Use the smallest find that pins what this message changes (a time, a duration, one sentence or line), never a whole paragraph for one clause, and fold in no earlier edit unless he asks for it again now. Pass that body's version as base_version. Use body only when he asks to rewrite most of it.",
         items: {
           type: "object",
           properties: {
@@ -81,11 +81,11 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       base_version: {
         type: "string",
         description:
-          "Required with body or body_edits: the body version of the body you revised from, exactly as read_draft, the active draft record (body_version) or the selected draft gave it. The body is replaced only if Gmail still holds that version; if the draft changed since, nothing is written and you must read it again.",
+          "Required with body or body_edits: the version of the body you revised from, exactly as read_draft, the active draft record (body_version) or the selected draft gave it. Written only if Gmail still holds that version; otherwise nothing is written and you read it again.",
       },
       cc: {
         description:
-          "Replacement Cc list: one or more email addresses or RFC headers. Replaces the whole Cc line, so include any current Cc addresses (from read_draft) you want to keep. Pass an empty list to remove all Cc. Omit to keep the current Cc.",
+          "Replacement Cc: addresses or RFC headers, replacing the whole line, so include the current Cc (from read_draft) you keep. An empty list removes all Cc; omit to keep it.",
         oneOf: [
           { type: "string" },
           { type: "array", items: { type: "string" } },

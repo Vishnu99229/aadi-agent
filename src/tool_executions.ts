@@ -89,11 +89,12 @@ export function retryRecordArgument(tool: string): string | undefined {
   return RETRY_LINKS[tool]?.recordId;
 }
 
-/** The schema property a linkable tool advertises. Stripped by the dispatcher before the tool runs. */
+/** The schema property a linkable tool advertises. Stripped by the dispatcher before the tool runs.
+ *  When the link clears a failure is said with the failure itself (retryLinkForModel). */
 export const RETRY_LINK_PROPERTY = {
   type: "string",
   description:
-    "Only when making again one specific change that failed earlier this turn, on the same record id, with corrected arguments: that attempt's execution id from its result. The earlier failure is cleared only if this call completes on the same record id (and, for an update, with the same arguments supplied). Never grants authority or bypasses deduplication.",
+    "Only when redoing one change that failed earlier this turn, on the same record id with corrected values (an update supplies the same arguments): the execution id its result gave. It clears that failure only if this call completes. Grants no authority and skips no check.",
 } as const;
 
 function canonical(value: unknown): string {
