@@ -13,7 +13,7 @@
  * outcome is final, so it never goes stale.
  */
 import { lastEmailReference, reconcileOpenEmail } from "./action_context.js";
-import { approvalLapsesAtMs, cardsAwaitingApproval, recentlyClosedCards } from "./approvals.js";
+import { approvalLapsesAtMs, cardsAwaitingApproval, eligibleDrafts, recentlyClosedCards, type SendConfirmation } from "./approvals.js";
 import { messageTime } from "./chat_history.js";
 import { closedEmailFacts } from "./context_draft.js";
 import type { PendingAction } from "./db.js";
@@ -39,9 +39,14 @@ function made(card: PendingAction): string {
   return at ? `made ${at}` : "";
 }
 
-function describeCard(card: PendingAction): string {
+function describeCard(card: PendingAction, listed: ReadonlySet<number>): string {
   const kind = card.type === "create_event" ? "Create card" : "Send card";
   const when = made(card);
+  // A draft the PENDING DRAFTS list gives in full (To, Cc, subject, when it changed) is
+  // named here by its id only: one description of each draft per turn.
+  if (listed.has(card.id) && card.draft_id) {
+    return `draft_id ${card.draft_id} (${kind}${when ? `, ${when}` : ""}; its details are under PENDING DRAFTS)`;
+  }
   return `${cardItem(card)} (${kind}${when ? `, ${when}` : ""})`;
 }
 
@@ -69,11 +74,17 @@ function outcome(card: PendingAction): string {
   }
 }
 
-export function approvalStateNote(chatId: number | undefined): string {
+/**
+ * `confirmation`: his own message this turn answers, when the turn has one. The same turn's
+ * PENDING DRAFTS list (formatPendingDraftContext, from the same confirmation) then gives the
+ * drafts shown to him before it in full, so this note names those by id.
+ */
+export function approvalStateNote(chatId: number | undefined, confirmation?: SendConfirmation): string {
   // Records only: the chat's open email is closed first if its draft's card has closed.
   const closed = chatId === undefined ? undefined : reconcileOpenEmail(chatId) ?? lastEmailReference(chatId);
   const waiting = cardsAwaitingApproval();
-  const listed = waiting.slice(0, LISTED_CARDS).map(describeCard);
+  const inDraftList = new Set(confirmation ? eligibleDrafts(confirmation).map((action) => action.id) : []);
+  const listed = waiting.slice(0, LISTED_CARDS).map((card) => describeCard(card, inDraftList));
   const more = waiting.length - listed.length;
   const outcomes = recentlyClosedCards().map((card) => {
     const when = made(card);
