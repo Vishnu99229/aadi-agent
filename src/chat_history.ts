@@ -229,30 +229,59 @@ export function historyTokenCount(messages: readonly StoredMessage[]): number {
   return estimateTokens(messages.map((message) => message.content).join("\n"));
 }
 
+/**
+ * What a history window costs the model, as it is rendered: his messages with the time tag
+ * each carries, the replies he was shown, and each tool row as its line in the tool log
+ * (toolRecordsContext), under the log's header. A tool row's result is never sent, so its
+ * length is not counted. Pass the stored rows: a call line's references come from them.
+ */
+export function renderedHistoryTokens(messages: readonly StoredMessage[]): number {
+  const lines = withToolCallLines(messages).map((message) => {
+    if (message.role === "user") {
+      const tag = messageTimeTag(message.created_at);
+      return tag ? `${tag} ${message.content}` : message.content;
+    }
+    return message.role === "tool" ? `- ${message.content}` : message.content;
+  });
+  const header = messages.some((message) => message.role === "tool") ? TOOL_LOG_HEADER : "";
+  return estimateTokens([header, ...lines].filter(Boolean).join("\n"));
+}
+
+/** The rows the model reads as messages: his and the replies. Tool rows are log lines. */
+function conversationRows(messages: readonly StoredMessage[]): number {
+  return messages.filter((message) => message.role !== "tool").length;
+}
+
 export interface HistoryPlan {
   folds: StoredMessage[][];
   keep: StoredMessage[];
 }
 
+/**
+ * Which of the oldest rows fold into the summary so the window fits: at most keepMax
+ * messages (his and the replies; a tool row is a log line, not a message) and tokenBudget
+ * tokens as the window is rendered (renderedHistoryTokens). Folds go oldest first, `fold`
+ * rows at a time. The returned rows have long old tool output stubbed, as before.
+ */
 export function planHistoryWindow(
   messages: readonly StoredMessage[],
   untilId = 0,
 ): HistoryPlan {
   const { keepMax, fold, tokenBudget } = limits;
-  let remaining = stubLongToolOutputs(
-    messages.filter((message) => message.id > untilId),
-  );
+  const stored = messages.filter((message) => message.id > untilId);
+  const stubbed = stubLongToolOutputs(stored);
+  let start = 0;
   const folds: StoredMessage[][] = [];
   while (
-    remaining.length > keepMax ||
-    historyTokenCount(remaining) > tokenBudget
+    conversationRows(stored.slice(start)) > keepMax ||
+    renderedHistoryTokens(stored.slice(start)) > tokenBudget
   ) {
-    const take = Math.min(fold, Math.max(0, remaining.length - 1));
+    const take = Math.min(fold, Math.max(0, stored.length - start - 1));
     if (take <= 0) {
       break;
     }
-    folds.push(remaining.slice(0, take));
-    remaining = remaining.slice(take);
+    folds.push(stubbed.slice(start, start + take));
+    start += take;
   }
-  return { folds, keep: remaining };
+  return { folds, keep: stubbed.slice(start) };
 }

@@ -563,7 +563,9 @@ async function historyForAgent(skipHistory: boolean): Promise<{
   if (skipHistory) {
     return { summary: "", messages: [], records: "" };
   }
-  const lookback = historyLimits().keepMax + historyLimits().fold * 5;
+  // keepMax counts messages only; tool rows ride along as log lines, so read enough rows
+  // for a full window of messages with their tool rows, plus the blocks that may fold.
+  const lookback = historyLimits().keepMax * 2 + historyLimits().fold * 5;
   const all = getRecentMessages(lookback);
   const storedUntil = Number(getSetting(CONVERSATION_SUMMARY_UNTIL_KEY) ?? 0);
   let summary = getSetting(CONVERSATION_SUMMARY_KEY) ?? "";
