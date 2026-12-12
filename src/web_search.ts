@@ -416,18 +416,64 @@ export function parseSearchSources(content: string): SearchHit[] {
   );
 }
 
+/** A URL as a reply and the results are compared by: trailing punctuation and slash dropped. */
+function urlKey(url: string): string {
+  return url.trim().replace(/[)\].,;:!?'"*_>]+$/, "").replace(/\/+$/, "");
+}
+
 export function formatReplyCitations(hits: SearchHit[]): string {
-  if (hits.length === 0) {
+  // One line per source, even when two results differ only by a trailing slash.
+  const seen = new Set<string>();
+  const unique = hits.filter((hit) => {
+    const key = urlKey(hit.url);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  if (unique.length === 0) {
     return "";
   }
-  const lines = hits.map((hit) => `- ${hit.title} — ${hit.url}`);
+  const lines = unique.map((hit) => `- ${hit.title} — ${hit.url}`);
   return `Sources:\n${lines.join("\n")}`;
 }
 
-/** Code always lists the sources the search tool returned. The reply's own words are not read. */
+/** A line that is only a heading for a source list ("Sources:", "**Sources**", "## Source"). */
+const SOURCE_LIST_HEADING = /^\s*(?:#{1,6}\s*)?(?:\*\*|__)?\s*sources?\s*:?\s*(?:\*\*|__)?\s*:?\s*$/i;
+const LINE_URLS = /https?:\/\/[^\s<>()[\]]+/g;
+
+/**
+ * The reply without a source list of its own at its very end, when that list names only
+ * sources the search returned: a heading line, then nothing but lines that each link one
+ * or more of those URLs. Code's list replaces it, so a reply never carries two. Anything
+ * else is the reply's own words and stays as written: a link inside a sentence, a list
+ * with any line that is not a returned URL, or text after the list.
+ */
+function withoutOwnSourceList(reply: string, hits: readonly SearchHit[]): string {
+  const returned = new Set(hits.map((hit) => urlKey(hit.url)));
+  const lines = reply.trimEnd().split("\n");
+  let heading = lines.length - 1;
+  while (heading >= 0 && !SOURCE_LIST_HEADING.test(lines[heading]!)) {
+    heading -= 1;
+  }
+  if (heading < 0) {
+    return reply;
+  }
+  const listed = lines.slice(heading + 1).filter((line) => line.trim());
+  const onlyReturned = listed.length > 0 && listed.every((line) => {
+    const urls = line.match(LINE_URLS) ?? [];
+    return urls.length > 0 && urls.every((url) => returned.has(urlKey(url)));
+  });
+  return onlyReturned ? lines.slice(0, heading).join("\n") : reply;
+}
+
+/**
+ * Code always lists the sources the search tool returned, under the reply: one list, from
+ * the results, never from the reply's words. A list the model wrote anyway at the end of
+ * its reply, naming only those same sources, gives way to it (withoutOwnSourceList).
+ */
 export function withSearchCitations(reply: string, hits: SearchHit[]): string {
   const block = formatReplyCitations(hits);
-  return block ? `${reply.trim()}\n\n${block}` : reply;
+  return block ? `${withoutOwnSourceList(reply, hits).trim()}\n\n${block}` : reply;
 }
 
 export function formatSearchToolResult(outcome: SearchOutcome): string {
@@ -456,7 +502,7 @@ export function formatSearchToolResult(outcome: SearchOutcome): string {
   }
   lines.push(
     "",
-    "Cite these sources in your reply (title and URL). Do not invent extra sources. If the results do not answer the question, say so.",
+    "Aadi lists these sources (title and URL) under your reply, so don't write a source list of your own; a link inside a sentence is fine. Do not invent sources. If the results do not answer the question, say so.",
   );
   return lines.join("\n");
 }
