@@ -172,7 +172,7 @@ const TOOL_LOG_HEADER =
  * created once, then changed, discarded or sent. A recreation makes a new draft id.
  */
 const DRAFT_LOG_HEADER =
-  "Email drafts those calls acted on, one line per draft id, its calls oldest first: the same id is one draft, and a recreation has a new id. \"On record now\" is from the approval records; a time they do not hold is not to be guessed.";
+  "Email drafts those calls acted on, one line per draft id, its calls oldest first: the same id is one draft, and a recreation has a new id. A line's counts are code's tally of the calls on it, one per call whatever it changed: a read or a card repost is not counted, a failed or refused call changed nothing, and a reply of yours about a call is not another call. Calls older than this log are not in it. \"On record now\" is from the approval records; a time they do not hold is not to be guessed.";
 
 /** How a call ended, as the dispatcher recorded it (receipt.ts ToolStatus), in plain words. */
 const CALL_ENDINGS: Readonly<Record<string, string>> = {
@@ -251,6 +251,8 @@ interface CallEntry {
   recreatedFrom?: string;
   /** For update_draft: the fields its own result says changed. */
   changed: string[];
+  /** For update_draft: whether its result held a changed list at all. */
+  changedKnown: boolean;
 }
 
 const DRAFT_FIELDS: ReadonlySet<string> = new Set(["To", "Cc", "subject", "body"]);
@@ -270,9 +272,11 @@ function callEntry(message: StoredMessage, after: string): CallEntry {
     ? record[3]
     : tool === "draft_new_email" ? /^Recreated from discarded draft ([A-Za-z0-9_-]{6,40}) as a new draft/m.exec(result)?.[1] : undefined;
   let changed: string[] = [];
+  let changedKnown = false;
   if (tool === "update_draft") {
     try {
       const parsed = JSON.parse(result) as { changed?: unknown };
+      changedKnown = Array.isArray(parsed.changed);
       changed = Array.isArray(parsed.changed) ? parsed.changed.filter((field): field is string => typeof field === "string" && DRAFT_FIELDS.has(field)) : [];
     } catch {
       changed = [];
@@ -287,6 +291,7 @@ function callEntry(message: StoredMessage, after: string): CallEntry {
     ...(draftId && DRAFT_TOOLS.has(tool) ? { draftId } : {}),
     ...(recreatedFrom ? { recreatedFrom } : {}),
     changed,
+    changedKnown,
   };
 }
 
@@ -336,6 +341,71 @@ function draftEvent(entry: CallEntry, previous: string | undefined): string {
   return `${when ? `${when} ` : ""}${what}${entry.ending ? ` (${CALL_ENDINGS[entry.ending]})` : ""}`;
 }
 
+/** The order a draft's counts are written in, and their words. */
+const TALLY_ORDER = ["made", "changed", "changed nothing", "sent", "discarded", "failed or refused", "outcome not recorded"] as const;
+type TallyKind = (typeof TALLY_ORDER)[number];
+
+/**
+ * What one call on a draft counts as, from how it ended (its record line), never from any
+ * reply: a read or a card repost is no operation; a call that failed, was refused, was
+ * cancelled or expired did nothing; a call with no recorded ending, or an unknown one, is
+ * unresolved and never a success. One successful update is one change, whatever fields it
+ * touched.
+ */
+function tallyKind(entry: CallEntry): TallyKind | undefined {
+  if (entry.tool === "read_draft" || entry.tool === "resend_draft_card") return undefined;
+  switch (entry.ending) {
+    case undefined:
+    case "uncertain":
+      return "outcome not recorded";
+    case "failed":
+    case "refused":
+    case "cancelled":
+    case "expired":
+      return "failed or refused";
+    case "no_op":
+      return "changed nothing";
+  }
+  // Ended done, or with a card for his tap.
+  switch (entry.tool) {
+    case "draft_new_email":
+    case "draft_reply":
+      return "made";
+    case "update_draft":
+      return entry.changedKnown && entry.changed.length === 0 ? "changed nothing" : "changed";
+    case "discard_pending_draft":
+      return "discarded";
+    case "send_email":
+      return entry.ending === "awaiting_approval" ? "made" : "sent";
+    case "confirm_send_pending_draft":
+      return "sent";
+    default:
+      return undefined;
+  }
+}
+
+/** Tools whose call makes a draft (send_email: a card for a new address). */
+const DRAFT_MAKERS: ReadonlySet<string> = new Set(["draft_new_email", "draft_reply", "send_email"]);
+
+/**
+ * One draft's calls in this log, counted by code: how many made, changed, sent or discarded
+ * it, and how many did nothing or have no recorded ending. When no call that makes a draft
+ * is among them, it was made outside this log (earlier, or by another tool), and the counts
+ * say they may not cover its whole history.
+ */
+function draftTally(calls: readonly CallEntry[]): string {
+  const counts = new Map<TallyKind, number>();
+  for (const entry of calls) {
+    const kind = tallyKind(entry);
+    if (kind) counts.set(kind, (counts.get(kind) ?? 0) + 1);
+  }
+  const listed = TALLY_ORDER.flatMap((kind) => (counts.has(kind) ? [`${kind} ${counts.get(kind)}`] : []));
+  const partial = calls.some((entry) => DRAFT_MAKERS.has(entry.tool))
+    ? ""
+    : "; its making is not among these calls, so they may not be its whole history";
+  return `Counts: ${listed.length > 0 ? listed.join(", ") : "none (reads or card reposts only)"}${partial}`;
+}
+
 /**
  * Which tools ran in a history window, written by code, for the system context. A stored
  * tool row is the system's record of a call, not something Aadi said: replayed as assistant
@@ -382,7 +452,7 @@ export function toolRecordsContext(
     const now = discardedHere
       ? "discarded by the discard_pending_draft call above, which deleted its Gmail draft"
       : record?.now ?? "no approval card on record";
-    return `- draft ${draftId}${about}: ${events.join("; ")}. On record now: ${now}.`;
+    return `- draft ${draftId}${about}: ${events.join("; ")}. ${draftTally(calls)}. On record now: ${now}.`;
   });
   return [
     ...(flat.length > 0 || draftLines.length === 0 ? [TOOL_LOG_HEADER, ...flat] : [TOOL_LOG_HEADER]),
