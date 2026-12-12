@@ -69,7 +69,9 @@ import {
   stubLongToolOutputs,
   summarizerTurns,
   toolRecordsContext,
+  toolRowRecord,
 } from "./chat_history.js";
+import { draftOnRecord } from "./approval_state.js";
 import { saveOwnerMessageFirst } from "./conversation_record.js";
 import { maybeShadowFoldSummary } from "./local_model.js";
 import { assertTestSeam } from "./test_seam.js";
@@ -124,7 +126,31 @@ const WRITTEN_ANSWER_NOTE =
 const VOICE_ANSWER_NOTE = `${SPOKEN_ANSWER_NOTE} If he asks for the answer in writing (as text, written down, as a list he can keep), or says yes to your earlier offer to send something in writing, call answer_in_writing first and then give the full written answer instead: ${WRITTEN_ANSWER_NOTE}`;
 
 const SEND_ON_COMMAND_NOTE =
-  "Sending email: when Vishnu tells you in this message, in any language, to send an email or to reply to someone, call send_email straight away with the names as he said them. It finds the address and writes the email, so never ask him for an address or for wording first, and don't look the address up yourself. For a reply, find the thread with search_emails and pass thread_id. Ask him only when send_email tells you to. Use confirm_send_pending_draft for delivery of an existing draft. A bare affirmation can confirm only the live card the current message replies to. Resolve references to an existing email against its delivery record. Report a completed delivery when asked to act on that same email. Only a distinct owner request for another delivery can authorize composing again. When the owner asks for follow-ups on this turn’s delivery, call start_sequence with source current_send after the send tool returns. Pass follow-up count, interval, CTA and Cc policy as structured arguments. draft_new_email and draft_reply are for when he says draft, write or prepare. \"Remind me to email X\" stays set_reminder, and \"follow up on my email to X\" or \"remind me to follow up with X\" is start_sequence. Calendar: when he tells you to create an event, block his calendar or add something to it, call create_event right away, on the work calendar and 30 minutes unless he said otherwise, and don't ask which calendar or how long; to meet with someone, call book_meeting with the names as he said them; to delete, cancel or move an event, call delete_calendar_event or move_event. None of these needs a card or a tap, and create_meeting is unavailable. Use propose_calendar_event only when he says propose or park. For add_calendar_attendee, pass the name as he said it in attendee_email. Sending later: when he says send on Monday or a date or time, call send_email with send_on (and send_time if he gave one), and a short subject for a new email; these timers do exist. To schedule a Gmail draft he means, also pass its draft_id; never pass a draft_id for a different email, even one to the same person. A date inside what the email should say isn't a send date. To cancel one, call cancel_scheduled_send; to change one that has no Gmail draft, call edit_scheduled_email (one scheduled from a draft changes with update_draft).";
+  "Sending email: when Vishnu tells you in this message, in any language, to send an email or to reply to someone, call send_email straight away with the names as he said them. It finds the address and writes the email, so never ask him for an address or for wording first, and don't look the address up yourself. Ask him only when send_email tells you to. Use confirm_send_pending_draft for delivery of an existing draft. A bare affirmation can confirm only the live card the current message replies to. Resolve references to an existing email against its delivery record. Report a completed delivery when asked to act on that same email. Only a distinct owner request for another delivery can authorize composing again. When the owner asks for follow-ups on this turn’s delivery, call start_sequence with source current_send after the send tool returns. draft_new_email and draft_reply are for when he says draft, write or prepare. \"Remind me to email X\" stays set_reminder, and \"follow up on my email to X\" or \"remind me to follow up with X\" is start_sequence. Calendar: when he tells you to create an event, block his calendar or add something to it, call create_event right away, on the work calendar and 30 minutes unless he said otherwise, and don't ask which calendar or how long; to meet with someone, call book_meeting with the names as he said them; to delete, cancel or move an event, call delete_calendar_event or move_event. None of these needs a card or a tap, and create_meeting is unavailable. Use propose_calendar_event only when he says propose or park. For add_calendar_attendee, pass the name as he said it in attendee_email. Sending later: when he says send on Monday or a date or time, call send_email with send_on (and send_time if he gave one), and a short subject for a new email; these timers do exist. A date inside what the email should say isn't a send date. To cancel one, call cancel_scheduled_send; to change one that has no Gmail draft, call edit_scheduled_email (one scheduled from a draft changes with update_draft).";
+
+/**
+ * What every turn of one agent is told, word for word the same on each turn: it goes after
+ * the agent's prompt in the part providers cache, not into the per-turn context. Depends
+ * only on the agent and the send-on-command setting, both fixed for the process, so the
+ * cached prefix stays the same from turn to turn.
+ */
+function standingInstructions(agent: ReturnType<typeof specialistFor>): string {
+  return [
+    "Report a delivery as new only after a send succeeded in this turn. When a mail lookup shows an earlier delivery, answer about that message and its date.",
+    config.sendOnCommandEnabled && (!agent || agent.usesCommandTools())
+      ? SEND_ON_COMMAND_NOTE
+      : "",
+    // Aadi's own prompt says this already (Documents).
+    agent
+      ? "If Vishnu asked a specific question about a document or photo, answer only that question. Do not dump a full summary unless he asked for a summary."
+      : "",
+  ].filter(Boolean).join("\n");
+}
+
+/** An agent's prompt with its standing instructions: the system text that is cached. */
+function cacheablePrompt(prompt: string, agent: ReturnType<typeof specialistFor>): string {
+  return `${prompt.trim()}\n\n${standingInstructions(agent)}`;
+}
 
 function formatCurrentTime(): string {
   return new Intl.DateTimeFormat("en-IN", {
@@ -539,7 +565,9 @@ async function historyForAgent(skipHistory: boolean): Promise<{
   if (skipHistory) {
     return { summary: "", messages: [], records: "" };
   }
-  const lookback = historyLimits().keepMax + historyLimits().fold * 5;
+  // keepMax counts messages only; tool rows ride along as log lines, so read enough rows
+  // for a full window of messages with their tool rows, plus the blocks that may fold.
+  const lookback = historyLimits().keepMax * 2 + historyLimits().fold * 5;
   const all = getRecentMessages(lookback);
   const storedUntil = Number(getSetting(CONVERSATION_SUMMARY_UNTIL_KEY) ?? 0);
   let summary = getSetting(CONVERSATION_SUMMARY_KEY) ?? "";
@@ -587,7 +615,8 @@ async function historyForAgent(skipHistory: boolean): Promise<{
     summary,
     messages: stubLongToolOutputs(kept),
     // From the stored rows: their ids are what the log points to, and a stub has none.
-    records: toolRecordsContext(kept),
+    // Calls on one email draft are grouped under it, with its state on record now.
+    records: toolRecordsContext(kept, draftOnRecord),
   };
 }
 
@@ -832,12 +861,10 @@ async function runAgentLoop(
   saveTurnOpening(userText, saveUserMessage, saveAssistantMessage);
   // records: the window's tool calls (toolRecordsContext). Only Aadi's own window holds tool
   // rows; a specialist's window, also after a hand-off, has references instead.
-  const dynamicContext = (summary: string, refs: readonly string[], agent = specialist, records = ""): string => [
+  const dynamicContext = (summary: string, refs: readonly string[], records = ""): string => [
       `Current date and time in ${TIME_ZONE}: ${formatCurrentTime()}`,
-      "Report a delivery as new only after a send succeeded in this turn. When a mail lookup shows an earlier delivery, answer about that message and its date.",
-      config.sendOnCommandEnabled && (!agent || agent.usesCommandTools())
-        ? SEND_ON_COMMAND_NOTE
-        : "",
+      // The standing instructions (delivery, send on command, documents) are in the cached
+      // prompt (cacheablePrompt); only what changes from turn to turn is here.
       options.extraContext ?? "",
       // The drafts' own list sits with the approvals and open email above: one current state.
       sendIntentContext(options.sendConfirmation),
@@ -849,7 +876,6 @@ async function runAgentLoop(
           ? WRITTEN_ANSWER_NOTE
           : "",
       recentUpload,
-      "If Vishnu asked a specific question about a document or photo, answer only that question. Do not dump a full summary unless he asked for a summary.",
       memories,
       summary
         ? `Summary of older conversation, before the recent messages. It is history: a task, draft or question in it is not open unless the current state above lists it, an outcome recorded above (sent, discarded, expired) replaces what it says about that item, and the recent messages and current records come first when they differ:\n${summary}`
@@ -862,8 +888,8 @@ async function runAgentLoop(
       .filter(Boolean)
       .join("\n");
   const system = {
-    cacheable: basePrompt.trim(),
-    dynamic: dynamicContext(history.summary, historyRefs, specialist, history.records ?? ""),
+    cacheable: cacheablePrompt(basePrompt, specialist),
+    dynamic: dynamicContext(history.summary, historyRefs, history.records ?? ""),
   };
 
   const messages: LlmMessage[] = storedToLlmMessages(history.messages);
@@ -988,7 +1014,7 @@ async function runAgentLoop(
     const handedBack = activeSpecialist;
     activeSpecialist = undefined;
     aadiPrompt ??= await readAadiPrompt();
-    system.cacheable = aadiPrompt;
+    system.cacheable = cacheablePrompt(aadiPrompt, undefined);
     // Aadi carries on with Aadi's own model, as on any of Aadi's turns.
     if (route) {
       resolved = resolveAgentModel("aadi");
@@ -1024,14 +1050,14 @@ async function runAgentLoop(
       return false;
     }
     activeSpecialist = next;
-    system.cacheable = (await next.prompt()).trim();
+    system.cacheable = cacheablePrompt(await next.prompt(), next);
     // The specialist works from its own bounded window, as on a turn it took directly:
     // the earlier conversation is swapped for it; this turn's message and the hand-off stay.
     if (handOffWindow) {
       const window = storedToLlmMessages(handOffWindow.messages);
       messages.splice(0, historyCount, ...window);
       historyCount = window.length;
-      system.dynamic = dynamicContext(handOffWindow.summary, handOffWindow.refs, next);
+      system.dynamic = dynamicContext(handOffWindow.summary, handOffWindow.refs);
       if (report) {
         report.context = handOffWindow.measure;
       }
@@ -1369,7 +1395,9 @@ async function runAgentLoop(
           }
         }
         if (saveAssistantMessage) {
-          saveMessage("tool", result.content, call.name);
+          // With how the call ended (the dispatcher's status) and the draft it acted on,
+          // so the log can say later what happened to which draft (toolRowRecord).
+          saveMessage("tool", result.content + toolRowRecord(call.name, call.input, result.content, status), call.name);
         }
       }
       messages.push({

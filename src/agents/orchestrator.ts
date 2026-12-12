@@ -730,8 +730,8 @@ const escalateTool: MetaTool = {
  * email or meeting, the questions Aadi asked last turn and the items a list tool just
  * showed. The model reads his message against it; nothing here reads his wording.
  */
-function actionContext(chatId: number | undefined): string {
-  const approvals = approvalStateNote(chatId);
+function actionContext(chatId: number | undefined, confirmation?: RunAgentOptions["sendConfirmation"]): string {
+  const approvals = approvalStateNote(chatId, confirmation);
   const pending = chatId === undefined ? undefined : getPendingAction(chatId);
   const meeting = chatId === undefined ? "" : activeMeetingNote(chatId);
   const contactQuestion = contactQuestionContext(chatId);
@@ -827,7 +827,7 @@ export async function runOwnerTurn(modelText: string, options: OwnerTurnOptions)
   const ignoreBefore = ownMessage ? pendingIgnoreAskedAt(chatId) : undefined;
   const rerun: { agentId?: string } = {};
   try {
-    const pending = actionContext(chatId);
+    const pending = actionContext(chatId, agentOptions.sendConfirmation);
     const waiting = full ? pausedContext(chatId) : "";
     const extra = [waiting, pending, agentOptions.extraContext].filter(Boolean).join("\n\n");
     reply = await runAgent(modelText, {

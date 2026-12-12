@@ -24,21 +24,21 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "draft_new_email",
   description:
-    "Create a new standalone Gmail draft (not a reply to any thread). Set send_immediately true only when Vishnu explicitly asked to send in this chat turn; that sends now with no approval card. If he asked to draft, omit send_immediately so he gets Send / Edit / Discard. Default recipients: external (non-epicode.in) in To, epicode.in colleagues in Cc. If more than one external company is present, put the prospect (matched account or the person Vishnu named) in To and other externals in Cc. Pass cc yourself when you already split them; otherwise the tool splits a mixed To list using the subject as the hint. To recreate a draft he discarded, pass recreate_discarded_draft: the new draft always waits for his Send tap. Every call is a separate new draft with its own card: it never replaces, changes or closes another draft, even one to the same people. To change an existing draft (one created earlier in this turn included), call update_draft on its draft_id instead. Replace an earlier draft only when he asks for that: create this one, then discard that one with discard_pending_draft by its draft_id.",
+    "Create a new standalone Gmail draft (not a reply). Default recipients: external people (not epicode.in) in To, epicode.in colleagues in Cc; with more than one external company, the prospect (matched account or the person he named) in To and other externals in Cc. Every call is a separate new draft with its own card: it never replaces, changes or closes another draft, even one to the same people. To change an existing draft (one made earlier this turn included), call update_draft on its draft_id instead. Replace an earlier draft only when he asks: create this one, then discard that one with discard_pending_draft. To recreate a draft he discarded, pass recreate_discarded_draft.",
   inputSchema: {
     type: "object",
     properties: {
       new_email_intent: newEmailIntentField,
       recreate_discarded_draft: recreateDiscardedDraftField,
-      photo_address: { type: "string", description: "Exact photo address from this turn, if used. Also pass it as the sole To address." },
+      photo_address: { type: "string", description: "Exact photo address from this turn, if used; also the sole To address." },
       to: {
         type: "string",
         description:
-          "Recipient email address(es), comma-separated. Use addresses Vishnu gave or that you found in his mail; never guess one. A name is not an address: for a person he named, find the address first (resolve_contact or search_emails) and ask him if that finds none or several.",
+          "Recipient address(es), comma-separated: ones he gave or you found in his mail, never guessed. A name is not an address: find a named person's address first (resolve_contact or search_emails), and ask him if that finds none or several.",
       },
       cc: {
         description:
-          "Optional Cc list. One or more email addresses or RFC headers. When omitted, mixed To addresses are split using the default To/Cc rule.",
+          "Cc addresses or RFC headers. When omitted, a mixed To list is split by the default To/Cc rule, using the subject as the hint.",
         oneOf: [
           { type: "string" },
           { type: "array", items: { type: "string" } },
@@ -51,23 +51,23 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       body: {
         type: "string",
         description:
-          "The complete plain-text body, written as Vishnu. Do not add a sign-off or name; Gmail appends the signature.",
+          "The complete plain-text body after the greeting, written as Vishnu. No sign-off or name: Gmail adds his signature.",
       },
       account: {
         type: "string",
         enum: ["work", "personal"],
         description:
-          "Mailbox to send from. Defaults to work (Epicode); use personal for a personal email.",
+          "Mailbox: work (Epicode, the default) or personal for a personal email.",
       },
       send_immediately: {
         type: "boolean",
         description:
-          "True only when Vishnu explicitly asked to send this email in this chat turn (for example 'send an email to X' or 'email X saying Y'). Omit or false when he asked to draft it first.",
+          "True only when he explicitly asked in this message to send it ('send an email to X', 'email X saying Y'): it then goes now, with no approval card. Omit when he asked to draft it, so he gets Send / Edit / Discard. A recreation always waits for his tap.",
       },
       recipient_names: recipientNamesField,
       greeting: {
         ...greetingField,
-        description: `${greetingField.description} Always pass it (or "") rather than writing a greeting into body. A recreation (recreate_discarded_draft) splits the card's text the same way: its greeting line here ("" when it has none), the rest of its body in body. The new draft is the card's text exactly, greeting included.`,
+        description: `${greetingField.description} Always pass it (or "") rather than writing a greeting into body. A recreation's draft is the card's text exactly, greeting included.`,
       },
       requested_greeting: requestedGreetingField,
     },

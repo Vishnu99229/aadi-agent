@@ -23,7 +23,7 @@ export const showPanel = {
     type: "function",
     name: "show_panel",
     description:
-      "Post one of Aadi's own panels or reports into the chat, with its buttons: menu, settings, model_settings (which model each agent uses), ignored_items, outbox (scheduled emails and follow-up sequences), scheduled_emails, sequences, upcoming_bills, open_tasks, recent_builds, jobs (big jobs, builds and agent workflows), meetings, agent_report_day, agent_report_week, agent_recommendations (model suggestions he can accept), cost, health, memories, morning_brief, weekly_review, next_meeting_brief, accounts (sales pipeline), greeting (what Aadi can do). Use it when he asks to see one of these. After it, reply in one short line at most; the panel is already in the chat.",
+      "Post one of Aadi's own panels or reports, with its buttons, when he asks to see one. Panels whose name says less than they hold: model_settings (which model each agent uses), outbox (scheduled emails and follow-up sequences), jobs (big jobs, builds and agent workflows), agent_recommendations (model suggestions he can accept), accounts (sales pipeline), greeting (what Aadi can do). After it, reply in one short line at most; the panel is already in the chat.",
     inputSchema: {
       type: "object",
       properties: {

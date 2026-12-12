@@ -24,29 +24,29 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "draft_reply",
   description:
-    "Create a Gmail reply draft in the same thread and mailbox. Set send_immediately true only when Vishnu explicitly asked to send in this chat turn; that sends now with no approval card. If he asked to draft, omit send_immediately so sending needs Telegram approval.",
+    "Create a Gmail reply draft in the same thread and mailbox. It waits for his approval card unless send_immediately is set.",
   inputSchema: {
     type: "object",
     properties: {
       email_id: {
         type: "string",
         description:
-          "The Gmail message ID being replied to, usually obtained from search_emails.",
+          "The Gmail message ID being replied to, usually from search_emails.",
       },
       body: {
         type: "string",
         description:
-          "The complete plain-text reply body, written as Vishnu. Do not add a sign-off or name; Gmail appends the signature.",
+          "The complete plain-text reply body after the greeting, written as Vishnu. No sign-off or name: Gmail adds his signature.",
       },
       account: {
         type: "string",
         enum: ["personal", "work"],
         description:
-          "Mailbox the original email is in. Use the account field from search_emails when present.",
+          "Mailbox the original email is in (search_emails' account field when present).",
       },
       to: {
         description:
-          "Optional explicit recipients. One or more email addresses (strings) or RFC headers. Required when the original message's From is Vishnu himself (e.g. a thread Vishnu started); otherwise defaults to the original sender.",
+          "Recipients: addresses or RFC headers. Required when the original's From is Vishnu himself (a thread he started); otherwise the original sender.",
         oneOf: [
           { type: "string" },
           { type: "array", items: { type: "string" } },
@@ -54,7 +54,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       },
       cc: {
         description:
-          "Optional Cc recipients. One or more email addresses (strings) or RFC headers. Omit to send without any Cc.",
+          "Cc: addresses or RFC headers. Omit for no Cc.",
         oneOf: [
           { type: "string" },
           { type: "array", items: { type: "string" } },
@@ -63,7 +63,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       send_immediately: {
         type: "boolean",
         description:
-          "True only when Vishnu explicitly asked to send this reply in this chat turn. Omit or false when he asked to draft it first.",
+          "True only when he explicitly asked in this message to send this reply: it then goes now, with no approval card. Omit when he asked to draft it, so sending needs his approval.",
       },
       recipient_names: recipientNamesField,
       greeting: {
