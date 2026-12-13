@@ -173,7 +173,7 @@ const TOOL_LOG_HEADER =
  * created once, then changed, discarded or sent. A recreation makes a new draft id.
  */
 const DRAFT_LOG_HEADER =
-  "Email drafts those calls acted on, one line per draft id, its calls oldest first: the same id is one draft, and a recreation has a new id. A line's counts are code's tally of the calls on it, one per call whatever it changed: a read or a card repost is not counted, a failed or refused call changed nothing, a send_email call on a draft asks to send it later (scheduled, or waiting on his Confirm) and is not a send, and a reply of yours about a call is not another call. Calls older than this log are not in it. \"On record now\" is from the approval records; a time they do not hold is not to be guessed.";
+  "Email drafts those calls acted on, one line per draft id, its calls oldest first: the same id is one draft, and a recreation has a new id. A line's counts are code's tally of the calls on it, one per call whatever it changed: a read or a card repost is not counted, a failed or refused call changed nothing, a send_email call on a draft never sends it, and counts as asked to send later only when it scheduled it or put that to his Confirm, and a reply of yours about a call is not another call. Calls older than this log are not in it. \"On record now\" is from the approval records; a time they do not hold is not to be guessed.";
 
 /** How a call ended, as the dispatcher recorded it (receipt.ts ToolStatus), in plain words. */
 const CALL_ENDINGS: Readonly<Record<string, string>> = {
@@ -254,7 +254,19 @@ interface CallEntry {
   changed: string[];
   /** For update_draft: whether its result held a changed list at all. */
   changedKnown: boolean;
+  /** For send_email: what its own result shows it did with a draft, when it shows it. */
+  draftSend?: "later" | "redirected";
 }
+
+/**
+ * The openings send_email's own results are written with (command_email sendEmailFromTool),
+ * which only code writes. On an existing draft it never sends it then: with a send date it
+ * schedules it ("Scheduled: ...") or puts the schedule to his Confirm ("Ready to schedule
+ * ...", "New address: ... Tap Confirm to schedule ..."); with none it only points to
+ * confirm_send_pending_draft and does nothing.
+ */
+const SEND_LATER_RESULT = /^(?:Scheduled: |Ready to schedule |New address: [^\n]*\bTap Confirm to schedule\b)/;
+const SEND_NOW_REDIRECT = /^Use confirm_send_pending_draft to send an existing draft\b/;
 
 const DRAFT_FIELDS: ReadonlySet<string> = new Set(["To", "Cc", "subject", "body"]);
 
@@ -283,6 +295,10 @@ function callEntry(message: StoredMessage, after: string): CallEntry {
       changed = [];
     }
   }
+  const draftSend = tool !== "send_email" ? undefined
+    : SEND_LATER_RESULT.test(result) ? "later"
+    : SEND_NOW_REDIRECT.test(result) ? "redirected"
+    : undefined;
   return {
     tool,
     createdAt: message.created_at,
@@ -293,6 +309,7 @@ function callEntry(message: StoredMessage, after: string): CallEntry {
     ...(recreatedFrom ? { recreatedFrom } : {}),
     changed,
     changedKnown,
+    ...(draftSend ? { draftSend } : {}),
   };
 }
 
@@ -377,10 +394,13 @@ function tallyKind(entry: CallEntry): TallyKind | undefined {
     case "discard_pending_draft":
       return "discarded";
     case "send_email":
-      // Only a call naming an existing draft (its draft_id) is on a draft's line: that call
-      // schedules the draft, or asks his Confirm to (command_email scheduleRequest), and
-      // never sends it then. Its "done" is the schedule's, not a delivery.
-      return "asked to send later";
+      // Only a call naming an existing draft (its draft_id) is on a draft's line, and it
+      // never sends it then. Its "done" is a schedule set or put to his Confirm, or only a
+      // pointer to confirm_send_pending_draft, as its result shows (draftSend). A result
+      // showing neither is not guessed.
+      return entry.draftSend === "later" ? "asked to send later"
+        : entry.draftSend === "redirected" ? "changed nothing"
+        : "outcome not recorded";
     case "confirm_send_pending_draft":
       return "sent";
     default:
