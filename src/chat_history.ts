@@ -173,12 +173,12 @@ const TOOL_LOG_HEADER =
  * created once, then changed, discarded or sent. A recreation makes a new draft id.
  */
 const DRAFT_LOG_HEADER =
-  "Email drafts those calls acted on, one line per draft id, its calls oldest first: the same id is one draft, and a recreation has a new id. A line's counts are code's tally of the calls on it, one per call whatever it changed: a read or a card repost is not counted, a failed or refused call changed nothing, a send_email call on a draft never sends it, and counts as asked to send later only when it scheduled it or put that to his Confirm, and a reply of yours about a call is not another call. Calls older than this log are not in it. \"On record now\" is from the approval records; a time they do not hold is not to be guessed.";
+  "Email drafts those calls acted on, one line per draft id, its calls oldest first: the same id is one draft, and a recreation has a new id. A line's counts are code's tally of the calls on it, one per call whatever it changed: a read or a card repost is not counted, a failed or refused call changed nothing, a send_email call on a draft never sends it: it scheduled it, or only asked for his Confirm to (which schedules nothing until his tap), and a reply of yours about a call is not another call. \"Schedule requests on record\" are the same requests by their own records, with how each stands now, not further ones; only one that says sent went out. Calls older than this log are not in it. \"On record now\" is from the approval records; a time they do not hold is not to be guessed.";
 
 /** How a call ended, as the dispatcher recorded it (receipt.ts ToolStatus), in plain words. */
 const CALL_ENDINGS: Readonly<Record<string, string>> = {
   ok: "done",
-  awaiting_approval: "card waiting for his tap",
+  awaiting_approval: "put to a card for his tap",
   no_op: "changed nothing",
   refused: "refused, nothing done",
   failed: "failed",
@@ -236,6 +236,8 @@ export interface DraftOnRecord {
   now: string;
   /** Its latest card's status (pending_actions). */
   status: string;
+  /** Every schedule asked for from it: how many, and the latest ones as they stand now. */
+  schedules?: { total: number; latest: readonly string[] };
 }
 
 /** One stored tool row, as code reads it: never its result text. */
@@ -254,18 +256,25 @@ interface CallEntry {
   changed: string[];
   /** For update_draft: whether its result held a changed list at all. */
   changedKnown: boolean;
-  /** For send_email: what its own result shows it did with a draft, when it shows it. */
-  draftSend?: "later" | "redirected";
+  /**
+   * For send_email with a send date, or on a draft: what its own result shows it did, when
+   * it shows it. asked: only put to his Confirm. asked_again: that same request's card again.
+   */
+  sendLater?: "scheduled" | "asked" | "asked_again" | "redirected";
 }
 
 /**
  * The openings send_email's own results are written with (command_email sendEmailFromTool),
  * which only code writes. On an existing draft it never sends it then: with a send date it
- * schedules it ("Scheduled: ...") or puts the schedule to his Confirm ("Ready to schedule
- * ...", "New address: ... Tap Confirm to schedule ..."); with none it only points to
- * confirm_send_pending_draft and does nothing.
+ * schedules it ("Scheduled: ...") or only puts the schedule to his Confirm ("Ready to
+ * schedule ...", "New address: ... Tap Confirm to schedule ..."; "Not scheduled yet: ..."
+ * when the same command shows that card again); with none it only points to
+ * confirm_send_pending_draft and does nothing. Read for rows of any age: those from before
+ * a held schedule was recorded as awaiting_approval are stored as done.
  */
-const SEND_LATER_RESULT = /^(?:Scheduled: |Ready to schedule |New address: [^\n]*\bTap Confirm to schedule\b)/;
+const SCHEDULED_RESULT = /^Scheduled: /;
+const SCHEDULE_ASKED_RESULT = /^(?:Ready to schedule |New address: [^\n]*\bTap Confirm to schedule\b)/;
+const SCHEDULE_ASKED_AGAIN_RESULT = /^Not scheduled yet: /;
 const SEND_NOW_REDIRECT = /^Use confirm_send_pending_draft to send an existing draft\b/;
 
 const DRAFT_FIELDS: ReadonlySet<string> = new Set(["To", "Cc", "subject", "body"]);
@@ -295,8 +304,10 @@ function callEntry(message: StoredMessage, after: string): CallEntry {
       changed = [];
     }
   }
-  const draftSend = tool !== "send_email" ? undefined
-    : SEND_LATER_RESULT.test(result) ? "later"
+  const sendLater = tool !== "send_email" ? undefined
+    : SCHEDULED_RESULT.test(result) ? "scheduled"
+    : SCHEDULE_ASKED_RESULT.test(result) ? "asked"
+    : SCHEDULE_ASKED_AGAIN_RESULT.test(result) ? "asked_again"
     : SEND_NOW_REDIRECT.test(result) ? "redirected"
     : undefined;
   return {
@@ -309,7 +320,7 @@ function callEntry(message: StoredMessage, after: string): CallEntry {
     ...(recreatedFrom ? { recreatedFrom } : {}),
     changed,
     changedKnown,
-    ...(draftSend ? { draftSend } : {}),
+    ...(sendLater ? { sendLater } : {}),
   };
 }
 
@@ -324,13 +335,28 @@ function callEntries(messages: readonly StoredMessage[]): Array<{ message: Store
   });
 }
 
+/** How a call ended, in words: a schedule says whether it was set or only asked for. */
+function endingWords(entry: CallEntry): string {
+  switch (entry.sendLater) {
+    case "scheduled":
+      return "done: scheduled, not sent by this call";
+    case "asked":
+      return "put to a card for his tap: scheduling it needs his Confirm, nothing scheduled by this call";
+    case "asked_again":
+      return "the same request's Confirm card shown again, nothing scheduled by this call";
+    default:
+      return entry.ending ? CALL_ENDINGS[entry.ending]! : "";
+  }
+}
+
 function callLine(entry: CallEntry): string {
+  const ending = endingWords(entry);
   const ran = messageTime(entry.createdAt);
   return [
     entry.tool,
     ran ? `, ran ${ran}` : "",
     entry.after ? `, after his message ${entry.after}` : "",
-    entry.ending ? `: ${CALL_ENDINGS[entry.ending]}` : "",
+    ending ? `: ${ending}` : "",
     entry.refs.length > 0 ? `; references: ${entry.refs.join(", ")}` : "",
   ].join("");
 }
@@ -356,11 +382,12 @@ function draftEvent(entry: CallEntry, previous: string | undefined): string {
         ? `update_draft changed ${entry.changed.join(", ")}`
         : entry.tool;
   const when = eventTime(entry.createdAt, previous);
-  return `${when ? `${when} ` : ""}${what}${entry.ending ? ` (${CALL_ENDINGS[entry.ending]})` : ""}`;
+  const ending = endingWords(entry);
+  return `${when ? `${when} ` : ""}${what}${ending ? ` (${ending})` : ""}`;
 }
 
 /** The order a draft's counts are written in, and their words. */
-const TALLY_ORDER = ["made", "changed", "changed nothing", "asked to send later", "sent", "discarded", "failed or refused", "outcome not recorded"] as const;
+const TALLY_ORDER = ["made", "changed", "changed nothing", "asked to schedule", "scheduled", "sent", "discarded", "failed or refused", "outcome not recorded"] as const;
 type TallyKind = (typeof TALLY_ORDER)[number];
 
 /**
@@ -371,7 +398,7 @@ type TallyKind = (typeof TALLY_ORDER)[number];
  * touched.
  */
 function tallyKind(entry: CallEntry): TallyKind | undefined {
-  if (entry.tool === "read_draft" || entry.tool === "resend_draft_card") return undefined;
+  if (entry.tool === "read_draft" || entry.tool === "resend_draft_card" || entry.sendLater === "asked_again") return undefined;
   switch (entry.ending) {
     case undefined:
     case "uncertain":
@@ -395,11 +422,12 @@ function tallyKind(entry: CallEntry): TallyKind | undefined {
       return "discarded";
     case "send_email":
       // Only a call naming an existing draft (its draft_id) is on a draft's line, and it
-      // never sends it then. Its "done" is a schedule set or put to his Confirm, or only a
-      // pointer to confirm_send_pending_draft, as its result shows (draftSend). A result
-      // showing neither is not guessed.
-      return entry.draftSend === "later" ? "asked to send later"
-        : entry.draftSend === "redirected" ? "changed nothing"
+      // never sends it then. It set a schedule, only asked for his Confirm to, or only
+      // pointed to confirm_send_pending_draft, as its result shows (sendLater). A result
+      // showing none of them is not guessed.
+      return entry.sendLater === "scheduled" ? "scheduled"
+        : entry.sendLater === "asked" ? "asked to schedule"
+        : entry.sendLater === "redirected" ? "changed nothing"
         : "outcome not recorded";
     case "confirm_send_pending_draft":
       return "sent";
@@ -479,7 +507,11 @@ export function toolRecordsContext(
     const now = discardedHere
       ? "discarded by the discard_pending_draft call above, which deleted its Gmail draft"
       : record?.now ?? "no approval card on record";
-    return `- draft ${draftId}${about}: ${events.join("; ")}. ${draftTally(calls)}. On record now: ${now}.`;
+    const asked = record?.schedules;
+    const schedules = asked?.total
+      ? ` Schedule requests on record: ${asked.total}${asked.total > asked.latest.length ? `, latest ${asked.latest.length}` : ""}: ${asked.latest.join("; ")}.`
+      : "";
+    return `- draft ${draftId}${about}: ${events.join("; ")}. ${draftTally(calls)}. On record now: ${now}.${schedules}`;
   });
   return [
     ...(flat.length > 0 || draftLines.length === 0 ? [TOOL_LOG_HEADER, ...flat] : [TOOL_LOG_HEADER]),

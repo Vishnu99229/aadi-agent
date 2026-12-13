@@ -88,6 +88,7 @@ import {
 import { holdForVoiceNote } from "./voice_cards.js";
 import { sameConversation } from "./subject_logic.js";
 import type { ToolTurn } from "./tools/index.js";
+import { toolOutcome } from "./receipt.js";
 import {
   emailCardAcknowledgement, emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure,
   noteEmailTarget, outcomeRecipient, recordEmailOutcome, requireWritableEmailTurn, sentOutcomeLine, trackEmailProviderWrite,
@@ -114,6 +115,8 @@ export interface Outcome {
   /** For recent_send: who was emailed in the window, from records, when it was held. */
   recentSends?: RecentSend[];
   repeat?: boolean;
+  /** A schedule that waits for his Confirm: it is asked for, not scheduled. */
+  awaitingConfirm?: boolean;
   cardActionId?: number;
   recoverable?: boolean;
 }
@@ -146,6 +149,10 @@ export interface CommandRequest {
   requestedGreeting?: string;
   /** Present on a scheduled email. */
   sendAt?: string;
+  /** Whether the schedule was ever set to go out: false while it waits for his first
+   *  Confirm, true from then on. Absent on a schedule made before this was recorded. The
+   *  row's status is its state; this only tells, once it has ended, if he had confirmed it. */
+  everScheduled?: boolean;
   subject?: string;
   /** A scheduled email made from this Gmail draft, named explicitly and checked against
    *  its mailbox and people. The only link between a draft and a schedule. */
@@ -966,6 +973,7 @@ async function scheduleRequest(
     tag: request.account === "personal" ? "personal" : "work",
     request: JSON.stringify({
       ...request,
+      everScheduled: !held,
       subject,
       ...(draft ? { finalSubject: subject, finalBody: draft.body } : {}),
     }),
@@ -997,7 +1005,13 @@ async function scheduleRequest(
         { api: api(), repeated: true },
       );
       console.log(`Scheduled send ${existing.id}: repeat of a held command; Confirm card posted again`);
-      return { text, hint: "Nothing is scheduled until he taps Confirm. Answer in one short line.", shown: true, repeat: true };
+      return {
+        text: toolOutcome("awaiting_approval", text),
+        hint: "Nothing is scheduled until he taps Confirm. Answer in one short line.",
+        shown: true,
+        repeat: true,
+        awaitingConfirm: true,
+      };
     }
     return { text: "Not scheduled again: this command was already handled.", repeat: true };
   }
@@ -1036,9 +1050,10 @@ async function scheduleRequest(
     noteEmailFailure(new EmailOperationError(heldText, "approval_required",
       { account: request.account, scheduleId: row.id, recipient: formatMailboxList(to) }));
     return {
-      text: heldText,
+      text: toolOutcome("awaiting_approval", heldText),
       hint: "Nothing is scheduled until he taps Confirm. Answer in one short line.",
       shown: true,
+      awaitingConfirm: true,
     };
   }
   const scheduledCard = {
@@ -1452,7 +1467,7 @@ export async function sendEmailFromTool(
   recordSequenceSend(confirmation, {
     state: outcome.result === "sent" && outcome.messageId ? "sent"
       : outcome.result === "unknown" ? "unconfirmed"
-      : outcome.result === undefined && request.sendAt ? "scheduled"
+      : outcome.result === undefined && request.sendAt && !outcome.awaitingConfirm ? "scheduled"
       : outcome.result === undefined ? "pending"
       : "failed",
     sentMessageId: outcome.messageId,

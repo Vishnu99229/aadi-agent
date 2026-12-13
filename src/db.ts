@@ -7561,6 +7561,36 @@ export function listScheduledSendsForDraft(draftId: string, account: string): Sc
     .all(draftId, account) as ScheduledSendRecord[];
 }
 
+/** Every schedule ever asked for from this Gmail draft in this mailbox, however it ended,
+ *  oldest first. For what is said about them; delivery decisions use the functions below. */
+export function listScheduleRequestsForDraft(draftId: string, account: string): ScheduledSendRecord[] {
+  return db
+    .prepare(
+      `SELECT * FROM scheduled_sends
+       WHERE json_valid(request)
+         AND json_extract(request, '$.draftId') = ?
+         AND json_extract(request, '$.account') = ?
+       ORDER BY id ASC`,
+    )
+    .all(draftId, account) as ScheduledSendRecord[];
+}
+
+/** The latest ended schedules made, due or sent since a time, oldest first. When one was
+ *  cancelled is not recorded, so an older one for a later date is not among them. */
+export function listEndedScheduledSends(sinceIso: string, nowIso: string, limit: number): ScheduledSendRecord[] {
+  return (db
+    .prepare(
+      `SELECT * FROM scheduled_sends
+       WHERE status IN ('sent', 'cancelled', 'failed')
+         AND (datetime(created_at) >= datetime(@since)
+           OR datetime(sent_at) >= datetime(@since)
+           OR datetime(send_at) BETWEEN datetime(@since) AND datetime(@now))
+       ORDER BY id DESC
+       LIMIT @limit`,
+    )
+    .all({ since: sinceIso, now: nowIso, limit }) as ScheduledSendRecord[]).reverse();
+}
+
 export type DraftDeliveryClaim =
   | { state: "none" }
   | { state: "superseded" }
