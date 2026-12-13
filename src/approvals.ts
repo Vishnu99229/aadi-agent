@@ -1,3 +1,5 @@
+import { beginDiscard, identifyDiscard, checkpointDiscard, noteDiscardException } from "./discard_evidence.js";
+import { allocateExecutionId } from "./tool_executions.js";
 import { deliveryApi } from "./telegram_transport.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import { randomUUID } from "node:crypto";
@@ -677,6 +679,7 @@ async function currentPendingAction(
 ): Promise<PendingAction | undefined> {
   const action = getPendingAction(actionId);
 
+  if (action) identifyDiscard(action);
   if (!action) {
     await ctx.answerCallbackQuery({
       text: "This approval no longer exists.",
@@ -1748,32 +1751,43 @@ type DiscardOutcome =
 async function performDraftDiscard(action: PendingAction): Promise<DiscardOutcome> {
   const draftId = action.draft_id;
   if (!draftId) {
+    checkpointDiscard({ status: "refused" });
     return { ok: false, reason: "no_draft" };
   }
   const blocked = draftDeliveryBlocksDiscard(draftId, action.google_account);
   if (blocked) {
     if (blocked === "already_sent") {
-      transitionPendingAction(action.id, "pending", "sent");
+      if (transitionPendingAction(action.id, "pending", "sent")) checkpointDiscard({ markedSent: 1 });
     }
+    checkpointDiscard({ status: "refused" });
     return { ok: false, reason: blocked };
   }
-  cancelOpenDraftSchedules(draftId, action.google_account);
+  let cancelled = 0;
+  cancelOpenDraftSchedules(draftId, action.google_account, () => checkpointDiscard({ cancelled: ++cancelled }));
+  let requested = false;
   try {
     const gmail = await gmailFor(action.google_account);
+    requested = true;
+    checkpointDiscard({ gmail: "uncertain" });
     await gmail.users.drafts.delete({
       userId: "me",
       id: draftId,
     });
-  } catch {
+  } catch (error) {
+    const unknown = requested && !definitelyRejectedWrite(error);
+    checkpointDiscard({ gmail: unknown ? "uncertain" : requested ? "rejected" : "unattempted",
+      status: unknown ? "uncertain" : cancelled ? "partial" : "failed" });
     console.log(
       `Approval action ${action.id}: discard failed; status -> pending`,
     );
     return { ok: false, reason: "delete_failed" };
   }
+  checkpointDiscard({ gmail: "confirmed", status: "partial" });
   if (!transitionPendingAction(action.id, "pending", "discarded")) {
     console.log(`Approval action ${action.id}: discarded; status update failed`);
     return { ok: false, reason: "status_update_failed" };
   }
+  checkpointDiscard({ discarded: 1, status: "ok" });
   console.log(`Approval action ${action.id}: status -> discarded`);
   return { ok: true };
 }
@@ -1789,6 +1803,7 @@ async function markCardDiscarded(action: PendingAction): Promise<void> {
       "Draft approval\n\nStatus: Discarded",
       { reply_markup: new InlineKeyboard() },
     );
+    checkpointDiscard({ cardMessage: action.telegram_message_id });
   } catch {
     console.log(`Approval action ${action.id}: discard preview update failed`);
   }
@@ -1818,6 +1833,7 @@ export async function discardPendingDraftByText(
   const shown = await shownPendingDrafts(confirmation);
   const action = shown.find((item) => item.draft_id === draftId.trim());
   if (!action) {
+    checkpointDiscard({ status: "refused" });
     console.log(
       `Discard confirmation: draft_id not in eligible set of ${shown.length}`,
     );
@@ -1827,7 +1843,9 @@ export async function discardPendingDraftByText(
         "Not discarded: that draft_id is not in the pending set you were shown before this message.",
     };
   }
+  identifyDiscard(action);
   if (activeActions.has(action.id)) {
+    checkpointDiscard({ status: "refused" });
     return { ok: false, message: toolOutcome("refused", "That draft is already being processed.") };
   }
   activeActions.add(action.id);
@@ -1910,7 +1928,9 @@ async function discardDraft(
     return;
   }
 
-  await showStatus(ctx, "Discarded").catch(() => {
+  await showStatus(ctx, "Discarded").then(() => {
+    checkpointDiscard({ cardMessage: ctx.callbackQuery?.message?.message_id ?? null });
+  }).catch(() => {
     console.log(`Approval action ${action.id}: discard preview update failed`);
   });
   await ctx.answerCallbackQuery("Discarded").catch(() => undefined);
@@ -1959,8 +1979,25 @@ export async function handleApprovalCallback(
   operation: ApprovalOperation,
   actionId: number,
 ): Promise<void> {
+  if (operation === "discard") {
+    const execution = allocateExecutionId();
+    return beginDiscard("callback", execution, ctx.callbackQuery?.id ?? execution,
+      async () => {
+        try {
+          await processApprovalCallback(ctx, operation, actionId);
+        } catch (error) {
+          noteDiscardException();
+          throw error;
+        }
+      }, undefined, actionId);
+  }
+  return processApprovalCallback(ctx, operation, actionId);
+}
+
+async function processApprovalCallback(ctx: Context, operation: ApprovalOperation, actionId: number): Promise<void> {
   const action = await currentPendingAction(ctx, actionId);
   if (!action) {
+    if (operation === "discard") checkpointDiscard({ status: "refused" });
     return;
   }
 
@@ -2000,6 +2037,7 @@ export async function handleApprovalCallback(
     (operation === "send" || operation === "discard") &&
     action.type !== "send_draft"
   ) {
+    if (operation === "discard") checkpointDiscard({ status: "refused" });
     await ctx.answerCallbackQuery({
       text: "That approval is for an event, not a draft.",
       show_alert: true,
@@ -2018,6 +2056,7 @@ export async function handleApprovalCallback(
   }
 
   if (activeActions.has(action.id)) {
+    if (operation === "discard") checkpointDiscard({ status: "refused" });
     await ctx.answerCallbackQuery("This action is already being processed.");
     return;
   }

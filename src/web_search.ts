@@ -499,8 +499,14 @@ function withoutOwnSourceList(reply: string, hits: readonly SearchHit[]): string
  * those same sources, gives way to it (withoutOwnSourceList).
  */
 export function withSearchCitations(reply: string, hits: SearchHit[]): string {
+  const parts = replyCitationParts(reply, hits);
+  return parts.prose + parts.citations;
+}
+
+export function replyCitationParts(reply: string, hits: SearchHit[]): { prose: string; citations: string } {
   const block = formatReplyCitations(hits);
-  return block ? `${withoutOwnSourceList(reply, hits).trim()}\n\n${block}` : reply;
+  return block ? { prose: withoutOwnSourceList(reply, hits).trim(), citations: `\n\n${block}` }
+    : { prose: reply, citations: "" };
 }
 
 export function formatSearchToolResult(outcome: SearchOutcome): string {

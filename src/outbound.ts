@@ -1,3 +1,4 @@
+import { deliveringRecordedDiscard } from "./discard_evidence.js";
 import type { Api } from "grammy";
 import { config } from "./config.js";
 import { getRecentMessages, saveMessage } from "./db.js";
@@ -14,6 +15,7 @@ export function shouldStoreOutbound(
 }
 
 export function storeOutboundText(text: string): void {
+  if (deliveringRecordedDiscard()) return;
   const recent = getRecentMessages(1);
   const previous =
     recent.at(-1)?.role === "assistant" ? recent.at(-1)!.content : undefined;

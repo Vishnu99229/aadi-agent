@@ -1771,6 +1771,33 @@ export function migrateStaleNiceJerusalemTimezones(): number {
 
 migrateStaleNiceJerusalemTimezones();
 
+// Additive capture only. Install after legacy messages-table migrations.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS draft_discard_evidence (
+    execution_id TEXT PRIMARY KEY,
+    operation TEXT NOT NULL DEFAULT 'discard_pending_draft',
+    source TEXT NOT NULL CHECK (source IN ('tool', 'callback')),
+    origin_id TEXT NOT NULL,
+    approval_id INTEGER,
+    account TEXT,
+    draft_id TEXT,
+    status TEXT NOT NULL CHECK (status IN ('ok','refused','failed','partial','uncertain')),
+    gmail_delete TEXT NOT NULL CHECK (gmail_delete IN ('unattempted','uncertain','rejected','confirmed')),
+    schedules_cancelled INTEGER NOT NULL,
+    approval_discarded INTEGER NOT NULL,
+    approval_marked_sent INTEGER NOT NULL,
+    updated_card_message_id INTEGER,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_discard_callback
+    ON draft_discard_evidence(origin_id) WHERE source = 'callback';
+  CREATE TABLE IF NOT EXISTS discard_reply_provenance (
+    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    parts_json TEXT NOT NULL,
+    execution_ids_json TEXT NOT NULL
+  );
+`);
+
 const insertMessage = db.prepare(
   "INSERT INTO messages (role, content, tool_name) VALUES (?, ?, ?)",
 );
@@ -1781,6 +1808,20 @@ export function saveMessage(
   toolName?: string | null,
 ): void {
   insertMessage.run(role, content, role === "tool" ? toolName ?? "tool" : null);
+}
+
+export interface DiscardReplyPart {
+  origin: "model" | "code" | "unattributed";
+  /** UTF-16 length in the originally composed transcript, in display order. */
+  length: number;
+}
+
+export function saveDiscardReply(text: string, parts: DiscardReplyPart[], executions: string[]): void {
+  db.transaction(() => {
+    const row = insertMessage.run("assistant", text, null);
+    db.prepare(`INSERT INTO discard_reply_provenance(message_id, parts_json, execution_ids_json)
+      VALUES (?, ?, ?)`).run(row.lastInsertRowid, JSON.stringify(parts), JSON.stringify(executions));
+  })();
 }
 
 /** The newest conversation row, so a turn can tell what it saved itself. */
@@ -7701,13 +7742,14 @@ export function claimDraftDelivery(
 }
 
 /** Drops queued deliveries for this draft. An attempt already underway is left alone. */
-export function cancelOpenDraftSchedules(draftId: string, account: string): number {
+export function cancelOpenDraftSchedules(draftId: string, account: string, onCancelled?: () => void): number {
   let cancelled = 0;
   for (const row of draftDeliveryRows(draftId, account)) {
     if (row.status !== "scheduled" && row.status !== "held") {
       continue;
     }
     if (transitionScheduledSend(row.id, ["scheduled", "held"], "cancelled")) {
+      onCancelled?.();
       markTaskDone(row.task_id);
       cancelled += 1;
     }
