@@ -173,7 +173,7 @@ const TOOL_LOG_HEADER =
  * created once, then changed, discarded or sent. A recreation makes a new draft id.
  */
 const DRAFT_LOG_HEADER =
-  "Email drafts those calls acted on, one line per draft id, its calls oldest first: the same id is one draft, and a recreation has a new id. A line's counts are code's tally of the calls on it, one per call whatever it changed: a read or a card repost is not counted, a failed or refused call changed nothing, and a reply of yours about a call is not another call. Calls older than this log are not in it. \"On record now\" is from the approval records; a time they do not hold is not to be guessed.";
+  "Email drafts those calls acted on, one line per draft id, its calls oldest first: the same id is one draft, and a recreation has a new id. A line's counts are code's tally of the calls on it, one per call whatever it changed: a read or a card repost is not counted, a failed or refused call changed nothing, a send_email call on a draft asks to send it later (scheduled, or waiting on his Confirm) and is not a send, and a reply of yours about a call is not another call. Calls older than this log are not in it. \"On record now\" is from the approval records; a time they do not hold is not to be guessed.";
 
 /** How a call ended, as the dispatcher recorded it (receipt.ts ToolStatus), in plain words. */
 const CALL_ENDINGS: Readonly<Record<string, string>> = {
@@ -343,7 +343,7 @@ function draftEvent(entry: CallEntry, previous: string | undefined): string {
 }
 
 /** The order a draft's counts are written in, and their words. */
-const TALLY_ORDER = ["made", "changed", "changed nothing", "sent", "discarded", "failed or refused", "outcome not recorded"] as const;
+const TALLY_ORDER = ["made", "changed", "changed nothing", "asked to send later", "sent", "discarded", "failed or refused", "outcome not recorded"] as const;
 type TallyKind = (typeof TALLY_ORDER)[number];
 
 /**
@@ -377,7 +377,10 @@ function tallyKind(entry: CallEntry): TallyKind | undefined {
     case "discard_pending_draft":
       return "discarded";
     case "send_email":
-      return entry.ending === "awaiting_approval" ? "made" : "sent";
+      // Only a call naming an existing draft (its draft_id) is on a draft's line: that call
+      // schedules the draft, or asks his Confirm to (command_email scheduleRequest), and
+      // never sends it then. Its "done" is the schedule's, not a delivery.
+      return "asked to send later";
     case "confirm_send_pending_draft":
       return "sent";
     default:
@@ -385,8 +388,11 @@ function tallyKind(entry: CallEntry): TallyKind | undefined {
   }
 }
 
-/** Tools whose call makes a draft (send_email: a card for a new address). */
-const DRAFT_MAKERS: ReadonlySet<string> = new Set(["draft_new_email", "draft_reply", "send_email"]);
+/**
+ * Tools whose call makes a draft. Not send_email: the draft on its Send card is never named
+ * in its record (its result names no draft id), so its calls on a line act on an existing one.
+ */
+const DRAFT_MAKERS: ReadonlySet<string> = new Set(["draft_new_email", "draft_reply"]);
 
 /**
  * One draft's calls in this log, counted by code: how many made, changed, sent or discarded
