@@ -5,7 +5,8 @@ import {
   parseGoogleAccountFilter,
   type LoadedGoogleAccount,
 } from "../google/auth.js";
-import { gmailClient } from "../google/mail.js";
+import { gmailClient, gmailDraftIds } from "../google/mail.js";
+import { gmailDraftApproval } from "../approval_state.js";
 import { peopleNamedInQuery, rewriteQuery, type Contact, type NamedInQuery } from "../contact_logic.js";
 import { askWhichContact, type UnresolvedContact } from "../contact_questions.js";
 import { resolveContact } from "../contacts.js";
@@ -66,6 +67,8 @@ async function searchAccount(
   subject: string;
   date: string;
   snippet: string;
+  draft_id?: string;
+  approval?: string;
 }>> {
   const gmail = gmailClient(account);
   const result = await gmail.users.messages.list({
@@ -75,7 +78,7 @@ async function searchAccount(
   });
 
   const messages = result.data.messages ?? [];
-  return Promise.all(
+  const found = await Promise.all(
     messages.map(async (message) => {
       const response = await gmail.users.messages.get({
         userId: "me",
@@ -100,6 +103,21 @@ async function searchAccount(
       };
     }),
   );
+  // A Gmail draft found here is not an approval card: each one carries its draft id and its
+  // approval from Aadi's records, matched by that id in this mailbox (one draft-list call,
+  // only when drafts were found).
+  const draftMessages = found.flatMap((email) => (email.draft && email.id ? [email.id] : []));
+  if (draftMessages.length === 0) return found;
+  const draftIds = await gmailDraftIds(gmail, draftMessages, query);
+  return found.map((email) => {
+    if (!email.draft) return email;
+    const draftId = email.id ? draftIds?.get(email.id) : undefined;
+    return {
+      ...email,
+      ...(draftId ? { draft_id: draftId } : {}),
+      approval: gmailDraftApproval(draftId, account.id),
+    };
+  });
 }
 
 /** True when any mail at all carries this name, whatever the rest of the query asked for. */

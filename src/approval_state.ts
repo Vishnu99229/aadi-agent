@@ -17,6 +17,7 @@ import { approvalLapsesAtMs, cardsAwaitingApproval, eligibleDrafts, recentlyClos
 import { messageTime, type DraftOnRecord } from "./chat_history.js";
 import { closedEmailFacts } from "./context_draft.js";
 import { firstDraftCardAt, latestDraftAction, type PendingAction } from "./db.js";
+import type { GoogleAccountId } from "./google/auth.js";
 
 /** At most this many waiting cards are listed; the rest are counted. */
 const LISTED_CARDS = 5;
@@ -53,9 +54,11 @@ function describeCard(card: PendingAction, listed: ReadonlySet<number>): string 
 /**
  * A closed card's outcome, with its time only when the records hold one. A discard deletes
  * the Gmail draft (only performDraftDiscard marks a card discarded, after the delete); an
- * expiry only closes the approval and leaves the Gmail draft as it was.
+ * expiry only closes the approval and deletes nothing. Whether that Gmail draft is still
+ * there is not in the records: only a Gmail search or read shows it (`seenInGmail`, for a
+ * result that returned the draft itself).
  */
-function outcome(card: PendingAction): string {
+function outcome(card: PendingAction, seenInGmail = false): string {
   switch (card.status) {
     case "sent": {
       const at = card.sent_at ? messageTime(card.sent_at) : "";
@@ -73,10 +76,22 @@ function outcome(card: PendingAction): string {
       // Expired, or pending past its approval window and not yet swept: lapsed by rule.
       const lapsed = messageTime(new Date(approvalLapsesAtMs(card)).toISOString());
       const rule = card.type === "create_event" ? "24 hours after the card was made" : "3 hours after its last change";
-      const kept = card.type === "send_draft" ? "; Aadi did not delete its Gmail draft" : "";
-      return `approval expired${lapsed ? ` ${lapsed}` : ""}, ${rule}${kept}`;
+      const kept = card.type === "send_draft" && !seenInGmail
+        ? "; expiry deletes nothing, and whether its Gmail draft is still there is not on record"
+        : "";
+      return `approval expired${lapsed ? ` ${lapsed}` : ""}, ${rule}, so it is not waiting for his tap${kept}`;
     }
   }
+}
+
+/** Whether a draft's latest card waits for his tap now, or how it ended. */
+function cardNow(latest: PendingAction, seenInGmail = false): string {
+  const waiting = latest.status === "pending" && cardsAwaitingApproval().some((card) => card.id === latest.id);
+  return waiting
+    ? "waiting for his tap"
+    : latest.status === "pending" && latest.telegram_message_id === null
+      ? "not on an approval card"
+      : outcome(latest, seenInGmail);
 }
 
 /**
@@ -90,18 +105,30 @@ export function draftOnRecord(draftId: string): DraftOnRecord | undefined {
   if (!latest) return undefined;
   const to = latest.live_to_header ?? latest.to_header;
   const first = firstDraftCardAt(draftId, latest.google_account);
-  const waiting = latest.status === "pending" && cardsAwaitingApproval().some((card) => card.id === latest.id);
-  const now = waiting
-    ? "waiting for his tap"
-    : latest.status === "pending" && latest.telegram_message_id === null
-      ? "not on an approval card"
-      : outcome(latest);
+  const now = cardNow(latest);
   return {
     label: `${latest.google_account} mailbox${to ? `, to ${to}` : ""}${latest.subject ? `, subject "${latest.subject}"` : ""}`,
     firstCard: first ? messageTime(first) : "",
     now,
     status: latest.status,
   };
+}
+
+/**
+ * The approval of a Gmail draft that a search or read just returned, for that result: a
+ * Gmail draft is not an approval card, and the result alone says nothing about his tap.
+ * Matched only by the draft's own Gmail draft id in its own mailbox (gmailDraftIds), never
+ * by thread, subject or recipient; a draft that could not be matched says so. The draft was
+ * seen in Gmail by that result, so an expiry here needs no word on whether it still exists.
+ */
+export function gmailDraftApproval(draftId: string | undefined, account: GoogleAccountId): string {
+  if (!draftId) {
+    return "not matched to an approval record: only Aadi's approval records say whether a card for it waits for his tap";
+  }
+  const latest = latestDraftAction(draftId, account);
+  return latest
+    ? cardNow(latest, true)
+    : "no approval card on record for this draft, so none waits for his tap";
 }
 
 /**

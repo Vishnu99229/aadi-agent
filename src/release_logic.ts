@@ -538,7 +538,7 @@ export function formatReleaseReport(report: ReleaseReport): string {
 
   lines.push(
     "",
-    "When you answer: give the latest stable release and its date exactly as above. Call it a major release only if it says so above; otherwise name the latest major release separately. Mention a prerelease only as a prerelease. Never give an SDK's version as the version of the project itself. If search results or your own memory disagree with this list, the list is right: say what it shows.",
+    "When you answer: give the latest stable release and its date exactly as above. Call it a major release only if it says so above; otherwise name the latest major release separately. Mention a prerelease only as a prerelease. Never give an SDK's version as the version of the project itself. If search results or your own memory disagree with this list, the list is right: say what it shows. Aadi lists the sources below under your reply, so don't write a source list of your own.",
   );
 
   const sources: string[] = [];

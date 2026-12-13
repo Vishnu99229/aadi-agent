@@ -1,7 +1,8 @@
 import type { gmail_v1 } from "googleapis";
 import type { LlmTool } from "../llm.js";
 import { parseGoogleAccountFilter } from "../google/auth.js";
-import { resolveGmailMessage } from "../google/mail.js";
+import { gmailClient, gmailDraftIds, resolveGmailMessage } from "../google/mail.js";
+import { gmailDraftApproval } from "../approval_state.js";
 import type { ToolTurn } from "./index.js";
 import { headerPeople, noteShownPeople } from "../conversation_people.js";
 
@@ -164,12 +165,20 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   // The people on it (headers only, never the body) are who a name can mean next.
   const source = message.labelIds?.includes("DRAFT") ? "draft" : "email";
   noteShownPeople(turn, headerPeople(header(headers, "From"), header(headers, "To"), cc), source, record.id);
+  // A Gmail draft is not an approval card: it carries its draft id and its approval from
+  // Aadi's records, matched by that id in this mailbox (one draft-list call, drafts only).
+  const draftId = source === "draft"
+    ? (await gmailDraftIds(gmailClient(account), [record.id]))?.get(record.id)
+    : undefined;
 
   return [
     `Account: ${account.label}`,
     `Tag: ${account.tag}`,
     `Message record: ${JSON.stringify(record)}`,
     ...(message.threadId ? [`Thread ID: ${message.threadId}`] : []),
+    ...(source === "draft"
+      ? [...(draftId ? [`Gmail draft ID: ${draftId}`] : []), `Approval: ${gmailDraftApproval(draftId, account.id)}`]
+      : []),
     `From: ${header(headers, "From")}`,
     `To: ${header(headers, "To")}`,
     ...(cc ? [`Cc: ${cc}`] : []),

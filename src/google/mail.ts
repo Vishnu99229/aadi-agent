@@ -222,6 +222,35 @@ export async function resolveGmailMessage(
   throw new GmailMessageNotFoundError();
 }
 
+/**
+ * Gmail's draft id for each draft message given, from the mailbox's own draft list: a
+ * draft's message id changes with every edit, while its draft id (what the approval records
+ * hold) stays. One list call, made only when there are draft messages to match; `query`
+ * narrows it to the search that found them. A message the list does not hold is left out,
+ * never guessed from its thread, subject or recipients. Undefined when the list can't be
+ * read: the caller then says the draft is unmatched.
+ */
+export async function gmailDraftIds(
+  gmail: gmail_v1.Gmail,
+  messageIds: readonly string[],
+  query?: string,
+): Promise<Map<string, string> | undefined> {
+  if (messageIds.length === 0) return new Map();
+  try {
+    const listed = await gmail.users.drafts.list({ userId: "me", maxResults: 100, ...(query ? { q: query } : {}) });
+    const wanted = new Set(messageIds);
+    const ids = new Map<string, string>();
+    for (const draft of listed.data.drafts ?? []) {
+      const messageId = draft.message?.id;
+      if (draft.id && messageId && wanted.has(messageId)) ids.set(messageId, draft.id);
+    }
+    return ids;
+  } catch (error) {
+    console.log(`gmail draft ids: draft list unavailable (${error instanceof Error ? error.name : "UnknownError"})`);
+    return undefined;
+  }
+}
+
 export async function resolveGmailDraft(
   draftId: string,
   accountFilter?: GoogleAccountId,

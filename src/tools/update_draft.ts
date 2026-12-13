@@ -68,7 +68,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       body_edits: {
         type: "array",
         description:
-          "Preferred for changing part of the body, instead of body: each item replaces one exact passage of the current body (find, copied exactly and found there once) with replace (\"\" deletes it); code keeps every character outside the finds, and the replace text is yours to get right. Use the smallest find that pins what this message changes (a time, a duration, one sentence or line), never a whole paragraph for one clause, and fold in no earlier edit unless he asks for it again now. Pass that body's version as base_version. Use body only when he asks to rewrite most of it.",
+          "Preferred for changing part of the body, instead of body: each item replaces one exact passage of the current body (find, copied exactly and found there once) with replace (\"\" deletes it); code keeps every character outside the finds, and the replace text is yours to get right. Use the smallest find that pins what this message changes (a time, a duration, one sentence or line), never a whole paragraph for one clause, and fold in no earlier edit unless he asks for it again now. Pass that body's version as base_version. Use body only when he asks to rewrite most of it. The greeting line is part of this body: to change it here, make it one edit (find the current greeting line, replace with the new one, with recipient_names when it names someone), and never pass greeting with body_edits.",
         items: {
           type: "object",
           properties: {
@@ -98,7 +98,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       requested_greeting: requestedGreetingField,
       greeting: {
         ...greetingField,
-        description: `${greetingField.description} Only together with body, which is then the body without its greeting. Omit both to keep the greeting as it is.`,
+        description: `${greetingField.description} Only together with body, which is then the whole body without its greeting; with body_edits it is refused (change the greeting line there as one edit instead). Omit both greeting and body to keep the greeting as it is.`,
       },
     },
     required: ["draft_id"],

@@ -416,18 +416,91 @@ export function parseSearchSources(content: string): SearchHit[] {
   );
 }
 
+/** A URL as a reply and the results are compared by: trailing punctuation and slash dropped. */
+function urlKey(url: string): string {
+  return url.trim().replace(/[)\].,;:!?'"*_>]+$/, "").replace(/\/+$/, "");
+}
+
 export function formatReplyCitations(hits: SearchHit[]): string {
-  if (hits.length === 0) {
+  // One line per source, even when two results differ only by a trailing slash.
+  const seen = new Set<string>();
+  const unique = hits.filter((hit) => {
+    const key = urlKey(hit.url);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  if (unique.length === 0) {
     return "";
   }
-  const lines = hits.map((hit) => `- ${hit.title} — ${hit.url}`);
+  const lines = unique.map((hit) => `- ${hit.title} — ${hit.url}`);
   return `Sources:\n${lines.join("\n")}`;
 }
 
-/** Code always lists the sources the search tool returned. The reply's own words are not read. */
+/** A line that is only a heading for a source list ("Sources:", "**Sources**", "## Source"). */
+const SOURCE_LIST_HEADING = /^\s*(?:#{1,6}\s*)?(?:\*\*|__)?\s*sources?\s*:?\s*(?:\*\*|__)?\s*:?\s*$/i;
+const LINE_URLS = /https?:\/\/[^\s<>()[\]]+/g;
+/** A Markdown list entry: a bullet (-, *, +, •) or a number ("1.", "2)", "[3]"), then its text. */
+const LIST_ENTRY = /^(?:[-*+•]|\d{1,3}[.)]|\[\d{1,3}\])\s+\S/;
+/** A source line with no list marker: only a link, or a title, " | " and a link. Never a sentence. */
+const BARE_SOURCE_LINE =
+  /^(?:\S.*?\s\|\s+)?(?:<https?:\/\/[^\s>]+>|\[[^\]]*\]\(https?:\/\/[^\s)]+\)|https?:\/\/\S+)\s*$/;
+
+/**
+ * The reply without a source list of its own, when every entry of that list names only
+ * sources the search returned: the last heading line, then list entries, each linking one
+ * or more of those URLs. Code's list replaces it, so a reply never carries two. The list
+ * ends at the first line that is not an entry: that line and all after it stay exactly as
+ * written. Anything unclear keeps the whole reply as written: an entry with no URL or with
+ * a URL the search did not return, or any indented line in the list (a nested entry, or
+ * one that may continue the entry above it).
+ */
+function withoutOwnSourceList(reply: string, hits: readonly SearchHit[]): string {
+  const returned = new Set(hits.map((hit) => urlKey(hit.url)));
+  const lines = reply.trimEnd().split("\n");
+  let heading = lines.length - 1;
+  while (heading >= 0 && !SOURCE_LIST_HEADING.test(lines[heading]!)) {
+    heading -= 1;
+  }
+  if (heading < 0) {
+    return reply;
+  }
+  let entries = 0;
+  let rest = lines.length;
+  for (let at = heading + 1; at < lines.length; at += 1) {
+    const line = lines[at]!;
+    if (!line.trim()) {
+      continue;
+    }
+    if (/^\s/.test(line)) {
+      return reply;
+    }
+    if (!LIST_ENTRY.test(line) && !BARE_SOURCE_LINE.test(line)) {
+      rest = at;
+      break;
+    }
+    const urls = line.match(LINE_URLS) ?? [];
+    if (urls.length === 0 || !urls.every((url) => returned.has(urlKey(url)))) {
+      return reply;
+    }
+    entries += 1;
+  }
+  if (entries === 0) {
+    return reply;
+  }
+  const before = lines.slice(0, heading).join("\n").trimEnd();
+  const after = lines.slice(rest).join("\n");
+  return [before, after].filter((part) => part).join("\n\n");
+}
+
+/**
+ * Code always lists the sources the search tool returned, under the reply: one list, from
+ * the results, never from the reply's words. A list the model wrote anyway, naming only
+ * those same sources, gives way to it (withoutOwnSourceList).
+ */
 export function withSearchCitations(reply: string, hits: SearchHit[]): string {
   const block = formatReplyCitations(hits);
-  return block ? `${reply.trim()}\n\n${block}` : reply;
+  return block ? `${withoutOwnSourceList(reply, hits).trim()}\n\n${block}` : reply;
 }
 
 export function formatSearchToolResult(outcome: SearchOutcome): string {
@@ -456,7 +529,7 @@ export function formatSearchToolResult(outcome: SearchOutcome): string {
   }
   lines.push(
     "",
-    "Cite these sources in your reply (title and URL). Do not invent extra sources. If the results do not answer the question, say so.",
+    "Aadi lists these sources (title and URL) under your reply, so don't write a source list of your own; a link inside a sentence is fine. Do not invent sources. If the results do not answer the question, say so.",
   );
   return lines.join("\n");
 }
