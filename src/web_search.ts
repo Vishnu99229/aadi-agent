@@ -441,7 +441,7 @@ export function formatReplyCitations(hits: SearchHit[]): string {
 const SOURCE_LIST_HEADING = /^\s*(?:#{1,6}\s*)?(?:\*\*|__)?\s*sources?\s*:?\s*(?:\*\*|__)?\s*:?\s*$/i;
 const LINE_URLS = /https?:\/\/[^\s<>()[\]]+/g;
 /** A Markdown list entry: a bullet (-, *, +, •) or a number ("1.", "2)", "[3]"), then its text. */
-const LIST_ENTRY = /^\s*(?:[-*+•]|\d{1,3}[.)]|\[\d{1,3}\])\s+\S/;
+const LIST_ENTRY = /^(?:[-*+•]|\d{1,3}[.)]|\[\d{1,3}\])\s+\S/;
 /** A source line with no list marker: only a link, or a title, " | " and a link. Never a sentence. */
 const BARE_SOURCE_LINE =
   /^(?:\S.*?\s\|\s+)?(?:<https?:\/\/[^\s>]+>|\[[^\]]*\]\(https?:\/\/[^\s)]+\)|https?:\/\/\S+)\s*$/;
@@ -452,7 +452,8 @@ const BARE_SOURCE_LINE =
  * or more of those URLs. Code's list replaces it, so a reply never carries two. The list
  * ends at the first line that is not an entry: that line and all after it stay exactly as
  * written. Anything unclear keeps the whole reply as written: an entry with no URL or with
- * a URL the search did not return, or an indented line that may continue an entry.
+ * a URL the search did not return, or any indented line in the list (a nested entry, or
+ * one that may continue the entry above it).
  */
 function withoutOwnSourceList(reply: string, hits: readonly SearchHit[]): string {
   const returned = new Set(hits.map((hit) => urlKey(hit.url)));
@@ -471,10 +472,10 @@ function withoutOwnSourceList(reply: string, hits: readonly SearchHit[]): string
     if (!line.trim()) {
       continue;
     }
+    if (/^\s/.test(line)) {
+      return reply;
+    }
     if (!LIST_ENTRY.test(line) && !BARE_SOURCE_LINE.test(line)) {
-      if (/^\s/.test(line)) {
-        return reply;
-      }
       rest = at;
       break;
     }
