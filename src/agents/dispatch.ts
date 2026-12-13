@@ -1,3 +1,4 @@
+import { beginDiscard, checkpointDiscard, discardTurnOrigin, noteDiscardException } from "../discard_evidence.js";
 import { repliedToSentEmail } from "../sent_email_reference.js";
 import { checkExecution } from "../execution_budget.js";
 import { trace } from "../execution_trace.js";
@@ -318,8 +319,12 @@ export async function dispatchTool(
     rememberEmailExecution(ctx.emailTurn, operationId, executionTargetFromInput(call.name, input));
     return operationId;
   };
+  const captureDiscard = <T>(id: string, work: () => T): T => call.name === "discard_pending_draft"
+    ? beginDiscard("tool", id, discardTurnOrigin(ctx.emailTurn, turn.confirmation ?? ctx.grant?.confirmation, ctx.correlationId), work, ctx.emailTurn)
+    : work();
   const deny = (content: string, reason: "not_authorized" | "write_unconfirmed"): ToolOutcome => {
     const operationId = beginExecution();
+    if (call.name === "discard_pending_draft") captureDiscard(operationId, () => checkpointDiscard({ status: "refused" }));
     const recovery = emailRecoveryFor(call.name, input, turn, content, new EmailOperationError(content, reason));
     const emailRecoveryUpdate = recovery && operationId ? { operation: operationId, recovery } : undefined;
     if (emailRecoveryUpdate) {
@@ -383,7 +388,7 @@ export async function dispatchTool(
     return { ...first, emailOutcomes: undefined };
   }
   const operationId = beginExecution();
-  const execution = runCall(call, input, key, repeatable, fresh, retryOf, operationId, ownership, turn, ctx);
+  const execution = captureDiscard(operationId, () => runCall(call, input, key, repeatable, fresh, retryOf, operationId, ownership, turn, ctx));
   ctx.inflight.set(key, execution);
   try {
     return await execution;
@@ -498,6 +503,7 @@ async function runCall(
       notePresentedFromTool(call.name, outcome.content, turn.confirmation?.chatId ?? ctx.chatId);
     }
   } catch (error) {
+    if (call.name === "discard_pending_draft") noteDiscardException();
     const message = error instanceof Error ? error.message : String(error);
     if (error instanceof EmailOperationError && !observation.failure) observation.failure = error;
     outcome = { content: `Tool failed: ${message}`, status: "failed", isError: true };

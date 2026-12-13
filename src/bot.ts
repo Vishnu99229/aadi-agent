@@ -1,3 +1,4 @@
+import { deliverDiscardTranscript } from "./discard_evidence.js";
 import { transport, DeliveryUncertain, pollTransportMs } from "./telegram_transport.js";
 import { postRecordedNotice } from "./telegram_notice.js";
 import { repliedToSentEmail } from "./sent_email_reference.js";
@@ -255,9 +256,9 @@ async function sendPlainText(ctx: Context, text: string): Promise<void> {
     await ctx.reply(FORMAT_PROBLEM_TEXT);
     return;
   }
-  for (const chunk of splitForTelegram(text)) {
-    await ctx.reply(chunk);
-  }
+  await deliverDiscardTranscript(currentEmailTurn(), text, async () => {
+    for (const chunk of splitForTelegram(text)) await ctx.reply(chunk);
+  });
 }
 
 function startTyping(ctx: Context): () => void {
@@ -596,7 +597,7 @@ async function setReplyKeyboard(ctx: Context, on: boolean): Promise<void> {
 
 /** A card an agent produced: its text, with its buttons when it has any. */
 async function replyWithButtons(ctx: Context, text: string, rows: CardButton[][]): Promise<void> {
-  await replyWithButtonsIn(ctx, text, rows);
+  await deliverDiscardTranscript(currentEmailTurn(), text, () => replyWithButtonsIn(ctx, text, rows));
 }
 
 /** A panel carried out by the agent that owns it (outbox, pipeline). */

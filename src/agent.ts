@@ -1,3 +1,4 @@
+import { discardExecutionIds, rememberDiscardTranscript } from "./discard_evidence.js";
 import { config } from "./config.js";
 import type { LlmMessage, LlmTool, ModelRoute, ToolCall } from "./llm.js";
 import { resolveAgentModel, resolveJobModel, type ReasoningTier, type ResolvedAgentModel } from "./models/agent_models.js";
@@ -14,7 +15,7 @@ import {
   getActiveRecentMessages,
   getRecentMessages,
   getSetting,
-  saveMessage,
+  saveMessage, saveDiscardReply, type DiscardReplyPart,
   setSetting,
   type StoredMessage,
 } from "./db.js";
@@ -56,7 +57,7 @@ import { FORMAT_PROBLEM_TEXT, isRawPayload } from "./raw_text_guard.js";
 import type { WorkflowToolRun } from "./agents/dispatch.js";
 import {
   parseSearchSources,
-  withSearchCitations,
+  replyCitationParts,
   type SearchHit,
 } from "./web_search.js";
 import {
@@ -434,10 +435,22 @@ const NO_ANSWER_TEXT = "Sorry, I couldn't put an answer together for that. Could
 const FORMAT_RETRY_PROMPT =
   "Your last reply was raw data (JSON, or a tool call written out as text), so it was not sent and nothing in it was run. To use a tool, make a real tool call. Otherwise answer Vishnu in plain words.";
 
-function saveAssistantReply(reply: string, saveAssistantMessage: boolean): string {
-  if (saveAssistantMessage) {
-    saveMessage("assistant", reply);
+function saveAssistantReply(reply: string, save: boolean, parts?: DiscardReplyPart[]): string {
+  if (!save) return reply;
+  const journal = currentEmailTurn();
+  const ids = discardExecutionIds(journal);
+  if (journal && ids.length && parts) {
+    try {
+      saveDiscardReply(reply, parts.filter(part => part.length > 0), ids);
+      rememberDiscardTranscript(journal, reply);
+      return reply;
+    } catch {
+      // The transaction rolled back. Preserve the original transcript on audit failure.
+      console.error("Discard reply provenance could not be saved.");
+    }
   }
+  saveMessage("assistant", reply);
+  if (journal && ids.length && parts) rememberDiscardTranscript(journal, reply);
   return reply;
 }
 
@@ -711,7 +724,7 @@ export async function runAgent(
         const reply = renderEmailOutcomes(journal, "");
         // Every outcome is already on its card: the failure is still reported as a failure.
         if (!reply) throw error;
-        return saveAssistantReply(reply, options.saveAssistantMessage ?? true);
+        return saveAssistantReply(reply, options.saveAssistantMessage ?? true, [{ origin: "code", length: reply.length }]);
       }
     });
   }
@@ -770,13 +783,15 @@ async function runAgentLoop(
 ): Promise<string> {
   const saveUserMessage = options.saveUserMessage ?? true;
   const saveAssistantMessage = options.saveAssistantMessage ?? true;
-  const saveReply = (reply: string, save: boolean): string => {
+  const saveReply = (reply: string, save: boolean, parts?: DiscardReplyPart[]): string => {
     if (save) {
       const journal = currentEmailTurn();
       const text = journal && !options.delegation ? renderEmailOutcomes(journal, reply) : reply;
       // An empty stop (a hand-off rerun) leaves no empty assistant row.
       if (text.trim()) {
-        saveAssistantReply(text, true);
+        const body = reply === DRAFT_CARD_ONLY && text !== reply ? [] : parts ?? [{ origin: "code" as const, length: reply.length }];
+        const prefix = text.length - body.reduce((sum, part) => sum + part.length, 0);
+        saveAssistantReply(text, true, options.delegation ? undefined : [{ origin: "code", length: prefix }, ...body]);
       }
     }
     return reply;
@@ -1202,19 +1217,25 @@ async function runAgentLoop(
   const unreportedWriteLines = (): string[] => failureLines(unreportedFailures.filter(mayWrite));
   const formatProblem = (): string => [...recordLines(), FORMAT_PROBLEM_TEXT].join("\n\n");
   /** The reply of a run cut short (a step or continuation limit): what the model wrote, marked as partial. */
-  const finishPartial = (): string => {
+  const savePartial = (): string => {
     const text = collectedText.join("\n\n");
     if (options.delegation) {
-      return `${text || "I couldn't finish the request."}\n\n${PARTIAL_REPLY_NOTE}`;
+      return saveReply(`${text || "I couldn't finish the request."}\n\n${PARTIAL_REPLY_NOTE}`, saveAssistantMessage);
     }
     if (text && isRawPayload(text)) {
       console.log("agent loop: partial reply was raw data; not sent");
-      return formatProblem();
+      return saveReply(formatProblem(), saveAssistantMessage);
     }
     if (!text) {
-      return [...recordLines(), PARTIAL_REPLY_NOTE].join("\n\n");
+      return saveReply([...recordLines(), PARTIAL_REPLY_NOTE].join("\n\n"), saveAssistantMessage);
     }
-    return [...unreportedWriteLines(), `${text}\n\n${PARTIAL_REPLY_NOTE}`].join("\n\n");
+    const partial = `${text}\n\n${PARTIAL_REPLY_NOTE}`;
+    const reply = [...unreportedWriteLines(), partial].join("\n\n");
+    return saveReply(reply, saveAssistantMessage, [
+      { origin: "code", length: reply.length - partial.length },
+      { origin: "model", length: text.length },
+      { origin: "code", length: partial.length - text.length },
+    ]);
   };
 
   const maxIterations = Math.max(1, Math.min(MAX_ITERATIONS, options.maxIterations ?? MAX_ITERATIONS));
@@ -1420,7 +1441,7 @@ async function runAgentLoop(
           report.stopped = stoppedReply;
         }
         succeeded = turnSucceeded();
-        return saveReply(stoppedReply, saveAssistantMessage);
+        return saveReply(stoppedReply, saveAssistantMessage, [{ origin: whichPerson ? "code" : "unattributed", length: stoppedReply.length }]);
       }
       continue;
     }
@@ -1428,7 +1449,7 @@ async function runAgentLoop(
     if (response.stopReason === "pause_turn") {
       console.log("agent loop: provider continuation limit reached; reply is partial");
       succeeded = turnSucceeded();
-      return saveReply(finishPartial(), saveAssistantMessage);
+      return savePartial();
     }
 
     // The model wrote nothing: code-written lines are the reply. The email journal's (a card,
@@ -1474,15 +1495,21 @@ async function runAgentLoop(
     succeeded = turnSucceeded();
     // Sources come from the search tool's own results, never from the reply's words.
     // When the release list itself was read, it is the source.
-    const reply = withSearchCitations(
+    const { prose, citations } = replyCitationParts(
       turnContext.emailTurn.writes.size > 0 ? finalReply : shortenDraftReply(finalReply, draftBodies),
       releaseSources.length > 0 ? releaseSources : searchSources,
     );
-    return saveReply(options.delegation ? reply : [...unreportedWriteLines(), reply].join("\n\n"), saveAssistantMessage);
+    const reply = prose + citations;
+    const visible = options.delegation ? reply : [...unreportedWriteLines(), reply].join("\n\n");
+    return saveReply(visible, saveAssistantMessage, [
+      { origin: "code", length: visible.length - reply.length },
+      { origin: responseText || collectedText.length ? "model" : "code", length: prose.length },
+      { origin: "code", length: citations.length },
+    ]);
   }
 
   console.log(`agent loop: stopped at the ${maxIterations}-iteration limit; reply is partial`);
-  return saveReply(finishPartial(), saveAssistantMessage);
+  return savePartial();
   } finally {
     if (report) {
       report.tools = turnContext.trace;
