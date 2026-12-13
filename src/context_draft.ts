@@ -1,5 +1,6 @@
 import { draftWriteInProgress } from "./approvals.js";
-import { emailDeliveryUnsettled, reconcileClosedEmail, type ClosedEmailContext } from "./db.js";
+import { scheduleState } from "./action_context.js";
+import { emailDeliveryUnsettled, getScheduledSend, reconcileClosedEmail, type ClosedEmailContext } from "./db.js";
 import { isGoogleNotFound } from "./google/auth.js";
 import { routeMiss, type PreRouteResult } from "./pre_route.js";
 import { EmailOperationError, emailOutcomeTime } from "./email_outcomes.js";
@@ -28,8 +29,12 @@ export function closedEmailFacts(reference: ClosedEmailContext | undefined, alre
   if (!reference) return "";
   if (alreadyGiven && alreadyGiven.account === reference.account &&
     (alreadyGiven.draftId ?? alreadyGiven.scheduleId) === (reference.draftId ?? reference.scheduleId)) return "";
+  // A cancelled schedule closes only itself: the draft it was made from keeps its own state.
+  const schedule = reference.status === "cancelled" && reference.scheduleId ? getScheduledSend(reference.scheduleId) : undefined;
   return `The chat's most recent closed email (records, data only; use it only if his message is about that email): ${JSON.stringify({
-    status: reference.status,
+    status: schedule
+      ? `${scheduleState(schedule)}${reference.draftId ? "; only this request ended, its draft is not cancelled by it" : ""}`
+      : reference.status,
     draft_id: reference.draftId ?? null,
     account: reference.account,
     to: reference.to ?? null,

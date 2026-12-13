@@ -404,6 +404,11 @@ function cancelRow(row: ScheduledSendRecord): boolean {
   return true;
 }
 
+/** One open schedule in a list, saying so when it only waits for his tap. */
+function openLine(row: ScheduledSendRecord): string {
+  return `${row.item_text}${row.status === "held" ? " (held, waiting on you)" : ""}`;
+}
+
 function matchesTarget(row: ScheduledSendRecord, words: readonly string[]): boolean {
   const request = requestOf(row);
   const known = new Set(
@@ -430,6 +435,7 @@ export function cancelScheduledSendFromTool(
   allowOwnerChatCancelScheduledSend(turn.confirmation);
   const rows = listOpenScheduledSends();
   const list = (items: readonly ScheduledSendRecord[]) => items.map((row) => `- ${row.item_text}`).join("\n");
+  const listOpen = (items: readonly ScheduledSendRecord[]) => items.map((row) => `- ${openLine(row)}`).join("\n");
   const everything = all;
   const words = scheduledTargetWords(target);
   const matched = everything ? rows : rows.filter((row) => matchesTarget(row, words));
@@ -441,10 +447,10 @@ export function cancelScheduledSendFromTool(
     }
     return toolOutcome("no_op", rows.length === 0
       ? "Nothing cancelled: there are no scheduled emails."
-      : `Nothing cancelled: no scheduled email matches "${target}". Scheduled:\n${list(rows)}`);
+      : `Nothing cancelled: no scheduled email matches "${target}". Scheduled:\n${listOpen(rows)}`);
   }
   if (matched.length > 1 && !everything) {
-    return toolOutcome("refused", `Nothing cancelled yet: "${target}" matches more than one. Ask Vishnu which:\n${list(matched)}`);
+    return toolOutcome("refused", `Nothing cancelled yet: "${target}" matches more than one. Ask Vishnu which:\n${listOpen(matched)}`);
   }
   const cancelled = matched.filter(cancelRow);
   if (cancelled.length > 0) {
@@ -510,7 +516,7 @@ function editScheduledSend(
     return toolOutcome("refused", "Nothing changed: pass greeting together with body (the body without its greeting).");
   }
   const rows = listOpenScheduledSends();
-  const list = (items: readonly ScheduledSendRecord[]) => items.map((row) => `- ${row.item_text}`).join("\n");
+  const list = (items: readonly ScheduledSendRecord[]) => items.map((row) => `- ${openLine(row)}`).join("\n");
   const linked = getPendingAction(chatId)?.email?.scheduledSendId;
   const words = scheduledTargetWords(input.target ?? "");
   const matched = words.length > 0 ? rows.filter((row) => matchesTarget(row, words)) : rows.filter((row) => row.id === linked);
@@ -614,7 +620,7 @@ function editScheduledSend(
   // A reply whose subject no longer matches its thread goes out as a new conversation.
   const thread = request as CommandRequest & { threadSubject?: unknown };
   const leaves = subject !== undefined && typeof thread.threadId === "string" && typeof thread.threadSubject === "string" && !sameConversation(subject, thread.threadSubject);
-  const updated = `Updated the scheduled email (${changed}). It still goes out at the scheduled time; nothing was sent now.${leaves ? " It will go out as a new conversation, not as a reply in the original thread." : ""} (${getScheduledSend(row.id)?.item_text ?? row.item_text})`;
+  const updated = `Updated the scheduled email (${changed}). ${getScheduledSend(row.id)?.status === "held" ? "It still waits for your Confirm and won't go out before you tap it" : "It still goes out at the scheduled time"}; nothing was sent now.${leaves ? " It will go out as a new conversation, not as a reply in the original thread." : ""} (${getScheduledSend(row.id)?.item_text ?? row.item_text})`;
   confirmAction(updated);
   return toolOutcome("ok", updated);
 }
@@ -641,7 +647,7 @@ export function scheduledSendsPanel(): { text: string; keyboard?: InlineKeyboard
     keyboard.text(`Cancel ${index + 1}`, `cmdsend:cancelsched:${row.id}`).row();
   });
   const lines = rows.map(
-    (row, index) => `${index + 1}. ${row.item_text}${row.status === "held" ? " (held, waiting on you)" : ""}`,
+    (row, index) => `${index + 1}. ${openLine(row)}`,
   );
   const off = config.sendOnCommandEnabled
     ? ""
@@ -713,6 +719,7 @@ export async function handleScheduledSendCallback(ctx: Context): Promise<void> {
     const warned = tapped === undefined ? [] : [...recentSendWarningsForMessage(scheduleCardKey(held.id), tapped)];
     request.recentSendDeliveryIdsConfirmed = Object.fromEntries(new Map([...scheduledAcknowledged(request), ...warned]));
     delete request.recentSendsConfirmed;
+    request.everScheduled = true;
     if (!releaseHeldScheduledSend(held.id, JSON.stringify(request), held.request)) {
       await ctx.editMessageText("Not confirmed: it changed while you tapped. Check the newest card.", { reply_markup: undefined }).catch(() => undefined);
       return;
@@ -746,6 +753,7 @@ export async function handleScheduledSendCallback(ctx: Context): Promise<void> {
   slot.mailbox = picked;
   slot.seen = slot.options;
   delete slot.options;
+  request.everScheduled = true;
   // One tap wins: a double tap finds it no longer held.
   if (!releaseHeldScheduledSend(row.id, JSON.stringify(request))) {
     await ctx.editMessageText("That's already been handled.", { reply_markup: undefined }).catch(() => undefined);
