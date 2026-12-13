@@ -440,13 +440,19 @@ export function formatReplyCitations(hits: SearchHit[]): string {
 /** A line that is only a heading for a source list ("Sources:", "**Sources**", "## Source"). */
 const SOURCE_LIST_HEADING = /^\s*(?:#{1,6}\s*)?(?:\*\*|__)?\s*sources?\s*:?\s*(?:\*\*|__)?\s*:?\s*$/i;
 const LINE_URLS = /https?:\/\/[^\s<>()[\]]+/g;
+/** A Markdown list entry: a bullet (-, *, +, •) or a number ("1.", "2)", "[3]"), then its text. */
+const LIST_ENTRY = /^\s*(?:[-*+•]|\d{1,3}[.)]|\[\d{1,3}\])\s+\S/;
+/** A source line with no list marker: only a link, or a title, " | " and a link. Never a sentence. */
+const BARE_SOURCE_LINE =
+  /^(?:\S.*?\s\|\s+)?(?:<https?:\/\/[^\s>]+>|\[[^\]]*\]\(https?:\/\/[^\s)]+\)|https?:\/\/\S+)\s*$/;
 
 /**
- * The reply without a source list of its own at its very end, when that list names only
- * sources the search returned: a heading line, then nothing but lines that each link one
- * or more of those URLs. Code's list replaces it, so a reply never carries two. Anything
- * else is the reply's own words and stays as written: a link inside a sentence, a list
- * with any line that is not a returned URL, or text after the list.
+ * The reply without a source list of its own, when every entry of that list names only
+ * sources the search returned: the last heading line, then list entries, each linking one
+ * or more of those URLs. Code's list replaces it, so a reply never carries two. The list
+ * ends at the first line that is not an entry: that line and all after it stay exactly as
+ * written. Anything unclear keeps the whole reply as written: an entry with no URL or with
+ * a URL the search did not return, or an indented line that may continue an entry.
  */
 function withoutOwnSourceList(reply: string, hits: readonly SearchHit[]): string {
   const returned = new Set(hits.map((hit) => urlKey(hit.url)));
@@ -458,18 +464,38 @@ function withoutOwnSourceList(reply: string, hits: readonly SearchHit[]): string
   if (heading < 0) {
     return reply;
   }
-  const listed = lines.slice(heading + 1).filter((line) => line.trim());
-  const onlyReturned = listed.length > 0 && listed.every((line) => {
+  let entries = 0;
+  let rest = lines.length;
+  for (let at = heading + 1; at < lines.length; at += 1) {
+    const line = lines[at]!;
+    if (!line.trim()) {
+      continue;
+    }
+    if (!LIST_ENTRY.test(line) && !BARE_SOURCE_LINE.test(line)) {
+      if (/^\s/.test(line)) {
+        return reply;
+      }
+      rest = at;
+      break;
+    }
     const urls = line.match(LINE_URLS) ?? [];
-    return urls.length > 0 && urls.every((url) => returned.has(urlKey(url)));
-  });
-  return onlyReturned ? lines.slice(0, heading).join("\n") : reply;
+    if (urls.length === 0 || !urls.every((url) => returned.has(urlKey(url)))) {
+      return reply;
+    }
+    entries += 1;
+  }
+  if (entries === 0) {
+    return reply;
+  }
+  const before = lines.slice(0, heading).join("\n").trimEnd();
+  const after = lines.slice(rest).join("\n");
+  return [before, after].filter((part) => part).join("\n\n");
 }
 
 /**
  * Code always lists the sources the search tool returned, under the reply: one list, from
- * the results, never from the reply's words. A list the model wrote anyway at the end of
- * its reply, naming only those same sources, gives way to it (withoutOwnSourceList).
+ * the results, never from the reply's words. A list the model wrote anyway, naming only
+ * those same sources, gives way to it (withoutOwnSourceList).
  */
 export function withSearchCitations(reply: string, hits: SearchHit[]): string {
   const block = formatReplyCitations(hits);
