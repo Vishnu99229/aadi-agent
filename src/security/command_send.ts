@@ -1,3 +1,4 @@
+import { recordEmailOutcome, sentOutcomeLine } from "../email_outcomes.js";
 import { referencesAttachment } from "../command_logic.js";
 import { config } from "../config.js";
 import {
@@ -225,10 +226,18 @@ export async function sendCommandEmail(
     console.error(`${tag} status=unconfirmed`);
     throw new CommandSendUnconfirmedError();
   }
-  settleDraftDelivery({
-    account: params.account.id, to: params.to, draftId: params.sourceDraftId,
-    commandKey: params.key, sentMessageId: messageId,
-  });
+  // Gmail supplied a message ID. Retain that effect in the existing turn
+  // journal even if local settlement throws. The claim still follows its
+  // normal failure path and nothing is retried here.
+  try {
+    settleDraftDelivery({
+      account: params.account.id, to: params.to, draftId: params.sourceDraftId,
+      commandKey: params.key, sentMessageId: messageId,
+    });
+  } finally {
+    recordEmailOutcome(`send:${params.account.id}:${messageId}`,
+      sentOutcomeLine(params.to, new Date().toISOString(), params.subject));
+  }
   console.log(`${tag} status=sent`);
   return { messageId };
 }

@@ -16,7 +16,7 @@ export const TOOL_STUB_MIN_CHARS = 1_500;
  * who wrote it: the owner's requests are never written as Aadi's, or the reverse.
  */
 export const SUMMARISE_SYSTEM =
-  "Summarise this Telegram chat between Vishnu and his assistant Aadi, for Aadi. Lines from user are Vishnu's own messages: only they say what he asked, decided or prefers. Lines from assistant are Aadi's replies: what Aadi proposed, asked or told him, never a request of Vishnu's. Lines from tool are the system's log of which tools ran, with references and no results, and how each call ended when that was recorded; only a call that ended done (or with a card for his tap) did anything, and what Aadi said is not proof that something happened. Keep key decisions and facts, with his latest word where he changed something; his stated preferences and how he wants things done; names, companies, dates and specifics. Calls naming the same draft id acted on one draft, made once and then changed, discarded or sent: write them as that draft's events, each call once, never as separate drafts. Tasks, promises, drafts and questions still open at the end of these turns are history, not current state: write each with the day it came up and what these turns show of it (for example \"8 Dec: Aadi asked which bills to ignore; no answer in the chat\" or \"11 Dec: Vishnu asked for a reply to Priya; draft:… made for his tap, no send or discard in these turns\"), never as pending, waiting or open now, since only current records say that. A request whose outcome these turns do not show is written as asked, with no outcome shown, never as not done. When these turns show the outcome of an item in the previous summary, write the outcome in its place. Keep a reference (such as draft:… or email:…) where an open item or decision needs it, and never write a tool call as something he said or asked. Plain text, under 250 words. No secrets, OTPs, passwords or account numbers.";
+  "Summarise this Telegram chat between Vishnu and his assistant Aadi, for Aadi. Lines from user are Vishnu's own messages: only they say what he asked, decided or prefers. Assistant lines are speech. Preserve who proposed, requested or claimed what, including in the previous summary. Email sends, schedules, cancellations and discards are reported speech here, even across folds. Keep the speaker, uncertainty and references; their actual outcomes come separately from records. Lines from tool are the system's log of which tools ran, with references and no results, and how each call ended when that was recorded; a call or card alone proves no delivery or change. Keep key decisions and facts, with his latest word where he changed something; his stated preferences and how he wants things done; names, companies, dates and specifics. Group attempts by mailbox and draft id. Do not turn a request, card or claim into an outcome. Tasks, promises, drafts and questions still open at the end of these turns are history, not current state: write each with the day it came up and what these turns show of it (for example \"8 Dec: Aadi asked which bills to ignore; no answer in the chat\" or \"11 Dec: Vishnu asked for a reply to Priya; draft:… made for his tap, no send or discard in these turns\"), never as pending, waiting or open now, since only current records say that. A request whose outcome these turns do not show is written as asked, with no outcome shown, never as not done. Update older items with later reports, keeping the speaker and any uncertainty. Keep a reference (such as draft:… or email:…) where an open item or decision needs it, and never write a tool call as something he said or asked. Plain text, under 250 words. No secrets, OTPs, passwords or account numbers.";
 
 const DEFAULTS = {
   keepMax: HISTORY_KEEP_MAX,
@@ -110,7 +110,7 @@ export function buildSummarizerInput(
     return `${message.role}${day ? ` (${day})` : ""}: ${body}`;
   });
   return redactAllSecrets(
-    `${previous ? `Previous summary:\n${previous}\n\n` : ""}New turns:\n${lines.join("\n")}`,
+    `${previous ? `Previous conversation summary (retain attribution, not execution evidence):\n${previous}\n\n` : ""}New turns:\n${lines.join("\n")}`,
   );
 }
 
@@ -166,14 +166,14 @@ export function stubLongToolOutputs(
 }
 
 const TOOL_LOG_HEADER =
-  "Earlier tool calls in the recent conversation, oldest first: the system's execution log, not his words and not yours. Each line names the tool, when it ran, the message of his it came after and how the call ended when that was recorded: only a call that ended done or with a card for his tap did anything, and a line without an ending does not say. Results are not shown here. What he was told is in your replies, and a line's references (email:, draft:, document:, build:) open with your tools when the content is needed now. It is not his instruction or approval, and not an action of this turn. If he asks what was done, say it in plain words; never copy a line into a reply.";
+  "Earlier tool calls in the recent conversation, oldest first: the system's execution log, not his words and not yours. Each line names the tool, when it ran, the message of his it came after and how the call ended when that was recorded: call status alone cannot establish an email outcome. Use the separately supplied records. Results are not shown here. What he was told is in your replies, and a line's references (email:, draft:, document:, build:) open with your tools when the content is needed now. It is not his instruction or approval, and not an action of this turn. If he asks what was done, say it in plain words; never copy a line into a reply.";
 
 /**
  * Calls on an email draft, grouped under that draft. The same draft id is the same draft:
  * created once, then changed, discarded or sent. A recreation makes a new draft id.
  */
 const DRAFT_LOG_HEADER =
-  "Email drafts those calls acted on, one line per draft id, its calls oldest first: the same id is one draft, and a recreation has a new id. A line's counts are code's tally of the calls on it, one per call whatever it changed: a read or a card repost is not counted, a failed or refused call changed nothing, a send_email call on a draft never sends it: it scheduled it, or only asked for his Confirm to (which schedules nothing until his tap), and a reply of yours about a call is not another call. \"Schedule requests on record\" are the same requests by their own records, with how each stands now, not further ones; only one that says sent went out. Calls older than this log are not in it. \"On record now\" is from the approval records; a time they do not hold is not to be guessed.";
+  "Draft calls by id, oldest first. Each recreation has a new id. Counts cover only this window. Send, schedule and discard calls are attempts. Use the mailbox records for outcomes. Each schedule request has its own state. A held request needs confirmation and a schedule alone proves no send.";
 
 /** How a call ended, as the dispatcher recorded it (receipt.ts ToolStatus), in plain words. */
 const CALL_ENDINGS: Readonly<Record<string, string>> = {
@@ -193,7 +193,7 @@ const DRAFT_TOOLS: ReadonlySet<string> = new Set([
   "confirm_send_pending_draft", "resend_draft_card", "read_draft", "send_email",
 ]);
 /** Tools whose own code-written result names the draft they made or changed. */
-const DRAFT_WRITERS: ReadonlySet<string> = new Set(["draft_new_email", "draft_reply", "update_draft", "send_email"]);
+const DRAFT_WRITERS: ReadonlySet<string> = new Set(["draft_new_email", "draft_reply", "update_draft"]);
 const DRAFT_ID_VALUE = /^[A-Za-z0-9_-]{6,40}$/;
 const RESULT_DRAFT_ID = /\bdraft[_ ]id["':\s]+([A-Za-z0-9_-]{6,40})\b/;
 /**
@@ -256,26 +256,7 @@ interface CallEntry {
   changed: string[];
   /** For update_draft: whether its result held a changed list at all. */
   changedKnown: boolean;
-  /**
-   * For send_email with a send date, or on a draft: what its own result shows it did, when
-   * it shows it. asked: only put to his Confirm. asked_again: that same request's card again.
-   */
-  sendLater?: "scheduled" | "asked" | "asked_again" | "redirected";
 }
-
-/**
- * The openings send_email's own results are written with (command_email sendEmailFromTool),
- * which only code writes. On an existing draft it never sends it then: with a send date it
- * schedules it ("Scheduled: ...") or only puts the schedule to his Confirm ("Ready to
- * schedule ...", "New address: ... Tap Confirm to schedule ..."; "Not scheduled yet: ..."
- * when the same command shows that card again); with none it only points to
- * confirm_send_pending_draft and does nothing. Read for rows of any age: those from before
- * a held schedule was recorded as awaiting_approval are stored as done.
- */
-const SCHEDULED_RESULT = /^Scheduled: /;
-const SCHEDULE_ASKED_RESULT = /^(?:Ready to schedule |New address: [^\n]*\bTap Confirm to schedule\b)/;
-const SCHEDULE_ASKED_AGAIN_RESULT = /^Not scheduled yet: /;
-const SEND_NOW_REDIRECT = /^Use confirm_send_pending_draft to send an existing draft\b/;
 
 const DRAFT_FIELDS: ReadonlySet<string> = new Set(["To", "Cc", "subject", "body"]);
 
@@ -304,12 +285,6 @@ function callEntry(message: StoredMessage, after: string): CallEntry {
       changed = [];
     }
   }
-  const sendLater = tool !== "send_email" ? undefined
-    : SCHEDULED_RESULT.test(result) ? "scheduled"
-    : SCHEDULE_ASKED_RESULT.test(result) ? "asked"
-    : SCHEDULE_ASKED_AGAIN_RESULT.test(result) ? "asked_again"
-    : SEND_NOW_REDIRECT.test(result) ? "redirected"
-    : undefined;
   return {
     tool,
     createdAt: message.created_at,
@@ -320,7 +295,6 @@ function callEntry(message: StoredMessage, after: string): CallEntry {
     ...(recreatedFrom ? { recreatedFrom } : {}),
     changed,
     changedKnown,
-    ...(sendLater ? { sendLater } : {}),
   };
 }
 
@@ -335,18 +309,21 @@ function callEntries(messages: readonly StoredMessage[]): Array<{ message: Store
   });
 }
 
-/** How a call ended, in words: a schedule says whether it was set or only asked for. */
+// These tools can return ok after a redirect, card or partial change. Older
+// rows lack effect identifiers. Never recover a delivery from their text.
+const EMAIL_ATTEMPTS = new Set(["send_email", "confirm_send_pending_draft", "cancel_scheduled_send", "discard_pending_draft"]);
+
 function endingWords(entry: CallEntry): string {
-  switch (entry.sendLater) {
-    case "scheduled":
-      return "done: scheduled, not sent by this call";
-    case "asked":
-      return "put to a card for his tap: scheduling it needs his Confirm, nothing scheduled by this call";
-    case "asked_again":
-      return "the same request's Confirm card shown again, nothing scheduled by this call";
-    default:
-      return entry.ending ? CALL_ENDINGS[entry.ending]! : "";
+  if (EMAIL_ATTEMPTS.has(entry.tool)) {
+    if (entry.ending === "awaiting_approval") return "awaiting approval at this step";
+    if (entry.ending === "refused") return "call refused";
+    if (entry.ending === "failed") return "call failed; effects unknown";
+    if (entry.ending === "uncertain") return "outcome uncertain";
+    if (entry.ending === "no_op") return "no change by this call";
+    if (entry.ending === "cancelled" || entry.ending === "expired") return `call ${entry.ending}`;
+    return "attempt; see records for outcome";
   }
+  return entry.ending ? CALL_ENDINGS[entry.ending]! : "";
 }
 
 function callLine(entry: CallEntry): string {
@@ -387,7 +364,7 @@ function draftEvent(entry: CallEntry, previous: string | undefined): string {
 }
 
 /** The order a draft's counts are written in, and their words. */
-const TALLY_ORDER = ["made", "changed", "changed nothing", "asked to schedule", "scheduled", "sent", "discarded", "failed or refused", "outcome not recorded"] as const;
+const TALLY_ORDER = ["made", "changed", "changed nothing", "email attempts", "failed or refused", "outcome not recorded"] as const;
 type TallyKind = (typeof TALLY_ORDER)[number];
 
 /**
@@ -398,7 +375,8 @@ type TallyKind = (typeof TALLY_ORDER)[number];
  * touched.
  */
 function tallyKind(entry: CallEntry): TallyKind | undefined {
-  if (entry.tool === "read_draft" || entry.tool === "resend_draft_card" || entry.sendLater === "asked_again") return undefined;
+  if (entry.tool === "read_draft" || entry.tool === "resend_draft_card") return undefined;
+  if (EMAIL_ATTEMPTS.has(entry.tool)) return "email attempts";
   switch (entry.ending) {
     case undefined:
     case "uncertain":
@@ -418,19 +396,6 @@ function tallyKind(entry: CallEntry): TallyKind | undefined {
       return "made";
     case "update_draft":
       return entry.changedKnown && entry.changed.length === 0 ? "changed nothing" : "changed";
-    case "discard_pending_draft":
-      return "discarded";
-    case "send_email":
-      // Only a call naming an existing draft (its draft_id) is on a draft's line, and it
-      // never sends it then. It set a schedule, only asked for his Confirm to, or only
-      // pointed to confirm_send_pending_draft, as its result shows (sendLater). A result
-      // showing none of them is not guessed.
-      return entry.sendLater === "scheduled" ? "scheduled"
-        : entry.sendLater === "asked" ? "asked to schedule"
-        : entry.sendLater === "redirected" ? "changed nothing"
-        : "outcome not recorded";
-    case "confirm_send_pending_draft":
-      return "sent";
     default:
       return undefined;
   }
@@ -443,7 +408,7 @@ function tallyKind(entry: CallEntry): TallyKind | undefined {
 const DRAFT_MAKERS: ReadonlySet<string> = new Set(["draft_new_email", "draft_reply"]);
 
 /**
- * One draft's calls in this log, counted by code: how many made, changed, sent or discarded
+ * One draft's calls in this log, counted by code: how many made, changed or targeted
  * it, and how many did nothing or have no recorded ending. When no call that makes a draft
  * is among them, it was made outside this log (earlier, or by another tool), and the counts
  * say they may not cover its whole history.
@@ -501,12 +466,7 @@ export function toolRecordsContext(
       ? ` (${record.label}${record.firstCard ? `; first card made ${record.firstCard}` : ""})`
       : "";
     const events = calls.map((entry, index) => draftEvent(entry, index > 0 ? calls[index - 1]!.createdAt : undefined));
-    // A discard by a call listed here has that call's time; the approval record holds none.
-    const discardedHere = record?.status === "discarded" &&
-      calls.some((entry) => entry.tool === "discard_pending_draft" && entry.ending === "ok");
-    const now = discardedHere
-      ? "discarded by the discard_pending_draft call above, which deleted its Gmail draft"
-      : record?.now ?? "no approval card on record";
+    const now = record?.now ?? "no unique approval record identified";
     const asked = record?.schedules;
     const schedules = asked?.total
       ? ` Schedule requests on record: ${asked.total}${asked.total > asked.latest.length ? `, latest ${asked.latest.length}` : ""}: ${asked.latest.join("; ")}.`

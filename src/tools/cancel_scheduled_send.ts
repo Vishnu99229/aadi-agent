@@ -20,7 +20,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 
 export function handler(input: unknown, turn: ToolTurn): string {
   if (!config.sendOnCommandEnabled) {
-    return "Not cancelled: send-on-command is switched off, so nothing will go out.";
+    return "Not cancelled: send-on-command is switched off. This request made no change.";
   }
   if (!turn.confirmation) {
     return "Not cancelled: only Vishnu's own message can do that.";

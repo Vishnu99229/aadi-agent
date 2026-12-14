@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { db, type PendingAction } from "./db.js";
+import { db, type DiscardReplyPart, type PendingAction, type StoredMessage } from "./db.js";
 import type { EmailTurnOutcomes } from "./email_outcomes.js";
 import type { ToolStatus } from "./receipt.js";
 import { allocateExecutionId } from "./tool_executions.js";
@@ -105,4 +105,86 @@ export function deliverDiscardTranscript<T>(journal: EmailTurnOutcomes | undefin
 
 export function deliveringRecordedDiscard(): boolean {
   return recordedDelivery.getStore() === true;
+}
+
+interface DiscardRecord {
+  account: string;
+  draft_id: string;
+  approval_id: number;
+  source: Attempt["source"];
+  status: Status;
+  gmail_delete: Attempt["gmail"];
+  approval_discarded: number;
+  schedules_cancelled: number;
+}
+
+/** This describes an attempt at the time. The current approval and any
+ * newer Gmail observation are independent of this historical effect. */
+function discardFact(row: DiscardRecord): string {
+  const effects: string[] = [];
+  if (row.schedules_cancelled) effects.push(`${row.schedules_cancelled} schedule(s) cancelled`);
+  if (row.gmail_delete === "confirmed") {
+    effects.push("Gmail deletion confirmed");
+    if (!row.approval_discarded) effects.push("approval update unconfirmed");
+  } else if (row.gmail_delete === "uncertain") {
+    effects.push("Gmail deletion uncertain");
+  } else if (row.gmail_delete === "rejected") {
+    effects.push("Gmail rejected deletion");
+  }
+  return [`${row.source} discard attempt: ${row.status}`, ...effects].join(", ");
+}
+
+/** Only the cards already selected for the current context. A more recent
+ * refusal cannot erase an earlier confirmed provider effect. */
+export function discardFactsForCards(cards: readonly PendingAction[]): Map<number, string> {
+  const drafts = cards.filter(card => card.type === "send_draft" && card.draft_id);
+  const facts = new Map<number, string>();
+  if (!drafts.length) return facts;
+  const rows = db.prepare(`SELECT account, draft_id, approval_id, source, status,
+      gmail_delete, approval_discarded, schedules_cancelled
+    FROM draft_discard_evidence WHERE operation = 'discard_pending_draft' ORDER BY rowid DESC LIMIT 32`).all() as DiscardRecord[];
+  for (const row of rows) {
+    if (!drafts.some(card => card.id === row.approval_id && card.google_account === row.account && card.draft_id === row.draft_id)) continue;
+    if (facts.has(row.approval_id) && row.gmail_delete !== "confirmed") continue;
+    facts.set(row.approval_id, discardFact(row));
+  }
+  return facts;
+}
+
+/** Recover an older turn's receipts through its original message ID, even
+ * after it has folded out of conversation. Never match by snippet or name. */
+export function discardFactsForReplies(ids: readonly number[]): string[] {
+  if (!ids.length) return [];
+  const rows = db.prepare(`SELECT DISTINCT e.execution_id, e.account, e.draft_id, e.approval_id,
+      e.source, e.status, e.gmail_delete, e.approval_discarded, e.schedules_cancelled
+    FROM discard_reply_provenance p
+    CROSS JOIN json_each(CASE WHEN json_valid(p.execution_ids_json) THEN p.execution_ids_json ELSE '[]' END) link
+    CROSS JOIN draft_discard_evidence e ON e.execution_id = link.value
+    WHERE p.message_id IN (SELECT value FROM json_each(?))
+      AND e.operation = 'discard_pending_draft' AND e.account IS NOT NULL AND e.draft_id IS NOT NULL
+    ORDER BY e.rowid DESC LIMIT 3`).all(JSON.stringify(ids)) as DiscardRecord[];
+  return rows.map(row => `${row.account} draft:${row.draft_id} — ${discardFact(row)}`);
+}
+
+/** A fold gets the exact speaker boundaries captured by the composer. Keep
+ * the original assistant turn if a delivery prefix or later edit changed it. */
+export function attributeDiscardReplies(rows: StoredMessage[]): StoredMessage[] {
+  const ids = rows.filter(row => row.role === "assistant").map(row => row.id);
+  if (!ids.length) return rows;
+  const stored = db.prepare(`SELECT message_id, parts_json FROM discard_reply_provenance
+    WHERE message_id IN (SELECT value FROM json_each(?)) AND json_valid(parts_json)`)
+    .all(JSON.stringify(ids)) as Array<{ message_id: number; parts_json: string }>;
+  if (!stored.length) return rows;
+  const sources = new Map(stored.map(row => [row.message_id, JSON.parse(row.parts_json)]));
+  return rows.map(row => {
+    const parts: DiscardReplyPart[] | undefined = sources.get(row.id);
+    if (!Array.isArray(parts) || !parts.every(part => part && Number.isSafeInteger(part.length) && part.length > 0)) return row;
+    let offset = 0;
+    const lines = parts.map(part => {
+      const text = row.content.slice(offset, offset + part.length);
+      offset += part.length;
+      return (part.origin === "code" ? "[presentation] " : part.origin === "model" ? "[assistant speech] " : "[unattributed] ") + text;
+    });
+    return offset === row.content.length ? { ...row, content: lines.join("") } : row;
+  });
 }

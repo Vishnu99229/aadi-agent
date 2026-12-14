@@ -35,6 +35,8 @@ export interface EmailRecovery {
   read_only: boolean;
   terminal: boolean;
   userMessage: string;
+  /** Only a producer-supplied ID binds this notice to a schedule. */
+  scheduleId?: number;
 }
 
 export type EmailRecoveryUpdate = { operation: string } & (
@@ -396,6 +398,7 @@ export function emailRecoveryFor(
   const detail = failure?.message ?? content;
   /** What he is shown. */
   const userMessage = ownerMessage(tool, reason, content, failure, isError);
+  const scheduleId = tool === "send_email" ? failure?.evidence.scheduleId : undefined;
   // A refused grant must not disclose records for identifiers guessed by a caller.
   if (reason === "not_authorized") return {
     reason, state: { status: "not_authorized", tool }, terminal: true, read_only: false,
@@ -405,7 +408,10 @@ export function emailRecoveryFor(
   const evidence = failure?.evidence;
   const accountArg = evidence?.account ?? resolved?.account ?? textField(input, "account");
   const mailbox = accountArg === "personal" ? "personal" : "work";
-  const command = tool === "send_email" ? commandRecord(mailbox, turn) : undefined;
+  // A schedule has its own identity. A different command from this same
+  // Telegram message is not evidence about this schedule.
+  const turnCommand = tool === "send_email" ? commandRecord(mailbox, turn) : undefined;
+  const command = scheduleId === undefined ? turnCommand : undefined;
   const commandDraft = command ? pendingActionForCommandKey(command.idem_key) : undefined;
   const replied = tool === "confirm_send_pending_draft" && turn.confirmation
     ? repliedDraftForTurn(turn.confirmation.chatId, turn.confirmation.messageId)
@@ -434,7 +440,8 @@ export function emailRecoveryFor(
     ? evidence?.sequenceId ? getSalesSequence(evidence.sequenceId) : threadId ? getSalesSequenceByThread(threadId) : undefined
     : undefined;
   const choice = evidence?.choiceId ? getCommandChoice(evidence.choiceId) : undefined;
-  const status = closed?.status ?? (uncertainty ? "unconfirmed" : undefined) ?? draft?.status ?? boundSchedule?.status ?? seq?.status ?? choice?.status ?? command?.status ?? "no_matching_record";
+  const status = scheduleId !== undefined ? boundSchedule?.status ?? "no_matching_record"
+    : closed?.status ?? (uncertainty ? "unconfirmed" : undefined) ?? draft?.status ?? boundSchedule?.status ?? seq?.status ?? choice?.status ?? command?.status ?? "no_matching_record";
   const subject = resolved?.subject ?? textField(input, "subject") ?? draft?.subject ?? undefined;
   const sourceMessageId = evidence?.messageId ?? textField(input, "email_id");
   const state: EmailRecovery["state"] = {
@@ -445,8 +452,8 @@ export function emailRecoveryFor(
     ...(recipient ? { recipient } : {}),
     ...(threadId ? { thread_id: threadId } : {}),
     ...(subject ? { subject } : {}),
-    ...(sentId ? { sent_message_id: sentId } : {}),
-    ...(sentAt ? { sent_at: sentAt, sent_at_ist: emailOutcomeTime(sentAt) ?? null } : {}),
+    ...(sentId && scheduleId === undefined ? { sent_message_id: sentId } : {}),
+    ...(sentAt && scheduleId === undefined ? { sent_at: sentAt, sent_at_ist: emailOutcomeTime(sentAt) ?? null } : {}),
     ...(uncertainty ? { attempted_at: uncertainty.attempted_at } : {}),
     ...(draft?.telegram_message_id ? { card_message_id: draft.telegram_message_id, card_state: "shown" } : {}),
     ...(boundSchedule ? { schedule_id: boundSchedule.id, schedule_status: boundSchedule.status, send_at: boundSchedule.send_at } : {}),
@@ -468,8 +475,9 @@ export function emailRecoveryFor(
   const readSent: ReadAction = sentId
     ? { tool: "read_email", arguments: { id: sentId, account: closed?.account ?? account } }
     : search;
-  const readOnly = reason === "write_unconfirmed" || (status !== "sent" && command?.status === "unconfirmed") || Boolean(uncertainty);
-  if (status === "sent") {
+  // The turn's uncertain-delivery guard still applies across targets.
+  const readOnly = reason === "write_unconfirmed" || (status !== "sent" && turnCommand?.status === "unconfirmed") || Boolean(uncertainty);
+  if (status === "sent" && scheduleId === undefined) {
     state.reply_context = threadId ? "Use this mailbox, thread and recipient for a fresh reply. Read the latest inbound message before drafting."
       : "The historical row has no thread ID. Read the sent message to recover it before drafting a reply.";
     return { reason: "draft_closed", state, next: readSent, read_only: readOnly, terminal: true, userMessage };
@@ -491,12 +499,12 @@ export function emailRecoveryFor(
   return {
     reason, state, next, read_only: readOnly,
     terminal: readOnly || ["approval_required", "excluded", "refused", "choice_required", "already_handled", "draft_closed"].includes(reason),
-    userMessage,
+    userMessage, scheduleId,
   };
 }
 
 export function emailRecoveryForModel(recovery: EmailRecovery, operation: string | undefined): string {
-  const { userMessage: _userMessage, ...modelOnly } = recovery;
+  const { userMessage: _userMessage, scheduleId: _scheduleId, ...modelOnly } = recovery;
   const payload = {
     ...modelOnly,
     ...(operation ? { operation } : {}),
@@ -506,7 +514,9 @@ export function emailRecoveryForModel(recovery: EmailRecovery, operation: string
     : recovery.read_only
       ? " This outcome is unconfirmed; use read-only tools to reconcile it. retry_of cannot clear it."
       : "";
-  return `\n\nEmail recovery (recorded data and next step): ${JSON.stringify(payload)}.${retryHint}`;
+  const presentation = recovery.state.tool === "send_email" || recovery.state.tool === "confirm_send_pending_draft"
+    ? " Code reports unresolved attempts. Add only needed clarification or commentary." : "";
+  return `\n\nEmail recovery (recorded data and next step): ${JSON.stringify(payload)}.${retryHint}${presentation}`;
 }
 
 function operationFingerprint(operation: string): string {

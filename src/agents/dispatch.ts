@@ -520,6 +520,12 @@ async function runCall(
     const target = executionTargetFromInput(call.name, input, observation.target);
     rememberEmailExecution(ctx.emailTurn, operationId, target);
     const recovery = emailRecoveryFor(call.name, input, turn, outcome.content, observation.failure, outcome.isError, target.resolved);
+    // A later step can throw after the producer already recorded Gmail's
+    // message ID. Only the current call's delivery receipt can establish this.
+    if (recovery && outcome.isError && (call.name === "send_email" || call.name === "confirm_send_pending_draft")
+        && observation.writes.some(write => write.id.startsWith("send:"))) {
+      recovery.userMessage = "A later step failed after Gmail accepted the email.";
+    }
     // Recovery identity is the allocated execution id; argument dedupe stays separate.
     outcome.executionId = operationId;
     if (recovery) {

@@ -46,6 +46,7 @@ import { recipientFingerprint } from "./security/send_decision.js";
 import { cardRecipientsForMessage, recentSendWarningsForMessage } from "./db.js";
 import { postConfirmCard, scheduleCardKey, type ConfirmCardSpec } from "./confirm_cards.js";
 import type { ToolTurn } from "./tools/index.js";
+import { noteEmailNotice, oneLine, recordEmailOutcome, scheduleResultLine } from "./email_outcomes.js";
 import { confirmAction, toolOutcome } from "./receipt.js";
 import { applyToSchedule, getPendingAction, savePendingAction, scheduledEmailCopy, scheduleSyncNotice } from "./action_context.js";
 import { addressIn } from "./command_logic.js";
@@ -395,10 +396,11 @@ export async function runScheduledSendTick(now = new Date()): Promise<void> {
   }
 }
 
-function cancelRow(row: ScheduledSendRecord): boolean {
+function cancelRow(row: ScheduledSendRecord, onCancelled?: () => void): boolean {
   if (!transitionScheduledSend(row.id, ["scheduled", "held"], "cancelled")) {
     return false;
   }
+  onCancelled?.();
   markTaskDone(row.task_id);
   console.log(`Scheduled send ${row.id}: status -> cancelled`);
   return true;
@@ -439,12 +441,14 @@ export function cancelScheduledSendFromTool(
   const everything = all;
   const words = scheduledTargetWords(target);
   const matched = everything ? rows : rows.filter((row) => matchesTarget(row, words));
+  const inProgress = everything ? listSendingScheduledSends() : [];
   if (matched.length === 0) {
     // One he means may already be claimed for delivery: say so rather than "no match".
-    const claimed = everything ? [] : listSendingScheduledSends().filter((row) => matchesTarget(row, words));
+    const claimed = everything ? inProgress : listSendingScheduledSends().filter((row) => matchesTarget(row, words));
     if (claimed.length > 0) {
       return tooLateToCancel(claimed[0]!);
     }
+    noteEmailNotice(rows.length === 0 ? "No scheduled emails were open to cancel." : "I couldn't match a schedule to cancel.");
     return toolOutcome("no_op", rows.length === 0
       ? "Nothing cancelled: there are no scheduled emails."
       : `Nothing cancelled: no scheduled email matches "${target}". Scheduled:\n${listOpen(rows)}`);
@@ -452,12 +456,27 @@ export function cancelScheduledSendFromTool(
   if (matched.length > 1 && !everything) {
     return toolOutcome("refused", `Nothing cancelled yet: "${target}" matches more than one. Ask Vishnu which:\n${listOpen(matched)}`);
   }
-  const cancelled = matched.filter(cancelRow);
-  if (cancelled.length > 0) {
-    confirmAction(`Cancelled, and nothing will be sent:\n${list(cancelled)}`);
-    return toolOutcome("ok", `Cancelled, and nothing will be sent:\n${list(cancelled)}`);
+  const cancelled: ScheduledSendRecord[] = [];
+  const missed = inProgress.map(scheduleResultLine);
+  for (const row of matched) {
+    // Retain the change if cleanup or a later cancellation fails.
+    if (cancelRow(row, () => {
+      recordEmailOutcome(`cancel_schedule:${row.id}`, `Cancelled: ${oneLine(row.item_text)}`, undefined, row.id);
+    })) {
+      cancelled.push(row);
+    } else {
+      missed.push(scheduleResultLine(getScheduledSend(row.id)));
+    }
   }
-  return matched.length === 1 ? tooLateToCancel(matched[0]!) : toolOutcome("no_op", "Nothing cancelled: those have already gone out or ended.");
+  if (cancelled.length > 0) {
+    const partial = missed.length ? `Other requests I couldn't cancel:\n${missed.join("\n")}` : "";
+    if (partial) noteEmailNotice(partial);
+    return toolOutcome("ok", [`Cancelled:\n${list(cancelled)}`, partial].filter(Boolean).join("\n"));
+  }
+  if (matched.length === 1 && !inProgress.length) return tooLateToCancel(matched[0]!);
+  const line = `Nothing cancelled.\n${missed.join("\n")}`;
+  noteEmailNotice(line);
+  return toolOutcome("no_op", line);
 }
 
 /**
@@ -627,14 +646,13 @@ function editScheduledSend(
 
 /** Why a cancel changed nothing, from the row's status now: it lost the race to delivery. */
 function tooLateToCancel(row: ScheduledSendRecord): string {
-  const status = getScheduledSend(row.id)?.status ?? row.status;
-  if (status === "sending") {
-    return toolOutcome("failed", `Too late to cancel: that scheduled email is already being sent. (${row.item_text})`);
-  }
-  if (status === "sent") {
-    return toolOutcome("failed", `Too late to cancel: that scheduled email already went out. (${row.item_text})`);
-  }
-  return toolOutcome("no_op", "Nothing cancelled: that one has already gone out or ended.");
+  const current = getScheduledSend(row.id);
+  const line = `No cancellation made. ${scheduleResultLine(current)}`;
+  const failed = current?.status === "sending" || current?.status === "sent";
+  // The dispatcher already reports a failed cancellation. Add only the
+  // record's state in that case.
+  noteEmailNotice(failed ? scheduleResultLine(current) : line);
+  return toolOutcome(failed ? "failed" : "no_op", line);
 }
 
 export function scheduledSendsPanel(): { text: string; keyboard?: InlineKeyboard } {
@@ -674,8 +692,8 @@ export async function handleScheduledSendCallback(ctx: Context): Promise<void> {
     const cancelled = row ? cancelRow(row) : false;
     const after = scheduledSendsPanel();
     const heading = cancelled
-      ? `Cancelled, nothing will be sent: ${row!.item_text}`
-      : `Too late to cancel, or already ended${row ? `: ${row.item_text}` : "."}`;
+      ? `Cancelled: ${row!.item_text}`
+      : `No change. ${scheduleResultLine(row && getScheduledSend(row.id))}`;
     const text = after.keyboard ? `${heading}\n\n${after.text}` : heading;
     await ctx
       .editMessageText(text, after.keyboard ? { reply_markup: after.keyboard } : { reply_markup: undefined })
@@ -688,7 +706,7 @@ export async function handleScheduledSendCallback(ctx: Context): Promise<void> {
   if (confirm) {
     const held = getScheduledSend(Number(confirm[1]));
     if (!held || held.status !== "held") {
-      await ctx.editMessageText("That's already been handled.", { reply_markup: undefined }).catch(() => undefined);
+      await ctx.editMessageText(scheduleResultLine(held), { reply_markup: undefined }).catch(() => undefined);
       return;
     }
     const request = requestOf(held);
@@ -701,7 +719,7 @@ export async function handleScheduledSendCallback(ctx: Context): Promise<void> {
       // The people changed after that card: nothing is confirmed. A fresh card shows who now.
       console.log(`Scheduled send ${held.id}: confirm refused, recipients changed since the card`);
       await ctx
-        .editMessageText("Not confirmed: the people on it changed since this card. I've sent a new one.", { reply_markup: undefined })
+        .editMessageText("Held: the recipients changed. This tap didn't confirm the new recipients.", { reply_markup: undefined })
         .catch(() => undefined);
       const verdict = await scheduledSendVerdict(request);
       const newAddresses = verdict.action === "card" ? verdict.newAddresses : [];
@@ -721,11 +739,11 @@ export async function handleScheduledSendCallback(ctx: Context): Promise<void> {
     delete request.recentSendsConfirmed;
     request.everScheduled = true;
     if (!releaseHeldScheduledSend(held.id, JSON.stringify(request), held.request)) {
-      await ctx.editMessageText("Not confirmed: it changed while you tapped. Check the newest card.", { reply_markup: undefined }).catch(() => undefined);
+      await ctx.editMessageText(`This tap made no change. ${scheduleResultLine(getScheduledSend(held.id))}`, { reply_markup: undefined }).catch(() => undefined);
       return;
     }
     console.log(`Scheduled send ${held.id}: status -> scheduled (confirmed)`);
-    await ctx.editMessageText(`Confirmed: ${held.item_text}`, { reply_markup: undefined }).catch(() => undefined);
+    await ctx.editMessageText(scheduleResultLine(getScheduledSend(held.id)), { reply_markup: undefined }).catch(() => undefined);
     // Already due (it was held at send time): send it now.
     if (new Date(held.send_at).getTime() <= Date.now()) {
       try {
@@ -766,7 +784,7 @@ export async function handleScheduledSendCallback(ctx: Context): Promise<void> {
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Scheduled send ${row.id}: fire after tap failed (${errorType})`);
-    await ctx.reply("That hit a problem, so it hasn't gone out yet. I'll try again on the next check.");
+    await ctx.reply(scheduleResultLine(getScheduledSend(row.id)));
   }
 }
 
