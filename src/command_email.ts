@@ -4,7 +4,6 @@ import { Api, InlineKeyboard, type Context } from "grammy";
 import type { gmail_v1 } from "googleapis";
 import {
   isAutomatedAddress,
-  mailboxMatches,
   nameTokens,
 } from "./command_logic.js";
 import {
@@ -52,7 +51,7 @@ import {
 } from "./db.js";
 import { formatMailbox, formatMailboxList } from "./draft_recipients.js";
 import { draftRecentSendWarningKey, recentSendsFor, toAddresses } from "./recent_sends.js";
-import { confirmedContacts, personRefusal, resolvePersonFromFacts } from "./recipient_facts.js";
+import { confirmedContacts, personMatches, personRefusal, resolvePersonFromFacts } from "./recipient_facts.js";
 import { parseAddressList, type ParsedMailbox } from "./address_list.js";
 import { getSentThreadMetadata, loadFollowupSelfAddresses } from "./mail_helpers.js";
 import { messageHeader } from "./gmail_attachments.js";
@@ -1679,8 +1678,8 @@ export async function resolveCommandAttendee(
   }
   const tokens = nameTokens(query);
   const matches = [...people]
-    .map(([email, name]) => ({ email, name }))
-    .filter((mailbox) => picked.has(mailbox.email) || (tokens.length > 0 && mailboxMatches(mailbox, tokens)));
+    .filter(([email, person]) => picked.has(email) || (tokens.length > 0 && personMatches(email, person, tokens)))
+    .map(([email, person]) => ({ email, name: person.name }));
   if (matches.length === 1) {
     return { email: matches[0]!.email };
   }
