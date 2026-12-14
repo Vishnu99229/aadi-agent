@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { addOneMonthYmd } from "./bill_cycle.js";
 import { sameConversation } from "./subject_logic.js";
 import { assertTestSeam } from "./test_seam.js";
-import { parseAddressList } from "./address_list.js";
+import { isNameFromAddress, parseAddressList } from "./address_list.js";
 import { appRoot, defaultDbPath } from "./paths.js";
 import { markStartup } from "./startup_timing.js";
 
@@ -2706,7 +2706,10 @@ export interface ConversationParticipant {
 
 const PARTICIPANT_RETENTION_MS = 24 * 60 * 60 * 1000;
 
-/** People a read tool showed on his own turn (headers or attendees only). */
+/** People a read tool showed on his own turn (headers or attendees only), and addresses he
+ *  typed (owner_text). A record read again keeps its newest name, so a corrected one replaces
+ *  the old one whatever their lengths. A reading that gives no name, or only the address's own
+ *  words, replaces none. */
 export function recordConversationParticipants(
   chatId: number,
   people: ReadonlyArray<{ email: string; name?: string }>,
@@ -2718,7 +2721,7 @@ export function recordConversationParticipants(
     `INSERT INTO conversation_participants (chat_id, email, name, source, source_ref, seen_at)
      VALUES (?, ?, ?, ?, ?, ?)
      ON CONFLICT(chat_id, email, source, source_ref) DO UPDATE SET
-       name = CASE WHEN length(excluded.name) > length(conversation_participants.name)
+       name = CASE WHEN ? = 1 OR conversation_participants.name = ''
          THEN excluded.name ELSE conversation_participants.name END,
        seen_at = excluded.seen_at`,
   );
@@ -2726,7 +2729,9 @@ export function recordConversationParticipants(
     for (const person of people) {
       const email = normalizedEmail(person.email);
       if (!email.includes("@")) continue;
-      upsert.run(chatId, email, (person.name ?? "").trim(), source, sourceRef, now.toISOString());
+      const name = (person.name ?? "").trim();
+      const named = name !== "" && !isNameFromAddress(name, email);
+      upsert.run(chatId, email, name, source, sourceRef, now.toISOString(), named ? 1 : 0);
     }
     db.prepare("DELETE FROM conversation_participants WHERE chat_id = ? AND source <> 'owner_text' AND seen_at < ?")
       .run(chatId, new Date(now.getTime() - PARTICIPANT_RETENTION_MS).toISOString());

@@ -3,7 +3,7 @@ import {
   listCanonicalContacts, pendingDraftActionForMessage, recordConversationParticipants, recordExternalAddress,
 } from "./db.js";
 import { config } from "./config.js";
-import { parseAddressList, type ParsedMailbox } from "./address_list.js";
+import { parseAddressList, parseMailboxesInText, type ParsedMailbox } from "./address_list.js";
 import { knownRecipients } from "./known_recipients.js";
 
 export const CONVERSATION_WINDOW_MS = 3 * 60 * 60 * 1000;
@@ -65,7 +65,7 @@ export function addressesFromReference(text: string): string[] {
 }
 
 export function recordOwnerTypedEmailAddresses(chatId: number, text: string): void {
-  const addresses = parseAddressList(text);
+  const addresses = parseMailboxesInText(text);
   if (addresses.length > 0) recordConversationParticipants(chatId, addresses, "owner_text", "");
 }
 
