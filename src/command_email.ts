@@ -91,7 +91,7 @@ import type { ToolTurn } from "./tools/index.js";
 import { toolOutcome } from "./receipt.js";
 import {
   emailCardAcknowledgement, emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure,
-  noteEmailTarget, outcomeRecipient, recordEmailOutcome, requireWritableEmailTurn, sentOutcomeLine, trackEmailProviderWrite,
+  noteEmailTarget, outcomeRecipient, recordEmailOutcome, requireWritableEmailTurn, scheduleResultLine, trackEmailProviderWrite,
 } from "./email_outcomes.js";
 
 const CHOICE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -762,13 +762,16 @@ export async function writeAndSend(
     }
     // Anything else came after the claim (Gmail may already have it): the call has ended,
     // so the command is 'unconfirmed' now rather than left 'sending'. Never retried.
-    if (getCommandSendByKey(key)?.status === "sending") markCommandSendUnconfirmed(key);
+    if (getCommandSendByKey(key)?.status === "sending") {
+      markCommandSendUnconfirmed(key);
+      noteEmailFailure(new EmailOperationError("Delivery is unconfirmed. Check Sent mail before asking again.",
+        "write_unconfirmed", { account: account.id, recipient: toHeader, lookup: "sent" }));
+    }
     throw error;
   } finally {
     deliveryClaim.release(unconfirmed);
   }
 
-  recordEmailOutcome(`send:${account.id}:${messageId}`, sentOutcomeLine(toHeader, new Date().toISOString(), subject));
   markRecipientsKnown([...to, ...cc].map((item) => item.email));
   const lines = [
     `Sent to ${toHeader}.`,
@@ -1004,6 +1007,7 @@ async function scheduleRequest(
         },
         { api: api(), repeated: true },
       );
+      noteEmailFailure(new EmailOperationError(text, "approval_required", { account: request.account, scheduleId: existing.id }));
       console.log(`Scheduled send ${existing.id}: repeat of a held command; Confirm card posted again`);
       return {
         text: toolOutcome("awaiting_approval", text),
@@ -1013,11 +1017,16 @@ async function scheduleRequest(
         awaitingConfirm: true,
       };
     }
+    if (existing) {
+      const text = `No new schedule created. ${scheduleResultLine(existing)}`;
+      noteEmailFailure(new EmailOperationError(text, "already_handled", { account: request.account, scheduleId: existing.id }));
+      return { text: toolOutcome("refused", text), repeat: true };
+    }
     return { text: "Not scheduled again: this command was already handled.", repeat: true };
   }
   console.log(`Scheduled send ${row.id}: status -> ${held ? "held for confirm" : "scheduled"}`);
   if (!held) recordEmailOutcome(`schedule:${row.id}`,
-    `Scheduled email to ${outcomeRecipient(formatMailboxList(to))} for ${scheduledWhen(row.send_at)} on '${shownSubject.replace(/[\r\n]+/g, " ")}'.`);
+    `Scheduled email to ${outcomeRecipient(formatMailboxList(to))} for ${scheduledWhen(row.send_at)} on '${shownSubject.replace(/[\r\n]+/g, " ")}'.`, undefined, row.id);
   rememberScheduledSend({
     chatId: confirmation.chatId,
     scheduledSendId: row.id,
@@ -1060,15 +1069,15 @@ async function scheduleRequest(
     text: `Scheduled: ${itemText}`,
     caption: `Scheduled: ${itemText}`,
     keyboard: new InlineKeyboard().text("Cancel", `cmdsend:cancelsched:${row.id}`),
-    onPosted: emailCardAcknowledgement(`schedule:${row.id}`, `Schedule card posted for ${outcomeRecipient(formatMailboxList(to))}.`),
+    onPosted: emailCardAcknowledgement(`schedule:${row.id}`, `Schedule card posted for ${outcomeRecipient(formatMailboxList(to))}.`, undefined, { id: row.id, status: "scheduled" }),
     emailCard: { scheduleId: row.id, account: request.account },
   };
   if (!holdForVoiceNote(scheduledCard)) {
     const posted = await emailProviderWrite(() => api().sendMessage(config.ownerTelegramId, scheduledCard.text, {
       reply_markup: scheduledCard.keyboard,
     }), {
-      rejected: "The email is scheduled. Telegram rejected the schedule card.",
-      unconfirmed: "The email is scheduled. Telegram didn't confirm the card. Check your outbox and Telegram before any further action.",
+      rejected: "Telegram rejected the schedule card.",
+      unconfirmed: "Telegram didn't confirm the schedule card. Check your outbox and Telegram before any further action.",
       evidence: { scheduleId: row.id, account: request.account },
     });
     scheduledCard.onPosted(posted.message_id);
@@ -1701,7 +1710,7 @@ export async function handleCommandSendCallback(ctx: Context): Promise<void> {
   const finish = async (text: string): Promise<void> => {
     await ctx.editMessageText(text, { reply_markup: undefined }).catch(() => undefined);
   };
-  const expired = "That choice has expired. Nothing was sent. Ask me again.";
+  const expired = "That choice is no longer available. This tap made no change.";
   if (
     !match ||
     !choice ||
@@ -1750,6 +1759,23 @@ export async function handleCommandSendCallback(ctx: Context): Promise<void> {
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Command send: tap failed (${errorType})`);
-    await ctx.reply(commandFailureText(`choice:${choice.id}`));
+    if (request.kind === "meeting") {
+      await ctx.reply(commandFailureText(`choice:${choice.id}`));
+      return;
+    }
+    // Use the same scoped command key as writeAndSend / scheduleRequest.
+    const recipients = request.to.flatMap(slot => slot.mailbox ? [slot.mailbox] : []);
+    const key = sendKey(`choice:${choice.id}`, recipients);
+    if (request.sendAt) {
+      await ctx.reply(scheduleResultLine(scheduledSendByKey(`${key}:${request.sendAt}`)));
+    } else {
+      const claim = getCommandSendByKey(key);
+      const description = claim?.status === "sent" && claim.sent_message_id && claim.sent_message_id !== "unknown"
+        ? "Gmail accepted the email, but a later step failed."
+        : claim?.status === "awaiting_approval"
+          ? "The email still needs approval."
+          : "I couldn't confirm delivery. Check your Sent mail before asking again.";
+      await ctx.reply(description);
+    }
   }
 }

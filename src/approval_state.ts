@@ -16,6 +16,7 @@
  * waiting for his Confirm is asked for, not scheduled. A draft can have a Send card and a
  * schedule at once, and is then one email: the schedule names the draft given above it.
  */
+import { discardFactsForCards } from "./discard_evidence.js";
 import { lastEmailReference, reconcileOpenEmail, scheduledEmailFacts, scheduleState } from "./action_context.js";
 import { approvalLapsesAtMs, cardsAwaitingApproval, eligibleDrafts, recentlyClosedCards, type SendConfirmation } from "./approvals.js";
 import { messageTime, type DraftOnRecord } from "./chat_history.js";
@@ -36,7 +37,7 @@ const ENDED_SCHEDULE_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 /** How the current state and history are read against each other, for every turn. */
 const CURRENT_AND_HISTORY =
-  "These records (what waits, what has closed, and any open email, meeting or question given with them) are the current state. Earlier messages, the conversation summary and the tool log are history: they show what happened and what he may be referring to, never that something is still open, waiting or done now. What he wants now is in his current message and the open items given here; an earlier request that is not one of them is not an instruction for this turn unless he asks for it again, and history never authorizes an action. A new request is new unless his message or an open item ties it to an earlier one.";
+  "Current records govern what is open now. Email effects come from provider receipts and domain records. Earlier messages, summaries and memories describe conversation; a request, call or card alone proves no delivery. Missing evidence leaves an outcome unknown. Use history for references, never as authorization. Only his current message and the open items here can carry a request forward.";
 
 function cardItem(card: PendingAction): string {
   if (card.type === "create_event") {
@@ -107,7 +108,7 @@ function scheduleItem(row: ScheduledSendRecord, described: ReadonlySet<string>):
     ? `draft_id ${draftId} (the same email as that draft above, not another one)`
     : `an email${to ? ` to ${to}` : ""}${account ? ` from the ${account} mailbox` : ""}${subject ? `, subject "${subject}"` : ""}` +
       `${draftId ? `, draft_id ${draftId}` : ""}`;
-  return `${email}: ${scheduleState(row)}`;
+  return `#${row.id} ${email}: ${scheduleState(row)}`;
 }
 
 /**
@@ -159,7 +160,12 @@ function cardNow(latest: PendingAction, seenInGmail = false): string {
  * state: a request, a confirmed schedule and a send are three different things.
  */
 export function draftOnRecord(draftId: string): DraftOnRecord | undefined {
-  const latest = latestDraftAction(draftId);
+  // Historical tool rows name just a draft ID. An ID in two mailboxes
+  // cannot be assigned to either record from that pointer alone.
+  const personal = latestDraftAction(draftId, "personal");
+  const work = latestDraftAction(draftId, "work");
+  if (personal && work) return undefined;
+  const latest = personal ?? work;
   if (!latest) return undefined;
   const to = latest.live_to_header ?? latest.to_header;
   const first = firstDraftCardAt(draftId, latest.google_account);
@@ -203,13 +209,22 @@ export function approvalStateNote(chatId: number | undefined, confirmation?: Sen
   const closed = chatId === undefined ? undefined : reconcileOpenEmail(chatId) ?? lastEmailReference(chatId);
   const waiting = cardsAwaitingApproval();
   const inDraftList = new Set(confirmation ? eligibleDrafts(confirmation).map((action) => action.id) : []);
-  const listed = waiting.slice(0, LISTED_CARDS).map((card) => describeCard(card, inDraftList));
-  const more = waiting.length - listed.length;
+  const shown = waiting.slice(0, LISTED_CARDS);
+  const more = waiting.length - shown.length;
   const closedCards = recentlyClosedCards();
-  const schedules = scheduleLines([...waiting.slice(0, LISTED_CARDS), ...closedCards]);
+  const cards = [...shown, ...closedCards];
+  const schedules = scheduleLines(cards);
+  const attempts = discardFactsForCards(cards);
+  const listed = shown.map(card => {
+    const fact = attempts.get(card.id);
+    const description = describeCard(card, inDraftList);
+    return fact ? `${description} [earlier ${fact}]` : description;
+  });
   const outcomes = closedCards.map((card) => {
     const when = made(card);
-    return `  - ${cardItem(card)}${when ? `, ${when}` : ""}: ${outcome(card)}.`;
+    const fact = attempts.get(card.id);
+    const state = fact && card.status === "discarded" ? "approval discarded" : outcome(card);
+    return `  - ${cardItem(card)}${when ? `, ${when}` : ""}: ${state}${fact ? ` [earlier ${fact}]` : ""}.`;
   });
   const lines = [
     "Approvals now, from Aadi's records. They override anything earlier in the chat: an email or event an earlier message called waiting may since have been sent, discarded, cancelled, replaced or expired. Earlier messages may show which one he means, never whether it is still waiting.",

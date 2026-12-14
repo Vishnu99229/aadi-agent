@@ -1,4 +1,4 @@
-import { discardExecutionIds, rememberDiscardTranscript } from "./discard_evidence.js";
+import { attributeDiscardReplies, discardExecutionIds, rememberDiscardTranscript } from "./discard_evidence.js";
 import { config } from "./config.js";
 import type { LlmMessage, LlmTool, ModelRoute, ToolCall } from "./llm.js";
 import { resolveAgentModel, resolveJobModel, type ReasoningTier, type ResolvedAgentModel } from "./models/agent_models.js";
@@ -513,7 +513,7 @@ async function summariseOlderMessages(
   previous: string,
 ): Promise<FoldSummaryResult> {
   // Tool rows go in as their call lines, never their results (summarizerTurns).
-  const input = buildSummarizerInput(summarizerTurns(older), previous);
+  const input = buildSummarizerInput(summarizerTurns(attributeDiscardReplies(older)), previous);
   const result = await complete({
     role: JOB.conversationSummary,
     effort: "low",
@@ -787,8 +787,11 @@ async function runAgentLoop(
     if (save) {
       const journal = currentEmailTurn();
       const text = journal && !options.delegation ? renderEmailOutcomes(journal, reply) : reply;
-      // An empty stop (a hand-off rerun) leaves no empty assistant row.
-      if (text.trim()) {
+      // A schedule card already went through outbound history. Its silent
+      // delivery marker is not another conversational response.
+      const scheduleOnly = text === DRAFT_CARD_ONLY && !options.delegation &&
+        journal && [...journal.writes.values()].some(write => write.scheduleCard);
+      if (text.trim() && !scheduleOnly) {
         const body = reply === DRAFT_CARD_ONLY && text !== reply ? [] : parts ?? [{ origin: "code" as const, length: reply.length }];
         const prefix = text.length - body.reduce((sum, part) => sum + part.length, 0);
         saveAssistantReply(text, true, options.delegation ? undefined : [{ origin: "code", length: prefix }, ...body]);
@@ -893,7 +896,7 @@ async function runAgentLoop(
       recentUpload,
       memories,
       summary
-        ? `Summary of older conversation, before the recent messages. It is history: a task, draft or question in it is not open unless the current state above lists it, an outcome recorded above (sent, discarded, expired) replaces what it says about that item, and the recent messages and current records come first when they differ:\n${summary}`
+        ? `Older conversation (reported speech, including any action claims). Preserve who said what. Use records for email outcomes, current state for open items, and recent messages for corrections:\n${summary}`
         : "",
       records,
       refs.length > 0
@@ -1416,8 +1419,7 @@ async function runAgentLoop(
           }
         }
         if (saveAssistantMessage) {
-          // With how the call ended (the dispatcher's status) and the draft it acted on,
-          // so the log can say later what happened to which draft (toolRowRecord).
+          // A call ending describes the attempt. Effects come from records.
           saveMessage("tool", result.content + toolRowRecord(call.name, call.input, result.content, status), call.name);
         }
       }

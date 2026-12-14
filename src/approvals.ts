@@ -1031,12 +1031,17 @@ async function performDraftSend(
       return { ok: false, reason: delivery.reason };
     }
     sentMessageId = delivery.id;
-    settleDraftDelivery({
-      account: action.google_account, to, actionId: action.id, sentMessageId, sentThreadId: delivery.threadId,
-      commandKey: action.command_key, schedule: claim.state === "claimed" ? claim : undefined,
-    });
-    unconfirmed = false;
-    recordEmailOutcome(`send:${action.google_account}:${sentMessageId}`, sentOutcomeLine(to, getPendingAction(action.id)?.sent_at, subject || action.subject));
+    const deliveredAt = new Date().toISOString();
+    try {
+      settleDraftDelivery({
+        account: action.google_account, to, actionId: action.id, sentMessageId, sentThreadId: delivery.threadId,
+        commandKey: action.command_key, schedule: claim.state === "claimed" ? claim : undefined,
+      });
+      unconfirmed = false;
+    } finally {
+      // Do not depend on another successful database read to report Gmail's receipt.
+      recordEmailOutcome(`send:${action.google_account}:${sentMessageId}`, sentOutcomeLine(to, deliveredAt, subject || action.subject));
+    }
     markRecipientsKnown(recipients);
   } finally {
     deliveryClaim.release(unconfirmed);

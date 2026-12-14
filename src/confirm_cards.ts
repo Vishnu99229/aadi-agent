@@ -217,6 +217,7 @@ export async function postConfirmCard(
     spec.kind === "draft_send"
       ? { draftId: spec.key, account: spec.account, event: editing ? "card_updated" : "card_posted" }
       : undefined,
+    spec.kind === "schedule_confirm" ? { id: spec.scheduleId, status: "held" } : undefined,
   );
   const evidence = spec.kind === "draft_send" ? { draftId: spec.key, recipient: spec.to } :
     spec.kind === "schedule_confirm" || spec.kind === "schedule_pick" ? { scheduleId: spec.scheduleId } : {};
@@ -250,7 +251,8 @@ export async function postConfirmCard(
   const message = await emailProviderWrite(
     () => options.api.sendMessage(config.ownerTelegramId, card.text, { reply_markup: card.keyboard }),
     {
-      rejected: "Telegram rejected the card. Open the saved draft in Gmail to check it.",
+      rejected: spec.kind === "schedule_confirm" ? "Telegram rejected the confirmation card."
+        : "Telegram rejected the card. Open the saved draft in Gmail to check it.",
       unconfirmed: "Telegram didn't confirm the card. Check Telegram before posting another.",
       evidence,
     },

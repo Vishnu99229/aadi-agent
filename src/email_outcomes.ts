@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { getScheduledSend, type ScheduledSendRecord } from "./db.js";
 import { parseAddressList } from "./address_list.js";
 import { DRAFT_CARD_ONLY } from "./draft_confirm.js";
 import {
@@ -23,6 +24,9 @@ export interface EmailOutcome {
   recordedAt: number;
   /** Set when the line is about one Gmail draft. */
   draft?: DraftOutcomeRef;
+  /** A schedule's effect and its Telegram acknowledgement share this row. */
+  scheduleId?: number;
+  scheduleCard?: "held" | "scheduled";
 }
 
 /**
@@ -126,8 +130,8 @@ export function addEmailOutcomes(outcomes: readonly EmailOutcome[]): void {
   }
 }
 
-export function recordEmailOutcome(id: string, line: string, draft?: DraftOutcomeRef): void {
-  const outcome: EmailOutcome = { id, line, recordedAt: Date.now(), ...(draft ? { draft } : {}) };
+export function recordEmailOutcome(id: string, line: string, draft?: DraftOutcomeRef, scheduleId?: number): void {
+  const outcome: EmailOutcome = { id, line, recordedAt: Date.now(), ...(scheduleId !== undefined ? { scheduleId } : {}), ...(draft ? { draft } : {}) };
   operations.getStore()?.writes.push(outcome);
   addEmailOutcomes([outcome]);
 }
@@ -146,11 +150,16 @@ export function emailCardAcknowledgement(
   key: string,
   line: string,
   draft?: DraftOutcomeRef,
+  schedule?: { id: number; status: "held" | "scheduled" },
 ): (messageId: number) => void {
   const journal = currentEmailTurn();
   const observation = operations.getStore();
   return (messageId) => {
-    const outcome: EmailOutcome = { id: `card:${messageId}:${key}`, line, recordedAt: Date.now(), ...(draft ? { draft } : {}) };
+    const outcome: EmailOutcome = {
+      id: `card:${messageId}:${key}`, line, recordedAt: Date.now(),
+      ...(draft ? { draft } : {}),
+      ...(schedule ? { scheduleId: schedule.id, scheduleCard: schedule.status } : {}),
+    };
     observation?.writes.push(outcome);
     if (journal) withEmailTurn(journal, () => addEmailOutcomes([outcome]));
   };
@@ -176,7 +185,7 @@ function sameDraft(left: DraftOutcomeRef, right: DraftOutcomeRef): boolean {
  * no line repeats it. Read from the outcome's own record, never from its words.
  */
 export function outcomeShownByCard(outcome: EmailOutcome): boolean {
-  return outcome.draft?.event === "card_posted";
+  return outcome.draft?.event === "card_posted" || outcome.scheduleCard !== undefined;
 }
 
 /**
@@ -198,8 +207,8 @@ export function presentedOutcomeLines(outcomes: Iterable<EmailOutcome>): string[
   const seen = new Set<string>();
   for (const outcome of all) {
     const draft = outcome.draft;
+    if (outcomeShownByCard(outcome)) continue;
     if (draft) {
-      if (draft.event === "card_posted") continue;
       if (draft.event === "created" && has(draft, ["card_posted"])) continue;
       if (draft.event === "card_updated" && has(draft, ["created", "updated"])) continue;
     }
@@ -219,7 +228,25 @@ export function ownerVisibleOutcomes(outcomes: readonly EmailOutcome[]): string[
   const cards = outcomes.flatMap((outcome) => outcomeShownByCard(outcome) && outcome.draft
     ? [`the approval card for draft_id=${outcome.draft.draftId} (it shows the To, Cc, subject and body, and waits for his Send tap)`]
     : []);
-  return [...new Set([...cards, ...presentedOutcomeLines(outcomes)])];
+  const scheduleCards = outcomes.filter(outcome => outcome.scheduleCard).map(outcome => outcome.line);
+  return [...new Set([...cards, ...scheduleCards, ...presentedOutcomeLines(outcomes)])];
+}
+
+/** A schedule can change while a reply is being composed. A held or
+ * claimed row never establishes delivery, even after a Confirm tap. */
+export function scheduleResultLine(row: ScheduledSendRecord | undefined): string {
+  if (!row) return "I couldn't confirm the current state of that email request.";
+  const item = oneLine(row.item_text);
+  switch (row.status) {
+    case "scheduled": return `Scheduled: ${item}`;
+    case "held": return `Held for your confirmation: ${item}`;
+    case "sending": return `Sending is in progress. Delivery is still unconfirmed: ${item}`;
+    case "sent": return `Sent: ${item}`;
+    case "cancelled": return `Cancelled: ${item}`;
+    case "failed": return row.claimed_at
+      ? `I can't confirm whether this went out. Check Sent mail: ${item}`
+      : `Sending failed: ${item}`;
+  }
 }
 
 /**
@@ -228,17 +255,60 @@ export function ownerVisibleOutcomes(outcomes: readonly EmailOutcome[]): string[
  * journal, the model's recovery payload and the diagnostic log.
  */
 export function renderEmailOutcomes(journal: EmailTurnOutcomes, reply: string): string {
-  const lines = presentedOutcomeLines(journal.writes.values());
-  // Completed changes from other tools, as their records put them; a Set, so never twice.
+  if (!hasEmailOutcomeLines(journal)) return reply;
+  const writes = [...journal.writes.values()];
+  const lines = presentedOutcomeLines(writes.filter(write => write.scheduleId === undefined));
+  const schedules = new Set<number>();
+  const cards = new Map(writes.flatMap(write =>
+    write.scheduleId !== undefined && write.scheduleCard ? [[write.scheduleId, write.scheduleCard] as const] : []));
+  const recoveries: EmailRecovery[] = [];
+  // A request can be confirmed or cancelled during composition. Read the
+  // exact row once per rendering. An acknowledged card displaying that
+  // state is already the confirmation. A queued voice card is not.
+  function presentSchedule(id: number): void {
+    if (schedules.has(id)) return;
+    schedules.add(id);
+    // A successful cancellation is terminal and already attested by the
+    // conditional update. No lookup per row when cancelling a batch.
+    const cancellation = journal.writes.get(`cancel_schedule:${id}`);
+    if (cancellation) {
+      lines.push(cancellation.line);
+      return;
+    }
+    let row: ScheduledSendRecord | undefined;
+    try {
+      row = getScheduledSend(id);
+    } catch {
+      console.error("Unable to read the schedule for an email reply.");
+    }
+    if (row && cards.get(id) === row.status) return;
+    lines.push(scheduleResultLine(row));
+  }
+  for (const write of writes) {
+    if (write.scheduleId !== undefined) presentSchedule(write.scheduleId);
+  }
+  for (const recovery of journal.recoveries.values()) {
+    if (recovery.scheduleId !== undefined) {
+      presentSchedule(recovery.scheduleId);
+      // The current row replaces the earlier request to tap Confirm.
+      // An independent failure posting the card must still be shown.
+      if (recovery.reason === "approval_required" || recovery.reason === "already_handled") continue;
+    }
+    recoveries.push(recovery);
+  }
   lines.push(...journal.confirmations);
-  const seenNotices = new Set<string>();
+  // A draft approval can also be reported by its owner-facing recovery.
+  // Preserve separate recoveries, even when two attempts have identical text.
+  const seenNotices = new Set(recoveries
+    .filter(recovery => recovery.state.tool === "confirm_send_pending_draft")
+    .map(recovery => recovery.userMessage));
   for (const notice of journal.notices) {
     if (seenNotices.has(notice)) continue;
     seenNotices.add(notice);
     lines.push(notice);
   }
   // Each unresolved operation failure is emitted once, even when messages match.
-  lines.push(...recoveryNoticesForOwner([...journal.recoveries.values()]));
+  lines.push(...recoveryNoticesForOwner(recoveries));
   if (lines.length === 0) return reply;
   const report = lines.join("\n");
   // The card-only marker means the model had nothing to add: the report is the reply.

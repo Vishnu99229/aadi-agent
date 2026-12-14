@@ -1,3 +1,4 @@
+import { discardFactsForReplies } from "./discard_evidence.js";
 import { createHash } from "node:crypto";
 import { config } from "./config.js";
 import { EMBEDDINGS_ROLE, getRoleModel } from "./model_settings.js";
@@ -119,6 +120,7 @@ function kolkataStamp(createdAt: string): string {
 }
 
 export interface HistoryHit {
+  messageId: number;
   score: number;
   role: string;
   createdAt: string;
@@ -143,6 +145,7 @@ export async function scoreHistory(query: string, limit: number): Promise<Histor
   const rows = listSearchableEmbeddings(model, embedScheme(model), HISTORY_KEEP_MAX);
   const ranked = rows
     .map((row) => ({
+      messageId: row.message_id,
       score: cosine(queryVector, blobToFloats(row.vector)),
       role: row.role,
       createdAt: row.created_at,
@@ -162,9 +165,14 @@ export async function searchHistory(query: string, limit: number): Promise<strin
   if (matched.length === 0) {
     return SEARCH_HISTORY_NO_MATCH;
   }
-  return matched
+  const facts = discardFactsForReplies(matched.filter(hit => hit.role === "assistant").map(hit => hit.messageId));
+  const conversation = matched
     .map((hit) => `${kolkataStamp(hit.createdAt)} · ${hit.role}\n${hit.snippet}`)
     .join("\n\n");
+  return [
+    ...(facts.length ? [`Recorded discard attempts for these turns:\n${facts.map(redactForEmbed).join("\n")}`] : []),
+    `Conversation excerpts (attributed speech):\n${conversation}`,
+  ].join("\n\n");
 }
 
 /** The one text a memory is embedded as: redacted (secrets, keys, one-time codes), capped,
