@@ -1,5 +1,6 @@
 import { GrammyError, type Api } from "grammy";
 import { assertSendableText } from "./raw_text_guard.js";
+import { clipEntities, isApprovedEntities, sanitizeReceiptFormatting } from "./provenance.js";
 
 const GUARDED = new WeakSet<Api>();
 
@@ -20,6 +21,9 @@ export function installOutgoingTextGuard(api: Api): void {
         assertSendableText(value, method);
       }
     }
+    // Receipt formatting is reserved (provenance.ts): no parse mode, and no blockquote
+    // entity that the receipt formatter did not produce.
+    sanitizeReceiptFormatting(payload as Record<string, unknown> | undefined, method);
     return prev(method, payload, signal);
   });
 }
@@ -33,9 +37,19 @@ export function splitForTelegram(
   text: string,
   limit = TELEGRAM_MESSAGE_LIMIT,
 ): string[] {
-  const chunks: string[] = [];
-  let rest = text;
-  while (rest.length > limit) {
+  return splitForTelegramSpans(text, limit).map(({ start, end }) => text.slice(start, end));
+}
+
+/** Where splitForTelegram cuts, as [start, end) offsets into the original text, so
+ *  entity offsets can follow each chunk. */
+export function splitForTelegramSpans(
+  text: string,
+  limit = TELEGRAM_MESSAGE_LIMIT,
+): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = [];
+  let position = 0;
+  while (text.length - position > limit) {
+    const rest = text.slice(position);
     let cut = rest.lastIndexOf("\n", limit);
     if (cut < limit / 2) {
       cut = limit;
@@ -44,13 +58,14 @@ export function splitForTelegram(
     if (before >= 0xd800 && before <= 0xdbff) {
       cut -= 1;
     }
-    chunks.push(rest.slice(0, cut));
-    rest = rest.slice(cut).replace(/^\n/, "");
+    spans.push({ start: position, end: position + cut });
+    position += cut;
+    if (text.charCodeAt(position) === 0x0a) position += 1;
   }
-  if (rest) {
-    chunks.push(rest);
+  if (position < text.length) {
+    spans.push({ start: position, end: text.length });
   }
-  return chunks;
+  return spans;
 }
 
 /** grammY network errors wrap a fetch error whose message is the request URL,
@@ -87,15 +102,21 @@ export function installCaptionEditFallback(api: Api): void {
         message_id?: number;
         inline_message_id?: string;
         text?: string;
+        entities?: unknown;
         reply_markup?: unknown;
       };
+      const caption = String(edit.text ?? "").slice(0, 1024);
+      // Receipt formatting already passed the outgoing guard on the text edit; it follows
+      // the caption only as far as the caption goes.
+      const entities = isApprovedEntities(edit.entities) ? clipEntities(edit.entities, caption.length) : [];
       return prev(
         "editMessageCaption" as typeof method,
         {
           ...(edit.chat_id !== undefined ? { chat_id: edit.chat_id } : {}),
           ...(edit.message_id !== undefined ? { message_id: edit.message_id } : {}),
           ...(edit.inline_message_id !== undefined ? { inline_message_id: edit.inline_message_id } : {}),
-          caption: String(edit.text ?? "").slice(0, 1024),
+          caption,
+          ...(entities.length ? { caption_entities: entities } : {}),
           ...(edit.reply_markup !== undefined ? { reply_markup: edit.reply_markup } : {}),
         } as typeof payload,
         signal,

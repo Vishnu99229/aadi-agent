@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { GrammyError, type Context } from "grammy";
 import { ACTIVE_BODY_LIMIT } from "./draft_body.js";
-import { latestMessageId, markReplyUndelivered, saveMessage, shownDraftHeader, userMessageSavedAfter } from "./db.js";
+import { latestMessageId, markReplyUndelivered, saveMessage, shownDraftHeader, userMessageSavedAfter, type StoredProvenance } from "./db.js";
+import { wholeSpan } from "./provenance.js";
 
 /**
  * Recent conversation (memory layer 1): every owner turn he got an answer to is in
@@ -54,18 +55,24 @@ export async function recordOwnerTurn<T>(ctx: Context, ownerText: string, run: (
   }
 }
 
+/** Text kept here was delivered or shown by other code; who wrote it is not known here. */
+function unattributed(text: string, source: string): StoredProvenance {
+  return { source, spans: wholeSpan(text, "unattributed") };
+}
+
 function finishTurn(record: OwnerTurnRecord): void {
   record.finished = true;
   if (userMessageSavedAfter(record.since)) {
     // The model loop or a direct answer recorded this turn and its reply.
-    for (const text of record.shown) saveMessage("assistant", text);
+    for (const text of record.shown) saveMessage("assistant", text, null, unattributed(text, "shown_to_owner"));
     for (const { text, outcome } of record.undelivered) markReplyUndelivered(text, outcome, record.since);
     return;
   }
   saveMessage("user", record.ownerText);
-  for (const text of record.shown) saveMessage("assistant", text);
+  for (const text of record.shown) saveMessage("assistant", text, null, unattributed(text, "shown_to_owner"));
   if (record.delivered.length > 0) {
-    saveMessage("assistant", record.delivered.join("\n\n"));
+    const delivered = record.delivered.join("\n\n");
+    saveMessage("assistant", delivered, null, unattributed(delivered, "owner_turn"));
   }
 }
 
@@ -81,7 +88,7 @@ export function saveOwnerMessageFirst(): void {
     return;
   }
   saveMessage("user", record.ownerText);
-  for (const text of record.shown.splice(0)) saveMessage("assistant", text);
+  for (const text of record.shown.splice(0)) saveMessage("assistant", text, null, unattributed(text, "shown_to_owner"));
 }
 
 /**
@@ -94,7 +101,7 @@ export function recordShownToOwner(text: string): void {
     record.shown.push(text);
     return;
   }
-  saveMessage("assistant", text);
+  saveMessage("assistant", text, null, unattributed(text, "shown_to_owner"));
 }
 
 const CUT_BODY_MARK = "\n[the rest of this body is not recorded here]";

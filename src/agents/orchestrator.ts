@@ -18,7 +18,8 @@ import {
   type WorkflowSummary,
 } from "./engine.js";
 import type { WorkflowToolRun } from "./dispatch.js";
-import { addEmailOutcomes, currentEmailTurn, newEmailTurn, renderEmailOutcomes, withEmailTurn } from "../email_outcomes.js";
+import { addEmailOutcomes, composeEmailOutcomes, currentEmailTurn, dropConfirmation, newEmailTurn, noteConfirmation, withEmailTurn } from "../email_outcomes.js";
+import { normalizeSpans, wholeSpan, type ComposedText } from "../provenance.js";
 import type { CardButton } from "./helpers.js";
 import { localSpecialists } from "./index.js";
 import { contactQuestionContext, openContactQuestionId, settleContactQuestion } from "../contact_questions.js";
@@ -137,7 +138,8 @@ export function delegationCatalog(): string {
 }
 
 type CardPoster = (text: string, buttons: CardButton[][]) => Promise<void>;
-type LateNotifier = (text: string) => Promise<void>;
+/** The text, and who wrote each part of it (receipt formatting follows its spans). */
+type LateNotifier = (text: string, composed?: ComposedText) => Promise<void>;
 let lateNotifier: LateNotifier | undefined;
 
 /** How a workflow that outlives its chat turn reports back. */
@@ -481,16 +483,24 @@ function delegateTool(
           for (const run of late.toolsRun ?? []) {
             if (run.status !== "ok") continue;
             if (run.confirmation && !foregroundJournal?.confirmations.has(run.confirmation)) {
-              lateJournal.confirmations.add(run.confirmation);
+              noteConfirmation(lateJournal, run.confirmation, run.executionId ? {
+                executionId: run.executionId, operation: run.tool, source: "tool",
+                origin: turn.confirmation ? `telegram:${turn.confirmation.chatId}:${turn.confirmation.messageId}` : null,
+                resource: run.confirmationResources?.length ? run.confirmationResources.join(" ") : null,
+              } : undefined);
             }
-            for (const line of run.withdrawn ?? []) lateJournal.confirmations.delete(line);
+            for (const line of run.withdrawn ?? []) dropConfirmation(lateJournal, line);
           }
           await postCards(late, postCard);
           logUnfinishedSteps(late);
           logLocalStep(late.workflowId, localStepModel(late.workflowId));
           const heading = late.state === "working" ? "That job is waiting for its next step." : "That job finished.";
-          const reply = renderEmailOutcomes(lateJournal, `${heading}\n${summaryForOwner(late)}`);
-          await lateNotifier?.(reply);
+          const composed = composeEmailOutcomes(lateJournal, `${heading}\n${summaryForOwner(late)}`);
+          // The heading is code's; the summary carries the agents' own words.
+          await lateNotifier?.(composed.text, {
+            text: composed.text,
+            spans: normalizeSpans([...composed.prefix, ...wholeSpan(composed.body, "unattributed")]),
+          });
         });
       }, { externalWrites: false }).catch((error: unknown) => {
         const errorType = error instanceof Error ? error.name : "UnknownError";

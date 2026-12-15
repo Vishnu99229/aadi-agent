@@ -1,7 +1,8 @@
 import { beginDiscard, checkpointDiscard, discardTurnOrigin, noteDiscardException } from "../discard_evidence.js";
 import { repliedToSentEmail } from "../sent_email_reference.js";
 import { checkExecution } from "../execution_budget.js";
-import { trace } from "../execution_trace.js";
+import { currentCorrelation, trace } from "../execution_trace.js";
+import { withExecutionScope, type ExecutionRef } from "../provenance.js";
 import type { ToolCall } from "../llm.js";
 import { legacyToolStatus, runToolCall, toolSucceeded, type ToolStatus } from "../receipt.js";
 import {
@@ -67,6 +68,8 @@ export interface ToolOutcome {
   confirmation?: string;
   /** Confirmations of earlier calls this turn that this call undid (withdrawConfirmation). Only on an ok status. */
   withdrawn?: string[];
+  /** The records the confirmation is about, when the tool named them. Provenance only. */
+  confirmationResources?: string[];
   isError?: boolean;
   /**
    * Turn-wide execution identity of this call (not the provider tool-call id): every
@@ -482,19 +485,27 @@ async function runCall(
     }
     // The status the tool recorded (toolOutcome) is the call's status. A plain-text result
     // from a tool that records none falls back to the historical convention.
-    const { value: content, status, confirmation, withdrawn } = intercepted !== undefined ? { value: intercepted, status: undefined, confirmation: undefined, withdrawn: undefined } : await runToolCall(() =>
-      withEmailTurn(ctx.emailTurn, () =>
+    // Effects recorded while the handler runs carry this call's execution identity
+    // (provenance.ts). Presentation only: nothing here changes what the tool does.
+    const turnConfirmation = turn.confirmation ?? ctx.grant?.confirmation;
+    const execution: ExecutionRef = {
+      executionId: operationId, operation: call.name, resource: null, source: "tool",
+      origin: turnConfirmation ? `telegram:${turnConfirmation.chatId}:${turnConfirmation.messageId}` : ctx.correlationId ?? currentCorrelation() ?? null,
+    };
+    const { value: content, status, confirmation, confirmationResources, withdrawn } = intercepted !== undefined ? { value: intercepted, status: undefined, confirmation: undefined, confirmationResources: undefined, withdrawn: undefined } : await runToolCall(() =>
+      withExecutionScope(execution, () => withEmailTurn(ctx.emailTurn, () =>
         observeEmailTool(observation, () => {
           if (!repeatable && ctx.emailTurn.uncertain) {
             throw new EmailOperationError("An email write is unconfirmed. Use read-only tools to check what happened.", "write_unconfirmed");
           }
           return tool.handler(input, handlerTurn);
         }),
-      ),
+      )),
     );
     outcome = { content, status: status ?? legacyToolStatus(content) };
     if (confirmation && outcome.status === "ok") {
       outcome.confirmation = confirmation;
+      if (confirmationResources?.length) outcome.confirmationResources = confirmationResources;
     }
     if (withdrawn?.length && outcome.status === "ok") {
       outcome.withdrawn = withdrawn;

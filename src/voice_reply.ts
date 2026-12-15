@@ -8,7 +8,8 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { InputFile, type Api, type InlineKeyboard } from "grammy";
+import { GrammyError, InputFile, type Api, type InlineKeyboard } from "grammy";
+import type { MessageEntity } from "grammy/types";
 import { config } from "./config.js";
 import { getSetting, setSetting } from "./db.js";
 import { getRoleModel, NoModelError, voiceTtsRole } from "./model_settings.js";
@@ -16,6 +17,8 @@ import { assertTestSeam } from "./test_seam.js";
 import { logLlmUsage } from "./usage.js";
 import { canRideVoiceNote, type VoiceCard } from "./voice_cards.js";
 import { emailProviderWrite, EmailOperationError, noteEmailFailure } from "./email_outcomes.js";
+import { recordReceiptPresentation } from "./db.js";
+import type { Presentation } from "./receipt_delivery.js";
 
 export const VOICE_REPLIES_SETTING = "voice_replies";
 /** Telegram Bot API caption limit for sendVoice / sendPhoto / etc. */
@@ -62,11 +65,13 @@ type SendVoiceFn = (
   audioPath: string,
   caption?: string,
   keyboard?: InlineKeyboard,
+  captionEntities?: MessageEntity[],
 ) => Promise<number | undefined>;
 
-const realSendVoice: SendVoiceFn = async (api, chatId, audioPath, caption, keyboard) => {
+const realSendVoice: SendVoiceFn = async (api, chatId, audioPath, caption, keyboard, captionEntities) => {
   const message = await api.sendVoice(chatId, new InputFile(audioPath), {
     ...(caption ? { caption } : {}),
+    ...(caption && captionEntities?.length ? { caption_entities: captionEntities } : {}),
     ...(keyboard ? { reply_markup: keyboard } : {}),
   });
   return message.message_id;
@@ -175,6 +180,26 @@ export function voiceCaption(spoken: string, cardCaptions: readonly string[]): s
   return `${said}\n\n${cards}`;
 }
 
+/**
+ * A caption that leads with the turn's code-written report, its receipts formatted, then
+ * Aadi's words (cut to fit), then the text the buttons need. The report and the buttons'
+ * text are never cut: undefined when they do not fit together, and the report then goes
+ * as a message of its own. The spoken words are not affected.
+ */
+export function receiptCaption(
+  head: Presentation,
+  spoken: string,
+  cardCaptions: readonly string[],
+): { text: string; entities: MessageEntity[] } | undefined {
+  const cards = cardCaptions.filter((item) => item.trim()).join("\n\n");
+  const fixed = head.text.length + (cards ? cards.length + 2 : 0);
+  if (!head.text || fixed > TELEGRAM_CAPTION_LIMIT) return undefined;
+  const room = TELEGRAM_CAPTION_LIMIT - fixed - 2;
+  const said = !spoken || room < 2 ? "" : spoken.length <= room ? spoken : `${spoken.slice(0, room - 1)}…`;
+  // The report starts the caption, so its entity offsets hold as they are.
+  return { text: [head.text, said, cards].filter(Boolean).join("\n\n"), entities: head.entities };
+}
+
 interface SarvamTtsResponse {
   audios?: unknown;
   request_id?: unknown;
@@ -234,6 +259,8 @@ export async function sendSpokenReply(input: {
   chatId: number;
   spoken: string;
   caption: string;
+  /** Receipt formatting for the caption (receiptCaption), with what it presents. */
+  captionReceipt?: { entities: MessageEntity[]; receipts: Presentation["receipts"] };
   keyboard?: InlineKeyboard;
   sourceText: string;
   emailCard?: VoiceCard["emailCard"];
@@ -256,13 +283,29 @@ export async function sendSpokenReply(input: {
   try {
     const { audio, model } = await synthesizeSpeech(input.spoken, lang);
     await writeFile(audioPath, audio);
-    const post = () => sendVoiceFn(
-      input.api,
-      input.chatId,
-      audioPath,
-      input.caption || undefined,
-      input.keyboard,
-    );
+    const formatted = input.caption && input.captionReceipt?.entities.length ? input.captionReceipt : undefined;
+    const record = (messageId: number | undefined, formatting: "formatted" | "plain_fallback") => {
+      if (formatted) recordReceiptPresentation({
+        surface: "caption", chatId: input.chatId, telegramMessageId: messageId ?? null, text: input.caption,
+        entities: formatting === "formatted" ? formatted.entities : [], receipts: formatted.receipts, formatting,
+      });
+    };
+    const post = async () => {
+      if (!formatted) return sendVoiceFn(input.api, input.chatId, audioPath, input.caption || undefined, input.keyboard);
+      try {
+        const id = await sendVoiceFn(input.api, input.chatId, audioPath, input.caption, input.keyboard, formatted.entities);
+        record(id, "formatted");
+        return id;
+      } catch (error) {
+        // Telegram answered and refused it, so nothing was posted: the same voice note
+        // once more, its caption plain. The audio is not synthesized again.
+        if (!(error instanceof GrammyError) || error.error_code !== 400) throw error;
+        console.error("Caption receipt formatting refused by Telegram; sent as plain caption.");
+        const id = await sendVoiceFn(input.api, input.chatId, audioPath, input.caption, input.keyboard);
+        record(id, "plain_fallback");
+        return id;
+      }
+    };
     const messageId = input.emailCard ? await emailProviderWrite(post, {
       rejected: "Telegram rejected the voice card.",
       unconfirmed: "Telegram didn't confirm the voice card. Check Telegram before posting another.",
@@ -311,8 +354,11 @@ export async function deliverVoiceTurn(input: {
   chatId: number;
   replyText: string;
   sourceText: string;
+  /** The turn's code-written report, with receipt formatting, and the reply body after it.
+   *  Only when the report holds a receipt: the caption then carries it. */
+  receipt?: { head: Presentation; body: string };
   cards?: VoiceCard[];
-  sendText: (text: string) => Promise<void>;
+  sendText: (text: string, presentation?: Presentation) => Promise<void>;
   postCard: (card: VoiceCard) => Promise<void>;
 }): Promise<{ sentVoice: boolean; sentText: boolean }> {
   const cards = input.cards ?? [];
@@ -327,12 +373,18 @@ export async function deliverVoiceTurn(input: {
   const onVoice = [...(rider ? [rider] : []), ...cards.filter((card) => !card.keyboard)];
   const emailCard = onVoice.find(card => card.emailCard)?.emailCard;
   const spoken = speechText(input.replyText);
+  const cardCaptions = onVoice.map((card) => card.caption);
+  // With receipts, the caption is built from the report as composed (never located in the
+  // spoken text); Aadi's words in it are the body's. What is spoken does not change.
+  const said = input.receipt ? speechText(input.receipt.body) : spoken;
+  const withReceipt = input.receipt ? receiptCaption(input.receipt.head, said, cardCaptions) : undefined;
   const messageId = spoken
     ? await sendSpokenReply({
         api: input.api,
         chatId: input.chatId,
         spoken,
-        caption: voiceCaption(spoken, onVoice.map((card) => card.caption)),
+        caption: withReceipt?.text ?? voiceCaption(said, cardCaptions),
+        ...(withReceipt && input.receipt ? { captionReceipt: { entities: withReceipt.entities, receipts: input.receipt.head.receipts } } : {}),
         keyboard: rider?.keyboard,
         sourceText: input.sourceText,
         emailCard,
@@ -342,6 +394,15 @@ export async function deliverVoiceTurn(input: {
     for (const card of onVoice) {
       card.posted = true;
       card.onPosted?.(messageId);
+    }
+    if (input.receipt && !withReceipt) {
+      // Too long for the caption beside the buttons' text: the report as its own message.
+      // The voice note is already out, so a failure here never resends it as text.
+      try {
+        await input.sendText(input.receipt.head.text, input.receipt.head);
+      } catch (error) {
+        console.error(`Voice receipt message failed (${error instanceof Error ? error.name : "UnknownError"}).`);
+      }
     }
     for (const card of ownMessages) {
       await input.postCard(card);

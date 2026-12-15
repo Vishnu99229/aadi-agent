@@ -46,7 +46,9 @@ import { recipientFingerprint } from "./security/send_decision.js";
 import { cardRecipientsForMessage, recentSendWarningsForMessage } from "./db.js";
 import { postConfirmCard, scheduleCardKey, type ConfirmCardSpec } from "./confirm_cards.js";
 import type { ToolTurn } from "./tools/index.js";
-import { noteEmailNotice, oneLine, recordEmailOutcome, scheduleResultLine } from "./email_outcomes.js";
+import { noteEmailNotice, oneLine, recordEmailOutcome, scheduleLineKind, scheduleResultLine } from "./email_outcomes.js";
+import { receiptText, textWithReceipt, wholeSpan, type ComposedText, type ExecutionRef } from "./provenance.js";
+import { editPresented, present } from "./receipt_delivery.js";
 import { confirmAction, toolOutcome } from "./receipt.js";
 import { applyToSchedule, getPendingAction, savePendingAction, scheduledEmailCopy, scheduleSyncNotice } from "./action_context.js";
 import { addressIn } from "./command_logic.js";
@@ -683,6 +685,22 @@ export async function handleScheduledSendsCommand(ctx: Context): Promise<void> {
 }
 
 /** The Cancel button, and the buttons on a held send. */
+/** This tap's change to one schedule row, when the conditional update made it. */
+function tapReceipt(ctx: Context, operation: string, id: number, state: string): ExecutionRef {
+  const tap = ctx.callbackQuery?.id;
+  return { executionId: null, operation, resource: `scheduled_send:${id}`, source: "callback", origin: tap ? `callback:${tap}` : null, state };
+}
+
+/** Edits the tapped card. A receipt span is formatted (receipt_delivery.ts); the rest is plain. */
+async function editTappedCard(ctx: Context, composed: ComposedText, keyboard: InlineKeyboard | undefined): Promise<void> {
+  const message = ctx.callbackQuery?.message;
+  await editPresented(
+    (text, entities) => ctx.editMessageText(text, { reply_markup: keyboard, ...(entities ? { entities } : {}) }),
+    present(composed),
+    { surface: "edit", chatId: message?.chat.id ?? null, messageId: message?.message_id ?? null, originId: ctx.callbackQuery?.id ? `callback:${ctx.callbackQuery.id}` : null },
+  );
+}
+
 export async function handleScheduledSendCallback(ctx: Context): Promise<void> {
   await ctx.answerCallbackQuery().catch(() => undefined);
   const data = ctx.callbackQuery?.data ?? "";
@@ -695,9 +713,11 @@ export async function handleScheduledSendCallback(ctx: Context): Promise<void> {
       ? `Cancelled: ${row!.item_text}`
       : `No change. ${scheduleResultLine(row && getScheduledSend(row.id))}`;
     const text = after.keyboard ? `${heading}\n\n${after.text}` : heading;
-    await ctx
-      .editMessageText(text, after.keyboard ? { reply_markup: after.keyboard } : { reply_markup: undefined })
-      .catch(() => undefined);
+    // Only this tap's own conditional cancellation is a receipt; "No change" is not.
+    const composed = cancelled
+      ? textWithReceipt(text, 0, heading.length, tapReceipt(ctx, "cancel_scheduled_send", row!.id, "cancelled"))
+      : { text, spans: wholeSpan(text, "code") };
+    await editTappedCard(ctx, composed, after.keyboard ?? undefined).catch(() => undefined);
     return;
   }
   // Confirm on a held send to a new address: his tap confirms the people that card
@@ -743,7 +763,12 @@ export async function handleScheduledSendCallback(ctx: Context): Promise<void> {
       return;
     }
     console.log(`Scheduled send ${held.id}: status -> scheduled (confirmed)`);
-    await ctx.editMessageText(scheduleResultLine(getScheduledSend(held.id)), { reply_markup: undefined }).catch(() => undefined);
+    // The row as it is now, after this tap released it: a receipt only for a settled state.
+    const now = getScheduledSend(held.id);
+    const line = scheduleResultLine(now);
+    await editTappedCard(ctx, scheduleLineKind(now) === "receipt" && now
+      ? receiptText(line, tapReceipt(ctx, "confirm_scheduled_send", held.id, now.status))
+      : { text: line, spans: wholeSpan(line, "code") }, undefined).catch(() => undefined);
     // Already due (it was held at send time): send it now.
     if (new Date(held.send_at).getTime() <= Date.now()) {
       try {

@@ -10,6 +10,7 @@ import { setAfterDraftSend } from "./approvals.js";
 import { recoveryTick } from "./agents/engine.js";
 import { localSpecialists } from "./agents/index.js";
 import { setLateNotifier } from "./agents/orchestrator.js";
+import { present, sendPresented } from "./receipt_delivery.js";
 import type { Stoppable } from "./agents/specialist.js";
 import { logGoogleAccounts, pendingTokenSaves } from "./google/auth.js";
 import { registerWeeklyBackup } from "./backup.js";
@@ -156,7 +157,16 @@ jobs.push(
     { runImmediately: true, jobTimeoutMs: 5 * 60 * 1000 },
   ),
 );
-setLateNotifier(async (text) => {
+setLateNotifier(async (text, composed) => {
+  if (composed && composed.text === text) {
+    // The job's recorded outcomes above its summary, receipts formatted (receipt_delivery.ts).
+    await sendPresented(
+      (chunk, entities) => bot.api.sendMessage(config.ownerTelegramId, chunk, entities ? { entities } : {}),
+      present(composed),
+      { surface: "message", chatId: config.ownerTelegramId },
+    );
+    return;
+  }
   for (const chunk of splitForTelegram(text)) {
     await bot.api.sendMessage(config.ownerTelegramId, chunk);
   }

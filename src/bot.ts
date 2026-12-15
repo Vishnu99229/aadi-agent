@@ -35,9 +35,11 @@ import { noteRepliedPeople } from "./recipient_facts.js";
 import { draftReadMiss, linkedDraftWriteInProgress } from "./context_draft.js";
 import { routeMiss, type PreRouteResult } from "./pre_route.js";
 import {
-  currentEmailTurn, EmailOperationError, newEmailTurn, noteEmailNotice, outcomeShownByCard, renderEmailOutcomes,
-  turnMayHaveChanged, withEmailTurn,
+  composeEmailOutcomes, currentEmailTurn, EmailOperationError, newEmailTurn, noteEmailNotice, outcomeShownByCard,
+  turnMayHaveChanged, withEmailTurn, type ComposedEmailReply, type EmailOutcome,
 } from "./email_outcomes.js";
+import { normalizeSpans, receiptText, sliceSpans, wholeSpan, withPresentation, type ReplySpan } from "./provenance.js";
+import { present, sendPresented, type Presentation } from "./receipt_delivery.js";
 import { parseAddressList } from "./address_list.js";
 import { toolOwnership } from "./agents/registry.js";
 import { recordingOwnerTurn, recordOwnerTurn } from "./conversation_record.js";
@@ -249,16 +251,42 @@ bot.use(async (ctx, next) => {
   await next();
 });
 
-async function sendPlainText(ctx: Context, text: string): Promise<void> {
+/**
+ * A reply as text. With a presentation of exactly this text, its receipt spans go as
+ * Telegram blockquotes (receipt_delivery.ts); everything else, and any text without one,
+ * goes plain, as before.
+ */
+async function sendPlainText(ctx: Context, text: string, presentation?: Presentation): Promise<void> {
   // Checked whole, before splitting: a long payload split in chunks is still raw data.
   if (isRawPayload(text)) {
     console.error(`Outgoing text guard: a ${text.trim().length}-char reply was raw data; sent the formatting notice instead.`);
     await ctx.reply(FORMAT_PROBLEM_TEXT);
     return;
   }
+  const presented = presentation?.text === text ? presentation : undefined;
   await deliverDiscardTranscript(currentEmailTurn(), text, async () => {
-    for (const chunk of splitForTelegram(text)) await ctx.reply(chunk);
+    if (!presented) {
+      for (const chunk of splitForTelegram(text)) await ctx.reply(chunk);
+      return;
+    }
+    await sendPresented((chunk, entities) => ctx.reply(chunk, entities ? { entities } : undefined), presented,
+      { surface: "message", chatId: ctx.chat?.id });
   });
+}
+
+/** A composed reply for delivery: the report's spans as composed, the body as the
+ *  agent returned it (its authorship was recorded where it was saved). */
+function presentReply(composed: ComposedEmailReply): Presentation {
+  return present({ text: composed.text, spans: normalizeSpans([...composed.prefix, ...wholeSpan(composed.body, "unattributed")]) });
+}
+
+/** A late outcome line, as recorded: a receipt unless it is a card waiting for his tap. */
+function presentLateOutcome(outcome: EmailOutcome): Presentation {
+  if (outcome.card || !outcome.execution) {
+    const spans: ReplySpan[] = outcome.line ? [{ origin: "code", kind: outcome.card ? "pending" : "statement", length: outcome.line.length }] : [];
+    return present({ text: outcome.line, spans });
+  }
+  return present(receiptText(outcome.line, outcome.execution));
 }
 
 function startTyping(ctx: Context): () => void {
@@ -338,18 +366,20 @@ async function completeChatReply(
       journal.notices.add("An email write was still in progress. Check Gmail or Telegram before any further action.");
     }
     const prose = settled.status === "ok" ? settled.reply : "";
-    const reply = renderEmailOutcomes(journal, prose);
+    const composed = composeEmailOutcomes(journal, prose);
+    const reply = composed.text;
+    const presented = presentReply(composed);
     // A tool may finish after the chat deadline, or a voice card may only be
     // acknowledged on delivery. These are new acknowledgements, not retries.
     journal.onLateOutcome = (outcome) => {
       // A card that posts after the reply (a voice turn) announces itself: no line repeats it.
       if (outcomeShownByCard(outcome)) return;
-      void postRecordedNotice(() => sendPlainText(ctx, outcome.line)).catch(() => undefined);
+      void postRecordedNotice(() => sendPlainText(ctx, outcome.line, presentLateOutcome(outcome))).catch(() => undefined);
     };
     if (settled.status !== "ok" && reply) {
       gate.open = false;
       closeTurn(gate, settled.status === "failed" ? "failed" : settled.status === "timeout" ? "timeout" : "empty", startedAt);
-      await sendPlainText(ctx, reply);
+      await sendPlainText(ctx, reply, presented);
       return;
     }
     if (settled.status === "timeout") {
@@ -385,8 +415,13 @@ async function completeChatReply(
           chatId,
           replyText: reply,
           sourceText: options.voiceSourceText ?? userText,
+          // The caption carries the receipts; the spoken words are unchanged.
+          receipt: presented.entities.length > 0 ? {
+            head: present({ text: composed.report, spans: sliceSpans(composed.prefix, 0, composed.report.length) }),
+            body: composed.body,
+          } : undefined,
           cards: journal.uncertain ? cards.filter(card => !card.emailCard) : cards,
-          sendText: (text) => sendPlainText(ctx, text),
+          sendText: (text, presentation) => sendPlainText(ctx, text, presentation ?? presented),
           postCard: async (card) => {
             if (card.emailCard && journal.uncertain) return;
             try {
@@ -401,16 +436,18 @@ async function completeChatReply(
         const status =
           error instanceof Error ? error.name : "UnknownError";
         console.error(`Voice reply failed: provider=sarvam status=${status}`);
-        await sendPlainText(ctx, renderEmailOutcomes(journal, prose));
+        const again = composeEmailOutcomes(journal, prose);
+        await sendPlainText(ctx, again.text, presentReply(again));
         await withEmailTurn(journal, () => postUnpostedCards(ctx, cards));
       }
     } else {
       const rows = options.replyButtons?.() ?? [];
       if (rows.length > 0) {
-        await replyWithButtons(ctx, reply, rows);
+        await replyWithButtons(ctx, reply, rows, presented);
       } else {
-        if (ctx.chat && queueReply(ctx.chat.id, isRawPayload(reply) ? FORMAT_PROBLEM_TEXT : reply, gate.id, startedAt)) return;
-        await sendPlainText(ctx, reply);
+        const raw = isRawPayload(reply);
+        if (ctx.chat && queueReply(ctx.chat.id, raw ? FORMAT_PROBLEM_TEXT : reply, gate.id, startedAt, raw ? undefined : presented)) return;
+        await sendPlainText(ctx, reply, presented);
       }
     }
     closeTurn(gate, "ok", startedAt);
@@ -596,8 +633,8 @@ async function setReplyKeyboard(ctx: Context, on: boolean): Promise<void> {
 }
 
 /** A card an agent produced: its text, with its buttons when it has any. */
-async function replyWithButtons(ctx: Context, text: string, rows: CardButton[][]): Promise<void> {
-  await deliverDiscardTranscript(currentEmailTurn(), text, () => replyWithButtonsIn(ctx, text, rows));
+async function replyWithButtons(ctx: Context, text: string, rows: CardButton[][], presentation?: Presentation): Promise<void> {
+  await deliverDiscardTranscript(currentEmailTurn(), text, () => replyWithButtonsIn(ctx, text, rows, presentation));
 }
 
 /** A panel carried out by the agent that owns it (outbox, pipeline). */
@@ -1207,18 +1244,26 @@ async function handleUserText(
     const ownWords = withQuotedContext(userText, quotedMessageText(ctx.message?.reply_to_message));
     return recordOwnerTurn(ctx, ownWords, () => handleUserText(ctx, userId, userText, options));
   }
-  const replyFromActions = (message: string): string => renderEmailOutcomes(currentEmailTurn()!, message);
   let recovery: Extract<PreRouteResult, { kind: "miss" }> | undefined;
   const handleResult = async (result: PreRouteResult, save = false): Promise<boolean> => {
     if (result.kind === "miss") {
       recovery = result;
       return false;
     }
+    const origin = ctx.chat && ctx.message ? `telegram:${ctx.chat.id}:${ctx.message.message_id}` : null;
     if (save) {
       saveMessage("user", userText);
-      saveMessage("assistant", result.text);
+      saveMessage("assistant", result.text, null, { source: "pre_route", originId: origin, spans: wholeSpan(result.text, "code") });
     }
-    await ctx.reply(replyFromActions(result.text));
+    // A code-written answer, with any outcome this turn recorded above it.
+    const composed = composeEmailOutcomes(currentEmailTurn()!, result.text);
+    const presented = present({ text: composed.text, spans: normalizeSpans([...composed.prefix, ...wholeSpan(composed.body, "code")]) });
+    if (presented.entities.length > 0) {
+      await sendPresented((chunk, entities) => ctx.reply(chunk, entities ? { entities } : undefined), presented,
+        { surface: "message", chatId: ctx.chat?.id, originId: origin });
+    } else {
+      await withPresentation(presented, () => ctx.reply(composed.text));
+    }
     return true;
   };
   const forwarded = options.forwarded === true || isForwardedMessage(ctx.message);

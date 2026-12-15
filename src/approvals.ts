@@ -1,4 +1,6 @@
-import { beginDiscard, identifyDiscard, checkpointDiscard, noteDiscardException } from "./discard_evidence.js";
+import { beginDiscard, currentDiscardExecution, identifyDiscard, checkpointDiscard, noteDiscardException } from "./discard_evidence.js";
+import { currentExecutionScope, receiptText, textWithReceipt, wholeSpan, withEarlierReceipts, type ExecutionRef } from "./provenance.js";
+import { editPresented, present } from "./receipt_delivery.js";
 import { allocateExecutionId } from "./tool_executions.js";
 import { deliveryApi } from "./telegram_transport.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
@@ -365,14 +367,41 @@ function callbackMessageText(ctx: Context): string {
     : "Approval";
 }
 
+/** This tap's own execution, for a card status it just verified. */
+function callbackReceipt(ctx: Context, operation: string, resource: string, state: string, executionId: string | null = null): ExecutionRef {
+  const id = ctx.callbackQuery?.id;
+  return { executionId, operation, resource, source: "callback", origin: id ? `callback:${id}` : null, state };
+}
+
+function callbackMeta(ctx: Context) {
+  const message = ctx.callbackQuery?.message;
+  return { surface: "edit" as const, chatId: message?.chat.id ?? null, messageId: message?.message_id ?? null, originId: ctx.callbackQuery?.id ? `callback:${ctx.callbackQuery.id}` : null };
+}
+
+/**
+ * The card's text with its status below. With `receipt` (only when this tap's own change
+ * is on record), the status line is the card's receipt. A receipt quote the card already
+ * had stays as it was.
+ */
 async function showStatus(
   ctx: Context,
   status: "Discarded" | "Expired" | "Cancelled" | "Created",
   trailer?: string,
+  receipt?: ExecutionRef,
 ): Promise<void> {
-  const base = `${callbackMessageText(ctx)}\n\nStatus: ${status}`;
+  const prior = callbackMessageText(ctx);
+  const base = `${prior}\n\nStatus: ${status}`;
   const text = trailer ? `${base}\n${trailer}` : base;
-  await ctx.editMessageText(text, { reply_markup: new InlineKeyboard() });
+  const start = prior.length + 2;
+  const presented = present(receipt ? textWithReceipt(text, start, text.length - start, receipt) : { text, spans: wholeSpan(text, "code") });
+  const message = ctx.callbackQuery?.message;
+  const earlier = message && "text" in message ? message.entities : undefined;
+  const entities = withEarlierReceipts(earlier, prior.length, presented.entities);
+  await editPresented(
+    (value, formatting) => ctx.editMessageText(value, { reply_markup: new InlineKeyboard(), ...(formatting ? { entities: formatting } : {}) }),
+    { ...presented, entities },
+    callbackMeta(ctx),
+  );
 }
 
 function sentCardText(action: PendingAction): string {
@@ -383,8 +412,14 @@ function sentCardText(action: PendingAction): string {
   return `Sent to ${people.join(", ") || "the recipient"}${time ? ` at ${time} IST` : ""}`;
 }
 
-async function showSentCard(ctx: Context, action: PendingAction): Promise<void> {
-  await ctx.editMessageText(sentCardText(action), { reply_markup: new InlineKeyboard() });
+/** With `receipt` only when this tap's own send is on record: the card is its receipt. */
+async function showSentCard(ctx: Context, action: PendingAction, receipt?: ExecutionRef): Promise<void> {
+  const text = sentCardText(action);
+  await editPresented(
+    (value, entities) => ctx.editMessageText(value, { reply_markup: new InlineKeyboard(), ...(entities ? { entities } : {}) }),
+    present(receipt ? receiptText(text, receipt) : { text, spans: wholeSpan(text, "code") }),
+    callbackMeta(ctx),
+  );
 }
 
 function eventKeyboard(actionId: number): InlineKeyboard {
@@ -1270,7 +1305,7 @@ async function createEvent(ctx: Context, action: PendingAction): Promise<void> {
     return;
   }
   const trailer = outcome.htmlLink ? `Link: ${outcome.htmlLink}` : undefined;
-  await showStatus(ctx, "Created", trailer).catch(() => {
+  await showStatus(ctx, "Created", trailer, callbackReceipt(ctx, "create_event", `approval:${action.id}`, "created")).catch(() => {
     console.log(`Approval action ${action.id}: created preview update failed`);
   });
   await ctx.answerCallbackQuery("Created").catch(() => undefined);
@@ -1285,7 +1320,7 @@ async function cancelEvent(ctx: Context, action: PendingAction): Promise<void> {
     return;
   }
   console.log(`Approval action ${action.id}: status -> cancelled`);
-  await showStatus(ctx, "Cancelled").catch(() => {
+  await showStatus(ctx, "Cancelled", undefined, callbackReceipt(ctx, "cancel_event_approval", `approval:${action.id}`, "cancelled")).catch(() => {
     console.log(`Approval action ${action.id}: cancelled preview update failed`);
   });
   await ctx.answerCallbackQuery("Cancelled").catch(() => undefined);
@@ -1356,7 +1391,9 @@ async function sendDraft(ctx: Context, action: PendingAction): Promise<void> {
     await ctx.answerCallbackQuery({ text, show_alert: true });
     return;
   }
-  await showSentCard(ctx, action).catch(() => {
+  // Gmail returned its message id and the approval is settled (performDraftSend).
+  await showSentCard(ctx, action, callbackReceipt(ctx, "send_draft",
+    outcome.sentMessageId ? `send:${action.google_account}:${outcome.sentMessageId}` : `approval:${action.id}`, "sent")).catch(() => {
     console.log(`Approval action ${action.id}: sent preview update failed`);
   });
   await ctx.answerCallbackQuery("Sent").catch(() => undefined);
@@ -1801,12 +1838,20 @@ async function markCardDiscarded(action: PendingAction): Promise<void> {
   if (!action.telegram_message_id) {
     return;
   }
+  // Called only after Gmail confirmed the deletion and the approval was discarded.
+  const scope = currentExecutionScope();
+  const text = "Draft approval\n\nStatus: Discarded";
+  const start = text.indexOf("Status:");
+  const messageId = action.telegram_message_id;
   try {
-    await telegram.editMessageText(
-      config.ownerTelegramId,
-      action.telegram_message_id,
-      "Draft approval\n\nStatus: Discarded",
-      { reply_markup: new InlineKeyboard() },
+    await editPresented(
+      (value, entities) => telegram.editMessageText(config.ownerTelegramId, messageId, value,
+        { reply_markup: new InlineKeyboard(), ...(entities ? { entities } : {}) }),
+      present(textWithReceipt(text, start, text.length - start, {
+        executionId: currentDiscardExecution() ?? scope?.executionId ?? null, operation: "discard_pending_draft",
+        resource: `draft:${action.google_account}:${action.draft_id}`, source: "tool", origin: scope?.origin ?? null, state: "discarded",
+      })),
+      { surface: "edit", chatId: config.ownerTelegramId, messageId, originId: scope?.origin ?? null },
     );
     checkpointDiscard({ cardMessage: action.telegram_message_id });
   } catch {
@@ -1863,7 +1908,7 @@ export async function discardPendingDraftByText(
     const recipient = await fetchDraftRecipientLabel(action);
     // Several drafts may go to the same person: the line names which one, by its subject.
     const line = `Discarded the draft to ${recipient}${action.subject?.trim() ? ` on '${oneLine(action.subject)}'` : ""}.`;
-    confirmAction(line);
+    confirmAction(line, `draft:${action.google_account}:${action.draft_id}`);
     return { ok: true, message: toolOutcome("ok", line) };
   } finally {
     activeActions.delete(action.id);
@@ -1933,7 +1978,9 @@ async function discardDraft(
     return;
   }
 
-  await showStatus(ctx, "Discarded").then(() => {
+  // Gmail confirmed the deletion and the approval is discarded (performDraftDiscard).
+  await showStatus(ctx, "Discarded", undefined, callbackReceipt(ctx, "discard_draft",
+    `draft:${action.google_account}:${action.draft_id}`, "discarded", currentDiscardExecution() ?? null)).then(() => {
     checkpointDiscard({ cardMessage: ctx.callbackQuery?.message?.message_id ?? null });
   }).catch(() => {
     console.log(`Approval action ${action.id}: discard preview update failed`);
@@ -2087,12 +2134,18 @@ export async function retireDraftApproval(draftId: string, account: GoogleAccoun
   const action = latestDraftAction(draftId, account);
   if (action?.status !== "sent") return;
   if (action.telegram_message_id) {
+    const messageId = action.telegram_message_id;
+    const text = sentCardText(action);
     try {
-      await telegram.editMessageText(
-        config.ownerTelegramId,
-        action.telegram_message_id,
-        sentCardText(action),
-        { reply_markup: new InlineKeyboard() },
+      // The approval is recorded sent, with Gmail's message id, by the delivery itself.
+      await editPresented(
+        (value, entities) => telegram.editMessageText(config.ownerTelegramId, messageId, value,
+          { reply_markup: new InlineKeyboard(), ...(entities ? { entities } : {}) }),
+        present(receiptText(text, {
+          executionId: null, operation: "scheduled_send", source: "worker", origin: null, state: "sent",
+          resource: action.sent_message_id ? `send:${account}:${action.sent_message_id}` : `approval:${action.id}`,
+        })),
+        { surface: "edit", chatId: config.ownerTelegramId, messageId },
       );
     } catch {
       console.log(`Approval action ${action.id}: scheduled-send preview update failed`);

@@ -2,6 +2,8 @@ import { deliveringRecordedDiscard } from "./discard_evidence.js";
 import type { Api } from "grammy";
 import { config } from "./config.js";
 import { getRecentMessages, saveMessage } from "./db.js";
+import { currentCorrelation } from "./execution_trace.js";
+import { presentedSpans, wholeSpan } from "./provenance.js";
 
 export function shouldStoreOutbound(
   previousAssistant: string | undefined,
@@ -22,7 +24,13 @@ export function storeOutboundText(text: string): void {
   if (!shouldStoreOutbound(previous, text)) {
     return;
   }
-  saveMessage("assistant", text.trim());
+  const stored = text.trim();
+  // Exact spans when this is the composed text being delivered now; otherwise who wrote
+  // it was not established here.
+  saveMessage("assistant", stored, null, {
+    source: "outbound", originId: currentCorrelation() ?? null,
+    spans: presentedSpans(text) ?? wholeSpan(stored, "unattributed"),
+  });
 }
 
 function ownerChat(chatId: number | string): boolean {

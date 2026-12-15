@@ -24,6 +24,11 @@ const active = new AsyncLocalStorage<Attempt>();
 const origins = new WeakMap<EmailTurnOutcomes, string>();
 const executions = new WeakMap<EmailTurnOutcomes, Set<string>>();
 
+/** The discard attempt running now (its Phase 1 execution id), for receipt provenance. */
+export function currentDiscardExecution(): string | undefined {
+  return active.getStore()?.id;
+}
+
 export function discardExecutionIds(journal?: EmailTurnOutcomes): string[] {
   return journal ? [...(executions.get(journal) ?? [])] : [];
 }
