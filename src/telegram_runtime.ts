@@ -6,7 +6,7 @@ import { trace, withCorrelation } from "./execution_trace.js";
 import { availableCapacity, finishReply, finishUpdate, inUpdate, persistUpdates, queuedFormat, queueTimeoutNotice, pruneInbox, recoverInbox, takeReply, takeUpdate } from "./telegram_inbox.js";
 import { neverConnected, telegramSignal, deliveryMs, pollTransportMs, pollSeconds, responseTtl } from "./telegram_transport.js";
 import { splitForTelegramSpans } from "./telegram_io.js";
-import { entitiesInRange, restoreReceiptEntities } from "./provenance.js";
+import { entitiesInRange } from "./provenance.js";
 import { recordReceiptPresentation } from "./db.js";
 import { turnTimeoutMs } from "./turns.js";
 
@@ -98,7 +98,7 @@ export class TelegramRuntime {
       // Receipt formatting saved with this exact reply (queueReply). Anything that does not
       // fit the stored text is dropped, and the reply goes plain.
       const format = queuedFormat(row);
-      const entities = format ? restoreReceiptEntities(format.entities, row.response) : [];
+      const entities = format?.entities ?? [];
       try {
         await withCorrelation(`telegram:${row.update_id}`, () => budget.run(async () => {
           for (const { start, end } of splitForTelegramSpans(row.response)) {
@@ -110,10 +110,12 @@ export class TelegramRuntime {
               await this.bot.api.raw.sendMessage({ chat_id: row.chat_id, text: chunk }, signal);
               continue;
             }
+            // Only the executions whose receipts are in this part, recorded once it was sent.
+            const receipts = format?.receiptsIn(start, end) ?? [];
             const presented = (formatting: "formatted" | "plain_fallback", id: number) => recordReceiptPresentation({
               surface: "queued", chatId: row.chat_id, telegramMessageId: id, messageRowId: row.message_id ?? null,
               originId: format?.origin ?? null, text: chunk, entities: formatting === "formatted" ? part : [],
-              receipts: format?.receipts ?? [], formatting,
+              receipts, formatting,
             });
             try {
               const sent = await this.bot.api.raw.sendMessage({ chat_id: row.chat_id, text: chunk, entities: part }, signal);

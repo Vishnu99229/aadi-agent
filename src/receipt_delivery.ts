@@ -10,6 +10,7 @@
  */
 import { GrammyError } from "grammy";
 import type { Message, MessageEntity } from "grammy/types";
+import { supersedeRefusedReply } from "./conversation_record.js";
 import { recordReceiptPresentation } from "./db.js";
 import {
   entitiesInRange, receiptEntities, receiptsOf, sliceSpans, withPresentation,
@@ -84,7 +85,14 @@ export async function sendPresented(
       } catch (error) {
         if (!definitelyRefused(error)) throw error;
         console.error("Receipt formatting refused by Telegram; sent as plain text.");
-        const id = messageIdOf(await send(text, undefined, last));
+        let sent: unknown;
+        try {
+          sent = await send(text, undefined, last);
+        } finally {
+          // This resend stands in for the refused attempt in the owner turn's record.
+          supersedeRefusedReply(error);
+        }
+        const id = messageIdOf(sent);
         record(meta, text, [], receipts, "plain_fallback", id);
         return id;
       }

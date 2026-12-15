@@ -213,6 +213,46 @@ export function restoreReceiptEntities(value: unknown, text: string): MessageEnt
   return approve(out);
 }
 
+const ORIGINS = new Set<string>(["model", "code", "unattributed"]);
+const KINDS = new Set<string>(["receipt", "pending", "failed", "partial", "uncertain", "statement", "conversation", "unattributed"]);
+const SOURCES = new Set<string>(["tool", "callback", "worker", "turn"]);
+
+function nullableString(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
+/** An execution reference this process wrote to its own database, read back as stored,
+ *  or undefined when it is not one. */
+export function restoreExecutionRef(value: unknown): ExecutionRef | undefined {
+  const ref = value as Partial<Record<keyof ExecutionRef, unknown>> | null;
+  if (typeof ref !== "object" || ref === null) return undefined;
+  if (!nullableString(ref.executionId) || typeof ref.operation !== "string" || !nullableString(ref.resource) ||
+    typeof ref.source !== "string" || !SOURCES.has(ref.source) || !nullableString(ref.origin) ||
+    (ref.state !== undefined && typeof ref.state !== "string")) return undefined;
+  return {
+    executionId: ref.executionId, operation: ref.operation, resource: ref.resource,
+    source: ref.source as ExecutionRef["source"], origin: ref.origin,
+    ...(ref.state !== undefined ? { state: ref.state as string } : {}),
+  };
+}
+
+/** Spans this process wrote to its own database with a queued reply, read back only when
+ *  every one is well formed and together they cover exactly `text`. Otherwise none. */
+export function restoreSpans(value: unknown, text: string): ReplySpan[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: ReplySpan[] = [];
+  for (const item of value) {
+    const span = item as Partial<Record<keyof ReplySpan, unknown>> | null;
+    if (typeof span !== "object" || span === null) return undefined;
+    if (typeof span.origin !== "string" || !ORIGINS.has(span.origin) || typeof span.kind !== "string" || !KINDS.has(span.kind)) return undefined;
+    if (typeof span.length !== "number" || !Number.isSafeInteger(span.length) || span.length < 0) return undefined;
+    const execution = span.execution === undefined ? undefined : restoreExecutionRef(span.execution);
+    if (span.execution !== undefined && !execution) return undefined;
+    out.push({ origin: span.origin as SpanOrigin, kind: span.kind as SpanKind, length: span.length, ...(execution ? { execution } : {}) });
+  }
+  return spansLength(out) === text.length ? out : undefined;
+}
+
 /**
  * The one boundary every outgoing Telegram payload passes (installed with the outgoing
  * text guard). No parse mode is ever sent, so model text is never interpreted as Markdown

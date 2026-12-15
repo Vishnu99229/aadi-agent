@@ -1,17 +1,36 @@
 // The inbox owns execution and delivery independently. Payloads are only retained
 // while needed. A previously started execution is never reconstructed from chat history.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { Update } from "grammy/types";
+import type { MessageEntity, Update } from "grammy/types";
 import { db, latestMessageId, markReplyRowUndelivered, replyRowFor } from "./db.js";
 import { checkExecution, milliseconds } from "./execution_budget.js";
 import { currentCorrelation, trace, withCorrelation } from "./execution_trace.js";
+import {
+  receiptEntities, receiptsOf, restoreExecutionRef, restoreReceiptEntities, restoreSpans, sliceSpans, spansLength,
+  type ExecutionRef, type ReplySpan,
+} from "./provenance.js";
 import type { Presentation } from "./receipt_delivery.js";
 
 export const inboxCapacity = milliseconds("TELEGRAM_INBOX_CAPACITY", 256);
 export interface InboxRow { seq: number; update_id: number; payload: string; response: string; chat_id: number; turn_id: number | null; generated: number; started: number; message_id?: number | null; response_format?: string | null }
 
-/** A queued reply's receipt formatting, bound to the exact response it was made for. */
-export interface QueuedFormat { v: 1; length: number; entities: unknown[]; receipts: Presentation["receipts"]; origin: string | null }
+/**
+ * A queued reply's receipt formatting, bound to the exact response it was made for.
+ * v2 keeps the reply's spans, so each Telegram part names only the executions whose
+ * receipt spans fall inside it, and its entities are made again from them. v1 (written
+ * before v2) kept the entities and the whole reply's receipts.
+ */
+type QueuedFormat =
+  | { v: 2; length: number; spans: ReplySpan[]; origin: string | null }
+  | { v: 1; length: number; entities: unknown[]; receipts: unknown; origin: string | null };
+
+/** A queued reply's receipt formatting, restored for delivery. */
+export interface QueuedPresentation {
+  entities: MessageEntity[];
+  /** The executions whose receipt spans fall inside response[start, end). */
+  receiptsIn(start: number, end: number): ExecutionRef[];
+  origin: string | null;
+}
 const active = new AsyncLocalStorage<number>();
 /** The newest conversation row when this update began: its own rows come after it. */
 const rowsAfter = new AsyncLocalStorage<number>();
@@ -71,8 +90,9 @@ export function queueReply(chatId: number, text: string, turnId: number, started
   // The row this update stored the reply as (the drain runs one update at a time).
   const messageId = replyRowFor(text, rowsAfter.getStore() ?? latestMessageId()) ?? null;
   // Saved with the reply so a restart delivers the same receipts; only for this exact text.
-  const format: QueuedFormat | undefined = presentation && presentation.text === text && presentation.entities.length > 0
-    ? { v: 1, length: text.length, entities: presentation.entities, receipts: presentation.receipts, origin: currentCorrelation() ?? null }
+  const format: QueuedFormat | undefined = presentation && presentation.text === text && presentation.entities.length > 0 &&
+    spansLength(presentation.spans) === text.length
+    ? { v: 2, length: text.length, spans: presentation.spans, origin: currentCorrelation() ?? null }
     : undefined;
   const saved = db.prepare(`UPDATE telegram_inbox SET response=?, chat_id=?,turn_id=?,started=?,generated=?,delivery='queued',message_id=?,response_format=?
     WHERE seq=? AND state='running' AND response IS NULL AND delivery NOT IN ('uncertain','sending')`).run(text, chatId, turnId, started, Date.now(), messageId, format ? JSON.stringify(format) : null, seq);
@@ -80,15 +100,41 @@ export function queueReply(chatId: number, text: string, turnId: number, started
   trace("response.queued");
   return true;
 }
-/** The stored receipt formatting of a queued reply, when it still matches the reply. */
-export function queuedFormat(row: InboxRow): QueuedFormat | undefined {
+/**
+ * The stored receipt formatting of a queued reply, when it still matches the reply.
+ * Anything malformed is dropped whole, and the reply goes plain with no executions named.
+ */
+export function queuedFormat(row: InboxRow): QueuedPresentation | undefined {
   if (!row.response_format) return undefined;
+  let format: QueuedFormat;
   try {
-    const format = JSON.parse(row.response_format) as QueuedFormat;
-    return format?.v === 1 && format.length === row.response.length && Array.isArray(format.entities) ? format : undefined;
+    format = JSON.parse(row.response_format) as QueuedFormat;
   } catch {
     return undefined;
   }
+  const text = row.response;
+  if (typeof format !== "object" || format === null || format.length !== text.length) return undefined;
+  const origin = typeof format.origin === "string" ? format.origin : null;
+  if (format.v === 2) {
+    const spans = restoreSpans(format.spans, text);
+    if (!spans) return undefined;
+    // The same entities and per-part receipts sendPresented makes from these spans.
+    return {
+      entities: receiptEntities({ text, spans }), origin,
+      receiptsIn: (start, end) => receiptsOf({ text: text.slice(start, end), spans: sliceSpans(spans, start, end) }),
+    };
+  }
+  if (format.v === 1 && Array.isArray(format.entities)) {
+    // Which part holds which receipt was not kept: the whole reply's executions are named
+    // only for a part that is the whole reply, and no part names any otherwise.
+    const receipts = Array.isArray(format.receipts) ? format.receipts.map(restoreExecutionRef) : [];
+    const whole = receipts.every((ref): ref is ExecutionRef => ref !== undefined) ? receipts : [];
+    return {
+      entities: restoreReceiptEntities(format.entities, text), origin,
+      receiptsIn: (start, end) => (start === 0 && end === text.length ? whole : []),
+    };
+  }
+  return undefined;
 }
 
 export function takeReply(): InboxRow | undefined {

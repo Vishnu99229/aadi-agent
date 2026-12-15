@@ -18,12 +18,18 @@ interface OwnerTurnRecord {
   ownerText: string;
   delivered: string[];
   /** Replies Telegram refused (failed) or may not have delivered (uncertain). */
-  undelivered: Array<{ text: string; outcome: "failed" | "uncertain" }>;
+  undelivered: UndeliveredReply[];
   shown: string[];
   finished: boolean;
 }
 
+interface UndeliveredReply { text: string; outcome: "failed" | "uncertain" }
+
 const turns = new AsyncLocalStorage<OwnerTurnRecord>();
+
+/** Each refused reply attempt, by the exact error it threw, so a resend of that same
+ *  attempt (supersedeRefusedReply) settles that entry and no other. */
+const refusedAttempts = new WeakMap<object, { record: OwnerTurnRecord; attempt: UndeliveredReply }>();
 
 export function recordingOwnerTurn(): boolean {
   return turns.getStore()?.finished === false;
@@ -43,7 +49,9 @@ export async function recordOwnerTurn<T>(ctx: Context, ownerText: string, run: (
       record.delivered.push(String(args[0]));
       return sent;
     } catch (error) {
-      record.undelivered.push({ text: String(args[0]), outcome: error instanceof GrammyError ? "failed" : "uncertain" });
+      const attempt: UndeliveredReply = { text: String(args[0]), outcome: error instanceof GrammyError ? "failed" : "uncertain" };
+      record.undelivered.push(attempt);
+      if (typeof error === "object" && error !== null) refusedAttempts.set(error, { record, attempt });
       throw error;
     }
   }) as Context["reply"];
@@ -53,6 +61,21 @@ export async function recordOwnerTurn<T>(ctx: Context, ownerText: string, run: (
     ctx.reply = original;
     finishTurn(record);
   }
+}
+
+/**
+ * A reply attempt Telegram refused (`error` is what it threw) was sent again in its place,
+ * as plain text (receipt_delivery.ts). The resend's own outcome now stands for it: recorded
+ * as delivered, or as undelivered on its own, by the same ctx.reply wrapper. Only that one
+ * attempt's entry is removed; any other failure, even of identical text, stays as it was.
+ */
+export function supersedeRefusedReply(error: unknown): void {
+  if (typeof error !== "object" || error === null) return;
+  const found = refusedAttempts.get(error);
+  refusedAttempts.delete(error);
+  if (!found || found.record.finished) return;
+  const index = found.record.undelivered.indexOf(found.attempt);
+  if (index >= 0) found.record.undelivered.splice(index, 1);
 }
 
 /** Text kept here was delivered or shown by other code; who wrote it is not known here. */
