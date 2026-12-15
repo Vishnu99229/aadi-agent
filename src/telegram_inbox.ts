@@ -1,13 +1,36 @@
 // The inbox owns execution and delivery independently. Payloads are only retained
 // while needed. A previously started execution is never reconstructed from chat history.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { Update } from "grammy/types";
+import type { MessageEntity, Update } from "grammy/types";
 import { db, latestMessageId, markReplyRowUndelivered, replyRowFor } from "./db.js";
 import { checkExecution, milliseconds } from "./execution_budget.js";
-import { trace, withCorrelation } from "./execution_trace.js";
+import { currentCorrelation, trace, withCorrelation } from "./execution_trace.js";
+import {
+  receiptEntities, receiptsOf, restoreExecutionRef, restoreReceiptEntities, restoreSpans, sliceSpans, spansLength,
+  type ExecutionRef, type ReplySpan,
+} from "./provenance.js";
+import type { Presentation } from "./receipt_delivery.js";
 
 export const inboxCapacity = milliseconds("TELEGRAM_INBOX_CAPACITY", 256);
-export interface InboxRow { seq: number; update_id: number; payload: string; response: string; chat_id: number; turn_id: number | null; generated: number; started: number; message_id?: number | null }
+export interface InboxRow { seq: number; update_id: number; payload: string; response: string; chat_id: number; turn_id: number | null; generated: number; started: number; message_id?: number | null; response_format?: string | null }
+
+/**
+ * A queued reply's receipt formatting, bound to the exact response it was made for.
+ * v2 keeps the reply's spans, so each Telegram part names only the executions whose
+ * receipt spans fall inside it, and its entities are made again from them. v1 (written
+ * before v2) kept the entities and the whole reply's receipts.
+ */
+type QueuedFormat =
+  | { v: 2; length: number; spans: ReplySpan[]; origin: string | null }
+  | { v: 1; length: number; entities: unknown[]; receipts: unknown; origin: string | null };
+
+/** A queued reply's receipt formatting, restored for delivery. */
+export interface QueuedPresentation {
+  entities: MessageEntity[];
+  /** The executions whose receipt spans fall inside response[start, end). */
+  receiptsIn(start: number, end: number): ExecutionRef[];
+  origin: string | null;
+}
 const active = new AsyncLocalStorage<number>();
 /** The newest conversation row when this update began: its own rows come after it. */
 const rowsAfter = new AsyncLocalStorage<number>();
@@ -60,24 +83,66 @@ export function markDelivery(status: "sending" | "delivered" | "failed" | "uncer
   const seq = active.getStore();
   if (seq !== undefined) db.prepare("UPDATE telegram_inbox SET delivery=? WHERE seq=? AND delivery NOT IN ('queued','uncertain')").run(status, seq);
 }
-export function queueReply(chatId: number, text: string, turnId: number, started: number): boolean {
+export function queueReply(chatId: number, text: string, turnId: number, started: number, presentation?: Presentation): boolean {
   const seq = active.getStore();
   if (seq === undefined) return false;
   checkExecution();
   // The row this update stored the reply as (the drain runs one update at a time).
   const messageId = replyRowFor(text, rowsAfter.getStore() ?? latestMessageId()) ?? null;
-  const saved = db.prepare(`UPDATE telegram_inbox SET response=?, chat_id=?,turn_id=?,started=?,generated=?,delivery='queued',message_id=?
-    WHERE seq=? AND state='running' AND response IS NULL AND delivery NOT IN ('uncertain','sending')`).run(text, chatId, turnId, started, Date.now(), messageId, seq);
+  // Saved with the reply so a restart delivers the same receipts; only for this exact text.
+  const format: QueuedFormat | undefined = presentation && presentation.text === text && presentation.entities.length > 0 &&
+    spansLength(presentation.spans) === text.length
+    ? { v: 2, length: text.length, spans: presentation.spans, origin: currentCorrelation() ?? null }
+    : undefined;
+  const saved = db.prepare(`UPDATE telegram_inbox SET response=?, chat_id=?,turn_id=?,started=?,generated=?,delivery='queued',message_id=?,response_format=?
+    WHERE seq=? AND state='running' AND response IS NULL AND delivery NOT IN ('uncertain','sending')`).run(text, chatId, turnId, started, Date.now(), messageId, format ? JSON.stringify(format) : null, seq);
   if (!saved.changes) throw new Error("Reply ownership lost");
   trace("response.queued");
   return true;
 }
+/**
+ * The stored receipt formatting of a queued reply, when it still matches the reply.
+ * Anything malformed is dropped whole, and the reply goes plain with no executions named.
+ */
+export function queuedFormat(row: InboxRow): QueuedPresentation | undefined {
+  if (!row.response_format) return undefined;
+  let format: QueuedFormat;
+  try {
+    format = JSON.parse(row.response_format) as QueuedFormat;
+  } catch {
+    return undefined;
+  }
+  const text = row.response;
+  if (typeof format !== "object" || format === null || format.length !== text.length) return undefined;
+  const origin = typeof format.origin === "string" ? format.origin : null;
+  if (format.v === 2) {
+    const spans = restoreSpans(format.spans, text);
+    if (!spans) return undefined;
+    // The same entities and per-part receipts sendPresented makes from these spans.
+    return {
+      entities: receiptEntities({ text, spans }), origin,
+      receiptsIn: (start, end) => receiptsOf({ text: text.slice(start, end), spans: sliceSpans(spans, start, end) }),
+    };
+  }
+  if (format.v === 1 && Array.isArray(format.entities)) {
+    // Which part holds which receipt was not kept: the whole reply's executions are named
+    // only for a part that is the whole reply, and no part names any otherwise.
+    const receipts = Array.isArray(format.receipts) ? format.receipts.map(restoreExecutionRef) : [];
+    const whole = receipts.every((ref): ref is ExecutionRef => ref !== undefined) ? receipts : [];
+    return {
+      entities: restoreReceiptEntities(format.entities, text), origin,
+      receiptsIn: (start, end) => (start === 0 && end === text.length ? whole : []),
+    };
+  }
+  return undefined;
+}
+
 export function takeReply(): InboxRow | undefined {
   return db.prepare(`UPDATE telegram_inbox SET delivery='sending' WHERE seq=(
     SELECT seq FROM telegram_inbox WHERE state IN ('completed','failed','uncertain') AND delivery='queued' ORDER BY seq LIMIT 1) RETURNING *`).get() as InboxRow | undefined;
 }
 export const finishReply = db.transaction((row: InboxRow, status: "delivered" | "failed" | "uncertain" | "expired") => {
-  db.prepare("UPDATE telegram_inbox SET delivery=?,response=NULL WHERE seq=?").run(status, row.seq);
+  db.prepare("UPDATE telegram_inbox SET delivery=?,response=NULL,response_format=NULL WHERE seq=?").run(status, row.seq);
   // The conversation keeps the reply, marked as one he has not (or may not have) seen:
   // exactly the row it was stored as. With none bound, no other turn's row is guessed at.
   if (status !== "delivered" && row.message_id) markReplyRowUndelivered(row.message_id, status === "uncertain" ? "uncertain" : "failed");
@@ -85,7 +150,7 @@ export const finishReply = db.transaction((row: InboxRow, status: "delivered" | 
     .run(Date.now()-row.started, status === "delivered" ? "ok" : "failed", row.turn_id);
 });
 export const recoverInbox = db.transaction(() => {
-  db.prepare("UPDATE telegram_inbox SET delivery='uncertain',response=NULL WHERE delivery='sending' OR (delivery='queued' AND state='running')").run();
+  db.prepare("UPDATE telegram_inbox SET delivery='uncertain',response=NULL,response_format=NULL WHERE delivery='sending' OR (delivery='queued' AND state='running')").run();
   db.prepare("UPDATE telegram_inbox SET state='uncertain',payload=NULL WHERE state='running'").run();
   db.prepare("UPDATE chat_turns SET outcome='failed',ended_at=CURRENT_TIMESTAMP WHERE outcome='running' AND id IN (SELECT turn_id FROM telegram_inbox WHERE state='uncertain' OR delivery='uncertain')").run();
 });
@@ -94,7 +159,7 @@ export const recoverInbox = db.transaction(() => {
 const TIMEOUT_NOTICE =
   "Sorry, that took too long and I couldn't finish it. Part of it may already have gone through, so please check before trying again.";
 export function queueTimeoutNotice(row: InboxRow): void {
-  db.prepare(`UPDATE telegram_inbox SET delivery='queued',response=?,chat_id=?,generated=?
+  db.prepare(`UPDATE telegram_inbox SET delivery='queued',response=?,response_format=NULL,chat_id=?,generated=?
     WHERE seq=? AND response IS NULL AND delivery='none'`)
     .run(TIMEOUT_NOTICE, row.chat_id, Date.now(), row.seq);
 }

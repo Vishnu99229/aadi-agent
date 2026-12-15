@@ -1,5 +1,6 @@
 import type { Api } from "grammy";
 import { JOB } from "./model_settings.js";
+import { wholeSpan } from "./provenance.js";
 import { everyClock, type IntervalJob } from "./scheduler.js";
 import { runAgent } from "./agent.js";
 import { config } from "./config.js";
@@ -161,7 +162,8 @@ export async function buildMorningBrief(): Promise<string> {
     modelRole: JOB.morningBrief,
   });
 
-  saveMessage("assistant", brief);
+  // The brief's own run saves nothing, so who wrote which part is not recorded here.
+  saveMessage("assistant", brief, null, { source: "brief", spans: wholeSpan(brief, "unattributed") });
   return brief;
 }
 

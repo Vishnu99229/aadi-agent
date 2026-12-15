@@ -16,6 +16,11 @@ export function withCorrelation<T>(id: string, fn: () => T): T {
   return correlation.run(id, fn);
 }
 
+/** The update or job this code runs for, when one is set. */
+export function currentCorrelation(): string | undefined {
+  return correlation.getStore();
+}
+
 export function trace(phase: string, value?: number): void {
   const id = correlation.getStore();
   if (progress.activeUpdate && id === `telegram:${progress.activeUpdate}`) progress.activePhase = phase;

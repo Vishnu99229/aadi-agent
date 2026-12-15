@@ -1,6 +1,7 @@
 import { InlineKeyboard, type Context } from "grammy";
 import type { CardButton } from "./agents/helpers.js";
 import { splitForTelegram } from "./telegram_io.js";
+import { sendPresented, type Presentation } from "./receipt_delivery.js";
 import { assertTestSeam } from "./test_seam.js";
 
 /**
@@ -78,9 +79,18 @@ function keyboardFrom(rows: readonly CardButton[][]): InlineKeyboard | undefined
   return keyboard;
 }
 
-/** A card: its text, with its buttons on the last part. */
-export async function replyWithButtonsIn(ctx: Context, text: string, rows: readonly CardButton[][]): Promise<void> {
+/** A card: its text, with its buttons on the last part. With a presentation of exactly
+ *  this text, its receipt spans are formatted (receipt_delivery.ts). */
+export async function replyWithButtonsIn(ctx: Context, text: string, rows: readonly CardButton[][], presentation?: Presentation): Promise<void> {
   const keyboard = keyboardFrom(rows);
+  if (presentation && presentation.text === text) {
+    await sendPresented(
+      (chunk, entities, last) => ctx.reply(chunk, { ...(last && keyboard ? { reply_markup: keyboard } : {}), ...(entities ? { entities } : {}) }),
+      presentation,
+      { surface: "message", chatId: ctx.chat?.id },
+    );
+    return;
+  }
   const chunks = splitForTelegram(text);
   for (let index = 0; index < chunks.length; index += 1) {
     const last = index === chunks.length - 1;

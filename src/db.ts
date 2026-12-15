@@ -7,6 +7,7 @@ import { assertTestSeam } from "./test_seam.js";
 import { isNameFromAddress, parseAddressList } from "./address_list.js";
 import { appRoot, defaultDbPath } from "./paths.js";
 import { markStartup } from "./startup_timing.js";
+import { PROVENANCE_VERSION, spansLength, wholeSpan, type ExecutionRef, type ReplySpan } from "./provenance.js";
 
 export type MessageRole = "user" | "assistant" | "tool";
 
@@ -1798,16 +1799,115 @@ db.exec(`
   );
 `);
 
+// Stage 1 execution provenance. Additive capture only: written for new assistant rows,
+// never backfilled, and never read into model context. Older releases ignore both tables.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS reply_provenance (
+    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    origin_id TEXT,
+    content_length INTEGER NOT NULL,
+    content_offset INTEGER NOT NULL DEFAULT 0,
+    delivery_note TEXT,
+    spans_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE TABLE IF NOT EXISTS receipt_presentations (
+    id INTEGER PRIMARY KEY,
+    surface TEXT NOT NULL,
+    chat_id INTEGER,
+    telegram_message_id INTEGER,
+    message_row_id INTEGER,
+    origin_id TEXT,
+    text TEXT NOT NULL,
+    entities_json TEXT NOT NULL,
+    receipts_json TEXT NOT NULL,
+    formatting TEXT NOT NULL CHECK (formatting IN ('formatted', 'plain_fallback')),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE INDEX IF NOT EXISTS idx_receipt_presentations_message
+    ON receipt_presentations(chat_id, telegram_message_id);
+`);
+
 const insertMessage = db.prepare(
   "INSERT INTO messages (role, content, tool_name) VALUES (?, ?, ?)",
 );
+const insertReplyProvenance = db.prepare(
+  `INSERT INTO reply_provenance (message_id, version, source, origin_id, content_length, spans_json)
+   VALUES (?, ?, ?, ?, ?, ?)`,
+);
 
+/** Who wrote each part of a stored assistant reply (provenance.ts). */
+export interface StoredProvenance {
+  /** The code path that stored the row (agent, pre_route, owner_turn, outbound, ...). */
+  source: string;
+  /** The owner turn, correlation or callback the reply belongs to. */
+  originId?: string | null;
+  spans: ReplySpan[];
+}
+
+/** Spans that do not cover the content exactly are never stored as if they did. */
+function provenanceFor(content: string, provenance: StoredProvenance | undefined): StoredProvenance {
+  if (provenance && spansLength(provenance.spans) === content.length) return provenance;
+  return { source: provenance?.source ?? "unspecified", originId: provenance?.originId ?? null, spans: wholeSpan(content, "unattributed") };
+}
+
+function insertAssistantRow(content: string, provenance: StoredProvenance | undefined): number | bigint {
+  const row = insertMessage.run("assistant", content, null);
+  const stored = provenanceFor(content, provenance);
+  insertReplyProvenance.run(row.lastInsertRowid, PROVENANCE_VERSION, stored.source, stored.originId ?? null,
+    content.length, JSON.stringify(stored.spans));
+  return row.lastInsertRowid;
+}
+
+/**
+ * Every new assistant row gets a provenance row in the same transaction. If provenance
+ * cannot be written, the reply is still kept (without it): an audit failure never loses
+ * the conversation and never repeats anything that already happened.
+ */
 export function saveMessage(
   role: MessageRole,
   content: string,
   toolName?: string | null,
+  provenance?: StoredProvenance,
 ): void {
-  insertMessage.run(role, content, role === "tool" ? toolName ?? "tool" : null);
+  if (role !== "assistant") {
+    insertMessage.run(role, content, role === "tool" ? toolName ?? "tool" : null);
+    return;
+  }
+  try {
+    db.transaction(() => insertAssistantRow(content, provenance))();
+  } catch {
+    console.error("Reply provenance could not be saved.");
+    insertMessage.run(role, content, null);
+  }
+}
+
+/** Telegram messages that carried (or were meant to carry) receipt formatting: the exact
+ *  text and entity offsets sent, and the executions they present. Audit only. */
+export function recordReceiptPresentation(input: {
+  surface: "message" | "queued" | "edit" | "caption" | "caption_edit";
+  chatId?: number | string | null;
+  telegramMessageId?: number | null;
+  messageRowId?: number | null;
+  originId?: string | null;
+  text: string;
+  entities: readonly unknown[];
+  receipts: readonly ExecutionRef[];
+  formatting: "formatted" | "plain_fallback";
+}): void {
+  try {
+    db.prepare(`INSERT INTO receipt_presentations
+      (surface, chat_id, telegram_message_id, message_row_id, origin_id, text, entities_json, receipts_json, formatting)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      input.surface, input.chatId === undefined || input.chatId === null ? null : Number(input.chatId),
+      input.telegramMessageId ?? null, input.messageRowId ?? null, input.originId ?? null, input.text,
+      JSON.stringify(input.entities), JSON.stringify(input.receipts), input.formatting,
+    );
+  } catch {
+    console.error("Receipt presentation could not be recorded.");
+  }
 }
 
 export interface DiscardReplyPart {
@@ -1816,11 +1916,11 @@ export interface DiscardReplyPart {
   length: number;
 }
 
-export function saveDiscardReply(text: string, parts: DiscardReplyPart[], executions: string[]): void {
+export function saveDiscardReply(text: string, parts: DiscardReplyPart[], executions: string[], provenance?: StoredProvenance): void {
   db.transaction(() => {
-    const row = insertMessage.run("assistant", text, null);
+    const id = insertAssistantRow(text, provenance);
     db.prepare(`INSERT INTO discard_reply_provenance(message_id, parts_json, execution_ids_json)
-      VALUES (?, ?, ?)`).run(row.lastInsertRowid, JSON.stringify(parts), JSON.stringify(executions));
+      VALUES (?, ?, ?)`).run(id, JSON.stringify(parts), JSON.stringify(executions));
   })();
 }
 
@@ -1862,7 +1962,7 @@ export function replyRowFor(text: string, afterId: number): number | undefined {
  * the next turn never treats it as something he read. Marks exactly this row, once.
  */
 export function markReplyRowUndelivered(id: number, outcome: "failed" | "uncertain"): boolean {
-  return db.prepare(
+  const marked = db.prepare(
     `UPDATE messages SET content = ? || content
      WHERE id = ? AND role = 'assistant' AND substr(content, 1, ?) != ? AND substr(content, 1, ?) != ?`,
   ).run(
@@ -1870,6 +1970,16 @@ export function markReplyRowUndelivered(id: number, outcome: "failed" | "uncerta
     UNDELIVERED_NOTES.failed.length, UNDELIVERED_NOTES.failed,
     UNDELIVERED_NOTES.uncertain.length, UNDELIVERED_NOTES.uncertain,
   ).changes > 0;
+  if (marked) {
+    // The stored spans still describe the reply as composed; the note now precedes it.
+    try {
+      db.prepare("UPDATE reply_provenance SET content_offset = content_offset + ?, delivery_note = ? WHERE message_id = ?")
+        .run(UNDELIVERED_NOTES[outcome].length, outcome, id);
+    } catch {
+      console.error("Reply provenance delivery note could not be saved.");
+    }
+  }
+  return marked;
 }
 
 /** Marks the reply `text` stored by the turn whose rows come after `afterId`. */
@@ -8282,6 +8392,11 @@ CREATE INDEX IF NOT EXISTS inbox_delivery ON telegram_inbox(delivery,seq);`);
 // and never another turn's identical reply. Additive and nullable: older releases ignore it.
 if (!tableHasColumn("telegram_inbox", "message_id")) {
   db.exec("ALTER TABLE telegram_inbox ADD COLUMN message_id INTEGER");
+}
+// Receipt formatting for a queued reply (provenance.ts): its blockquote entities, bound to
+// the exact response length. Additive and nullable: an older release delivers it plain.
+if (!tableHasColumn("telegram_inbox", "response_format")) {
+  db.exec("ALTER TABLE telegram_inbox ADD COLUMN response_format TEXT");
 }
 
 if (!tableHasColumn("reminders", "button_action")) {

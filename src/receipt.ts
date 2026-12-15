@@ -34,6 +34,8 @@ export function toolSucceeded(status: ToolStatus): boolean {
 interface CallSlot {
   status?: ToolStatus;
   confirmations?: string[];
+  /** The records the confirmations are about, when the tool names them (provenance only). */
+  resources?: string[];
   withdrawn?: string[];
 }
 
@@ -58,12 +60,16 @@ export function toolOutcome(status: ToolStatus, text: string): string {
  * call it does nothing. A call that changes several things records a line for each; a
  * repeated line is kept once.
  */
-export function confirmAction(line: string): void {
+export function confirmAction(line: string, resource?: string): void {
   const slot = callStatus.getStore();
   const text = confirmationText(line);
   if (!slot || !text) return;
   slot.confirmations ??= [];
   if (!slot.confirmations.includes(text)) slot.confirmations.push(text);
+  if (resource) {
+    slot.resources ??= [];
+    if (!slot.resources.includes(resource)) slot.resources.push(resource);
+  }
 }
 
 /**
@@ -90,10 +96,10 @@ function confirmationText(line: string): string {
  */
 export async function runToolCall<T>(
   run: () => T | Promise<T>,
-): Promise<{ value: T; status?: ToolStatus; confirmation?: string; withdrawn?: string[] }> {
+): Promise<{ value: T; status?: ToolStatus; confirmation?: string; confirmationResources?: string[]; withdrawn?: string[] }> {
   const slot: CallSlot = {};
   const value = await callStatus.run(slot, run);
-  return { value, status: slot.status, confirmation: slot.confirmations?.join("\n"), withdrawn: slot.withdrawn };
+  return { value, status: slot.status, confirmation: slot.confirmations?.join("\n"), confirmationResources: slot.resources, withdrawn: slot.withdrawn };
 }
 
 /**

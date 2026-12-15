@@ -15,7 +15,7 @@ import {
   getActiveRecentMessages,
   getRecentMessages,
   getSetting,
-  saveMessage, saveDiscardReply, type DiscardReplyPart,
+  saveMessage, saveDiscardReply, type DiscardReplyPart, type StoredProvenance,
   setSetting,
   type StoredMessage,
 } from "./db.js";
@@ -48,9 +48,11 @@ import type { ReactionSession } from "./contextual_react.js";
 import { legacyToolStatus, toolSucceeded, type ToolReceipt, type ToolStatus } from "./receipt.js";
 import { clearResolvedRecoveries, emailRecoveryForModel, hasEmailRecovery, recordEmailRecovery, type EmailRecovery } from "./email_recovery.js";
 import {
-  addEmailOutcomes, currentEmailTurn, hasEmailOutcomeLines, newEmailTurn, ownerVisibleOutcomes, renderEmailOutcomes,
-  withEmailTurn,
+  addEmailOutcomes, composeEmailOutcomes, currentEmailTurn, dropConfirmation, hasEmailOutcomeLines, newEmailTurn,
+  noteConfirmation, noteNoticeKind, ownerVisibleOutcomes, renderEmailOutcomes, withEmailTurn, type ComposedEmailReply,
 } from "./email_outcomes.js";
+import { currentCorrelation } from "./execution_trace.js";
+import { authoredSpan, normalizeSpans, spansLength, wholeSpan, type ReplySpan } from "./provenance.js";
 import { didNotFinish, failureLine, failureLines, isSilentTool, markRetried, mayWrite, stillUnfinished, type TurnTool, type TurnToolStatus } from "./turn_outcomes.js";
 import { acceptsRetryLink, retryRecordArgument } from "./tool_executions.js";
 import { FORMAT_PROBLEM_TEXT, isRawPayload } from "./raw_text_guard.js";
@@ -299,6 +301,8 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   shownToOwner?: string[];
   /** The tool's own confirmation of a change it completed (confirmAction), shown from the journal. */
   confirmation?: string;
+  /** The records that confirmation is about (provenance only; never sent to the model). */
+  confirmationResources?: string[];
   /** Earlier confirmations this call undid (withdrawConfirmation). */
   withdrawn?: string[];
   /** How the call ended, from the dispatcher's records (F05). Absent for a meta tool. */
@@ -311,7 +315,7 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
  * they leave out. Built from the outcome records, never from the reply's words.
  */
 function toolResultForModel(result: AgentToolResult): LlmMessage {
-  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, retryLink, shownToOwner, status: _status, confirmation: _confirmation, withdrawn: _withdrawn, ...raw } = result;
+  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ...raw } = result;
   const content = emailRecovery
     ? raw.content.replace(/\bTry again\./gi, "").trim() + emailRecoveryForModel(emailRecovery, executionId)
     : raw.content + (retryLink && executionId ? retryLinkForModel(executionId, retryLink) : "");
@@ -392,6 +396,7 @@ async function runTool(
     ...(outcome.emailOutcomes?.length ? { recordIds: outcome.emailOutcomes.map((item) => item.id) } : {}),
     ...(shown.length > 0 ? { shownToOwner: shown } : {}),
     ...(outcome.confirmation ? { confirmation: outcome.confirmation } : {}),
+    ...(outcome.confirmationResources?.length ? { confirmationResources: outcome.confirmationResources } : {}),
     ...(outcome.withdrawn?.length ? { withdrawn: outcome.withdrawn } : {}),
     ...(outcome.isError ? { isError: true } : {}),
   };
@@ -435,13 +440,13 @@ const NO_ANSWER_TEXT = "Sorry, I couldn't put an answer together for that. Could
 const FORMAT_RETRY_PROMPT =
   "Your last reply was raw data (JSON, or a tool call written out as text), so it was not sent and nothing in it was run. To use a tool, make a real tool call. Otherwise answer Vishnu in plain words.";
 
-function saveAssistantReply(reply: string, save: boolean, parts?: DiscardReplyPart[]): string {
+function saveAssistantReply(reply: string, save: boolean, parts?: DiscardReplyPart[], provenance?: StoredProvenance): string {
   if (!save) return reply;
   const journal = currentEmailTurn();
   const ids = discardExecutionIds(journal);
   if (journal && ids.length && parts) {
     try {
-      saveDiscardReply(reply, parts.filter(part => part.length > 0), ids);
+      saveDiscardReply(reply, parts.filter(part => part.length > 0), ids, provenance);
       rememberDiscardTranscript(journal, reply);
       return reply;
     } catch {
@@ -449,9 +454,30 @@ function saveAssistantReply(reply: string, save: boolean, parts?: DiscardReplyPa
       console.error("Discard reply provenance could not be saved.");
     }
   }
-  saveMessage("assistant", reply);
+  saveMessage("assistant", reply, null, provenance);
   if (journal && ids.length && parts) rememberDiscardTranscript(journal, reply);
   return reply;
+}
+
+/** The owner turn or correlation a reply belongs to, for its provenance row. */
+function replyOrigin(options: Pick<RunAgentOptions, "sendConfirmation">): string | null {
+  const confirmation = options.sendConfirmation;
+  return confirmation ? `telegram:${confirmation.chatId}:${confirmation.messageId}` : currentCorrelation() ?? null;
+}
+
+/**
+ * Who wrote each part of a stored reply (provenance.ts): the report's own spans, with the
+ * execution each line was read from, then the body by the parts the composer recorded.
+ * A body part written by code establishes no execution; only report lines can.
+ */
+function replySpans(text: string, composed: ComposedEmailReply | undefined, body: readonly DiscardReplyPart[] | undefined): ReplySpan[] {
+  const bodySpans: ReplySpan[] = (body ?? []).flatMap((part) => authoredSpan(part.origin, part.length));
+  const prefixLength = text.length - spansLength(bodySpans);
+  const prefix = composed && spansLength(composed.prefix) === prefixLength
+    ? composed.prefix
+    : authoredSpan("code", prefixLength);
+  const spans = normalizeSpans([...prefix, ...bodySpans]);
+  return spansLength(spans) === text.length ? spans : wholeSpan(text, "unattributed");
 }
 
 export interface RunAgentOptions {
@@ -721,10 +747,12 @@ export async function runAgent(
         return options.delegation ? reply : renderEmailOutcomes(journal, reply);
       } catch (error) {
         if (options.delegation || !hasEmailOutcomeLines(journal)) throw error;
-        const reply = renderEmailOutcomes(journal, "");
+        const composed = composeEmailOutcomes(journal, "");
+        const reply = composed.text;
         // Every outcome is already on its card: the failure is still reported as a failure.
         if (!reply) throw error;
-        return saveAssistantReply(reply, options.saveAssistantMessage ?? true, [{ origin: "code", length: reply.length }]);
+        return saveAssistantReply(reply, options.saveAssistantMessage ?? true, [{ origin: "code", length: reply.length }],
+          { source: "agent", originId: replyOrigin(options), spans: replySpans(reply, composed, []) });
       }
     });
   }
@@ -743,7 +771,8 @@ export async function runAgent(
     );
     saveTurnOpening(userText, options.saveUserMessage ?? true, options.saveAssistantMessage ?? true);
     if (options.saveAssistantMessage ?? true) {
-      saveMessage("assistant", reply);
+      // The laptop loop does not record who wrote which part of its answer.
+      saveMessage("assistant", reply, null, { source: "local_model", originId: replyOrigin(options), spans: wholeSpan(reply, "unattributed") });
     }
     if (options.report && localReport) {
       Object.assign(options.report, localReport);
@@ -786,7 +815,8 @@ async function runAgentLoop(
   const saveReply = (reply: string, save: boolean, parts?: DiscardReplyPart[]): string => {
     if (save) {
       const journal = currentEmailTurn();
-      const text = journal && !options.delegation ? renderEmailOutcomes(journal, reply) : reply;
+      const composed = journal && !options.delegation ? composeEmailOutcomes(journal, reply) : undefined;
+      const text = composed ? composed.text : reply;
       // A schedule card already went through outbound history. Its silent
       // delivery marker is not another conversational response.
       const scheduleOnly = text === DRAFT_CARD_ONLY && !options.delegation &&
@@ -794,7 +824,11 @@ async function runAgentLoop(
       if (text.trim() && !scheduleOnly) {
         const body = reply === DRAFT_CARD_ONLY && text !== reply ? [] : parts ?? [{ origin: "code" as const, length: reply.length }];
         const prefix = text.length - body.reduce((sum, part) => sum + part.length, 0);
-        saveAssistantReply(text, true, options.delegation ? undefined : [{ origin: "code", length: prefix }, ...body]);
+        saveAssistantReply(text, true, options.delegation ? undefined : [{ origin: "code", length: prefix }, ...body], {
+          source: options.delegation ? "delegation" : "agent",
+          originId: replyOrigin(options),
+          spans: replySpans(text, composed, body),
+        });
       }
     }
     return reply;
@@ -1015,6 +1049,7 @@ async function runAgentLoop(
           executionId: run.executionId,
           resolves: run.resolves,
           confirmation: run.confirmation,
+          confirmationResources: run.confirmationResources,
           withdrawn: run.withdrawn,
           recovery: run.emailRecovery,
           recordIds: run.emailOutcomes?.map((item) => item.id),
@@ -1129,6 +1164,8 @@ async function runAgentLoop(
       resolves?: readonly string[];
       /** The tool's own confirmation of a completed change (confirmAction). */
       confirmation?: string;
+      /** The records that confirmation is about, when the tool named them. */
+      confirmationResources?: readonly string[];
       /** Earlier confirmations this call undid (withdrawConfirmation). */
       withdrawn?: readonly string[];
       recovery?: EmailRecovery;
@@ -1173,6 +1210,7 @@ async function runAgentLoop(
       console.log(`agent loop: ${receipt.name} did not finish status=${status}: ${(receipt.content ?? "").replace(/\s+/g, " ").slice(0, 200)}`);
       if (line) {
         turnContext.emailTurn.notices.add(line);
+        noteNoticeKind(turnContext.emailTurn, line, status === "uncertain" ? "uncertain" : "failed");
         shownByCode = true;
       }
     }
@@ -1181,12 +1219,15 @@ async function runAgentLoop(
     }
     // A completed change, as its own record puts it: shown once, above the reply.
     if (extra.confirmation && status === "ok" && !isSilentTool(receipt.name)) {
-      turnContext.emailTurn.confirmations.add(extra.confirmation);
+      noteConfirmation(turnContext.emailTurn, extra.confirmation, extra.executionId ? {
+        executionId: extra.executionId, operation: receipt.name, source: "tool", origin: replyOrigin(options),
+        resource: extra.confirmationResources?.length ? extra.confirmationResources.join(" ") : null,
+      } : undefined);
     }
     // A change a later call undid (a save merged into an update) is no longer confirmed.
     if (status === "ok") {
       for (const line of extra.withdrawn ?? []) {
-        turnContext.emailTurn.confirmations.delete(line);
+        dropConfirmation(turnContext.emailTurn, line);
       }
     }
     if (didNotFinish(tool) && !shownByCode) {
@@ -1395,6 +1436,7 @@ async function runAgentLoop(
           executionId: result.executionId,
           resolves: result.resolves,
           confirmation: result.confirmation,
+          confirmationResources: result.confirmationResources,
           withdrawn: result.withdrawn,
           recovery: result.emailRecovery,
           recordIds: result.recordIds,

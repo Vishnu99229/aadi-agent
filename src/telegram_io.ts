@@ -1,5 +1,8 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { GrammyError, type Api } from "grammy";
+import type { MessageEntity } from "grammy/types";
 import { assertSendableText } from "./raw_text_guard.js";
+import { clipEntities, isApprovedEntities, sanitizeReceiptFormatting } from "./provenance.js";
 
 const GUARDED = new WeakSet<Api>();
 
@@ -20,6 +23,9 @@ export function installOutgoingTextGuard(api: Api): void {
         assertSendableText(value, method);
       }
     }
+    // Receipt formatting is reserved (provenance.ts): no parse mode, and no blockquote
+    // entity that the receipt formatter did not produce.
+    sanitizeReceiptFormatting(payload as Record<string, unknown> | undefined, method);
     return prev(method, payload, signal);
   });
 }
@@ -33,9 +39,19 @@ export function splitForTelegram(
   text: string,
   limit = TELEGRAM_MESSAGE_LIMIT,
 ): string[] {
-  const chunks: string[] = [];
-  let rest = text;
-  while (rest.length > limit) {
+  return splitForTelegramSpans(text, limit).map(({ start, end }) => text.slice(start, end));
+}
+
+/** Where splitForTelegram cuts, as [start, end) offsets into the original text, so
+ *  entity offsets can follow each chunk. */
+export function splitForTelegramSpans(
+  text: string,
+  limit = TELEGRAM_MESSAGE_LIMIT,
+): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = [];
+  let position = 0;
+  while (text.length - position > limit) {
+    const rest = text.slice(position);
     let cut = rest.lastIndexOf("\n", limit);
     if (cut < limit / 2) {
       cut = limit;
@@ -44,13 +60,14 @@ export function splitForTelegram(
     if (before >= 0xd800 && before <= 0xdbff) {
       cut -= 1;
     }
-    chunks.push(rest.slice(0, cut));
-    rest = rest.slice(cut).replace(/^\n/, "");
+    spans.push({ start: position, end: position + cut });
+    position += cut;
+    if (text.charCodeAt(position) === 0x0a) position += 1;
   }
-  if (rest) {
-    chunks.push(rest);
+  if (position < text.length) {
+    spans.push({ start: position, end: text.length });
   }
-  return chunks;
+  return spans;
 }
 
 /** grammY network errors wrap a fetch error whose message is the request URL,
@@ -65,6 +82,26 @@ export function safeErrorText(error: unknown): string {
       ? (error.stack ?? `${error.name}: ${error.message}`)
       : String(error);
   return redactBotToken(text);
+}
+
+/** The caption Telegram accepted in place of a text edit, with its entities as sent. */
+export interface AcceptedCaptionEdit {
+  caption: string;
+  entities: MessageEntity[];
+}
+
+const captionEdits = new AsyncLocalStorage<{ accepted?: AcceptedCaptionEdit }>();
+
+/**
+ * Runs one message edit and reports what Telegram accepted when the edit went as a
+ * caption (installCaptionEditFallback): the caption is cut to Telegram's limit, so the
+ * caller records that, not the text it asked for. Undefined when no caption edit was
+ * accepted (a text edit, or a failure).
+ */
+export async function observingCaptionEdit(edit: () => Promise<unknown>): Promise<AcceptedCaptionEdit | undefined> {
+  const observed: { accepted?: AcceptedCaptionEdit } = {};
+  await captionEdits.run(observed, edit);
+  return observed.accepted;
 }
 
 /** A card can live on a voice note, which has a caption, not text. When a tap edits
@@ -87,19 +124,34 @@ export function installCaptionEditFallback(api: Api): void {
         message_id?: number;
         inline_message_id?: string;
         text?: string;
+        entities?: unknown;
         reply_markup?: unknown;
       };
-      return prev(
+      const text = String(edit.text ?? "");
+      // Telegram's caption limit, in UTF-16 units; a surrogate pair is never cut in half.
+      let limit = Math.min(text.length, 1024);
+      const before = text.charCodeAt(limit - 1);
+      if (limit < text.length && before >= 0xd800 && before <= 0xdbff) limit -= 1;
+      const caption = text.slice(0, limit);
+      // Receipt formatting already passed the outgoing guard on the text edit; it follows
+      // the caption only as far as the caption goes.
+      const entities = isApprovedEntities(edit.entities) ? clipEntities(edit.entities, caption.length) : [];
+      const accepted = await prev(
         "editMessageCaption" as typeof method,
         {
           ...(edit.chat_id !== undefined ? { chat_id: edit.chat_id } : {}),
           ...(edit.message_id !== undefined ? { message_id: edit.message_id } : {}),
           ...(edit.inline_message_id !== undefined ? { inline_message_id: edit.inline_message_id } : {}),
-          caption: String(edit.text ?? "").slice(0, 1024),
+          caption,
+          ...(entities.length ? { caption_entities: entities } : {}),
           ...(edit.reply_markup !== undefined ? { reply_markup: edit.reply_markup } : {}),
         } as typeof payload,
         signal,
       );
+      // Only once Telegram accepted it: the edit that asked for it records this caption.
+      const observer = captionEdits.getStore();
+      if (observer) observer.accepted = { caption, entities };
+      return accepted;
     }
   });
 }

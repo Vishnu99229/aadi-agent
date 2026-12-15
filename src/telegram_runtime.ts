@@ -3,9 +3,11 @@ import { GrammyError, type Bot } from "grammy";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ExecutionBudget } from "./execution_budget.js";
 import { trace, withCorrelation } from "./execution_trace.js";
-import { availableCapacity, finishReply, finishUpdate, inUpdate, persistUpdates, queueTimeoutNotice, pruneInbox, recoverInbox, takeReply, takeUpdate } from "./telegram_inbox.js";
+import { availableCapacity, finishReply, finishUpdate, inUpdate, persistUpdates, queuedFormat, queueTimeoutNotice, pruneInbox, recoverInbox, takeReply, takeUpdate } from "./telegram_inbox.js";
 import { neverConnected, telegramSignal, deliveryMs, pollTransportMs, pollSeconds, responseTtl } from "./telegram_transport.js";
-import { splitForTelegram } from "./telegram_io.js";
+import { splitForTelegramSpans } from "./telegram_io.js";
+import { entitiesInRange } from "./provenance.js";
+import { recordReceiptPresentation } from "./db.js";
 import { turnTimeoutMs } from "./turns.js";
 
 // The only calls that acknowledge Telegram batches are made here. Never call
@@ -93,11 +95,38 @@ export class TelegramRuntime {
       if (!row) return;
       if (Date.now() - row.generated >= responseTtl) { finishReply(row, "expired"); continue; }
       const budget = new ExecutionBudget(deliveryMs);
+      // Receipt formatting saved with this exact reply (queueReply). Anything that does not
+      // fit the stored text is dropped, and the reply goes plain.
+      const format = queuedFormat(row);
+      const entities = format?.entities ?? [];
       try {
         await withCorrelation(`telegram:${row.update_id}`, () => budget.run(async () => {
-          for (const chunk of splitForTelegram(row.response)) {
+          for (const { start, end } of splitForTelegramSpans(row.response)) {
             budget.check();
-            await this.bot.api.raw.sendMessage({ chat_id: row.chat_id, text: chunk }, telegramSignal(budget.controller.signal));
+            const chunk = row.response.slice(start, end);
+            const part = entitiesInRange(entities, start, end);
+            const signal = telegramSignal(budget.controller.signal);
+            if (!part.length) {
+              await this.bot.api.raw.sendMessage({ chat_id: row.chat_id, text: chunk }, signal);
+              continue;
+            }
+            // Only the executions whose receipts are in this part, recorded once it was sent.
+            const receipts = format?.receiptsIn(start, end) ?? [];
+            const presented = (formatting: "formatted" | "plain_fallback", id: number) => recordReceiptPresentation({
+              surface: "queued", chatId: row.chat_id, telegramMessageId: id, messageRowId: row.message_id ?? null,
+              originId: format?.origin ?? null, text: chunk, entities: formatting === "formatted" ? part : [],
+              receipts, formatting,
+            });
+            try {
+              const sent = await this.bot.api.raw.sendMessage({ chat_id: row.chat_id, text: chunk, entities: part }, signal);
+              presented("formatted", sent.message_id);
+            } catch (error) {
+              // Telegram answered and refused it, so nothing was shown: once more, plain.
+              if (!(error instanceof GrammyError) || error.error_code !== 400) throw error;
+              console.error("Receipt formatting refused by Telegram; queued reply part sent as plain text.");
+              const sent = await this.bot.api.raw.sendMessage({ chat_id: row.chat_id, text: chunk }, signal);
+              presented("plain_fallback", sent.message_id);
+            }
           }
         }));
         finishReply(row, "delivered");
