@@ -122,6 +122,25 @@ export function receiptsOf(composed: ComposedText): ExecutionRef[] {
   return out;
 }
 
+/**
+ * The verified executions whose receipt spans are shown whole in text.slice(0, length):
+ * a receipt cut off by a caption limit is not named, nor is one past it. Trailing
+ * whitespace of a span does not count as content.
+ */
+export function receiptsWithin(composed: ComposedText, length: number): ExecutionRef[] {
+  const out: ExecutionRef[] = [];
+  let offset = 0;
+  for (const span of composed.spans) {
+    const start = offset;
+    offset += span.length;
+    if (!isReceiptSpan(span)) continue;
+    let end = offset;
+    while (end > start && isSpace(composed.text.charCodeAt(end - 1))) end -= 1;
+    if (end <= length) out.push(span.execution!);
+  }
+  return out;
+}
+
 // ---- Execution scope -----------------------------------------------------------------
 
 const scope = new AsyncLocalStorage<ExecutionRef>();

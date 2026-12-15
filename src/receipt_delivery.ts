@@ -13,10 +13,10 @@ import type { Message, MessageEntity } from "grammy/types";
 import { supersedeRefusedReply } from "./conversation_record.js";
 import { recordReceiptPresentation } from "./db.js";
 import {
-  entitiesInRange, receiptEntities, receiptsOf, sliceSpans, withPresentation,
+  entitiesInRange, receiptEntities, receiptsOf, receiptsWithin, sliceSpans, spansLength, withPresentation,
   type ComposedText, type ExecutionRef,
 } from "./provenance.js";
-import { splitForTelegramSpans } from "./telegram_io.js";
+import { observingCaptionEdit, splitForTelegramSpans, type AcceptedCaptionEdit } from "./telegram_io.js";
 
 export interface Presentation extends ComposedText {
   entities: MessageEntity[];
@@ -101,25 +101,43 @@ export async function sendPresented(
   return ids;
 }
 
+/**
+ * Records an accepted edit as Telegram shows it. A card on a voice note was edited as its
+ * caption (installCaptionEditFallback), cut to the caption limit: that caption, its
+ * clipped entities and only the receipts shown whole in it are recorded, as caption_edit.
+ */
+function recordEdit(meta: PresentationMeta, presentation: Presentation, entities: readonly MessageEntity[],
+  formatting: "formatted" | "plain_fallback", caption: AcceptedCaptionEdit | undefined): void {
+  if (!caption) {
+    record(meta, presentation.text, entities, presentation.receipts, formatting, null);
+    return;
+  }
+  // The caption is a prefix of the text asked for; receipts are read from its own spans.
+  const shown = caption.caption === presentation.text.slice(0, caption.caption.length) &&
+    spansLength(presentation.spans) === presentation.text.length;
+  record({ ...meta, surface: "caption_edit" }, caption.caption, formatting === "formatted" ? caption.entities : [],
+    shown ? receiptsWithin(presentation, caption.caption.length) : [], formatting, null);
+}
+
 /** Edits a message (a card) to the text, with its receipt entities when it has any. */
 export async function editPresented(
   edit: (text: string, entities?: MessageEntity[]) => Promise<unknown>,
   presentation: Presentation,
   meta: PresentationMeta,
 ): Promise<void> {
-  const { text, entities, receipts } = presentation;
+  const { text, entities } = presentation;
   if (!entities.length) {
     await edit(text);
     return;
   }
   try {
-    await edit(text, entities);
-    record(meta, text, entities, receipts, "formatted", null);
+    const caption = await observingCaptionEdit(() => edit(text, entities));
+    recordEdit(meta, presentation, entities, "formatted", caption);
   } catch (error) {
     if (alreadyShown(error)) return;
     if (!definitelyRefused(error)) throw error;
     console.error("Receipt formatting refused by Telegram; card edited as plain text.");
-    await edit(text);
-    record(meta, text, [], receipts, "plain_fallback", null);
+    const caption = await observingCaptionEdit(() => edit(text));
+    recordEdit(meta, presentation, [], "plain_fallback", caption);
   }
 }

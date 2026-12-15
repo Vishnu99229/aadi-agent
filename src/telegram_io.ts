@@ -1,4 +1,6 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { GrammyError, type Api } from "grammy";
+import type { MessageEntity } from "grammy/types";
 import { assertSendableText } from "./raw_text_guard.js";
 import { clipEntities, isApprovedEntities, sanitizeReceiptFormatting } from "./provenance.js";
 
@@ -82,6 +84,26 @@ export function safeErrorText(error: unknown): string {
   return redactBotToken(text);
 }
 
+/** The caption Telegram accepted in place of a text edit, with its entities as sent. */
+export interface AcceptedCaptionEdit {
+  caption: string;
+  entities: MessageEntity[];
+}
+
+const captionEdits = new AsyncLocalStorage<{ accepted?: AcceptedCaptionEdit }>();
+
+/**
+ * Runs one message edit and reports what Telegram accepted when the edit went as a
+ * caption (installCaptionEditFallback): the caption is cut to Telegram's limit, so the
+ * caller records that, not the text it asked for. Undefined when no caption edit was
+ * accepted (a text edit, or a failure).
+ */
+export async function observingCaptionEdit(edit: () => Promise<unknown>): Promise<AcceptedCaptionEdit | undefined> {
+  const observed: { accepted?: AcceptedCaptionEdit } = {};
+  await captionEdits.run(observed, edit);
+  return observed.accepted;
+}
+
 /** A card can live on a voice note, which has a caption, not text. When a tap edits
  *  such a message as text, Telegram refuses, so the edit is retried as a caption
  *  edit with the same buttons. */
@@ -105,11 +127,16 @@ export function installCaptionEditFallback(api: Api): void {
         entities?: unknown;
         reply_markup?: unknown;
       };
-      const caption = String(edit.text ?? "").slice(0, 1024);
+      const text = String(edit.text ?? "");
+      // Telegram's caption limit, in UTF-16 units; a surrogate pair is never cut in half.
+      let limit = Math.min(text.length, 1024);
+      const before = text.charCodeAt(limit - 1);
+      if (limit < text.length && before >= 0xd800 && before <= 0xdbff) limit -= 1;
+      const caption = text.slice(0, limit);
       // Receipt formatting already passed the outgoing guard on the text edit; it follows
       // the caption only as far as the caption goes.
       const entities = isApprovedEntities(edit.entities) ? clipEntities(edit.entities, caption.length) : [];
-      return prev(
+      const accepted = await prev(
         "editMessageCaption" as typeof method,
         {
           ...(edit.chat_id !== undefined ? { chat_id: edit.chat_id } : {}),
@@ -121,6 +148,10 @@ export function installCaptionEditFallback(api: Api): void {
         } as typeof payload,
         signal,
       );
+      // Only once Telegram accepted it: the edit that asked for it records this caption.
+      const observer = captionEdits.getStore();
+      if (observer) observer.accepted = { caption, entities };
+      return accepted;
     }
   });
 }
