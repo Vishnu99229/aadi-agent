@@ -1,4 +1,5 @@
 import { stillUnfinished, type TurnReport, type ExecutionState } from "./turn_outcomes.js";
+import type { ExecutionRecord } from "./agents/dispatch.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { db, getScheduledSend, latestDraftAction, type ScheduledSendRecord } from "./db.js";
@@ -82,6 +83,8 @@ export type EmailExecutionRecord = EmailExecutionTarget;
 
 export interface EmailTurnOutcomes {
   report?: TurnReport;
+  /** The turn's execution records, in the order they were reported (turn_records.ts). */
+  records?: ExecutionRecord[];
   startedAt: number;
   writes: Map<string, EmailOutcome>;
   notices: Set<string>;

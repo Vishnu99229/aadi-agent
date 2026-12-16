@@ -1,6 +1,7 @@
 import { db } from "../db.js";
 import { resolveGrant, type AuthGrant } from "./auth.js";
-import { WORKER_ID, takeWorkflowToolRuns, type WorkflowToolRun } from "./dispatch.js";
+import { WORKER_ID, collectJobRecords, type ExecutionRecord } from "./dispatch.js";
+import { storedRecords } from "./evidence.js";
 import type { AgentHandle, DependencyResult, ExecutionEnv } from "./handle.js";
 import { findCapability, getAgent } from "./registry.js";
 import {
@@ -121,8 +122,12 @@ export interface WorkflowSummary {
   title: string;
   state: TaskState;
   tasks: TaskSummary[];
-  /** Live tool receipts from this run of the workflow. */
-  toolsRun?: readonly WorkflowToolRun[];
+  /**
+   * The records this run of the workflow produced, each tagged with its step: returned by
+   * the run that drove it, never kept elsewhere. A step reused under its idempotency key
+   * returns the records its stored evidence holds.
+   */
+  records?: readonly ExecutionRecord[];
 }
 
 function summarizeTask(task: TaskRecord, reused = false): TaskSummary {
@@ -424,7 +429,7 @@ async function executeClaimed(task: TaskRecord): Promise<void> {
   );
 }
 
-function startTask(taskId: string): boolean {
+function startTask(taskId: string, records: ExecutionRecord[]): boolean {
   const budget = executionBudget();
   if (running.has(taskId) || isShuttingDown() ||
       (budget && (budget.controller.signal.aborted || Date.now() >= budget.end))) {
@@ -440,7 +445,7 @@ function startTask(taskId: string): boolean {
     promise: Promise.resolve(),
   };
   running.set(taskId, entry);
-  entry.promise = executeClaimed(claimed)
+  entry.promise = collectJobRecords(records, () => executeClaimed(claimed))
     .catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
       console.error(`agent engine: task=${taskId} crashed (${message.slice(0, 120)}).`);
@@ -457,6 +462,8 @@ function startTask(taskId: string): boolean {
 
 async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
   const driveStartedAt = Date.now();
+  /** What this run's steps recorded, returned with its summary. */
+  const produced: ExecutionRecord[] = [];
   const budget = executionBudget();
   let maxParallel = 0;
   for (;;) {
@@ -513,7 +520,7 @@ async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
       ) {
         continue;
       }
-      if (startTask(task.task_id)) {
+      if (startTask(task.task_id, produced)) {
         started += 1;
       }
     }
@@ -564,7 +571,7 @@ async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
     directHandoffs: records.filter((task) => taskDependencies(task.task_id).length > 0).length,
     completed: summary.tasks.every((task) => task.state === "completed"),
   });
-  return { ...summary, toolsRun: takeWorkflowToolRuns(workflowId) };
+  return { ...summary, records: produced };
 }
 
 /**
@@ -620,12 +627,17 @@ export async function startWorkflow(plan: WorkflowPlan): Promise<WorkflowSummary
   if (created.reused.size === 0) {
     return summary;
   }
-  // A task that already existed under its idempotency key is reported, not re-run.
+  // A task that already existed under its idempotency key is reported, not re-run, with
+  // the records its stored evidence holds (identities named as reusedFrom, never claimed).
   const reused = [...created.reused.entries()].map(([key, task]) => ({
     ...summarizeTask(getTask(task.task_id) ?? task, true),
     key,
   }));
-  return { ...summary, tasks: [...summary.tasks, ...reused] };
+  return {
+    ...summary,
+    tasks: [...summary.tasks, ...reused],
+    records: [...summary.records ?? [], ...reused.flatMap(task => storedRecords(task.taskId))],
+  };
 }
 
 export interface DelegateInput {
@@ -645,7 +657,7 @@ export interface DelegateInput {
   depth?: number;
 }
 
-function toResult(task: TaskSummary, toolsRun: WorkflowSummary["toolsRun"]): AgentTaskResult {
+function toResult(task: TaskSummary, records: WorkflowSummary["records"]): AgentTaskResult {
   return {
     taskId: task.taskId,
     contextId: task.contextId,
@@ -655,7 +667,7 @@ function toResult(task: TaskSummary, toolsRun: WorkflowSummary["toolsRun"]): Age
     nextAction: task.nextAction,
     inputRequired: task.inputRequired,
     error: task.error,
-    toolsRun,
+    records,
   };
 }
 
@@ -682,7 +694,7 @@ export async function delegate(input: DelegateInput): Promise<AgentTaskResult> {
       },
     ],
   });
-  return toResult(summary.tasks[0]!, summary.toolsRun);
+  return toResult(summary.tasks[0]!, summary.records);
 }
 
 /**
@@ -711,7 +723,7 @@ export async function continueTask(
   }
   const summary = await runWorkflow(task.workflow_id);
   const settled = summary.tasks.find((item) => item.taskId === taskId);
-  return settled ? toResult(settled, summary.toolsRun) : undefined;
+  return settled ? toResult(settled, summary.records) : undefined;
 }
 
 

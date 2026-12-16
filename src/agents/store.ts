@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { db } from "../db.js";
+import type { StoredEvidence } from "./evidence.js";
 import {
   isTerminal,
   type AgentTaskResult,
@@ -486,7 +487,13 @@ export function beginInlineTask(input: {
 
 export function endInlineTask(
   taskId: string,
-  outcome: { state: Extract<TaskState, "completed" | "failed" | "rejected">; preview: string; error?: TaskError },
+  outcome: {
+    state: Extract<TaskState, "completed" | "failed" | "rejected">;
+    preview: string;
+    error?: TaskError;
+    /** The execution's stored evidence (evidence.ts): never its content. */
+    evidence?: StoredEvidence;
+  },
 ): void {
   const at = nowIso();
   db.prepare(
@@ -496,7 +503,7 @@ export function endInlineTask(
      WHERE task_id = ? AND state = 'working'`,
   ).run(
     outcome.state,
-    JSON.stringify({ text: outcome.preview }),
+    JSON.stringify({ text: outcome.preview, ...(outcome.evidence ? { evidence: outcome.evidence } : {}) }),
     outcome.error ? JSON.stringify(outcome.error) : null,
     at,
     at,

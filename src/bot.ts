@@ -1,4 +1,5 @@
 import { confirmAction, declined } from "./receipt.js";
+import { evidenceDelivered } from "./agents/evidence.js";
 import { deliverDiscardTranscript } from "./discard_evidence.js";
 import { transport, DeliveryUncertain, pollTransportMs } from "./telegram_transport.js";
 import { postRecordedNotice } from "./telegram_notice.js";
@@ -382,10 +383,13 @@ async function completeChatReply(
       if (outcomeShownByCard(outcome)) return;
       void postRecordedNotice(() => sendPlainText(ctx, outcome.line, presentLateOutcome(outcome))).catch(() => undefined);
     };
+    // The report reached him: its records' stored lines are no longer kept (evidence.ts).
+    const delivered = (): void => evidenceDelivered(journal.records ?? []);
     if (settled.status !== "ok" && reply) {
       gate.open = false;
       closeTurn(gate, settled.status === "failed" ? "failed" : settled.status === "timeout" ? "timeout" : "empty", startedAt);
       await sendPlainText(ctx, reply, presented);
+      delivered();
       return;
     }
     if (settled.status === "timeout") {
@@ -409,6 +413,8 @@ async function completeChatReply(
       return;
     }
     if (isDraftCardOnly(reply)) {
+      // The cards carry this turn's report.
+      delivered();
       closeTurn(gate, "ok", startedAt);
       return;
     }
@@ -452,10 +458,14 @@ async function completeChatReply(
         await replyWithButtons(ctx, reply, rows, presented);
       } else {
         const raw = isRawPayload(reply);
-        if (ctx.chat && queueReply(ctx.chat.id, raw ? FORMAT_PROBLEM_TEXT : reply, gate.id, startedAt, raw ? undefined : presented)) return;
+        if (ctx.chat && queueReply(ctx.chat.id, raw ? FORMAT_PROBLEM_TEXT : reply, gate.id, startedAt, raw ? undefined : presented)) {
+          delivered();
+          return;
+        }
         await sendPlainText(ctx, reply, presented);
       }
     }
+    delivered();
     closeTurn(gate, "ok", startedAt);
   } catch (error) {
     closeTurn(gate, "failed", startedAt);

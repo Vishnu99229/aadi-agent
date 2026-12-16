@@ -65,7 +65,7 @@ export function recordEmailRecovery(journal: EmailTurnOutcomes, update: EmailRec
 }
 
 /**
- * Argument-dedupe key used by dispatch (inflight / doneCalls / emailFailures).
+ * Argument-dedupe key used by dispatch (inflight and its one reuse map).
  * Not the recovery identity — each dispatch allocates a turn-wide execution id.
  */
 export function emailWriteDedupeKey(tool: string, input: unknown): string {

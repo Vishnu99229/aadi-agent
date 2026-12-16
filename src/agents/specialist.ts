@@ -5,7 +5,7 @@ import type { LlmTool, ToolCall } from "../llm.js";
 import { completedLines, runStatedBody, satisfied } from "../receipt.js";
 import { tools as toolRegistry, type ToolTurn } from "../tools/index.js";
 import { authorize } from "./auth.js";
-import { dispatchTool, newTurnContext, noteCapabilityRun, type TurnContext } from "./dispatch.js";
+import { dispatchTool, newTurnContext, recordCapabilityRun, type TurnContext } from "./dispatch.js";
 import type { AgentHandle, ExecutionEnv, ReconcileVerdict } from "./handle.js";
 import { normalizeOptionalNulls, validateSchema } from "./schema.js";
 import { capsForTask, goalLimits, goalMeter } from "./goal_policy.js";
@@ -664,9 +664,8 @@ export class LocalSpecialist implements AgentHandle {
     };
   }
 
-  private turnContext(request: DelegationRequest, env: ExecutionEnv, skipRecord = false): TurnContext {
+  private turnContext(request: DelegationRequest, env: ExecutionEnv): TurnContext {
     return newTurnContext({
-      skipRecord,
       actor: this.definition.id,
       origin: "delegate",
       title: `${this.definition.id}.${request.capability}`,
@@ -710,7 +709,7 @@ export class LocalSpecialist implements AgentHandle {
     const turnContext = this.turnContext(request, env);
     const ran = await runStatedBody(() => this.capabilities.get(request.capability)!.handler(request.input, this.context(request, env, turnContext)));
     const name = `${this.definition.id}.${request.capability}`;
-    noteCapabilityRun(turnContext, name, effect, ran.stated, "value" in ran ? ran.value.text ?? "" : String(ran.error instanceof Error ? ran.error.message : ran.error));
+    recordCapabilityRun(turnContext, name, effect, ran.stated, "value" in ran ? ran.value.text ?? "" : String(ran.error instanceof Error ? ran.error.message : ran.error));
     if ("error" in ran) {
       // A committed change stated before the failure means the step partly ran.
       if (completedLines(ran.stated.outcomes) && ran.error instanceof AgentTaskError && !ran.error.detail.uncertain && ran.error.detail.code !== "step_limit") {
@@ -833,7 +832,7 @@ export class LocalSpecialist implements AgentHandle {
     // the job consumes was asked for to be seen. One a dependent step uses is a lookup.
     const shown = !!env.grant?.confirmation && callRole(tool.name, true) === "report" &&
       taskDependents(request.taskId).length === 0;
-    const outcome = await dispatchTool(call, this.toolTurn(env, [tool.name], shown), this.turnContext(request, env, true));
+    const outcome = await dispatchTool(call, this.toolTurn(env, [tool.name], shown), this.turnContext(request, env));
     if (outcome.isError) {
       throw new AgentTaskError({
         code: "failed",

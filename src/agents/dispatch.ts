@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { callRole, validArguments } from "../turn_decision.js";
 import type { CapabilityEffect, JsonSchema } from "./types.js";
 import { beginDiscard, checkpointDiscard, discardTurnOrigin, noteDiscardException } from "../discard_evidence.js";
@@ -46,6 +47,7 @@ import {
 } from "./store.js";
 import { CORE_OWNER } from "./types.js";
 import { cacheBypassed, cacheGet, cachePut, invalidateOwner, isCacheable } from "./cache.js";
+import { evidenceOf } from "./evidence.js";
 import { contactQuestionAsked, contactQuestionMark } from "../contact_questions.js";
 import { notePresentedFromTool } from "../referents.js";
 import { acquire } from "../governor.js";
@@ -119,11 +121,16 @@ export interface ExecutionRecord {
   /** The call was a terminal report he asked to see (turn_decision.callRole), not a
    *  lookup. Delegated reporting reads this; it carries no evidence of an effect. */
   report?: true;
-}
-
-/** The completed outcomes' lines: what he is shown as done. */
-export function confirmationOf(record: Pick<ExecutionRecord, "outcomes">): string | undefined {
-  return completedLines(record.outcomes);
+  /**
+   * The execution this record was answered from without running again: an identical
+   * call reused in the turn, a parallel call joined, a cached read, or a reused job step
+   * rebuilt from stored evidence. Such a record carries no execution id of its own.
+   */
+  reusedFrom?: string;
+  /** The delegated step (agent_tasks row) it ran under, for a job's record. */
+  taskId?: string;
+  /** The agent_tasks row its evidence is stored in (evidence.ts). */
+  storedAs?: string;
 }
 
 type ToolInterceptor = (call: ToolCall, turn: ToolTurn) => string | undefined;
@@ -136,58 +143,87 @@ export function setToolInterceptorForTests(interceptor: ToolInterceptor | undefi
   toolInterceptor = interceptor;
 }
 
-/** A tool call made inside a delegated task. */
-export interface WorkflowToolRun extends ExecutionRecord {
-  taskId?: string;
-  tool: string;
-  ok: boolean;
+/**
+ * The records a job's steps produce, collected by the engine run that drives it
+ * (engine.driveWorkflow) and returned with its summary: never kept anywhere else.
+ */
+const jobRecords = new AsyncLocalStorage<ExecutionRecord[]>();
+
+/** Runs a job's step with its records collected into `records`. */
+export function collectJobRecords<T>(records: ExecutionRecord[], work: () => T): T {
+  return jobRecords.run(records, work);
 }
 
-const MAX_TRACKED_WORKFLOWS = 50;
-const MAX_RUNS_PER_WORKFLOW = 60;
-const workflowToolRuns = new Map<string, WorkflowToolRun[]>();
+/** A record made inside a delegated step joins the records its job returns. */
+function noteJobRecord(ctx: TurnContext, record: ExecutionRecord): void {
+  if (!ctx.parentTaskId) return;
+  // The job's report needs no content: it is for the model of the call that made it.
+  jobRecords.getStore()?.push({ ...record, content: record.content.slice(0, 2000), taskId: ctx.parentTaskId });
+}
 
-function noteWorkflowToolRun(ctx: TurnContext, run: WorkflowToolRun): void {
-  const { workflowId, parentTaskId } = ctx;
-  if (!workflowId || !parentTaskId) return;
-  let runs = workflowToolRuns.get(workflowId);
-  if (!runs) {
-    if (workflowToolRuns.size >= MAX_TRACKED_WORKFLOWS) {
-      workflowToolRuns.delete(workflowToolRuns.keys().next().value!);
-    }
-    runs = [];
-    workflowToolRuns.set(workflowId, runs);
+/**
+ * Stores an execution that did not run through runCall's slot (a refusal, a capability's
+ * own write) as a row of its own, with its evidence, under the turn's workflow.
+ */
+function storeExecution(ctx: TurnContext, input: unknown, record: ExecutionRecord): void {
+  try {
+    ensureWorkflow(ctx);
+    const row = beginInlineTask({
+      workflowId: ctx.workflowId!,
+      correlationId: ctx.correlationId!,
+      parentTaskId: ctx.parentTaskId,
+      agentId: record.agent ?? ctx.actor,
+      capability: record.operation,
+      input,
+      authRef: ctx.grant?.ref,
+      depth: ctx.depth,
+      leaseOwner: WORKER_ID,
+      leaseMs: INLINE_LEASE_MS,
+    });
+    endInlineTask(row, taskEnding(record));
+    record.storedAs = row;
+  } catch (error) {
+    const errorType = error instanceof Error ? error.name : "UnknownError";
+    console.error(`agent dispatch: record failed (${errorType}).`);
   }
-  if (runs.length < MAX_RUNS_PER_WORKFLOW) {
-    runs.push({ ...run, taskId: parentTaskId });
+}
+
+/**
+ * How an execution's own row ends, from its record status: a refusal is rejected; a
+ * failure, an uncertain or partial outcome failed (uncertain when it may have happened);
+ * everything else ran to its end, with its status in the stored evidence.
+ */
+function taskEnding(record: ExecutionRecord): Parameters<typeof endInlineTask>[1] {
+  const preview = record.content.slice(0, PREVIEW_CHARS);
+  const evidence = evidenceOf(record);
+  if (record.status === "declined") return { state: "rejected", preview, evidence };
+  if (record.status === "failed" || record.status === "uncertain" || record.status === "partial") {
+    return {
+      state: "failed", preview, evidence,
+      error: { code: "failed" as const, message: preview, retryable: false, uncertain: record.status !== "failed" },
+    };
   }
+  return { state: "completed", preview, evidence };
 }
 
 /**
  * A capability's own write, made in its body rather than through a tool and stated there
- * (confirmAction, noChange, ...): recorded as one of the workflow's runs, with a fresh
- * execution id, so the foreground reports it under the same contract as any tool's.
- * Nothing stated, nothing recorded: a capability's return is never read as a write.
+ * (confirmAction, noChange, ...): a record of its own, with a fresh execution id, stored
+ * and returned with the job's records under the same contract as any tool's. Nothing
+ * stated, nothing recorded: a capability's return is never read as a write.
  */
-export function noteCapabilityRun(ctx: TurnContext, capability: string, effect: CapabilityEffect, stated: StatedCall, content: string): void {
+export function recordCapabilityRun(ctx: TurnContext, capability: string, effect: CapabilityEffect, stated: StatedCall, content: string): void {
   if (!stated.outcomes.length) return;
-  const status = outcomeStatus(stated.outcomes) ?? "uncertain";
-  const executionId = allocateExecutionId();
-  noteWorkflowToolRun(ctx, {
-    tool: capability, operation: capability, ok: satisfied(status), status, outcomes: stated.outcomes,
+  const record: ExecutionRecord = {
+    executionId: allocateExecutionId(), operation: capability, agent: ctx.actor, effect,
+    ...(ctx.grant ? { authority: ctx.grant.source } : {}),
+    origin: ctx.correlationId ?? currentCorrelation() ?? null,
+    status: outcomeStatus(stated.outcomes)!, outcomes: stated.outcomes,
     ...(stated.withdrawn?.length ? { withdrawn: stated.withdrawn } : {}),
-    content: content.slice(0, 2000), executionId, effect,
-  });
-}
-
-/**
- * The tool calls the agents made while working on a workflow, handed over once.
- * Aadi uses it to know what a delegated job actually did (kept in memory only).
- */
-export function takeWorkflowToolRuns(workflowId: string): WorkflowToolRun[] {
-  const runs = workflowToolRuns.get(workflowId) ?? [];
-  workflowToolRuns.delete(workflowId);
-  return runs;
+    content,
+  };
+  storeExecution(ctx, {}, record);
+  noteJobRecord(ctx, record);
 }
 
 export interface TurnContext {
@@ -206,12 +242,12 @@ export interface TurnContext {
   depth?: number;
   workflowId?: string;
   correlationId?: string;
-  /** The call is already a recorded task of its own, so don't record it again. */
-  skipRecord?: boolean;
-  /** Results of writes already done this turn, so a repeated call can't do it twice. */
-  doneWrites: Map<string, { content: string; status: ExecutionStatus }>;
-  /** Every settled call this turn, so a provider fallback can be handed the same result. */
-  doneCalls: Map<string, { content: string; status: ExecutionStatus; outcomes: Outcome[]; executionId?: string }>;
+  /**
+   * The one reuse map: each settled call by its arguments, so a write never runs twice in
+   * a turn and a fallback is handed the same record. `always` marks an email failure that
+   * every identical call gets back; otherwise a write, or a read under a fallback, does.
+   */
+  reuse: Map<string, { record: ExecutionRecord; always: boolean }>;
   /** The model answering this step is a fallback. An identical call is not run again. */
   suppressRepeat: boolean;
   /** One entry per call, in order: what ran and who ran it. */
@@ -222,7 +258,6 @@ export interface TurnContext {
   cacheHits: number;
   /** Calls running right now, so an identical write started alongside waits for it. */
   inflight: Map<string, Promise<ExecutionRecord>>;
-  emailFailures: Map<string, ExecutionRecord>;
   emailTurn: EmailTurnOutcomes;
   /** Each call this context dispatched, by execution id: what a later call may resolve. */
   executions?: Map<string, ToolExecution>;
@@ -256,7 +291,6 @@ export function newTurnContext(input: {
   depth?: number;
   workflowId?: string;
   correlationId?: string;
-  skipRecord?: boolean;
 }): TurnContext {
   return {
     actor: input.actor ?? CORE_OWNER,
@@ -270,21 +304,18 @@ export function newTurnContext(input: {
     depth: input.depth,
     workflowId: input.workflowId,
     correlationId: input.correlationId,
-    skipRecord: input.skipRecord,
-    doneWrites: new Map(),
-    doneCalls: new Map(),
+    reuse: new Map(),
     suppressRepeat: false,
     trace: [],
     refused: 0,
     cacheHits: 0,
     inflight: new Map(),
-    emailFailures: new Map(),
     emailTurn: currentEmailTurn() ?? newEmailTurn(),
     executions: new Map(),
   };
 }
 
-/** Argument-dedupe key for inflight / doneCalls / emailFailures — not recovery id. */
+/** Argument-dedupe key for inflight and the reuse map — not recovery id. */
 function stableKey(name: string, input: unknown): string {
   if ((name === "send_email" || name === "draft_new_email") && isRecord(input) &&
       ("new_email_intent" in input || "recreate_discarded_draft" in input)) {
@@ -405,10 +436,32 @@ function presentedRead(
   outcome: Pick<ExecutionRecord, "content" | "status" | "ownerViews">,
   executionId: string | null,
 ): Pick<ExecutionRecord, "report" | "ownerViews"> {
-  if (callRole(name, turn.displayRead === true) !== "report") return {};
-  if (!ownership.presents || outcome.status !== "completed" || outcome.ownerViews?.length) return { report: true };
+  const report = callRole(name, turn.displayRead === true) === "report" ? { report: true as const } : {};
+  // The view is captured with every presenting read; presentation shows it for a report.
+  if (!ownership.presents || outcome.status !== "completed" || outcome.ownerViews?.length) return report;
   const view = recordsView(name, ownership.presents, outcome.content, { executionId, operation: name, resource: null, source: "tool", origin: null });
-  return view ? { report: true, ownerViews: [view] } : { report: true };
+  return view ? { ...report, ownerViews: [view] } : report;
+}
+
+/**
+ * What an identical call gets back without running: the record of the call that ran, with
+ * its identity named as reusedFrom and never claimed again. Its writes, questions and
+ * resolutions were already reported by that call; its views and notes travel with it, and
+ * whether this call is a report he asked to see is this call's own role.
+ */
+function reusedRecord(
+  source: ExecutionRecord,
+  name: string,
+  ownership: NonNullable<ReturnType<typeof toolOwnership>>,
+  turn: ToolTurn,
+): ExecutionRecord {
+  const { executionId, emailOutcomes: _writes, ownerQuestions: _questions, resolves: _resolves,
+    emailRecoveryUpdate: _update, withdrawn: _withdrawn, report: _report, storedAs: _stored, ...rest } = source;
+  const from = source.reusedFrom ?? executionId;
+  const reused: ExecutionRecord = { ...rest, ...(from ? { reusedFrom: from } : {}) };
+  return ownership.effect === "read"
+    ? Object.assign(reused, presentedRead(name, ownership, turn, reused, from ?? null))
+    : reused;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -510,7 +563,8 @@ export async function dispatchTool(
     };
     // On record, so the same operation allowed later (another agent's tool, after a hand-off) resolves it.
     recordExecution(ctx, toolExecution(operationId, call.name, key, input, outcome.status));
-    noteWorkflowToolRun(ctx, { tool: call.name, ok: false, ...outcome });
+    storeExecution(ctx, input, outcome);
+    noteJobRecord(ctx, outcome);
     return outcome;
   };
   if (ctx.allowed && !ctx.allowed.has(call.name)) {
@@ -547,23 +601,20 @@ export async function dispatchTool(
   }
 
   const repeatable = ownership.effect === "read";
-  const failed = ctx.emailFailures.get(key);
-  if (failed) return failed;
-  // A write is never run twice in a turn. A read is, unless this answer is a
-  // fallback for a provider that already ran the same call.
-  const prior = ctx.doneCalls.get(key);
-  if (prior !== undefined && (!repeatable || ctx.suppressRepeat)) {
+  // An email failure is handed back to every identical call. A write is never run twice
+  // in a turn; a read is, unless this answer is a fallback for a provider that already
+  // ran the same call.
+  const prior = ctx.reuse.get(key);
+  if (prior?.always) return prior.record;
+  if (prior && (!repeatable || ctx.suppressRepeat)) {
     ctx.trace.push({ tool: call.name, owner: ownership.owner, ok: true, reused: true, ms: 0 });
     console.log(
       `agent dispatch: duplicate skipped agent=${ownership.owner} capability=${call.name} fallback=${ctx.suppressRepeat}`,
     );
-    // A reused read he asked to see still shows its records, attributed to the read that
-    // ran, in the foreground and in delegated workflow reporting.
-    const reused: ExecutionRecord = {
-      operation: call.name, content: prior.content, status: prior.status, outcomes: prior.outcomes,
-      ...presentedRead(call.name, ownership, turn, prior, prior.executionId ?? null),
-    };
-    if (repeatable && reused.report) noteWorkflowToolRun(ctx, { tool: call.name, ok: true, ...reused });
+    const reused = reusedRecord(prior.record, call.name, ownership, turn);
+    // The first call already reported its writes; a reused read he asked to see shows its
+    // records again, attributed to the read that ran, in delegated reporting too.
+    if (repeatable && reused.report) noteJobRecord(ctx, reused);
     return reused;
   }
 
@@ -574,11 +625,10 @@ export async function dispatchTool(
     const first = await running;
     ctx.trace.push({ tool: call.name, owner: ownership.owner, ok: satisfied(first.status), reused: true, ms: 0 });
     console.log(`agent dispatch: duplicate joined agent=${ownership.owner} capability=${call.name}`);
-    // The first call reports its own effects and views; a joined read he asked to see
-    // shows the same records (deduplicated by content), never a second effect.
-    const joined: ExecutionRecord = { ...first, emailOutcomes: undefined, ownerQuestions: undefined, ownerViews: undefined, report: undefined,
-      ...(repeatable ? presentedRead(call.name, ownership, turn, { content: first.content, status: first.status }, first.executionId ?? null) : {}) };
-    if (repeatable && joined.report) noteWorkflowToolRun(ctx, { tool: call.name, ok: satisfied(joined.status), ...joined });
+    // The first call reports its own effects; a joined read he asked to see shows the same
+    // records (deduplicated by content), never a second effect.
+    const joined = reusedRecord(first, call.name, ownership, turn);
+    if (repeatable && joined.report) noteJobRecord(ctx, joined);
     return joined;
   }
   const operationId = beginExecution();
@@ -614,15 +664,20 @@ async function runCall(
   } else if (cacheable) {
     const hit = cacheGet(call.name, input, ctx.actor);
     if (hit) {
-      // Only a completed read is ever cached.
-      ctx.doneCalls.set(key, { content: hit.result, status: "completed", outcomes: [], executionId: operationId });
+      // Only a completed read is ever cached. Its record names the execution that read it,
+      // and the view is attributed to that execution: never to a call that did not run.
+      const cached: ExecutionRecord = {
+        operation: call.name, agent: ownership.owner, effect: ownership.effect,
+        content: hit.result, status: "completed", outcomes: [{ state: "completed" }],
+        ...(hit.sourceExecution ? { reusedFrom: hit.sourceExecution } : {}),
+      };
+      Object.assign(cached, presentedRead(call.name, ownership, turn, cached, hit.sourceExecution ?? null));
+      ctx.reuse.set(key, { record: cached, always: false });
       ctx.cacheHits += 1;
       ctx.trace.push({ tool: call.name, owner: ownership.owner, ok: true, cached: true, ms: 0 });
       // A cached read he asked to see is rendered exactly as a fresh one, here and in
       // delegated workflow reporting.
-      const cached: ExecutionRecord = { operation: call.name, content: hit.result, status: "completed", outcomes: [] };
-      Object.assign(cached, presentedRead(call.name, ownership, turn, cached, operationId));
-      noteWorkflowToolRun(ctx, { tool: call.name, ok: true, ...cached });
+      noteJobRecord(ctx, cached);
       console.log(`agent dispatch: cache hit actor=${ctx.actor} capability=${call.name} key=${hit.cacheKey}`);
       return cached;
     }
@@ -630,27 +685,26 @@ async function runCall(
   const askChat = turn.confirmation?.chatId ?? ctx.chatId;
   const askMark = cacheable ? contactQuestionMark(askChat) : 0;
 
+  // Every execution has its own row, which ends with its evidence (evidence.ts).
   let taskId: string | undefined;
-  if (!ctx.skipRecord) {
-    try {
-      ensureWorkflow(ctx);
-      taskId = beginInlineTask({
-        workflowId: ctx.workflowId!,
-        correlationId: ctx.correlationId!,
-        parentTaskId: ctx.parentTaskId,
-        agentId: ownership.owner,
-        capability: call.name,
-        input,
-        authRef: ctx.grant?.ref,
-        depth: ctx.depth,
-        leaseOwner: WORKER_ID,
-        leaseMs: INLINE_LEASE_MS,
-      });
-    } catch (error) {
-      // The record is for the audit trail. Losing it must not lose the answer.
-      const errorType = error instanceof Error ? error.name : "UnknownError";
-      console.error(`agent dispatch: record failed (${errorType}).`);
-    }
+  try {
+    ensureWorkflow(ctx);
+    taskId = beginInlineTask({
+      workflowId: ctx.workflowId!,
+      correlationId: ctx.correlationId!,
+      parentTaskId: ctx.parentTaskId,
+      agentId: ownership.owner,
+      capability: call.name,
+      input,
+      authRef: ctx.grant?.ref,
+      depth: ctx.depth,
+      leaseOwner: WORKER_ID,
+      leaseMs: INLINE_LEASE_MS,
+    });
+  } catch (error) {
+    // The row is for the audit trail and stored evidence. Losing it must not lose the answer.
+    const errorType = error instanceof Error ? error.name : "UnknownError";
+    console.error(`agent dispatch: record failed (${errorType}).`);
   }
 
   // A slot in the global scheduler; queued, not refused, when tools are busy.
@@ -813,7 +867,7 @@ async function runCall(
       outcome.emailRecoveryUpdate = { operation: operationId, recovery };
       recordEmailRecovery(ctx.emailTurn, outcome.emailRecoveryUpdate);
       if (recovery.terminal || observation.writes.length > 0) {
-        ctx.emailFailures.set(key, { ...outcome, emailOutcomes: undefined });
+        ctx.reuse.set(key, { record: { ...outcome, emailOutcomes: undefined }, always: true });
       }
     } else if (ok && observation.writes.length > 0) {
       outcome.emailRecoveryUpdate = { operation: operationId, acknowledged: true };
@@ -859,46 +913,32 @@ async function runCall(
   }
   const ms = Date.now() - startedAt;
   if (ok) {
-    ctx.doneCalls.set(key, { content: outcome.content, status: outcome.status, outcomes: outcome.outcomes, executionId: operationId });
-    if (!repeatable) {
-      ctx.doneWrites.set(key, { content: outcome.content, status: outcome.status });
-      // Something changed: this agent's cached reads may no longer be true.
-      invalidateOwner(ownership.owner);
-    }
+    // An email failure already on the map stays what every identical call gets back.
+    if (!ctx.reuse.get(key)?.always) ctx.reuse.set(key, { record: outcome, always: false });
+    // Something changed: this agent's cached reads may no longer be true.
+    if (!repeatable) invalidateOwner(ownership.owner);
   }
   // A read that asked Vishnu "which one?" opened a question; its answer isn't a reusable result.
   if (outcome.status === "completed" && cacheable && !contactQuestionAsked(askChat, askMark)) {
     try {
-      cachePut(call.name, input, outcome.content, ctx.actor);
+      cachePut(call.name, input, outcome.content, ctx.actor, operationId);
     } catch (error) {
       const errorType = error instanceof Error ? error.name : "UnknownError";
       console.error(`agent dispatch: cache write failed (${errorType}).`);
     }
   }
   ctx.trace.push({ tool: call.name, owner: ownership.owner, ok, ...(outcome.status === "uncertain" ? { uncertain: true } : {}), ms });
-  noteWorkflowToolRun(ctx, { tool: call.name, ok, ...outcome });
   if (taskId) {
     try {
-      const failed = outcome.isError || (ownership.owner === "email" && !ok);
-      endInlineTask(taskId, {
-        state: failed ? "failed" : "completed",
-        preview: outcome.content.slice(0, PREVIEW_CHARS),
-        ...(failed
-          ? {
-              error: {
-                code: "failed" as const,
-                message: outcome.content.slice(0, PREVIEW_CHARS),
-                retryable: false,
-                uncertain: outcome.status === "uncertain",
-              },
-            }
-          : {}),
-      });
+      // The row's ending and its stored evidence come from the record (D12).
+      endInlineTask(taskId, taskEnding(outcome));
+      outcome.storedAs = taskId;
     } catch (error) {
       const errorType = error instanceof Error ? error.name : "UnknownError";
       console.error(`agent dispatch: record failed (${errorType}).`);
     }
   }
+  noteJobRecord(ctx, outcome);
   console.log(
     `agent dispatch: actor=${ctx.actor} agent=${ownership.owner} capability=${call.name} ok=${ok} ms=${ms}`,
   );

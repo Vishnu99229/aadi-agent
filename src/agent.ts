@@ -9,7 +9,7 @@ import { readFile } from "node:fs/promises";
 import { JOB, noModelMessage } from "./model_settings.js";
 import { contactQuestionAsked, contactQuestionMark } from "./contact_questions.js";
 import { DRAFT_CARD_ONLY } from "./draft_confirm.js";
-import { DECISION_FORMAT, bindsPresentation, callRole, decisionTools, decodeDecision, isAction } from "./turn_decision.js";
+import { DECISION_FORMAT, callRole, decisionTools, decodeDecision, isAction } from "./turn_decision.js";
 import {
   CONVERSATION_SUMMARY_KEY,
   CONVERSATION_SUMMARY_UNTIL_KEY,
@@ -44,22 +44,22 @@ import {
 } from "./agents/dispatch.js";
 import { specialistFor } from "./agents/index.js";
 import { toolOwnership } from "./agents/registry.js";
-import { AgentTaskError, type CapabilityEffect } from "./agents/types.js";
+import { AgentTaskError } from "./agents/types.js";
 import type { ReactionSession } from "./contextual_react.js";
-import { completedLines, completedResources, resolvable, satisfied, type ExecutionStatus, type Outcome } from "./receipt.js";
+import { completedLines, resolvable, satisfied } from "./receipt.js";
 import { isRawPayload } from "./raw_text_guard.js";
-import { clearResolvedRecoveries, emailRecoveryForModel, hasEmailRecovery, recordEmailRecovery, type EmailRecovery } from "./email_recovery.js";
+import { emailRecoveryForModel } from "./email_recovery.js";
 import {
-  addEmailOutcomes, addOwnerQuestion, addOwnerView, composeEmailOutcomes, currentEmailTurn, dropConfirmation, hasEmailOutcomeLines, newEmailTurn,
-  noteConfirmation, noteNoticeKind, ownerVisibleOutcomes, renderEmailOutcomes, withEmailTurn, type ComposedEmailReply,
-  holdChoices, noteSettled, noteUnanswered, type OwnerQuestion, type OwnerView,
+  addOwnerQuestion, composeEmailOutcomes, currentEmailTurn, hasEmailOutcomeLines, newEmailTurn,
+  noteUnanswered, ownerVisibleOutcomes, renderEmailOutcomes, withEmailTurn, type ComposedEmailReply,
 } from "./email_outcomes.js";
 import { currentCorrelation } from "./execution_trace.js";
-import { authoredSpan, normalizeSpans, spansLength, wholeSpan, type ExecutionRef, type ReplySpan, type SpanKind } from "./provenance.js";
-import { failureLine, isSilentTool, markRetried, stillUnfinished, type TurnTool } from "./turn_outcomes.js";
+import { authoredSpan, normalizeSpans, spansLength, wholeSpan, type ReplySpan } from "./provenance.js";
+import { isSilentTool, stillUnfinished, type TurnTool } from "./turn_outcomes.js";
 import { acceptsRetryLink, retryRecordArgument } from "./tool_executions.js";
 import { FORMAT_PROBLEM_TEXT } from "./raw_text_guard.js";
-import type { WorkflowToolRun } from "./agents/dispatch.js";
+import type { ExecutionRecord } from "./agents/dispatch.js";
+import { reportRecord } from "./turn_records.js";
 import {
   parseSearchSources,
   replyCitationParts,
@@ -184,10 +184,10 @@ export interface MetaToolResult {
   /** End the loop now with this as the reply. */
   stop?: string;
   /**
-   * Tools that other agents ran while carrying this out. They are this turn's
+   * The records of what other agents ran while carrying this out. They are this turn's
    * records exactly as if called here, for the turn's code-written outcome lines.
    */
-  toolsRun?: readonly WorkflowToolRun[];
+  records?: readonly ExecutionRecord[];
   /** The work is paused for Vishnu's answer or still running elsewhere. */
   deferred?: boolean;
 }
@@ -291,33 +291,19 @@ interface ToolScope {
   widen: () => void;
   narrow: (target: { agentId: string; metaTools: readonly MetaTool[] }) => void;
   stop: (reply: string) => void;
-  /** Records tools that ran on this loop's behalf inside a delegated job. */
-  credit: (runs: readonly WorkflowToolRun[]) => void;
+  /** Reports the records of what ran on this loop's behalf inside a delegated job. */
+  credit: (records: readonly ExecutionRecord[]) => void;
 }
 
 type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
-  emailRecovery?: EmailRecovery;
-  delegatedRuns?: readonly WorkflowToolRun[];
-  /** Turn-wide execution identity of the call (not the provider tool-call id). */
-  executionId?: string;
-  /** Earlier executions this completed call resolved, as the dispatcher established them. */
-  resolves?: string[];
+  /** The call's execution record, from the dispatcher. Absent for a meta tool. */
+  record?: ExecutionRecord;
+  /** The records of a delegated job a meta tool ran. */
+  delegated?: readonly ExecutionRecord[];
   /** A failed or refused call a later call may link to with retry_of: the record-id argument it must keep. */
   retryLink?: string;
-  /** Ids of the outcomes the tool's write recorded (deliveries, cards). */
-  recordIds?: string[];
   /** What code already showed Vishnu for this call's writes (its card, its outcome line). */
   shownToOwner?: string[];
-  /** Earlier completed outcomes this call undid (withdrawConfirmation). */
-  withdrawn?: string[];
-  /** How the call ended: combine() over its outcomes (receipt.ts). Absent for a meta tool. */
-  status?: ExecutionStatus;
-  /** What the call did and did not do, as it stated them. Never sent to the model. */
-  outcomes?: readonly Outcome[];
-  /** What the owner must answer before the call can go on, from its records. */
-  ownerQuestions?: readonly OwnerQuestion[];
-  /** A verified read he asked to see. */
-  ownerViews?: readonly OwnerView[];
 };
 
 /**
@@ -325,11 +311,14 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
  * always comes from the journal, independent of this model context.
  */
 function toolResultForModel(result: AgentToolResult): LlmMessage {
-  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, retryLink, shownToOwner, status: _status, outcomes: _outcomes, withdrawn: _withdrawn, ownerQuestions: _questions, ownerViews: _views, ...raw } = result;
+  const { record, delegated, retryLink, shownToOwner, ...raw } = result;
+  const emailRecovery = record?.emailRecovery;
+  // A reused or joined call's recovery is the execution it was answered from.
+  const executionId = record?.executionId ?? record?.reusedFrom;
   const content = emailRecovery
     ? raw.content.replace(/\bTry again\./gi, "").trim() + emailRecoveryForModel(emailRecovery, executionId)
     : raw.content + (retryLink && executionId ? retryLinkForModel(executionId, retryLink) : "");
-  const delegatedRecoveries = delegatedRuns?.flatMap(run =>
+  const delegatedRecoveries = delegated?.flatMap(run =>
     run.emailRecovery ? [emailRecoveryForModel(run.emailRecovery, run.executionId)] : [],
   ).join("") ?? "";
   const shown = shownToOwner && shownToOwner.length > 0
@@ -372,15 +361,15 @@ async function runTool(
       if (result.stop !== undefined) {
         state.stop(result.stop);
       }
-      if (result.toolsRun && result.toolsRun.length > 0) {
-        state.credit(result.toolsRun);
+      if (result.records && result.records.length > 0) {
+        state.credit(result.records);
       }
-      const delegatedShown = ownerVisibleOutcomes((result.toolsRun ?? []).flatMap((run) => run.emailOutcomes ?? []));
+      const delegatedShown = ownerVisibleOutcomes((result.records ?? []).flatMap((run) => run.emailOutcomes ?? []));
       return {
         role: "tool",
         toolCallId: call.id,
         content: result.content,
-        delegatedRuns: result.toolsRun,
+        delegated: result.records,
         ...(delegatedShown.length > 0 ? { shownToOwner: delegatedShown } : {}),
         ...(result.isError ? { isError: true } : {}),
       };
@@ -400,17 +389,9 @@ async function runTool(
     role: "tool",
     toolCallId: call.id,
     content: outcome.content,
-    status: outcome.status,
-    outcomes: outcome.outcomes,
-    ...(outcome.executionId ? { executionId: outcome.executionId } : {}),
-    ...(outcome.resolves?.length ? { resolves: outcome.resolves } : {}),
+    record: outcome,
     ...(retryLink ? { retryLink } : {}),
-    ...(outcome.emailRecovery ? { emailRecovery: outcome.emailRecovery } : {}),
-    ...(outcome.emailOutcomes?.length ? { recordIds: outcome.emailOutcomes.map((item) => item.id) } : {}),
     ...(shown.length > 0 ? { shownToOwner: shown } : {}),
-    ...(outcome.withdrawn?.length ? { withdrawn: outcome.withdrawn } : {}),
-    ...(outcome.ownerQuestions?.length ? { ownerQuestions: outcome.ownerQuestions } : {}),
-    ...(outcome.ownerViews?.length ? { ownerViews: outcome.ownerViews } : {}),
     ...(outcome.isError ? { isError: true } : {}),
   };
 }
@@ -946,7 +927,6 @@ async function runAgentLoop(
   const task = options.task ?? "chat";
   const startedAt = Date.now();
   let effort = resolved.effort;
-  const toolsUsed = new Set<string>();
   const guardText = options.guardText ?? userText;
   const defaults = defaultToolNames(config.sendOnCommandEnabled);
   const ownScope: readonly string[] | undefined =
@@ -1033,36 +1013,12 @@ async function runAgentLoop(
     stop: (reply) => {
       stoppedReply = reply;
     },
-    credit: (runs) => {
-      for (const run of runs) {
-        if (run.emailOutcomes) {
-          addEmailOutcomes(run.emailOutcomes.filter(outcome => outcome.recordedAt >= turnContext.emailTurn.startedAt));
-        }
-        if (run.emailRecoveryUpdate) recordEmailRecovery(turnContext.emailTurn, run.emailRecoveryUpdate);
-        // What the delegated call noted travels with its record: its job may have run on a
-        // journal of its own.
-        for (const note of run.notes ?? []) {
-          turnContext.emailTurn.notices.add(note.text);
-          if (note.kind) noteNoticeKind(turnContext.emailTurn, note.text, note.kind);
-        }
-        // An earlier run's failure that this run resolved (its dispatcher already cleared it
-        // in the delegated journal) is cleared here too, so it is not shown as unfinished.
-        if (run.resolves?.length && hasEmailRecovery(run.tool)) clearResolvedRecoveries(turnContext.emailTurn, run.resolves);
-        toolsUsed.add(run.tool);
-        noteToolReceipt({
-          name: run.tool, status: run.status, outcomes: run.outcomes, content: run.content,
-          executionId: run.executionId,
-          resolves: run.resolves,
-          withdrawn: run.withdrawn,
-          recovery: run.emailRecovery,
-          recordIds: run.emailOutcomes?.map((item) => item.id),
-          asksOwner: !!run.ownerQuestions?.length,
-          report: run.report === true,
-          effect: run.effect,
+    credit: (records) => {
+      for (const record of records) {
+        reportRecord(turnContext.emailTurn, record, {
+          tools: turnTools, latch: ownership, origin: replyOrigin(options), report: record.report === true, delegated: true,
+          since: turnContext.emailTurn.startedAt,
         });
-        // The records a delegated call offered him are held for this turn too: a later
-        // call here on one of them is held, not run (email_outcomes.holdForOwnerChoice).
-        for (const question of run.ownerQuestions ?? []) holdChoices(turnContext.emailTurn, question);
       }
     },
   };
@@ -1159,117 +1115,6 @@ async function runAgentLoop(
   // model says so; composeEmailOutcomes reports it otherwise, however the turn ends.
   if (ownership) ownership.coverage ??= "unknown";
   const turnTools: TurnTool[] = ownership?.tools ?? [];
-  function noteToolReceipt(call: {
-    name: string;
-    /** combine() over the call's outcomes. */
-    status: ExecutionStatus;
-    /** What the call stated: completed changes, and each outcome other than one. */
-    outcomes: readonly Outcome[];
-    content?: string;
-    /** The dispatcher's execution id for the call. */
-    executionId?: string;
-    /** Earlier executions this call resolved, as the dispatcher established them. */
-    resolves?: readonly string[];
-    /** Earlier completed outcomes this call undid (withdrawConfirmation). */
-    withdrawn?: readonly string[];
-    recovery?: EmailRecovery;
-    recordIds?: readonly string[];
-    /** The call stopped to ask him (a choice or a missing value) and changed nothing. */
-    asksOwner?: boolean;
-    /** The call was a terminal report he asked to see (callRole), not a lookup. */
-    report?: boolean;
-    /** A capability's own run (not a tool): its declared effect (dispatch.noteCapabilityRun). */
-    effect?: CapabilityEffect;
-  }): void {
-    const effect = toolOwnership(call.name)?.effect ?? call.effect;
-    const { status } = call;
-    // A call that stopped to ask him, or that is held because its target is among the
-    // records he is choosing between, changed nothing and failed nothing: the question is shown.
-    const stated = call.outcomes.filter(item => !item.gate);
-    const waits = (call.asksOwner || (stated.length > 0 && stated.every(item => item.waitsOnChoice))) && status === "declined";
-    const tool: TurnTool = {
-      name: call.name,
-      effect: effect ?? (metaTools.has(call.name) ? "task" : "unknown"),
-      status,
-      records: [...(call.recordIds ?? [])],
-      ...(call.executionId ? { executionId: call.executionId } : {}),
-      ...(waits ? { waitsOnOwner: true as const } : {}),
-    };
-    // A call that left its record as asked withdraws the line only for the earlier calls the
-    // dispatcher found it resolved: the same operation on the same target (an identical
-    // re-run, or a validated retry_of link, which for an email write may name one refused on
-    // its arguments before it reached any target). Another call of the same tool that it did
-    // not link keeps its line, and so does an uncertain one. A line still stands while
-    // another unfinished call shares it.
-    // Email writes' lines are recoveries, which the dispatcher already cleared.
-    if (satisfied(status)) {
-      for (const earlier of markRetried(turnTools, { name: call.name, executionId: call.executionId, resolves: call.resolves })) {
-        const line = failureLine(earlier);
-        if (line && !hasEmailRecovery(earlier.name) && !turnTools.some((other) => other !== earlier && stillUnfinished(other) && failureLine(other) === line)) {
-          turnContext.emailTurn.notices.delete(line);
-        }
-        console.log(`agent loop: ${earlier.name} failure resolved by a linked call`);
-      }
-    }
-    if (!isSilentTool(call.name) && call.name !== "answer_contact_question") turnTools.push(tool);
-    const confirmation = completedLines(call.outcomes);
-    // The shared rule (turn_decision.callRole): a mutation or a terminal report binds the
-    // turn's presentation; a lookup for the model's own answer leaves it open. Nothing
-    // here ever clears the latch.
-    // A capability's own write is a mutation too, though no tool by its name is registered.
-    if (ownership && (bindsPresentation(callRole(call.name, call.report === true)) || (call.effect !== undefined && call.effect !== "read"))) {
-      ownership.locked = true;
-      if (status === "pending_approval" && !call.recordIds?.length && !call.recovery?.scheduleId) {
-        ownership.pendingApproval = true;
-      }
-      if (isAction(call.name) && status === "completed" && !call.recordIds?.length && !confirmation && call.executionId) {
-        ownership.unverified = true;
-      }
-    }
-    // What the tool stated other than a completed change, each in its own code-written line:
-    // a held or pending step, a no-op, a refusal or a failure. Never a receipt.
-    const execution: ExecutionRef | undefined = call.executionId
-      ? { executionId: call.executionId, operation: call.name, source: "tool", origin: replyOrigin(options), resource: null }
-      : undefined;
-    let specific = false;
-    for (const item of call.outcomes) {
-      if (item.state === "completed" || !item.line || isSilentTool(call.name)) continue;
-      const kind: SpanKind = item.state === "pending_approval" || item.waitsOnChoice ? "pending"
-        : item.state === "unchanged" ? "statement" : item.state === "uncertain" ? "uncertain" : "failed";
-      noteSettled(turnContext.emailTurn, item.line, kind, execution && {
-        ...execution, ...(item.resource ? { resource: item.resource } : {}), state: item.waitsOnChoice ? "input_required" : item.state,
-      });
-      if (kind === "failed" || kind === "uncertain" || item.waitsOnChoice) specific = true;
-    }
-    if (effect && effect !== "read" && stillUnfinished(tool) && !waits && !call.recovery && !specific) {
-      // A write that did not finish gets its line from the records, in plain words; the
-      // tool's own text (an exception, a tool name) stays in the log. Email write failures
-      // live in recoveries (keyed by execution), never also in the unkeyed notices set.
-      const line = failureLine(tool);
-      console.log(`agent loop: ${call.name} did not finish status=${status}: ${(call.content ?? "").replace(/\s+/g, " ").slice(0, 200)}`);
-      if (line) {
-        turnContext.emailTurn.notices.add(line);
-        noteNoticeKind(turnContext.emailTurn, line, status === "uncertain" ? "uncertain" : status === "partial" ? "partial" : "failed");
-      }
-    }
-    if (effect && effect !== "read" && (status === "completed" || status === "partial") && !call.recovery) {
-      turnContext.emailTurn.changed.add(call.name);
-    }
-    // A completed change, as its own record puts it: shown once, above the reply.
-    if (confirmation && !isSilentTool(call.name)) {
-      const resources = completedResources(call.outcomes);
-      noteConfirmation(turnContext.emailTurn, confirmation, call.executionId ? {
-        executionId: call.executionId, operation: call.name, source: "tool", origin: replyOrigin(options),
-        resource: resources.length ? resources.join(" ") : null,
-      } : undefined);
-    }
-    // A change a later call undid (a save merged into an update) is no longer confirmed.
-    if (satisfied(status)) {
-      for (const line of call.withdrawn ?? []) {
-        dropConfirmation(turnContext.emailTurn, line);
-      }
-    }
-  }
   let searchSources: SearchHit[] = [];
   /** The official release pages a release check read. They are cited ahead of search hits. */
   let releaseSources: SearchHit[] = [];
@@ -1350,9 +1195,6 @@ async function runAgentLoop(
     turnContext.suppressRepeat = response.servedBy !== undefined && response.servedBy !== primaryKey;
 
     const calledTools = response.toolCalls.map((call) => call.name);
-    for (const name of calledTools) {
-      toolsUsed.add(name);
-    }
     spentUsd += response.usage.estimatedCostUsd;
     if (report && response.queueMs) {
       report.queueMs = (report.queueMs ?? 0) + response.queueMs;
@@ -1468,25 +1310,16 @@ async function runAgentLoop(
       for (let i = 0; i < clientToolCalls.length; i += 1) {
         const call = clientToolCalls[i]!;
         const result = toolResults[i]!;
-        // Meta calls can fail, but their text can never confer completion.
-        const status: ExecutionStatus = result.status ?? (result.isError ? "failed" : "completed");
+        // A meta call is not an execution: it can fail, but its text never confers completion.
+        const record: ExecutionRecord = result.record ?? {
+          operation: call.name, content: result.content, outcomes: [], status: result.isError ? "failed" : "completed",
+        };
+        const status = record.status;
         const success = satisfied(status);
-        noteToolReceipt({
-          name: call.name, status, outcomes: result.outcomes ?? [], content: result.content,
-          executionId: result.executionId,
-          resolves: result.resolves,
-          withdrawn: result.withdrawn,
-          recovery: result.emailRecovery,
-          recordIds: result.recordIds,
-          asksOwner: !!result.ownerQuestions?.length,
-          report: decision.shown.has(call.id),
+        // Every read records its view; only a report he asked to see shows it.
+        reportRecord(journal, record, {
+          tools: turnTools, latch: ownership, origin: replyOrigin(options), report: decision.shown.has(call.id), meta: !result.record,
         });
-        // His own turn: what the call asks him, and the read he asked to see, from records.
-        if (ownership) {
-          for (const question of result.ownerQuestions ?? []) addOwnerQuestion(journal, question);
-          // Every read records its view; only a report he asked to see shows it.
-          if (decision.shown.has(call.id)) for (const view of result.ownerViews ?? []) addOwnerView(journal, view);
-        }
         if (call.name === "web_search" && success) {
           const hits = parseSearchSources(result.content);
           if (hits.length > 0) {

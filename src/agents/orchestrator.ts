@@ -1,6 +1,5 @@
 import { bindsPresentation, callRole, isAction } from "../turn_decision.js";
-import { recordEmailRecovery } from "../email_recovery.js";
-import { completedLines, completedResources, settledForReuse } from "../receipt.js";
+import { settledForReuse } from "../receipt.js";
 import { trace } from "../execution_trace.js";
 import { executionBudget, milliseconds, waitForRead } from "../execution_budget.js";
 import { runDetachedJob } from "../scheduler.js";
@@ -20,10 +19,12 @@ import {
   type TaskSummary,
   type WorkflowSummary,
 } from "./engine.js";
-import type { WorkflowToolRun } from "./dispatch.js";
+import type { ExecutionRecord } from "./dispatch.js";
+import { reportRecord } from "../turn_records.js";
+import { evidenceDelivered } from "./evidence.js";
 import {
-  addEmailOutcomes, addOwnerQuestion, addOwnerView, composeEmailOutcomes, currentEmailTurn, dropConfirmation,
-  hasOwnerQuestion, hasOwnerView, holdChoices, newEmailTurn, noteConfirmation, noteNoticeKind, noteSettled, noteUnanswered, validOwnerQuestion, withEmailTurn,
+  addOwnerQuestion, addOwnerView, composeEmailOutcomes, currentEmailTurn,
+  hasOwnerQuestion, hasOwnerView, holdChoices, newEmailTurn, noteConfirmation, noteSettled, noteUnanswered, validOwnerQuestion, withEmailTurn,
   type EmailTurnOutcomes, type OwnerQuestion,
 } from "../email_outcomes.js";
 import { normalizeSpans, wholeSpan, type ComposedText, type ExecutionRef } from "../provenance.js";
@@ -257,10 +258,10 @@ function operationalStep(task: Pick<TaskSummary, "agentId" | "capability" | "sta
   return capability.effect !== "read";
 }
 
-function operationalWorkflow(summary: { tasks: readonly Parameters<typeof operationalStep>[0][]; toolsRun?: readonly WorkflowToolRun[] }): boolean {
+function operationalWorkflow(summary: { tasks: readonly Parameters<typeof operationalStep>[0][]; records?: readonly ExecutionRecord[] }): boolean {
   // The shared rule (callRole): a mutation or a report he asked to see binds the
   // presentation. A lookup that served the agent's own analysis does not.
-  return !!summary.toolsRun?.some(run => bindsPresentation(callRole(run.tool, run.report === true))) ||
+  return !!summary.records?.some(run => bindsPresentation(callRole(run.operation, run.report === true))) ||
     summary.tasks.some(operationalStep);
 }
 
@@ -308,13 +309,13 @@ function taskQuestions(task: ReportedTask, asked: readonly OwnerQuestion[], iden
  * spent. A read followed by a change in that task was the basis for the change, so it
  * stays internal.
  */
-function taskRecords(taskId: string, runs: readonly WorkflowToolRun[]) {
+function taskRecords(taskId: string, runs: readonly ExecutionRecord[]) {
   const own = runs.filter(run => run.taskId === taskId);
   const questions = own.flatMap((run, index) =>
-    own.slice(index + 1).some(later => later.tool === run.tool && settledForReuse(later.status)) ? [] : run.ownerQuestions ?? []);
+    own.slice(index + 1).some(later => later.operation === run.operation && settledForReuse(later.status)) ? [] : run.ownerQuestions ?? []);
   // Every read records its view; only a report he asked to see shows it.
   const views = own.flatMap((run, index) =>
-    !run.report || own.slice(index + 1).some(later => isAction(later.tool)) ? [] : run.ownerViews ?? []);
+    !run.report || own.slice(index + 1).some(later => isAction(later.operation)) ? [] : run.ownerViews ?? []);
   return { questions, views };
 }
 
@@ -324,7 +325,7 @@ function taskRecords(taskId: string, runs: readonly WorkflowToolRun[]) {
  * what it showed is not shown again.
  */
 function workflowReport(
-  summary: { tasks: readonly ReportedTask[]; toolsRun?: readonly WorkflowToolRun[]; title?: string; workflowId?: string; state?: string },
+  summary: { tasks: readonly ReportedTask[]; records?: readonly ExecutionRecord[]; title?: string; workflowId?: string; state?: string },
   late = false,
   shown?: EmailTurnOutcomes,
 ): void {
@@ -333,7 +334,7 @@ function workflowReport(
   if (!journal || (!waiting && !operationalWorkflow(summary))) return;
   const report = journal.report ??= { locked: true, tools: [] };
   report.locked = true;
-  const runs = summary.toolsRun ?? [];
+  const runs = summary.records ?? [];
   const ask = (question: OwnerQuestion): void => {
     // The records a delegated choice offers are held here too (holdForOwnerChoice).
     holdChoices(journal, question);
@@ -387,32 +388,15 @@ function workflowReport(
         report.tools.push({ name: "outbox", effect: "read", status: "completed", records: [] });
         if (!buttonsOf(task.output).length && task.text) journal.notices.add(task.text);
       }
-    } else if (operationalStep(task) &&
-        !runs.some(run => run.taskId === task.taskId && (completedLines(run.outcomes) || run.emailOutcomes?.length || run.emailRecovery || run.ownerQuestions?.length))) {
+    } else if (operationalStep(task) && !runs.some(run => run.taskId === task.taskId && (
+      // A change its records state (a reused step's stored evidence may have no line left).
+      (run.effect !== "read" && run.outcomes.some(item => item.state === "completed")) ||
+      run.emailOutcomes?.length || run.emailRecovery || run.ownerQuestions?.length))) {
       journal.notices.add("No external change verified for a workflow step.");
       report.unverified = true;
     }
   }
-  if (!late) return; // Foreground runs go through the normal receipt collector.
-  const resolved = new Set(runs.flatMap(run => run.resolves ?? []));
-  for (const run of runs) {
-    if (run.executionId && resolved.has(run.executionId)) continue;
-    // What each call settled where it happened, in its own line (as the foreground shows it).
-    for (const item of run.outcomes) {
-      if (item.state === "completed" || !item.line || (shown?.settled?.has(item.line) ?? false)) continue;
-      noteSettled(journal, item.line,
-        item.state === "pending_approval" || item.waitsOnChoice ? "pending" : item.state === "unchanged" ? "statement"
-          : item.state === "uncertain" ? "uncertain" : "failed",
-        run.executionId ? { executionId: run.executionId, operation: run.tool, source: "tool", origin: null, resource: item.resource ?? null } : undefined);
-    }
-    if (run.emailRecoveryUpdate) recordEmailRecovery(journal, run.emailRecoveryUpdate);
-    if (run.status === "uncertain") journal.uncertain = true;
-    // A call that stopped to ask him changed nothing and failed nothing: its question is shown.
-    const stated = run.outcomes.filter(item => !item.gate);
-    const waits = !!run.ownerQuestions?.length || (stated.length > 0 && stated.every(item => item.waitsOnChoice));
-    if ((run.status === "failed" || run.status === "declined" || run.status === "partial") && !waits) report.incomplete = true;
-    if (run.status === "pending_approval") report.pendingApproval = true;
-  }
+  // Each record is reported by its caller through the one route (turn_records.reportRecord).
 }
 
 /** A job title for one report line: one line, bounded. */
@@ -667,43 +651,31 @@ function delegateTool(
         recordLateWorkflow(turnRef?.id, workflowMeasure(late, workflowStartedAt, true));
         const lateJournal = newEmailTurn();
         await withEmailTurn(lateJournal, async () => {
-          addEmailOutcomes((late.toolsRun ?? []).flatMap(run =>
-            run.emailOutcomes?.filter(outcome => !foregroundJournal?.writes.has(outcome.id)) ?? [],
-          ));
-          // Changes the job completed, in the tools' own words; one already shown in the
-          // foreground turn is not shown again.
-          for (const run of late.toolsRun ?? []) {
-            const confirmation = completedLines(run.outcomes);
-            if (confirmation && !foregroundJournal?.confirmations.has(confirmation)) {
-              const resources = completedResources(run.outcomes);
-              noteConfirmation(lateJournal, confirmation, run.executionId ? {
-                executionId: run.executionId, operation: run.tool, source: "tool",
-                origin: turn.confirmation ? `telegram:${turn.confirmation.chatId}:${turn.confirmation.messageId}` : null,
-                resource: resources.length ? resources.join(" ") : null,
-              } : undefined);
-            }
-            if (run.status === "completed" || run.status === "unchanged") {
-              for (const line of run.withdrawn ?? []) dropConfirmation(lateJournal, line);
-            }
-            // What the call noted, unless the foreground turn already showed it.
-            for (const note of run.notes ?? []) {
-              if (foregroundJournal?.notices.has(note.text)) continue;
-              lateJournal.notices.add(note.text);
-              if (note.kind) noteNoticeKind(lateJournal, note.text, note.kind);
-            }
-          }
+          // The job's report, then each of its records through the one route; nothing the
+          // foreground turn already showed him is shown again.
           workflowReport(late, true, foregroundJournal);
+          const tools = lateJournal.report?.tools ?? [];
+          const origin = turn.confirmation ? `telegram:${turn.confirmation.chatId}:${turn.confirmation.messageId}` : null;
+          for (const record of late.records ?? []) {
+            reportRecord(lateJournal, record, {
+              tools, latch: lateJournal.report, origin, report: record.report === true, delegated: true,
+              ...(foregroundJournal ? { shown: foregroundJournal } : {}),
+            });
+          }
           await postCards(late, postCard);
           logUnfinishedSteps(late);
           logLocalStep(late.workflowId, localStepModel(late.workflowId));
           const heading = late.state === "working" ? "That job is waiting for its next step." : "That job finished.";
           const composed = composeEmailOutcomes(lateJournal, `${heading}\n${summaryForOwner(late)}`);
           // The heading is code's; the summary carries the agents' own words.
-          await lateNotifier?.(composed.text, {
+          if (!lateNotifier) return;
+          await lateNotifier(composed.text, {
             text: composed.text,
             statusLength: composed.status?.length,
             spans: normalizeSpans([...composed.prefix, ...wholeSpan(composed.body, "unattributed")]),
           });
+          // Delivered: the stored lines of its records are no longer kept (evidence.ts).
+          evidenceDelivered(lateJournal.records ?? []);
         });
       }, { externalWrites: false }).catch((error: unknown) => {
         const errorType = error instanceof Error ? error.name : "UnknownError";
@@ -746,31 +718,11 @@ function delegateTool(
       return {
         content: `${summaryForModel(finished)}${cards > 0 ? `\n${cards} card(s) with buttons were posted to Vishnu.` : ""}`,
         isError: finished.tasks.every((task) => task.state === "failed" || task.state === "rejected"),
-        toolsRun: toolsRunIn(finished),
+        records: finished.records,
         deferred: finished.tasks.some((task) => task.state === "input-required" || task.state === "auth-required"),
       };
     },
   };
-}
-
-/**
- * The tools the agents ran for a workflow: the ones a capability called, plus any
- * task that was itself a single tool. Aadi's "did the command run" check counts
- * these as its own, so a job handed to the agents isn't reported as not done.
- */
-function toolsRunIn(summary: WorkflowSummary): WorkflowToolRun[] {
-  const inner = summary.toolsRun ?? [];
-  const direct = summary.tasks
-    .filter((task) => getAgent(task.agentId)?.getCapabilities().find((item) => item.name === task.capability)?.kind === "tool")
-    .filter((task) => !inner.some((run) => run.taskId === task.taskId && run.tool === task.capability))
-    .map((task): WorkflowToolRun => {
-      const state = task.state === "completed" ? "completed" as const : "failed" as const;
-      return {
-        taskId: task.taskId, tool: task.capability, operation: task.capability,
-        ok: state === "completed", status: state, outcomes: [{ state }], content: task.text ?? "",
-      };
-    });
-  return [...inner, ...direct];
 }
 
 /** A paused task keeps the words of the request that started it, for when it resumes. */
@@ -823,7 +775,7 @@ function continueTool(chatId: number | undefined, postCard: CardPoster | undefin
       // The same durable task, re-paused or settled: its question stays tied to its id.
       workflowReport({
         tasks: [{ ...result, agentId: task.agent_id, capability: task.capability }],
-        toolsRun: result.toolsRun,
+        records: result.records,
         title: getWorkflow(task.workflow_id)?.title,
         workflowId: task.workflow_id,
       });
@@ -832,7 +784,7 @@ function continueTool(chatId: number | undefined, postCard: CardPoster | undefin
         await postCard(result.text ?? "", buttons);
       }
       return {
-        toolsRun: result.toolsRun,
+        records: result.records,
         deferred: result.state === "input-required" || result.state === "auth-required",
         content: JSON.stringify({
           task_id: result.taskId,
