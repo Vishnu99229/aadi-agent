@@ -123,12 +123,15 @@ A save to memory is now confirmed with a fixed line ("Saved to memory."). The li
 
 The guard is no longer keyed by tool name. When a choice is offered (`askOwner` with record refs such as `task:12` or `calendar_event:work:<id>`), its records are held on the shared journal. Every tool calls `holdForOwnerChoice(ref, label)` after resolving its target and before changing anything. A held target is skipped with its own line ("Not done yet: … is one of the matches you're choosing between above, so it waits for your answer."). A different target goes ahead. Bulk operations (cancel all scheduled emails, stop several sequences) go ahead for the free targets and state each held one. Delegated questions hold their records in the foreground when the workflow reports.
 
+Addresses are guarded the same way, on the final address. A guest added or swapped in by `change_meeting_attendees` or `add_calendar_attendee` is checked against the held `mailbox:<address>` refs after resolution, whether he gave an address, a contact name or a name matched to an address he gave earlier. Only that address typed in his own message this turn releases the hold. The meeting's other guests and unrelated operations are unaffected.
+
 ### Mixed requests (F4)
 
 Unrestricted prose is not reopened after a turn is locked. Instead:
 
 - A read that presents records (calendar, tasks, reminders, dates, accounts, sales facts, memories, the current time, ignored items) can be marked `show: true` in the decision. When it succeeds, its own result appears as a separately attributed section ("From your calendar:"), bounded at 2,500 characters with a stated cut. Raw payloads are never shown.
-- After any action or shown record the model states `"unanswered": true` or `false`. On `true` the reply says part of the message is not answered here, and the banner says so too. A missing value, or `false` after a read he was not shown that no later change could have used, adds a shorter conditional line saying any written answer is not shown; the banner is unchanged.
+- After any action or shown record the model states `"unanswered": true` or `false`. On `true` the reply says part of the message is not answered here, and the banner says so too. Only an explicit `false`, with no read he was not shown that no later change could have used, marks the reply as covering his whole message (`TurnReport.coverage`).
+- Otherwise the shorter conditional line saying any written answer is not shown is added where every operational reply is finalized (`composeEmailOutcomes`), not in the model's final answer. It therefore also appears when the turn ends without that answer: a terminal email action, an uncertain write, a foreground delegation, a step limit, an error or a chat timeout. The banner is unchanged. A late job notification answers no message and carries no such line.
 - A research step's written result inside an operational workflow is reported as not shown, rather than dropped.
 
 ### Uncertain draft writes (F5)
@@ -166,6 +169,7 @@ No row is expired, replayed or released by code. Bodies and raw addresses are ne
 - `ignore_bill` holds bills by `bill:<id>`, and `ignore_item` holds ignore targets by rule key. The same biller offered by one is not held against the other.
 - A meeting booking that waits on an address choice reports through the email journal's choice line.
 - The reconciliation card scans the latest 25 Gmail drafts for a creation. An older matching draft is not shown, and the owner decides from what is shown.
-- Mixed requests are not guaranteed an answer. Whether a read is shown (`show`) is the model's decision in its single call, and no written answer is delivered beside operational outcomes. A model that wrongly states `"unanswered": false`, having answered from context or from a read made before the last change, loses that part without a notice. A turn that ends on a terminal email action never produces written text, so there is nothing to flag. A model that omits the value on an action-only turn produces the conditional line although nothing was asked.
+- Mixed requests are not guaranteed an answer. Whether a read is shown (`show`) is the model's decision in its single call, and no written answer is delivered beside operational outcomes. A model that wrongly states `"unanswered": false`, having answered from context or from a read made before the last change, loses that part without a notice. A turn that ends without the model's final answer (a terminal email action, an uncertain write, an interruption) has no coverage verdict, so it always carries the conditional line, even when nothing else was asked. The same happens when the model omits the value.
+- `propose_calendar_event` puts its attendees on an approval card. The owner's tap approves the addresses shown there, so the card is not checked against the address hold.
 
 Validation for this change is static inspection and TypeScript compilation only. No automated tests, CI, live provider exercise, merge or deployment are part of this change.

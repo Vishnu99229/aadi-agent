@@ -24,6 +24,16 @@ export interface TurnReport {
   pendingApproval?: boolean;
   partialRead?: boolean;
   unverified?: boolean;
+  /**
+   * Whether this reply to his message is known to cover every part of it. Set "unknown"
+   * by the agent loop on his own turn; only the model's explicit verdict in its final
+   * answer (or a question back to him) makes it "known". An operational reply finalized
+   * while still unknown (a terminal tool exit, an uncertain write, an interrupted or
+   * timed-out turn, a foreground delegation) carries the unanswered fallback notice
+   * (email_outcomes.composeEmailOutcomes). Absent on reports that answer no message,
+   * such as a late job notification.
+   */
+  coverage?: "unknown" | "known";
 }
 
 export type ExecutionState = "requested" | "pending" | "completed" | "failed" |

@@ -1189,6 +1189,9 @@ async function runAgentLoop(
   /** Shared through hand-offs. A delegated goal reports its tools to the owning turn. */
   const journal = turnContext.emailTurn;
   const ownership = options.delegation || options.generator ? undefined : (journal.report ??= { locked: false, tools: [] });
+  // His own turn: whether the reply covers all of his message is not known until the
+  // model says so; composeEmailOutcomes reports it otherwise, however the turn ends.
+  if (ownership) ownership.coverage ??= "unknown";
   const turnTools: TurnTool[] = ownership?.tools ?? [];
   function noteToolReceipt(
     receipt: ToolReceipt,
@@ -1583,6 +1586,9 @@ async function runAgentLoop(
       }
       if (!ownership) return controlledReply(decision.question);
       if (ownership.locked) ownership.deferred = true;
+      // A question back to him before anything ran answers nothing yet, so there is no
+      // separate part to report unanswered.
+      else ownership.coverage = "known";
       // The runtime's own question for the field the model named: never an effect.
       addOwnerQuestion(journal, { kind: "input_required", author: "code", text: decision.question, fields: [decision.field] });
       return controlledReply();
@@ -1590,12 +1596,13 @@ async function runAgentLoop(
     if (ownership && (ownership.locked || journal.writes.size || journal.confirmations.size || journal.recoveries.size || journal.uncertain)) {
       // Presentation is the runtime's: the model's words are not shown. When it said they
       // answer part of his message the records cannot, that part is reported unanswered.
-      // When nothing establishes that they didn't, that is said too, without calling the
-      // turn incomplete.
+      // Only its explicit false, with no unshown lookup, settles coverage; otherwise the
+      // fallback is applied where the reply is finalized (composeEmailOutcomes), as on
+      // every other operational exit.
       if (decision.unanswered) {
         noteUnanswered(journal, "Not answered here: part of your message needs a written answer, which isn't shown next to the outcomes above. Ask it again on its own.");
-      } else if (decision.unanswered !== false || unshownLookup) {
-        journal.notices.add("If your message also asked something that needs a written answer, it isn't answered here. Ask it again on its own.");
+      } else if (decision.unanswered === false && !unshownLookup) {
+        ownership.coverage = "known";
       }
       return controlledReply();
     }

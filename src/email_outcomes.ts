@@ -804,7 +804,25 @@ function statusLine(journal: EmailTurnOutcomes, lines: OutcomeLine[]): OutcomeLi
 }
 
 /** The latch applies again at presentation, including timeouts and delegated turns. */
+/** The unanswered-information fallback, in code's words. */
+export const COVERAGE_NOTICE = "If your message also asked something that needs a written answer, it isn't answered here. Ask it again on its own.";
+
+/**
+ * The one place the fallback is applied: every operational reply to his message is
+ * finalized here, however the turn ended, so it never waits on a model response that may
+ * not come. Nothing is said when the model stated its coverage or a part is already
+ * reported unanswered.
+ */
+function applyCoverageFallback(journal: EmailTurnOutcomes): void {
+  const report = journal.report;
+  if (report?.coverage !== "unknown" || journal.unanswered?.size) return;
+  if (report.locked || journal.writes.size || journal.confirmations.size || journal.recoveries.size || journal.uncertain) {
+    journal.notices.add(COVERAGE_NOTICE);
+  }
+}
+
 export function composeEmailOutcomes(journal: EmailTurnOutcomes, reply: string): ComposedEmailReply {
+  applyCoverageFallback(journal);
   const unchanged: ComposedEmailReply = { text: reply, report: "", body: reply, prefix: [], bodyStart: 0 };
   if (!hasEmailOutcomeLines(journal)) return unchanged;
   const lines = outcomeLines(journal);

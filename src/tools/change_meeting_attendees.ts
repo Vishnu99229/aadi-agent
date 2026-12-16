@@ -127,6 +127,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     notify: values.notify === "all" || values.notify === "external_only" || values.notify === "none" ? values.notify : "default",
     accountId: values.calendar === "work" || values.calendar === "personal" ? values.calendar : undefined,
     confirmation: turn.confirmation,
+    ownerText: turn.userText ?? "",
   });
   // Each stop is stated where it happened: the change itself confirms (confirmAction) or
   // states its no-op in owner_calendar.ts; these are the stops before it.

@@ -62,6 +62,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
       date: typeof values.date === "string" ? values.date : undefined,
       attendeeEmail,
       confirmation: turn.confirmation,
+      ownerText: turn.userText ?? "",
     });
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";

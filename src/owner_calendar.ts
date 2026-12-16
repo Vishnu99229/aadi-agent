@@ -15,7 +15,7 @@ import { routeMiss, type PreRouteResult } from "./pre_route.js";
 import { assertTestSeam } from "./test_seam.js";
 import { confirmAction, declined, failedAction, noChange, toolOutcome, unconfirmedAction } from "./receipt.js";
 import { beforeSending, calendarWriteFailure, NO_RETRY, rejectionReason } from "./calendar_writes.js";
-import { askOwner, holdForOwnerChoice } from "./email_outcomes.js";
+import { askOwner, holdAddressForOwnerChoice, holdForOwnerChoice } from "./email_outcomes.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 
@@ -591,6 +591,8 @@ export interface MeetingAttendeeChange {
   /** The calendar he named, when he named one. */
   accountId?: GoogleAccountId;
   confirmation: { chatId: number; messageId: number } | undefined;
+  /** His own words this turn: only an address typed there releases an address hold. */
+  ownerText?: string;
   now?: Date;
 }
 
@@ -642,6 +644,13 @@ export async function changeMeetingAttendees(input: MeetingAttendeeChange): Prom
     }
     return routeMiss(`I don't have an address for ${name}.`, { scope: "read_only" });
   };
+  // The address guard, on the final address however it was reached (typed, a contact, a
+  // name matched to an address he gave earlier): one he is choosing between is never
+  // invited for him. Only his own words this turn release it.
+  const heldAddress = (email: string): PreRouteResult | undefined => {
+    const text = holdAddressForOwnerChoice(email, input.ownerText);
+    return text ? { kind: "handled", text } : undefined;
+  };
   let next = current.map((person) => ({ ...person }));
   if (edit.op === "remove") {
     const matched = peopleMatching(edit.name, next);
@@ -657,6 +666,8 @@ export async function changeMeetingAttendees(input: MeetingAttendeeChange): Prom
     if ("kind" in person) {
       return person;
     }
+    const addressHeld = heldAddress(person.email);
+    if (addressHeld) return addressHeld;
     if (next.some((item) => item.email === person.email)) {
       const text = `${person.email} is already on ${booked.title}.`;
       return { kind: "handled", text: noChange(text, text) };
@@ -667,6 +678,8 @@ export async function changeMeetingAttendees(input: MeetingAttendeeChange): Prom
     if ("kind" in person) {
       return person;
     }
+    const addressHeld = heldAddress(person.email);
+    if (addressHeld) return addressHeld;
     const matched = peopleMatching(edit.from, next);
     if (matched.length === 0) {
       return routeMiss(`${edit.from} is not on ${booked.title}.`, { scope: "read_only" });
@@ -1179,6 +1192,8 @@ export async function addOwnerCalendarAttendee(input: {
   date?: string;
   attendeeEmail: string;
   confirmation: { chatId: number; messageId: number } | undefined;
+  /** His own words this turn: only an address typed there releases an address hold. */
+  ownerText?: string;
 }): Promise<string> {
   try {
     allowOwnerChatAddAttendee(input.confirmation);
@@ -1219,7 +1234,7 @@ export async function addOwnerCalendarAttendee(input: {
   }
 
   const event = matches[0]!;
-  const held = heldEvent(event);
+  const held = heldEvent(event) ?? holdAddressForOwnerChoice(email, input.ownerText);
   if (held) return held;
   let loaded: { attendees: CalendarAttendee[]; created?: string | null };
   try {
