@@ -1939,9 +1939,8 @@ export async function discardPendingDraftByText(
     if (!outcome.ok) {
       if (outcome.reason === "status_update_failed") {
         recordEmailOutcome(`discard:${action.google_account}:${draftId}`, "Gmail confirmed deletion of the draft.");
-        const journal = currentEmailTurn();
-        if (journal?.report) journal.report.incomplete = true;
-        noteEmailNotice("The approval status could not be updated.");
+        // The deletion is on record; the card's status lagging behind it did not finish.
+        noteEmailNotice("The approval status could not be updated.", "failed");
       }
       return { ok: false, message: discardRefusal(outcome.reason) };
     }

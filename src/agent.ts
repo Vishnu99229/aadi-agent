@@ -51,7 +51,7 @@ import { isRawPayload } from "./raw_text_guard.js";
 import { emailRecoveryForModel } from "./email_recovery.js";
 import {
   addOwnerQuestion, composeEmailOutcomes, currentEmailTurn, hasEmailOutcomeLines, newEmailTurn,
-  noteUnanswered, ownerVisibleOutcomes, renderEmailOutcomes, withEmailTurn, type ComposedEmailReply,
+  noteNoticeKind, ownerVisibleOutcomes, turnIsOperational, TURN_UNFINISHED, renderEmailOutcomes, withEmailTurn, type ComposedEmailReply,
 } from "./email_outcomes.js";
 import { currentCorrelation } from "./execution_trace.js";
 import { authoredSpan, normalizeSpans, spansLength, wholeSpan, type ReplySpan } from "./provenance.js";
@@ -293,6 +293,8 @@ interface ToolScope {
   stop: (reply: string) => void;
   /** Reports the records of what ran on this loop's behalf inside a delegated job. */
   credit: (records: readonly ExecutionRecord[]) => void;
+  /** A delegated job goes on without this loop (still running, or waiting on him). */
+  defer: () => void;
 }
 
 type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
@@ -348,10 +350,8 @@ async function runTool(
     }
     try {
       const result = await meta.handler(call.input, turn);
-      if (result.deferred && state.turnContext.emailTurn.report) {
-        state.turnContext.emailTurn.report.deferred = true;
-        state.turnContext.emailTurn.report.locked = true;
-      }
+      // A job still running or waiting on him: this loop does none of its steps itself.
+      if (result.deferred) state.defer();
       if (result.widen) {
         state.widen();
       }
@@ -397,7 +397,7 @@ async function runTool(
 }
 
 /** Under a reply cut short by a step limit: that it is partial, in his words, not the loop's. */
-const PARTIAL_REPLY_NOTE = "I couldn't get through all of that in one go, so this may be incomplete.";
+const PARTIAL_REPLY_NOTE = TURN_UNFINISHED;
 
 function saveAssistantReply(reply: string, save: boolean, parts?: DiscardReplyPart[], provenance?: StoredProvenance): string {
   if (!save) return reply;
@@ -793,7 +793,11 @@ async function runAgentLoop(
       const scheduleOnly = text === DRAFT_CARD_ONLY && !options.delegation &&
         journal && [...journal.writes.values()].some(write => write.scheduleCard);
       if (text.trim() && !scheduleOnly) {
-        const body = composed?.body === "" ? [] : parts ?? [{ origin: "code" as const, length: reply.length }];
+        // The words shown under the report are the reply's own parts; notes that also carry
+        // delegated agents' written results are model words throughout.
+        const body = composed?.body === "" ? []
+          : composed && composed.body !== reply ? [{ origin: "model" as const, length: composed.body.length }]
+          : parts ?? [{ origin: "code" as const, length: reply.length }];
         const prefix = text.length - body.reduce((sum, part) => sum + part.length, 0);
         // The report keeps its own authors: a model-written question in it stays the model's.
         const head: DiscardReplyPart[] = composed && spansLength(composed.prefix) === prefix
@@ -997,6 +1001,8 @@ async function runAgentLoop(
   const askChatId = (options.delegation?.grant?.confirmation ?? options.sendConfirmation)?.chatId;
   const contactMark = contactQuestionMark(askChatId);
   let widened = false;
+  /** A delegated job this loop started goes on without it: the loop ends after the call. */
+  let jobGoesOn = false;
   let narrowTarget: { agentId: string; metaTools: readonly MetaTool[] } | undefined;
   /** The specialist whose prompt, model and tools the loop runs with now. */
   let activeSpecialist = specialist;
@@ -1016,10 +1022,13 @@ async function runAgentLoop(
     credit: (records) => {
       for (const record of records) {
         reportRecord(turnContext.emailTurn, record, {
-          tools: turnTools, latch: ownership, origin: replyOrigin(options), report: record.report === true, delegated: true,
+          tools: turnTools, presents: !!ownership, origin: replyOrigin(options), report: record.report === true, delegated: true,
           since: turnContext.emailTurn.startedAt,
         });
       }
+    },
+    defer: () => {
+      jobGoesOn = true;
     },
   };
   /** A specialist that needs another domain hands the turn back to Aadi. */
@@ -1110,32 +1119,30 @@ async function runAgentLoop(
   let succeeded = false;
   /** Shared through hand-offs. A delegated goal reports its tools to the owning turn. */
   const journal = turnContext.emailTurn;
-  const ownership = options.delegation || options.generator ? undefined : (journal.report ??= { locked: false, tools: [] });
-  // His own turn: whether the reply covers all of his message is not known until the
-  // model says so; composeEmailOutcomes reports it otherwise, however the turn ends.
-  if (ownership) ownership.coverage ??= "unknown";
+  const ownership = options.delegation || options.generator ? undefined : (journal.report ??= { tools: [] });
   const turnTools: TurnTool[] = ownership?.tools ?? [];
   let searchSources: SearchHit[] = [];
   /** The official release pages a release check read. They are cited ahead of search hits. */
   let releaseSources: SearchHit[] = [];
 
   // Loop health controls reactions and metrics only. Never use it to confirm a write.
-  const turnSucceeded = (): boolean => !ownership?.incomplete && !ownership?.unverified && !journal.uncertain && !journal.unanswered?.size &&
+  const turnSucceeded = (): boolean => !journal.uncertain &&
     turnTools.every(tool => isSilentTool(tool.name) || tool.waitsOnOwner || !stillUnfinished(tool));
-  const controlledReply = (notice?: string, incomplete = false): string => {
+  /**
+   * Ends his turn with no final answer from the model: the report is the reply. A notice
+   * is code's line for him; `unfinished` says his request was not got through.
+   */
+  const reportOnly = (notice?: string, unfinished = false): string => {
     if (!ownership) return saveReply(notice ?? "", saveAssistantMessage);
-    ownership.locked = true;
-    if (incomplete) ownership.incomplete = true;
-    if (notice) journal.notices.add(notice);
-    succeeded = !incomplete && turnSucceeded();
+    if (unfinished && notice) ownership.unfinished = notice;
+    else if (notice) journal.notices.add(notice);
+    succeeded = !unfinished && turnSucceeded();
     return saveReply(DRAFT_CARD_ONLY, saveAssistantMessage);
   };
 
   const maxIterations = Math.max(1, Math.min(MAX_ITERATIONS, options.maxIterations ?? MAX_ITERATIONS));
   /** The model's last words this run: data for Aadi when a delegated goal runs out of steps. */
   let lastModelText = "";
-  /** A read he wasn't shown that no later change could have used: probably to answer him. */
-  let unshownLookup = false;
   let spentUsd = 0;
 
   try {
@@ -1253,20 +1260,13 @@ async function runAgentLoop(
     const decision = decodeDecision(response, iterationTools);
     if (!decision) {
       if (options.delegation) throw new AgentTaskError({ code: "invalid_output", message: FORMAT_PROBLEM_TEXT, retryable: false });
-      return controlledReply(ownership?.locked || response.stopReason === "pause_turn"
+      return reportOnly(turnIsOperational(journal) || response.stopReason === "pause_turn"
         ? PARTIAL_REPLY_NOTE : FORMAT_PROBLEM_TEXT, true);
     }
     if ("calls" in decision) {
       const clientToolCalls = decision.calls;
-      // A read in the same batch as a change, or after the last one, did not inform it.
-      const unshownRead = clientToolCalls.some(call =>
-        !decision.shown.has(call.id) && toolOwnership(call.name)?.effect === "read");
-      if (clientToolCalls.some(call => isAction(call.name))) unshownLookup = unshownRead;
-      else unshownLookup ||= unshownRead;
-      if (ownership && decision.intent !== "conversation") {
-        ownership.locked = true;
-        ownership.requested = decision.intent === "execute";
-      }
+      // If the turn is cut short while these run, a write may have happened (U1).
+      if (ownership) ownership.requested = decision.intent === "execute";
       const taskTools = calledTools.filter((name) => name !== "react_to_message");
       if (taskTools.length > 0) {
         options.reactions?.noteWorking();
@@ -1318,7 +1318,7 @@ async function runAgentLoop(
         const success = satisfied(status);
         // Every read records its view; only a report he asked to see shows it.
         reportRecord(journal, record, {
-          tools: turnTools, latch: ownership, origin: replyOrigin(options), report: decision.shown.has(call.id), meta: !result.record,
+          tools: turnTools, presents: !!ownership, origin: replyOrigin(options), report: decision.shown.has(call.id), meta: !result.record,
         });
         if (call.name === "web_search" && success) {
           const hits = parseSearchSources(result.content);
@@ -1359,17 +1359,21 @@ async function runAgentLoop(
         succeeded = turnSucceeded();
         if (ownership) ownership.requested = false;
         if (ownership && whichPerson) {
-          ownership.deferred = true;
-          return controlledReply(whichPerson.text);
+          // The question is open in the chat: the turn waits on his answer.
+          journal.notices.add(whichPerson.text);
+          noteNoticeKind(journal, whichPerson.text, "pending");
+          return reportOnly();
         }
         // Internal task plumbing (report_result / request_input) and laptop hand-off.
         return saveReply(stoppedReply, saveAssistantMessage, [{ origin: "unattributed", length: stoppedReply.length }]);
       }
       if (ownership) {
         ownership.requested = false;
-        if (decision.terminal || journal.uncertain || ownership.deferred ||
-            (ownership.locked && clientToolCalls.some(call => call.name === "delegate_tasks" || call.name === "continue_task" || call.name === "cancel_task"))) {
-          return controlledReply();
+        // A terminal report, an unconfirmed write or a job that goes on ends the turn; so
+        // does a hand-off in a turn that already acted. No path gains a model call.
+        if (decision.terminal || journal.uncertain || jobGoesOn ||
+            (turnIsOperational(journal) && clientToolCalls.some(call => call.name === "delegate_tasks" || call.name === "continue_task" || call.name === "cancel_task"))) {
+          return reportOnly();
         }
       }
       continue;
@@ -1381,28 +1385,18 @@ async function runAgentLoop(
         report.stoppedBy = "runtime";
         report.stoppedFields = [decision.field];
       }
-      if (!ownership) return controlledReply(decision.question);
-      if (ownership.locked) ownership.deferred = true;
-      // A question back to him before anything ran answers nothing yet, so there is no
-      // separate part to report unanswered.
-      else ownership.coverage = "known";
+      if (!ownership) return reportOnly(decision.question);
+      // A question back to him before anything ran answers nothing yet, so nothing he
+      // asked is missing from the reply.
+      if (!turnIsOperational(journal)) ownership.covered = true;
       // The runtime's own question for the field the model named: never an effect.
       addOwnerQuestion(journal, { kind: "input_required", author: "code", text: decision.question, fields: [decision.field] });
-      return controlledReply();
+      return reportOnly();
     }
-    if (ownership && (ownership.locked || journal.writes.size || journal.confirmations.size || journal.recoveries.size || journal.uncertain)) {
-      // Presentation is the runtime's: the model's words are not shown. When it said they
-      // answer part of his message the records cannot, that part is reported unanswered.
-      // Only its explicit false, with no unshown lookup, settles coverage; otherwise the
-      // fallback is applied where the reply is finalized (composeEmailOutcomes), as on
-      // every other operational exit.
-      if (decision.unanswered) {
-        noteUnanswered(journal, "Not answered here: part of your message needs a written answer, which isn't shown next to the outcomes above. Ask it again on its own.");
-      } else if (decision.unanswered === false && !unshownLookup) {
-        ownership.coverage = "known";
-      }
-      return controlledReply();
-    }
+    // The model's answer goes to the composer, which shows it under the report as notes, or
+    // withholds it, from the records (composeEmailOutcomes). Its explicit false says the
+    // report covers his whole message, so no notice is needed if it is withheld.
+    if (ownership && decision.unanswered === false) ownership.covered = true;
     succeeded = turnSucceeded();
     const { prose, citations } = replyCitationParts(decision.text, releaseSources.length ? releaseSources : searchSources);
     return saveReply(prose + citations, saveAssistantMessage, [
@@ -1424,12 +1418,13 @@ async function runAgentLoop(
       uncertain: turnContext.trace.some((entry) => entry.uncertain),
     });
   }
-  return controlledReply(PARTIAL_REPLY_NOTE, true);
+  return reportOnly(PARTIAL_REPLY_NOTE, true);
   } catch (error) {
     if (ownership && !(error instanceof LocalRunAbort || error instanceof LocalModelUnavailable)) {
-      ownership.incomplete = true;
       if (ownership.requested) journal.uncertain = true;
-      if (!ownership.locked && !turnTools.length) journal.report = undefined;
+      // Nothing to report: the caller says the turn failed in its own words.
+      if (!turnTools.length && !turnIsOperational(journal)) journal.report = undefined;
+      else ownership.unfinished ??= PARTIAL_REPLY_NOTE;
     }
     throw error;
   } finally {
@@ -1443,7 +1438,7 @@ async function runAgentLoop(
     revokeGrant(ownGrant?.ref);
     // A done reaction is itself an assertion. A pending approval, interrupted
     // job or unverified change cannot earn it from a healthy model loop.
-    const done = succeeded && (!ownership?.locked || presentedState?.state === "completed" || presentedState?.state === "read_only");
+    const done = succeeded && (!presentedState || presentedState.state === "completed" || presentedState.state === "read_only" || presentedState.state === "no_action");
     void Promise.resolve(options.reactions?.finish(done)).catch(
       () => undefined,
     );

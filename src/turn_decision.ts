@@ -21,7 +21,7 @@ const questions = {
 export const DECISION_FORMAT = [
   "Select intent on every step. execute = native action calls. query = query_state for email status or other registered reports. Use native lookups for context.",
   "Email mutations, read_draft, show_panel and query_state finish the turn, and code shows the record or outcome. Use more_steps:true when you read to reason, advise or edit: then you answer, or act, yourself. Code reports outcomes.",
-  "After any action your own text is not shown: code reports the outcome. When he also asked to see records a lookup with a show flag returns (his calendar, tasks), call it with show:true and code shows them.",
+  "After any action code reports the outcome first. Your final text is shown below that report, as notes, only when every action completed and nothing waits on him; otherwise it is not shown. Never restate or claim an outcome in it. When he also asked to see records a lookup with a show flag returns (his calendar, tasks), call it with show:true and code shows them.",
   'Without calls return ONLY {"intent":"conversation","text":"natural answer"} or {"intent":"clarify","field":"..."} (field: ' + Object.keys(questions).join(",") + "). After any action or shown record, the conversation object must also carry \"unanswered\": false only when what code shows covers every part of his message, true when any part needs your own words (a question, advice, an explanation, something you looked up).",
 ].join(" ");
 
@@ -33,8 +33,8 @@ export type Decision =
   | { intent: "query"; calls: ToolCall[]; terminal: boolean; shown: Shown }
   | { intent: "conversation"; calls: ToolCall[]; terminal: false; shown: Shown }
   /** unanswered: whether its words answer part of his message that code reports cannot.
-   *  Once presentation is the runtime's the words are not shown, and only an explicit
-   *  false leaves that unsaid; absent means not established. */
+   *  When the words are withheld (the notes rule, email_outcomes.composeEmailOutcomes),
+   *  only an explicit false leaves that unsaid; absent means not established. */
   | { intent: "conversation"; text: string; unanswered?: boolean }
   | { intent: "clarify"; question: string; field: string };
 

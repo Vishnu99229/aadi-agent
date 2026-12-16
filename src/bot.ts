@@ -37,7 +37,7 @@ import { noteRepliedPeople } from "./recipient_facts.js";
 import { draftReadMiss, linkedDraftWriteInProgress } from "./context_draft.js";
 import { routeMiss, type PreRouteResult } from "./pre_route.js";
 import {
-  composeEmailOutcomes, currentEmailTurn, EmailOperationError, newEmailTurn, noteEmailNotice, outcomeShownByCard,
+  composeEmailOutcomes, currentEmailTurn, EmailOperationError, newEmailTurn, noteEmailNotice, outcomeShownByCard, TURN_UNFINISHED,
   turnMayHaveChanged, withEmailTurn, type ComposedEmailReply, type EmailOutcome,
 } from "./email_outcomes.js";
 import { normalizeSpans, receiptText, sliceSpans, wholeSpan, withPresentation, type ReplySpan } from "./provenance.js";
@@ -369,7 +369,8 @@ async function completeChatReply(
       journal.notices.add("An email write was still in progress. Check Gmail or Telegram before any further action.");
     }
     if (journal.report && settled.status !== "ok") {
-      journal.report.incomplete = true;
+      // The turn did not get through his request: reported as an outcome that did not finish.
+      journal.report.unfinished ??= TURN_UNFINISHED;
       if (journal.report.requested) journal.uncertain = true;
     }
     const prose = settled.status === "ok" ? settled.reply : "";

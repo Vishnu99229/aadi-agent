@@ -1,7 +1,7 @@
 import { cardsAwaitingApproval } from "../approvals.js";
 import { config } from "../config.js";
 import { db, listOpenScheduledSends, listSendingScheduledSends, unconfirmedDraftDelivery } from "../db.js";
-import { currentEmailTurn, oneLine, scheduleResultLine, showOwnerView } from "../email_outcomes.js";
+import { oneLine, scheduleResultLine, showOwnerView } from "../email_outcomes.js";
 import { accountsForFilter, type GoogleAccountId } from "../google/auth.js";
 import { gmailClient } from "../google/mail.js";
 import type { LlmTool } from "../llm.js";
@@ -171,10 +171,6 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   // presentation does not render it.
   // Whole, as the state report was always shown: each section is already bounded above.
   showOwnerView({ kind: "records", operation: "query_state", title: "your email records", text });
-  if (turn.displayRead) {
-    const report = currentEmailTurn()?.report;
-    if (report && snapshot.partial) report.partialRead = true;
-  }
   // A view that could not be read failed; one read only in part is some of each (partial).
   if (snapshot.partial) completed(text);
   return snapshot.failed || snapshot.partial ? failedAction(text) : text;

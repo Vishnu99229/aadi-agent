@@ -1,4 +1,4 @@
-import { bindsPresentation, callRole, isAction } from "../turn_decision.js";
+import { isAction } from "../turn_decision.js";
 import { settledForReuse } from "../receipt.js";
 import { trace } from "../execution_trace.js";
 import { executionBudget, milliseconds, waitForRead } from "../execution_budget.js";
@@ -20,11 +20,11 @@ import {
   type WorkflowSummary,
 } from "./engine.js";
 import type { ExecutionRecord } from "./dispatch.js";
-import { reportRecord } from "../turn_records.js";
+import { recordIsLookup, reportRecord } from "../turn_records.js";
 import { evidenceDelivered } from "./evidence.js";
 import {
   addOwnerQuestion, addOwnerView, composeEmailOutcomes, currentEmailTurn,
-  hasOwnerQuestion, hasOwnerView, holdChoices, newEmailTurn, noteConfirmation, noteSettled, noteUnanswered, validOwnerQuestion, withEmailTurn,
+  hasOwnerQuestion, hasOwnerView, holdChoices, newEmailTurn, noteConfirmation, noteNoticeKind, noteSettled, validOwnerQuestion, withEmailTurn,
   type EmailTurnOutcomes, type OwnerQuestion,
 } from "../email_outcomes.js";
 import { normalizeSpans, wholeSpan, type ComposedText, type ExecutionRef } from "../provenance.js";
@@ -209,27 +209,42 @@ const UNFINISHED_REASON: Readonly<Record<TaskError["code"], string>> = {
   failed: "it ran into a problem",
 };
 
+/** A model's or a code's words he may read: not empty, and not raw data. */
+function readable(text: string | undefined): string | undefined {
+  const clean = text?.trim();
+  return clean && !isRawPayload(clean) ? clean : undefined;
+}
+
+/** A step's own written words: a tool capability's text is the tool's raw output, never shown. */
+function writtenText(task: Pick<TaskSummary, "agentId" | "capability" | "state" | "text">): string | undefined {
+  const kind = getAgent(task.agentId)?.manifest.capabilities.find((item) => item.name === task.capability)?.kind;
+  return task.state === "completed" && kind !== "tool" ? readable(task.text) : undefined;
+}
+
 /**
- * What a job that finished after its turn tells Vishnu. A tool capability's text
- * is the tool's raw output, so it is never shown: what it did reaches him as the
- * code-written outcome lines. Text that is raw data is never shown either.
+ * A step's own written result (a research step's answer), labelled with its agent: model
+ * words, for the notes. What a step did reaches him as the code-written outcome lines.
+ */
+function writtenResult(task: Pick<TaskSummary, "agentId" | "capability" | "state" | "text">): string | undefined {
+  const text = writtenText(task);
+  return text ? `${getAgent(task.agentId)?.manifest.name ?? task.agentId}: ${text}` : undefined;
+}
+
+/**
+ * What a job that finished after its turn tells Vishnu when nothing in it is reported by
+ * code (it changed nothing and showed no record): each step's own words. A job that acted
+ * is reported from its records instead (workflowReport), its words as notes.
  */
 export function summaryForOwner(summary: WorkflowSummary): string {
-  if (operationalWorkflow(summary)) return "Only verified changes are reported.";
   return summary.tasks
     .map((task) => {
       const agent = getAgent(task.agentId);
       const label = agent?.manifest.name ?? task.agentId;
-      const kind = agent?.manifest.capabilities.find((item) => item.name === task.capability)?.kind;
-      const shown = (text: string | undefined): string | undefined => {
-        const clean = text?.trim();
-        return clean && !isRawPayload(clean) ? clean : undefined;
-      };
       let body: string;
       if (task.state === "completed") {
-        body = (kind === "tool" ? undefined : shown(task.text)) ?? "No further details recorded.";
+        body = writtenText(task) ?? "No further details recorded.";
       } else if (task.state === "input-required" || task.state === "auth-required") {
-        body = shown(task.inputRequired?.question) ?? "Waiting on you.";
+        body = readable(task.inputRequired?.question) ?? "Waiting on you.";
       } else {
         const reason = task.error ? UNFINISHED_REASON[task.error.code] : task.state === "canceled" ? UNFINISHED_REASON.canceled : undefined;
         body = `Didn't finish${reason ? `: ${reason}` : ""}.${task.error?.uncertain ? " It may have partly run, so please check before trying again." : ""}`;
@@ -256,13 +271,6 @@ function operationalStep(task: Pick<TaskSummary, "agentId" | "capability" | "sta
     });
   }
   return capability.effect !== "read";
-}
-
-function operationalWorkflow(summary: { tasks: readonly Parameters<typeof operationalStep>[0][]; records?: readonly ExecutionRecord[] }): boolean {
-  // The shared rule (callRole): a mutation or a report he asked to see binds the
-  // presentation. A lookup that served the agent's own analysis does not.
-  return !!summary.records?.some(run => bindsPresentation(callRole(run.operation, run.report === true))) ||
-    summary.tasks.some(operationalStep);
 }
 
 type ReportedTask = Pick<TaskSummary, "taskId" | "agentId" | "capability" | "state" | "text" | "output" | "inputRequired" | "error" | "reused">;
@@ -328,11 +336,14 @@ function workflowReport(
   shown?: EmailTurnOutcomes,
 ): void {
   const journal = currentEmailTurn();
-  const waiting = summary.tasks.some(task => task.state === "input-required" || task.state === "auth-required");
-  if (!journal || (!waiting && !operationalWorkflow(summary))) return;
-  const report = journal.report ??= { locked: true, tools: [] };
-  report.locked = true;
   const runs = summary.records ?? [];
+  // Code reports a job that acted or showed him a record (a record that is not a lookup),
+  // or one with a step that waits on him or did not finish. A job that only looked things
+  // up and wrote is its agents' words.
+  const reported = runs.some(run => !recordIsLookup(run, run.report === true)) ||
+    summary.tasks.some(task => task.state !== "completed" || operationalStep(task));
+  if (!journal || !reported) return;
+  const report = journal.report ??= { tools: [] };
   const ask = (question: OwnerQuestion): void => {
     // The records a delegated choice offers are held here too (holdForOwnerChoice).
     holdChoices(journal, question);
@@ -359,29 +370,26 @@ function workflowReport(
       if (!hasOwnerView(shown, view)) addOwnerView(journal, view);
     }
     if (task.state === "auth-required" || task.state === "input-required") {
-      report.deferred = true;
       for (const question of taskQuestions(task, records.questions, identity)) ask(question);
       continue;
     }
     for (const question of records.questions) ask({ ...question, taskId: task.taskId, task: identity });
     if (task.state !== "completed") {
-      report.incomplete = true;
       // Which step did not finish and why, from its durable record: never a fixed sentence.
       const reason = task.error ? UNFINISHED_REASON[task.error.code] : task.state === "canceled" ? UNFINISHED_REASON.canceled : undefined;
       const partly = task.error?.uncertain === true;
       noteSettled(journal,
         `Not finished · ${agent} step${title ? ` of "${title}"` : ""}${reason ? `: ${reason}` : ""}.${partly ? " It may have partly run, so check before trying again." : ""}`,
         partly ? "uncertain" : "failed", execution);
-    } else if (!operationalStep(task) && findCapability(task.agentId, task.capability)?.kind !== "tool" && task.text?.trim()) {
-      // A research step's written result beside reported changes: not shown as prose, and
-      // not silently dropped either.
-      noteUnanswered(journal,
-        `Not shown here: the ${agent} step's written result${title ? ` for "${title}"` : ""}, which isn't shown next to the changes. Ask for it on its own.`,
-        execution);
+    } else if (!operationalStep(task) && writtenResult(task)) {
+      // A research step's written result beside reported changes: model words, shown as
+      // notes under the notes rule (composeEmailOutcomes), never as a record of actions.
+      const note = writtenResult(task)!;
+      if (!journal.agentNotes?.includes(note)) (journal.agentNotes ??= []).push(note);
     } else if (task.agentId === "email" && task.capability === "outbox") {
       if (task.reused) {
-        report.incomplete = true;
-        journal.notices.add("I couldn't verify a current outbox snapshot.");
+        journal.notices.add(OUTBOX_UNVERIFIED);
+        noteNoticeKind(journal, OUTBOX_UNVERIFIED, "failed");
       } else {
         report.tools.push({ name: "outbox", effect: "read", status: "completed", records: [] });
         if (!buttonsOf(task.output).length && task.text) journal.notices.add(task.text);
@@ -390,12 +398,16 @@ function workflowReport(
       // A change its records state (a reused step's stored evidence may have no line left).
       (run.effect !== "read" && run.outcomes.some(item => item.state === "completed")) ||
       run.emailOutcomes?.length || run.emailRecovery || run.ownerQuestions?.length))) {
-      journal.notices.add("No external change verified for a workflow step.");
-      report.unverified = true;
+      journal.notices.add(STEP_UNVERIFIED);
+      noteNoticeKind(journal, STEP_UNVERIFIED, "uncertain");
     }
   }
   // Each record is reported by its caller through the one route (turn_records.reportRecord).
 }
+
+const OUTBOX_UNVERIFIED = "I couldn't verify a current outbox snapshot.";
+const JOB_STILL_RUNNING = "The job is still running. I’ll send its result when it finishes.";
+const STEP_UNVERIFIED = "No external change verified for a workflow step.";
 
 /** A job title for one report line: one line, bounded. */
 function oneLineTitle(title: string): string {
@@ -656,7 +668,7 @@ function delegateTool(
           const origin = turn.confirmation ? `telegram:${turn.confirmation.chatId}:${turn.confirmation.messageId}` : null;
           for (const record of late.records ?? []) {
             reportRecord(lateJournal, record, {
-              tools, latch: lateJournal.report, origin, report: record.report === true, delegated: true,
+              tools, presents: !!lateJournal.report, origin, report: record.report === true, delegated: true,
               ...(foregroundJournal ? { shown: foregroundJournal } : {}),
             });
           }
@@ -664,7 +676,11 @@ function delegateTool(
           logUnfinishedSteps(late);
           logLocalStep(late.workflowId, localStepModel(late.workflowId));
           const heading = late.state === "working" ? "That job is waiting for its next step." : "That job finished.";
-          const composed = composeEmailOutcomes(lateJournal, `${heading}\n${summaryForOwner(late)}`);
+          // A job code reports is its records, its agents' words as notes; one that wrote only
+          // words is those words. Its own words are the only written answer it has.
+          const reported = lateJournal.report;
+          if (reported && !lateJournal.agentNotes?.length) reported.covered = true;
+          const composed = composeEmailOutcomes(lateJournal, reported ? "" : `${heading}\n${summaryForOwner(late)}`);
           // The heading is code's; the summary carries the agents' own words.
           if (!lateNotifier) return;
           await lateNotifier(composed.text, {
@@ -694,7 +710,10 @@ function delegateTool(
         wait.abort();
       }
       if (!finished) {
-        foregroundJournal?.notices.add("The job is still running. I’ll send its result when it finishes.");
+        if (foregroundJournal) {
+          foregroundJournal.notices.add(JOB_STILL_RUNNING);
+          noteNoticeKind(foregroundJournal, JOB_STILL_RUNNING, "pending");
+        }
         if (meter) meter.pending += 1;
         return {
           content:
@@ -817,7 +836,6 @@ function cancelTool(chatId: number | undefined): MetaTool {
       const done = await cancelTask(taskId, "Vishnu dropped it.");
       const journal = currentEmailTurn();
       if (journal?.report) {
-        journal.report.locked = true;
         if (done) {
           noteConfirmation(journal, "Task cancelled.", {
             executionId: null, operation: "cancel_task", source: "tool", origin: null, resource: `task:${taskId}`,

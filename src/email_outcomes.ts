@@ -1,4 +1,4 @@
-import { stillUnfinished, type TurnReport, type ExecutionState } from "./turn_outcomes.js";
+import { failureLine, type TurnReport, type ExecutionState } from "./turn_outcomes.js";
 import type { ExecutionRecord } from "./agents/dispatch.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
@@ -12,7 +12,7 @@ import {
   type EmailRecovery, type EmailRecoveryUpdate,
 } from "./email_recovery.js";
 import { isRawPayload } from "./raw_text_guard.js";
-import { declined, noteProviderAttempt } from "./receipt.js";
+import { combine, declined, noteProviderAttempt, type ExecutionStatus } from "./receipt.js";
 
 /**
  * Which Gmail draft one outcome line is about, and what happened to it. Presentation
@@ -120,8 +120,11 @@ export interface EmailTurnOutcomes {
   held?: Map<string, OwnerQuestion>;
   /** What the report is about, first under the status (a delegated job, by its durable identity). */
   headline?: { text: string; execution?: ExecutionRef };
-  /** Parts of his message this reply does not answer, in code's words. */
-  unanswered?: Map<string, ExecutionRef | undefined>;
+  /**
+   * Delegated agents' own written results (a research step's answer): model words, shown
+   * with the model's notes under the notes rule, never as a record of actions.
+   */
+  agentNotes?: string[];
   onLateOutcome?: (outcome: EmailOutcome) => void;
 }
 
@@ -408,12 +411,6 @@ export function noteSettled(journal: EmailTurnOutcomes, line: string, kind: Span
   if (!settled.has(line)) settled.set(line, { kind, ...(execution ? { execution } : {}) });
 }
 
-/** A part of his message this reply does not answer, in code's words. */
-export function noteUnanswered(journal: EmailTurnOutcomes, line: string, execution?: ExecutionRef): void {
-  const unanswered = journal.unanswered ??= new Map();
-  if (!unanswered.has(line)) unanswered.set(line, execution);
-}
-
 /** A tool's own confirmation of a completed change, with the execution it came from. */
 export function noteConfirmation(journal: EmailTurnOutcomes, line: string, execution?: ExecutionRef): void {
   journal.confirmations.add(line);
@@ -463,7 +460,7 @@ export function emailCardAcknowledgement(
 export function hasEmailOutcomeLines(journal: EmailTurnOutcomes): boolean {
   return !!journal.report || journal.writes.size > 0 || journal.confirmations.size > 0 || journal.notices.size > 0 ||
     journal.recoveries.size > 0 || !!journal.questions?.size || !!journal.views?.size || !!journal.settled?.size ||
-    !!journal.headline || !!journal.unanswered?.size;
+    !!journal.headline;
 }
 
 /** Something this turn may have changed: a recorded write, a write tool that went through, or one still in doubt. */
@@ -679,6 +676,8 @@ function recoveryKind(journal: EmailTurnOutcomes, operation: string, recovery: E
   return "failed";
 }
 
+const CARD_UNVERIFIED = "I couldn't verify the current approval card.";
+
 /** The report lines renderEmailOutcomes has always produced, in the same order. */
 function outcomeLines(journal: EmailTurnOutcomes): OutcomeLine[] {
   const writes = [...journal.writes.values()];
@@ -692,8 +691,8 @@ function outcomeLines(journal: EmailTurnOutcomes): OutcomeLine[] {
       const action = latestDraftAction(draftId, account);
       return action?.status === "pending" && !!action.telegram_message_id;
     } catch {
-      journal.report!.incomplete = true;
-      journal.notices.add("I couldn't verify the current approval card.");
+      journal.notices.add(CARD_UNVERIFIED);
+      noteNoticeKind(journal, CARD_UNVERIFIED, "failed");
       return false;
     }
   }) : presentedOutcomes(ordinary);
@@ -781,99 +780,149 @@ function outcomeLines(journal: EmailTurnOutcomes): OutcomeLine[] {
   // Reads he asked to see, then what he must answer: content and questions, not effects.
   for (const view of journal.views?.values() ?? []) lines.push(...viewLines(view));
   for (const question of journal.questions?.values() ?? []) lines.push(...questionLines(question));
-  // What this reply does not answer, said in code's words rather than dropped.
-  for (const [text, execution] of journal.unanswered ?? []) {
-    lines.push({ text, kind: "statement", ...(execution ? { execution } : {}) });
-  }
+  // The turn itself stopped before the model finished his request.
+  if (journal.report?.unfinished) lines.push({ text: journal.report.unfinished, kind: "failed" });
   return lines;
 }
 
-/** A tool ending normally (including a legacy string result) never mints a receipt.
- * Keep independent outcomes below this summary, including simultaneous failures. */
+/** What a line establishes, as an outcome state: only lines that state one. */
+const LINE_STATE: Partial<Record<SpanKind, ExecutionStatus>> = {
+  receipt: "completed", pending: "pending_approval", failed: "failed", partial: "partial", uncertain: "uncertain",
+};
+
+/**
+ * Whether this turn is operational: it acted, or showed him a record, a question or an
+ * outcome. Then code's report is the record of the turn, and the model's words are only
+ * notes under it (composeEmailOutcomes). Read from the records and their lines.
+ */
+export function turnIsOperational(journal: EmailTurnOutcomes): boolean {
+  const report = journal.report;
+  if (!report) return false;
+  return report.tools.some(tool => !tool.lookup) || journal.writes.size > 0 || journal.confirmations.size > 0 ||
+    journal.notices.size > 0 || journal.recoveries.size > 0 || !!journal.questions?.size || !!journal.views?.size ||
+    !!journal.settled?.size || !!journal.headline || !!journal.agentNotes?.length || journal.uncertain || !!report.unfinished;
+}
+
+/**
+ * The turn's status: combine() over its calls' records and the outcomes its lines state.
+ * A call a later linked call resolved, or one that waits on his answer (its question is
+ * shown), is left out; so is a lookup, when the turn made other calls. An unconfirmed or
+ * in-flight write makes it uncertain.
+ */
+function turnStatus(journal: EmailTurnOutcomes, lines: readonly OutcomeLine[]): ExecutionStatus | undefined {
+  const open = journal.report!.tools.filter(tool => tool.resolvedBy === undefined && !tool.waitsOnOwner);
+  const acting = open.filter(tool => !tool.lookup);
+  const states: ExecutionStatus[] = (acting.length ? acting : open).map(tool => tool.status);
+  for (const line of lines) {
+    const state = LINE_STATE[line.kind];
+    if (state) states.push(state);
+  }
+  if (journal.uncertain || journal.inFlight > 0) states.push("uncertain");
+  return combine(states);
+}
+
+/** The banner: the turn's status in fixed words. Only the linked lines below it are receipts. */
 function statusLine(journal: EmailTurnOutcomes, lines: OutcomeLine[]): OutcomeLine & { state: ExecutionState } {
-  const report = journal.report!;
-  const tools = report.tools;
-  const has = (kind: SpanKind) => lines.some(line => line.kind === kind);
-  const completed = has("receipt");
-  const uncertain = report.unverified || journal.uncertain || journal.inFlight > 0 || has("uncertain") ||
-    tools.some(t => t.status === "uncertain");
+  const tools = journal.report!.tools.filter(tool => tool.resolvedBy === undefined);
+  const status = turnStatus(journal, lines);
+  const completed = lines.some(line => line.kind === "receipt");
   const questions = [...journal.questions?.values() ?? []];
   const asks = questions.some(question => question.kind === "choice" || question.kind === "input_required");
   const approval = questions.some(question => question.kind === "auth_required");
-  const pending = report.pendingApproval || report.deferred || has("pending");
-  const failed = report.incomplete || has("failed") || has("partial") ||
-    tools.some(t => stillUnfinished(t) && !t.waitsOnOwner && journal.recoveries.get(t.executionId ?? "")?.reason !== "approval_required");
-  // Part of his message is not answered here: said under the banner, never "completed" alone.
-  const open = journal.unanswered?.size ? " Part of your message is not answered." : "";
-  // The banner is code-authored. Only the individual linked lines are receipts.
-  if (uncertain) return { state: "uncertain", kind: "uncertain", text: completed ? "⚠ Partly completed. An outcome is uncertain." : "⚠ Outcome uncertain." };
-  if (failed) return completed || has("partial") || report.partialRead
-    ? { state: "partially_completed", kind: "partial", text: "◐ Partly completed." }
-    : { state: "failed", kind: "failed", text: "⚠ Request failed or incomplete." };
+  const write = (state: ExecutionStatus) => tools.some(tool => !tool.lookup && tool.effect !== "read" && tool.effect !== "task" && tool.status === state);
+  if (status === "uncertain") return { state: "uncertain", kind: "uncertain", text: completed ? "⚠ Partly completed. An outcome is uncertain." : "⚠ Outcome uncertain." };
+  if (status === "partial") return { state: "partially_completed", kind: "partial", text: "◐ Partly completed." };
+  if (status === "failed" || status === "declined") {
+    return completed ? { state: "partially_completed", kind: "partial", text: "◐ Partly completed." }
+      : { state: "failed", kind: "failed", text: "⚠ Request failed or incomplete." };
+  }
   // A question is never a result: it says what he must supply, not what happened.
   if (asks) return { state: "input_required", kind: "pending", text: completed ? "◷ Changes recorded. Waiting for your answer." : "◷ Waiting for your answer." };
   if (approval) return { state: "auth_required", kind: "pending", text: completed ? "◷ Changes recorded. Waiting for your go-ahead." : "◷ Waiting for your go-ahead." };
-  if (pending) return { state: "pending", kind: "pending", text: completed ? "◷ Changes recorded. Further action pending." : "◷ Pending." };
-  if (completed) return { state: "completed", kind: "statement", text: `✓ Verified changes below.${open}` };
-  if (report.requested) return { state: "requested", kind: "pending", text: "◷ Action requested. No result yet." };
-  if (tools.some(t => t.effect !== "read" && t.effect !== "task" && t.status === "completed")) {
-    return { state: "uncertain", kind: "uncertain", text: "⚠ No change verified." };
-  }
+  if (status === "pending_approval") return { state: "pending", kind: "pending", text: completed ? "◷ Changes recorded. Further action pending." : "◷ Pending." };
+  if (completed) return { state: "completed", kind: "statement", text: "✓ Verified changes below." };
+  // A write whose record says completed but that stated no line of its own: nothing to show.
+  if (write("completed")) return { state: "uncertain", kind: "uncertain", text: "⚠ No change verified." };
   // Every action this turn settled as needing no change: already as asked.
-  if (tools.some(t => t.effect !== "read" && t.effect !== "task" && t.status === "unchanged")) {
-    return { state: "no_action", kind: "statement", text: `ℹ Nothing needed changing.${open}` };
+  if (write("unchanged")) return { state: "no_action", kind: "statement", text: "ℹ Nothing needed changing." };
+  if (tools.some(tool => tool.effect === "read") || journal.views?.size) {
+    return { state: "read_only", kind: "statement", text: "ℹ Records checked. No changes made." };
   }
-  if (tools.some(t => t.effect === "read") || journal.views?.size) {
-    return { state: "read_only", kind: "statement", text: `ℹ Records checked. No changes made.${open}` };
-  }
-  return { state: "no_action", kind: "statement", text: `ℹ No action performed this turn.${open}` };
+  return { state: "no_action", kind: "statement", text: "ℹ No action performed this turn." };
 }
 
-/** The latch applies again at presentation, including timeouts and delegated turns. */
-/** The unanswered-information fallback, in code's words. */
-export const COVERAGE_NOTICE = "If your message also asked something that needs a written answer, it isn't answered here. Ask it again on its own.";
+/** His request was not got through: the turn stopped before the model finished it. */
+export const TURN_UNFINISHED = "I couldn't get through all of that in one go, so this may be incomplete.";
+
+/** Above the model's words in an operational reply: they explain; the report is the record. */
+export const NOTES_LABEL = "Notes (not a record of actions):";
 
 /**
- * The one place the fallback is applied: every operational reply to his message is
- * finalized here, however the turn ended, so it never waits on a model response that may
- * not come. Nothing is said when the model stated its coverage or a part is already
- * reported unanswered.
+ * When the model's words are not shown and it did not say the report covers his whole
+ * message: what he asked for in words may be missing, said once, in code's words.
  */
-function applyCoverageFallback(journal: EmailTurnOutcomes): void {
-  const report = journal.report;
-  if (report?.coverage !== "unknown" || journal.unanswered?.size) return;
-  if (report.locked || journal.writes.size || journal.confirmations.size || journal.recoveries.size || journal.uncertain) {
-    journal.notices.add(COVERAGE_NOTICE);
-  }
-}
+export const UNANSWERED_NOTICE = "If your message also asked something that needs a written answer, it isn't answered here. Ask it again on its own.";
 
+/** The states under which the model's notes may be shown: everything finished as asked. */
+const NOTES_STATES: ReadonlySet<ExecutionState> = new Set(["completed", "no_action", "read_only"]);
+
+/**
+ * The reply he reads: code's report of the turn's records, then the model's words.
+ * - A turn that did not act (no record binds it): the model's answer follows the banner, as
+ *   written.
+ * - An operational turn: the model's words, and delegated agents' written results, are
+ *   shown below the report under NOTES_LABEL, only when every outcome is completed or
+ *   unchanged and nothing waits on him (no gate, no approval, no question). Otherwise they
+ *   are withheld.
+ * - When an operational turn shows no notes and the model did not say the report covers
+ *   his whole message, UNANSWERED_NOTICE says that a written answer may be missing.
+ * Nothing here reads the model's words for a status.
+ */
 export function composeEmailOutcomes(journal: EmailTurnOutcomes, reply: string): ComposedEmailReply {
-  applyCoverageFallback(journal);
   const unchanged: ComposedEmailReply = { text: reply, report: "", body: reply, prefix: [], bodyStart: 0 };
   if (!hasEmailOutcomeLines(journal)) return unchanged;
+  const operational = turnIsOperational(journal);
   const lines = outcomeLines(journal);
+  const report = journal.report;
+  if (report) {
+    // A lookup that failed beside other calls is left out of the status, and listed.
+    const acting = report.tools.some(tool => !tool.lookup && tool.resolvedBy === undefined);
+    const lookups = acting ? report.tools.filter(tool => tool.lookup && tool.effect === "read" && tool.status !== "completed") : [];
+    const lookupLine = lookups.length ? failureLine(lookups[0]!) : undefined;
+    if (lookupLine) lines.push({ text: lookupLine, kind: "statement" });
+  }
   // A delegated job's identity, from its durable record, directly under the status.
   if (journal.headline) lines.unshift({ text: journal.headline.text, kind: "statement", ...(journal.headline.execution ? { execution: journal.headline.execution } : {}) });
-  const banner = journal.report ? statusLine(journal, lines) : undefined;
+  const banner = report ? statusLine(journal, lines) : undefined;
+  const words = reply === DRAFT_CARD_ONLY ? "" : reply.trim() ? reply : "";
+  const notes = [words, ...journal.agentNotes ?? []].filter(Boolean).join("\n\n");
+  // Not operational, or no report: the reply as written. Operational: notes or nothing.
+  const shown = !report || !operational ? words
+    : notes && banner && NOTES_STATES.has(banner.state) && !journal.questions?.size ? notes : "";
+  if (report && operational && !shown && !report.covered && !report.unfinished) lines.push({ text: UNANSWERED_NOTICE, kind: "statement" });
   if (banner) lines.unshift(banner);
   if (lines.length === 0) return unchanged;
-  const report = lines.map((line) => line.text).join("\n");
-  // The card-only marker means the model had nothing to add: the report is the reply.
-  const controlled = journal.report && (journal.report.locked || journal.writes.size || journal.confirmations.size || journal.recoveries.size || journal.uncertain);
-  const body = controlled || reply === "" || reply === DRAFT_CARD_ONLY ? "" : reply;
+  const labelled = !!shown && !!report && operational;
+  const head = lines.map((line) => line.text).join("\n");
+  const text = shown ? `${head}\n\n${labelled ? `${NOTES_LABEL}\n` : ""}${shown}` : head;
   const spans: ReplySpan[] = [];
   lines.forEach((line, index) => {
     if (index > 0) spans.push({ origin: "code", kind: "statement", length: 1 });
     spans.push({ origin: line.origin ?? "code", kind: line.kind, length: line.text.length, ...(line.execution ? { execution: line.execution } : {}) });
   });
-  if (body) spans.push({ origin: "code", kind: "statement", length: 2 });
+  if (shown) {
+    spans.push({ origin: "code", kind: "statement", length: 2 });
+    if (labelled) spans.push({ origin: "code", kind: "statement", length: NOTES_LABEL.length + 1 });
+  }
+  const bodyStart = text.length - shown.length;
   return {
-    text: body ? `${report}\n\n${body}` : report,
-    report,
+    text,
+    // The code-written head: the report, and the notes label when notes follow.
+    report: text.slice(0, shown ? bodyStart - (labelled ? 1 : 2) : text.length),
     ...(banner ? { status: { state: banner.state, length: banner.text.length } } : {}),
-    body,
+    body: shown,
     prefix: normalizeSpans(spans),
-    bodyStart: body ? report.length + 2 : report.length,
+    bodyStart,
   };
 }
 

@@ -7,31 +7,29 @@
 
 import { didNotFinish, resolvable, type ExecutionStatus } from "./receipt.js";
 
-/** Shared by direct dispatch, specialist handoffs and durable workflow reports.
- * Only the runtime sets these fields. A model decision can request an action
- * but cannot supply its state or clear a previous operational commitment. */
+/**
+ * A turn's report: the calls reported into it, from their records, and what the turn itself
+ * establishes. Only the runtime sets these fields; nothing here decides what is shown; the
+ * composer derives that from the records (email_outcomes.composeEmailOutcomes).
+ */
 export interface TurnReport {
-  locked: boolean;
   tools: TurnTool[];
+  /** An action batch is running: if the turn is cut short now, a write may have happened. */
   requested?: boolean;
-  deferred?: boolean;
-  incomplete?: boolean;
-  pendingApproval?: boolean;
-  partialRead?: boolean;
-  unverified?: boolean;
   /**
-   * Whether this reply to his message is known to cover every part of it. Set "unknown"
-   * by the agent loop on his own turn; only the model's explicit verdict in its final
-   * answer (or a question back to him) makes it "known". An operational reply finalized
-   * while still unknown (a terminal tool exit, an uncertain write, an interrupted or
-   * timed-out turn, a foreground delegation) carries the unanswered fallback notice
-   * (email_outcomes.composeEmailOutcomes). Absent on reports that answer no message,
-   * such as a late job notification.
+   * The turn stopped before the model finished his request (a timeout, an error, a format
+   * problem, a step limit), in code's words: reported as an outcome that did not finish.
    */
-  coverage?: "unknown" | "known";
+  unfinished?: string;
+  /**
+   * Nothing he asked for needs words the report cannot carry: the model's final answer said
+   * what code shows covers his whole message, or he was asked a question before anything
+   * ran. Unset, a turn whose model words are not shown says so (UNANSWERED_NOTICE).
+   */
+  covered?: true;
 }
 
-export type ExecutionState = "requested" | "pending" | "completed" | "failed" |
+export type ExecutionState = "pending" | "completed" | "failed" |
   "partially_completed" | "uncertain" | "read_only" | "no_action" |
   /** Waiting for his answer (a choice or a paused task's question), or his go-ahead. */
   "input_required" | "auth_required";
@@ -47,6 +45,11 @@ export interface TurnTool {
   records: string[];
   /** The dispatcher's execution id for the call, when it ran through the dispatcher. */
   executionId?: string;
+  /**
+   * A read he did not ask to see (turn_decision.callRole "lookup"): context for the model.
+   * In a turn with other calls it is listed but left out of the turn's status.
+   */
+  lookup?: true;
   /**
    * The execution id of a later call that resolved this failed or refused one: the
    * dispatcher established that it completed the same operation on the same target (an

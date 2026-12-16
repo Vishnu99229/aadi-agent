@@ -7,15 +7,16 @@ import {
 import { clearResolvedRecoveries, hasEmailRecovery, recordEmailRecovery } from "./email_recovery.js";
 import type { ExecutionRef, SpanKind } from "./provenance.js";
 import { completedLines, completedResources, satisfied } from "./receipt.js";
-import { bindsPresentation, callRole, isAction } from "./turn_decision.js";
-import { failureLine, isSilentTool, markRetried, stillUnfinished, type TurnReport, type TurnTool } from "./turn_outcomes.js";
+import { bindsPresentation, callRole } from "./turn_decision.js";
+import { failureLine, isSilentTool, markRetried, stillUnfinished, type TurnTool } from "./turn_outcomes.js";
 
 /** Where a record is being reported, and what is already known there. */
 export interface RecordTarget {
   /** The calls reported so far in this loop or report, in order. */
   tools: TurnTool[];
-  /** His own turn's (or a job report's) presentation state, when this journal owns it. */
-  latch?: TurnReport;
+  /** This journal is presented to him (his own turn, or a job's report): what a call asks
+   *  him and the records he asked to see are added to it. */
+  presents?: boolean;
   /** The provenance origin of the lines this record adds. */
   origin: string | null;
   /** The call was a terminal report he asked to see (callRole), not a lookup. */
@@ -33,6 +34,16 @@ export interface RecordTarget {
   since?: number;
   /** A meta tool (delegate_tasks, continue_task, ...): not an execution, so not listed. */
   meta?: boolean;
+}
+
+/**
+ * A record of a read he did not ask to see (turn_decision.callRole "lookup"): context for the
+ * model's own answer, not part of what code reports. A capability's own write (no tool by
+ * its name) is never one.
+ */
+export function recordIsLookup(record: Pick<ExecutionRecord, "operation" | "effect">, report: boolean): boolean {
+  const effect = record.effect ?? toolOwnership(record.operation)?.effect;
+  return !bindsPresentation(callRole(record.operation, report)) && (!!toolOwnership(record.operation) || effect === "read");
 }
 
 /**
@@ -70,6 +81,9 @@ export function reportRecord(journal: EmailTurnOutcomes, record: ExecutionRecord
   // records he is choosing between, changed nothing and failed nothing: the question is shown.
   const stated = outcomes.filter(item => !item.gate);
   const waits = (!!record.ownerQuestions?.length || (stated.length > 0 && stated.every(item => item.waitsOnChoice))) && status === "declined";
+  // A meta call (a hand-off, a delegation) is not an execution: like a lookup, it is listed
+  // but neither binds the report nor counts beside the calls that do.
+  const lookup = at.meta || recordIsLookup(record, at.report);
   const tool: TurnTool = {
     name,
     effect: effect ?? "unknown",
@@ -77,6 +91,7 @@ export function reportRecord(journal: EmailTurnOutcomes, record: ExecutionRecord
     records: recordIds,
     ...(record.executionId ? { executionId: record.executionId } : {}),
     ...(waits ? { waitsOnOwner: true as const } : {}),
+    ...(lookup ? { lookup: true as const } : {}),
   };
   // A call that left its record as asked resolves only the earlier calls the dispatcher
   // found it resolved: the same operation on the same target (an identical re-run, or a
@@ -97,16 +112,6 @@ export function reportRecord(journal: EmailTurnOutcomes, record: ExecutionRecord
   }
   if (!isSilentTool(name) && name !== "answer_contact_question") at.tools.push(tool);
   const confirmation = completedLines(outcomes);
-  // The shared rule (turn_decision.callRole): a mutation or a terminal report binds the
-  // turn's presentation; a lookup for the model's own answer leaves it open. Nothing here
-  // ever clears the latch. A capability's own write is a mutation too, though no tool by
-  // its name is registered.
-  const latch = at.latch;
-  if (latch && (bindsPresentation(callRole(name, at.report)) || (!toolOwnership(name) && effect !== undefined && effect !== "read" && effect !== "task"))) {
-    latch.locked = true;
-    if (status === "pending_approval" && !recordIds.length && !record.emailRecovery?.scheduleId) latch.pendingApproval = true;
-    if (isAction(name) && status === "completed" && !recordIds.length && !confirmation && record.executionId) latch.unverified = true;
-  }
   // What the call stated other than a completed change, each in its own code-written line:
   // a held or pending step, a no-op, a refusal or a failure. Never a receipt.
   const execution: ExecutionRef | undefined = record.executionId
@@ -150,7 +155,7 @@ export function reportRecord(journal: EmailTurnOutcomes, record: ExecutionRecord
     // The records a delegated call offered him are held for this turn too: a later call
     // here on one of them is held, not run (email_outcomes.holdForOwnerChoice).
     for (const question of record.ownerQuestions ?? []) holdChoices(journal, question);
-  } else if (latch) {
+  } else if (at.presents) {
     // His own turn: what the call asks him, and the read he asked to see, from records.
     for (const question of record.ownerQuestions ?? []) addOwnerQuestion(journal, question);
     if (at.report) for (const view of record.ownerViews ?? []) addOwnerView(journal, view);
