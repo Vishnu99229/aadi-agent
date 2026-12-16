@@ -3,7 +3,7 @@ import { config } from "../config.js";
 import type { LlmTool } from "../llm.js";
 import { addOwnerCalendarAttendee } from "../owner_calendar.js";
 import type { ToolTurn } from "./index.js";
-import { declined, failedAction } from "../receipt.js";
+import { declined } from "../receipt.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -56,18 +56,13 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     }
     attendeeEmail = resolved.email;
   }
-  try {
-    return await addOwnerCalendarAttendee({
-      eventTitle,
-      date: typeof values.date === "string" ? values.date : undefined,
-      attendeeEmail,
-      confirmation: turn.confirmation,
-      ownerText: turn.userText ?? "",
-    });
-  } catch (error) {
-    const errorType = error instanceof Error ? error.name : "UnknownError";
-    console.log(`add_calendar_attendee: handler failed (${errorType})`);
-    const message = error instanceof Error ? error.message : String(error);
-    return failedAction(`Failed to add ${attendeeEmail} to ${eventTitle}. Error: ${message}`);
-  }
+  // A throw is classified by its evidence (dispatch.thrownState): once the calendar write was
+  // sent it is uncertain, never "failed" by assumption; before it, what the error establishes.
+  return await addOwnerCalendarAttendee({
+    eventTitle,
+    date: typeof values.date === "string" ? values.date : undefined,
+    attendeeEmail,
+    confirmation: turn.confirmation,
+    ownerText: turn.userText ?? "",
+  });
 }

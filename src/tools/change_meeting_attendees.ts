@@ -140,9 +140,8 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
       askOwner({ kind: "input_required", author: "code", operation: "change_meeting_attendees", fields: ["meeting"],
         text: `Not changed yet: ${result.text}` });
       return declined(`Not changed yet. Vishnu is asked: ${result.text}`);
-    case "refusal": {
-      const text = result.text.startsWith("Not ") ? result.text : `Not changed: ${result.text}`;
-      return declined(text, text);
-    }
+    case "refusal":
+      // Its producer writes the whole line (owner_calendar.changeMeetingAttendees).
+      return declined(result.text, result.text);
   }
 }

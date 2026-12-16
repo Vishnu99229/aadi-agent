@@ -58,7 +58,7 @@ import { holdForVoiceNote, shortCardText } from "./voice_cards.js";
 import type { ToolTurn } from "./tools/index.js";
 import {
   emailCardAcknowledgement, emailProviderWrite, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget, oneLine,
-  recordEmailOutcome, requireWritableEmailTurn,
+  recordEmailOutcome, refuseEmail, requireWritableEmailTurn, type EmailFailureReason,
 } from "./email_outcomes.js";
 import { awaitingApproval, declined } from "./receipt.js";
 import {
@@ -771,22 +771,22 @@ interface SequenceRequest {
 function sequenceRequest(values: SequenceArguments): SequenceRequest | string {
   const { total_steps, step_days, cta, cc_first_only, source = "prospect", preview = false } = values;
   if (source !== "prospect" && source !== "current_send" && source !== "replied_email") {
-    return "Not started: choose a prospect, this turn's send, or the replied-to email.";
+    return refuseEmail("Not started: choose a prospect, this turn's send, or the replied-to email.", "input_needed");
   }
   if (typeof preview !== "boolean" || (cc_first_only !== undefined && typeof cc_first_only !== "boolean")) {
-    return "Not started: preview and cc_first_only must be true or false.";
+    return refuseEmail("Not started: preview and cc_first_only must be true or false.", "input_needed");
   }
   if (total_steps !== undefined && (typeof total_steps !== "number" || !Number.isSafeInteger(total_steps))) {
-    return "Not started: total_steps must be a whole number.";
+    return refuseEmail("Not started: total_steps must be a whole number.", "input_needed");
   }
   if (step_days !== undefined && (typeof step_days !== "number" || !Number.isSafeInteger(step_days))) {
-    return "Not started: step_days must be a whole number.";
+    return refuseEmail("Not started: step_days must be a whole number.", "input_needed");
   }
   if (cta !== undefined && typeof cta !== "string") {
-    return "Not started: provide the call to action as text.";
+    return refuseEmail("Not started: provide the call to action as text.", "input_needed");
   }
   const prospect = typeof values.prospect === "string" ? values.prospect.trim() : "";
-  if (source === "prospect" && !prospect) return WHO;
+  if (source === "prospect" && !prospect) return refuseEmail(WHO, "input_needed");
   const requestedSteps = total_steps ?? 3;
   const followups = Math.max(1, Math.min(FOLLOWUP_LIMIT, requestedSteps));
   const gapDays = step_days === undefined ? null : Math.max(1, Math.min(GAP_LIMIT, step_days));
@@ -880,9 +880,10 @@ async function newestThreadFor(
   target: string,
   selfAddresses: ReadonlySet<string>,
   ownAddress: string,
-): Promise<ThreadAssessment | string> {
+): Promise<ThreadAssessment | { stop: string; reason: EmailFailureReason }> {
+  // A stop is stated by the caller: it may still find Aadi's own record of the thread.
   const safeTarget = target.replaceAll('"', "").replaceAll("\\", "").replaceAll("\n", " ").replaceAll("\r", " ").trim();
-  if (!safeTarget) return WHO;
+  if (!safeTarget) return { stop: WHO, reason: "input_needed" };
   const listed = await gmail.users.messages.list({
     userId: "me",
     q: `in:sent newer_than:${EXPLICIT_LOOKBACK_DAYS}d to:"${safeTarget}"`,
@@ -906,7 +907,7 @@ async function newestThreadFor(
   }
   assessedThreads.sort((left, right) => right.sentAt.getTime() - left.sentAt.getTime());
   if (assessedThreads.length === 0) {
-    return `Not started: I found no email to "${target}" in your work Sent mail from the last ${EXPLICIT_LOOKBACK_DAYS} days.`;
+    return { stop: `Not started: I found no email to "${target}" in your work Sent mail from the last ${EXPLICIT_LOOKBACK_DAYS} days.`, reason: "message_missing" };
   }
   const people = new Map<string, ThreadAssessment>();
   for (const item of assessedThreads) {
@@ -918,7 +919,7 @@ async function newestThreadFor(
     const options = [...people.values()].map(
       (item) => `- ${prospectDisplay(item.prospect!.name, item.prospect!.email)} ('${item.subject}')`,
     );
-    return `Not started: more than one person matches "${target}". Which one?\n${options.join("\n")}`;
+    return { stop: `Not started: more than one person matches "${target}". Which one?\n${options.join("\n")}`, reason: "choice_required" };
   }
   // The newest email decides. If it can't be followed up, say why: never an older one.
   return assessedThreads[0]!;
@@ -982,7 +983,7 @@ async function namedProspect(person: string, turn: CommandTurn): Promise<string 
   if (match.kind === "one") return match.mailbox.email;
   if (match.kind === "many") {
     const options = match.options.map(option => `- ${prospectDisplay(option.name, option.email)}`);
-    return { reply: `Not started: more than one person matches "${person}". Which one?\n${options.join("\n")}` };
+    return { reply: refuseEmail(`Not started: more than one person matches "${person}". Which one?\n${options.join("\n")}`, "choice_required") };
   }
   return person;
 }
@@ -1011,10 +1012,10 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
   const turn = carry.turn;
   const commandKey = carry.commandKey ?? commandKeyOf(turn);
   if (decision.via !== "prospect" && !carry.email) {
-    return UNKNOWN_EMAIL;
+    return refuseEmail(UNKNOWN_EMAIL, "refused");
   }
   if (carry.email && carry.email.account !== "work") {
-    return "Not started: follow-ups only run from your work mailbox.";
+    return refuseEmail("Not started: follow-ups only run from your work mailbox.", "excluded");
   }
   let chosen: ThreadAssessment | undefined;
   let account: LoadedGoogleAccount;
@@ -1030,10 +1031,10 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
         return target.reply;
       }
       const found = await newestThreadFor(gmail, target, selfAddresses, ownAddress);
-      if (typeof found === "string") {
+      if ("stop" in found) {
         const recorded = target.includes("@") ? await recordedThreadFor(gmail, target, selfAddresses, ownAddress) : undefined;
         if (!recorded) {
-          return found;
+          return refuseEmail(found.stop, found.reason);
         }
         chosen = recorded;
       } else {
@@ -1043,13 +1044,13 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
       const message = await gmail.users.messages.get({ userId: "me", id: carry.email!.sentMessageId, format: "minimal" });
       const threadId = message.data.threadId;
       if (!threadId) {
-        return UNKNOWN_EMAIL;
+        return refuseEmail(UNKNOWN_EMAIL, "refused");
       }
       chosen = await assessLive(gmail, threadId, selfAddresses, ownAddress, {
         ignoreSequence: (row) => row.thread_id === threadId && revivable(row),
       });
       if (!chosen) {
-        return UNKNOWN_EMAIL;
+        return refuseEmail(UNKNOWN_EMAIL, "refused");
       }
     }
   } catch (error) {
@@ -1075,7 +1076,7 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
     ));
   }
   const remaining = salesSequenceStepCap() - chosen.facts.manualFollowups;
-  if (remaining < 1) return "Not started: this thread has already reached its follow-up limit.";
+  if (remaining < 1) return refuseEmail("Not started: this thread has already reached its follow-up limit.", "excluded");
   const settings = { ...decision.settings, followups: Math.min(decision.settings.followups, remaining) };
   const threadLimit = settings.followups < decision.settings.followups
     ? `Capped at ${settings.followups} additional follow-ups for this thread.`
@@ -1104,7 +1105,7 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
       ? existing
       : reproposeDeclinedSalesSequence(existing.id);
   if (!row) {
-    return `Not started for ${prospect.email}: ${EXCLUSION_LABELS.prospect_in_sequence}.`;
+    return refuseEmail(`Not started for ${prospect.email}: ${EXCLUSION_LABELS.prospect_in_sequence}.`, "excluded");
   }
   const enrolSettings: EnrolSettings = {
     followups: settings.followups,
@@ -1124,17 +1125,17 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
       deleteProposedSalesSequence(row.id);
     }
     if (outcome.reason === "excluded") {
-      return `Not started for ${prospect.email} ('${chosen.subject}'): ${EXCLUSION_LABELS[outcome.exclusion]}.`;
+      return refuseEmail(`Not started for ${prospect.email} ('${chosen.subject}'): ${EXCLUSION_LABELS[outcome.exclusion]}.`, "excluded");
     }
     if (outcome.reason === "too_many") {
-      return "Not started: the thread reached its follow-up limit while I was checking it.";
+      return refuseEmail("Not started: the thread reached its follow-up limit while I was checking it.", "excluded");
     }
     return outcome.reason === "check_failed"
       ? noteEmailFailure(new EmailOperationError(
         "Not started: I couldn't check that thread. Read the latest sent email before requesting follow-ups.",
         "provider_read_failed", { account: "work", threadId: chosen.threadId, recipient: prospect.email },
       ))
-      : "Not started: that sequence was already started or stopped.";
+      : refuseEmail("Not started: that sequence was already started or stopped.", "already_handled");
   }
   // A card: it holds exactly what was understood, and Start enrols exactly that.
   setProposedSalesSequenceSettings(row.id, {
@@ -1152,12 +1153,12 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
     email_id: carded.original_message_id, subject: carded.subject, intent: decision.action,
   });
   const posted = await sendCommandCard(carry.api, carded, settings);
-  if (posted === "unconfirmed") return "Telegram didn't confirm the Start card. Check Telegram before requesting another card.";
+  if (posted === "unconfirmed") return refuseEmail("Telegram didn't confirm the Start card. Check Telegram before requesting another card.", "write_unconfirmed");
   if (posted === "refused") {
     if (!existing) {
       deleteProposedSalesSequence(row.id);
     }
-    return "Not started: the Start card wasn't posted. No sequence was enrolled.";
+    return refuseEmail("Not started: the Start card wasn't posted. No sequence was enrolled.", "card_not_shown");
   }
   const gap = settings.gapDays ?? config.sequenceStepDays;
   return `Start card sent for ${prospectLabel(carded)}: ${decision.reasons.join("; ")}. Tap Start for ${settingsLine(settings.followups, gap, settings.cta)}. Nothing is enrolled until you tap Start.${threadLimit ? ` ${threadLimit}` : ""}`;
@@ -1201,14 +1202,14 @@ export async function startSequenceFromTool(
   if (request.source === "prospect") return runSequenceRequest(request, carry);
 
   if (request.source === "replied_email") {
-    if (turn.confirmation?.chatId !== config.ownerTelegramId) return UNKNOWN_EMAIL;
+    if (turn.confirmation?.chatId !== config.ownerTelegramId) return refuseEmail(UNKNOWN_EMAIL, "refused");
     const repliedTo = repliedMessageForTurn(turn.confirmation?.chatId, turn.confirmation?.messageId);
-    if (repliedTo === undefined) return UNKNOWN_EMAIL;
+    if (repliedTo === undefined) return refuseEmail(UNKNOWN_EMAIL, "refused");
     const found = emailForTelegramMessage(repliedTo);
     if (found.state !== "sent") {
-      if (found.state === "unsent_draft") return "Not started: that draft has not been sent.";
-      if (found.state === "never_sent") return "Not started: that draft was never sent.";
-      return UNKNOWN_EMAIL;
+      if (found.state === "unsent_draft") return refuseEmail("Not started: that draft has not been sent.", "refused");
+      if (found.state === "never_sent") return refuseEmail("Not started: that draft was never sent.", "draft_closed");
+      return refuseEmail(UNKNOWN_EMAIL, "refused");
     }
     carry.email = found;
     return runSequenceRequest(request, carry, await recipientOf(found.sentMessageId));

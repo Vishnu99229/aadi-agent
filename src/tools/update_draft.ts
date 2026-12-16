@@ -33,7 +33,7 @@ import { composeGreeting, greetingField, greetingNames, parseRecipientNameClaims
 import { photoOnlyRecipients } from "../email_references.js";
 import {
   emailProviderRead, writeGmailDraft, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget,
-  oneLine, outcomeRecipient, recordEmailOutcome,
+  oneLine, outcomeRecipient, recordEmailOutcome, refuseEmail,
 } from "../email_outcomes.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
@@ -127,7 +127,7 @@ function unavailableDraft(draftId: string, account: GoogleAccountId): string | u
   const closed = recordedClosedEmail(linked);
   if (locked) return noteEmailFailure(new EmailOperationError(tooLateText(locked),
     locked.sent ? "draft_closed" : "write_unconfirmed", linked));
-  if (closed?.status === "superseded") return DRAFT_REPLACED;
+  if (closed?.status === "superseded") return refuseEmail(DRAFT_REPLACED, "draft_closed", linked);
   if (closed?.status === "sent" || closed?.status === "discarded") {
     return noteEmailFailure(new EmailOperationError(
       closed.status === "sent" ? "That draft was already sent. Use its thread for a new reply." : "That draft was discarded.",
@@ -201,10 +201,10 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
 
   const changedRecipients = [...toAddressList(values.to), ...toAddressList(values.cc)].flatMap(parseAddressList);
   if ((await photoOnlyRecipients(turn ?? {}, changedRecipients)).size > 0) {
-    return "Not updated: a photo address is available only for a new email with a Send card.";
+    return refuseEmail("Not updated: a photo address is available only for a new email with a Send card.", "refused");
   }
   const draftId = values.draft_id.trim();
-  if (latestDraftAction(draftId)?.status === "superseded") return DRAFT_REPLACED;
+  if (latestDraftAction(draftId)?.status === "superseded") return refuseEmail(DRAFT_REPLACED, "draft_closed", { draftId });
   const hintedAccount = latestDraftAction(draftId)?.google_account ?? accountBoundToDraft(draftId);
   // The email this draft was scheduled as may already be going out, or gone. Its history
   // stays as sent: say so before reading or changing the draft.

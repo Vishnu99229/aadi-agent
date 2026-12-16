@@ -245,16 +245,3 @@ export async function runStatedBody<T>(run: () => Promise<T>): Promise<{ stated:
     return { error, stated: statedOf() };
   }
 }
-
-/**
- * The state of a plain-text result from a tool that states nothing yet: the historical
- * convention, where "Not …", "Tool failed…" and "Unknown tool…" mean nothing was done.
- * Only for the returns not yet converted to stated outcomes (plan step 6 removes it). A
- * tool whose registry contract is "stated" is never read this way.
- */
-export function legacyToolStatus(content: string): OutcomeState {
-  const text = content.trim();
-  if (!text || /^Tool failed/i.test(text)) return "failed";
-  if (/^Not\s/i.test(text) || /^Unknown tool/i.test(text)) return "declined";
-  return "completed";
-}

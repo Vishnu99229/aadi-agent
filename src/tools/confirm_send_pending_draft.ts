@@ -8,7 +8,7 @@ import {
 import { recordDraftSendForSequence } from "../command_email.js";
 import { repliedMessageForTurn } from "../email_references.js";
 import type { ToolTurn } from "./index.js";
-import { EmailOperationError, noteEmailFailure } from "../email_outcomes.js";
+import { refuseEmail } from "../email_outcomes.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -62,7 +62,7 @@ const DRAFTING_TOOLS = new Set([
 
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   if (!turn.confirmation || turn.ownTurn !== true || turn.confirmation.chatId !== config.ownerTelegramId) {
-    return "Not sent: only Vishnu's own message in the approval chat can confirm a send.";
+    return refuseEmail("Not sent: only Vishnu's own message in the approval chat can confirm a send.", "not_authorized");
   }
   const closed = sentEmailBoundary(turn);
   if (closed) return closed;
@@ -72,21 +72,20 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
       : "";
   // A later step only for "edit it and send it": the same draft he just had changed.
   if (turn.iteration !== 1 && editedThisTurn.get(turnKey(turn.confirmation))?.draftId !== draftId) {
-    return "Not sent: a send must be confirmed by Vishnu's message before anything else is read. Ask him to confirm again.";
+    return refuseEmail("Not sent: a send must be confirmed by Vishnu's message before anything else is read. Ask him to confirm again.", "input_needed");
   }
   if (turn.calledTools.some((name) => DRAFTING_TOOLS.has(name))) {
-    return "Not sent: a draft is being written or changed in this same step. Show it to Vishnu and let him confirm.";
+    return refuseEmail("Not sent: a draft is being written or changed in this same step. Show it to Vishnu and let him confirm.", "refused");
   }
   const replyToMessageId = repliedMessageForTurn(turn.confirmation.chatId, turn.confirmation.messageId);
   if (!draftId) {
     return eligibleDrafts(turn.confirmation).length === 0
-      ? "No draft is waiting for your approval, so nothing was sent."
-      : "Not sent: pass draft_id from the pending-draft list in your context.";
+      ? refuseEmail("No draft is waiting for your approval, so nothing was sent.", "draft_missing")
+      : refuseEmail("Not sent: pass draft_id from the pending-draft list in your context.", "input_needed");
   }
   const result = await sendPendingDraftByText(turn.confirmation, draftId, { ownTurn: turn.ownTurn === true, replyToMessageId });
-  if (result.failure === "uncertain") {
-    noteEmailFailure(new EmailOperationError(result.message, "write_unconfirmed", { draftId }));
-  }
+  // Where it stopped, as the send stated it (approvals.SEND_STOP_REASON): never its words.
+  if (!result.ok && result.reason) refuseEmail(result.message, result.reason, { draftId });
   recordDraftSendForSequence(turn.confirmation, draftId, result);
   return result.message;
 }

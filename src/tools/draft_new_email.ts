@@ -17,7 +17,7 @@ import { linkPublishedDraft } from "../action_context.js";
 import { photoRecipientForNewEmail } from "../email_references.js";
 import { dropSelf, toAddressList } from "./draft_reply.js";
 import type { ToolTurn } from "./index.js";
-import { emailProviderRead, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget } from "../email_outcomes.js";
+import { emailProviderRead, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget, refuseEmail } from "../email_outcomes.js";
 import { composeGreeting, greetingField, parseRecipientNameClaims, recipientNamesField, requestedGreetingField } from "../email_grounding.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
@@ -130,7 +130,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   const photo = await photoRecipientForNewEmail(
     turn, parseAddressList(selectedTo), copyHeaders.flatMap(parseAddressList), values.photo_address,
   );
-  if (photo.error) return `Not drafted: ${photo.error}`;
+  if (photo.error) return refuseEmail(`Not drafted: ${photo.error}`, "refused");
   if (typeof values.subject !== "string" || !values.subject.trim()) {
     throw new Error("subject must be a non-empty string.");
   }

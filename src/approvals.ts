@@ -67,9 +67,9 @@ import { messageTime } from "./chat_history.js";
 import {
   definitelyRejectedWrite, emailOutcomeTime, writeGmailDraft, EmailOperationError,
   currentEmailTurn, noteEmailFailure, noteEmailNotice, noteEmailTarget, oneLine, outcomeRecipient, recordEmailOutcome,
-  sentOutcomeLine, trackEmailProviderWrite,
+  refuseEmail, sentOutcomeLine, trackEmailProviderWrite, type EmailFailureReason,
 } from "./email_outcomes.js";
-import { completed, confirmAction, declined, failedAction, unconfirmedAction } from "./receipt.js";
+import { completed, confirmAction, failedAction, unconfirmedAction } from "./receipt.js";
 
 const PREVIEW_LIMIT = 3800;
 /** Only a draft that would not fit in one Telegram message is shortened on the card. */
@@ -1478,6 +1478,29 @@ export interface TextSendDraftResult {
   ok: boolean;
   message: string;
   failure?: "miss" | "clarification" | "refusal" | "uncertain";
+  /** Why it stopped, for the tool that asked to state (refuseEmail). Unset: it already
+   *  stated so where it stopped (noteEmailFailure), or it did not stop. */
+  reason?: EmailFailureReason;
+}
+
+/** What each way a draft send stops establishes: stated, never read from its words. */
+const SEND_STOP_REASON: Readonly<Record<Extract<SendOutcome, { ok: false }>["reason"], EmailFailureReason>> = {
+  send_failed: "provider_rejected",
+  already_sent: "already_handled",
+  in_progress: "write_unconfirmed",
+  unconfirmed: "write_unconfirmed",
+  not_decided: "approval_required",
+  reread_failed: "provider_read_failed",
+  gate_refused: "refused",
+  superseded: "draft_closed",
+  to_changed: "refused",
+  recent_send: "refused",
+  postponed: "approval_required",
+};
+
+/** Why a card refresh failed, as a stop. */
+function cardRefreshReason(reason: "read_failed" | "unconfirmed" | string): EmailFailureReason {
+  return reason === "read_failed" ? "provider_read_failed" : reason === "unconfirmed" ? "write_unconfirmed" : "card_not_shown";
 }
 
 export interface SendConfirmation {
@@ -1678,30 +1701,31 @@ export async function sendPendingDraftByText(
   options: { ownTurn?: boolean; replyToMessageId?: number; refreshOnCard?: boolean; [OWNER_TO_EDIT]?: OwnerToEdit } = {},
 ): Promise<TextSendDraftResult> {
   if (confirmation.chatId !== config.ownerTelegramId) {
-    return { ok: false, failure: "miss", message: "No draft is waiting for your approval in this chat." };
+    return { ok: false, failure: "miss", message: "No draft is waiting for your approval in this chat.", reason: "draft_missing" };
   }
   const shown = await shownPendingDrafts(confirmation);
   const replyDraft = options.replyToMessageId === undefined ? undefined : pendingDraftActionForMessage(options.replyToMessageId);
-  if (replyDraft?.status === "superseded") return { ok: false, message: DRAFT_REPLACED };
+  if (replyDraft?.status === "superseded") return { ok: false, message: DRAFT_REPLACED, reason: "draft_closed" };
   if (replyDraft && draftId && draftId.trim() !== replyDraft.draft_id) {
-    return { ok: false, message: "Not sent: that draft is different from the card you replied to." };
+    return { ok: false, message: "Not sent: that draft is different from the card you replied to.", reason: "refused" };
   }
   if (replyDraft?.status !== undefined && replyDraft.status !== "pending") {
-    return { ok: false, failure: "miss", message: "No draft is waiting for your approval, so nothing was sent." };
+    return { ok: false, failure: "miss", message: "No draft is waiting for your approval, so nothing was sent.", reason: "draft_missing" };
   }
   if (shown.length === 0) {
     return {
       ok: false,
       failure: "miss",
       message: "No draft is waiting for your approval, so nothing was sent.",
+      reason: "draft_missing",
     };
   }
   const action = shown.find(item => item.draft_id === draftId.trim() && (!replyDraft || item.id === replyDraft.id));
   if (!action) {
-    return { ok: false, message: "Not sent: that draft_id is not in the pending set you were shown before this message." };
+    return { ok: false, message: "Not sent: that draft_id is not in the pending set you were shown before this message.", reason: "draft_missing" };
   }
   if (activeActions.has(action.id)) {
-    return { ok: false, failure: "uncertain", message: "That draft is already being sent." };
+    return { ok: false, failure: "uncertain", message: "That draft is already being sent.", reason: "write_unconfirmed" };
   }
   // Another draft is waiting too, and his message is not a reply to this draft's card: the
   // model's choice of draft is never the approval by itself, so nothing is sent from text.
@@ -1716,13 +1740,13 @@ export async function sendPendingDraftByText(
       const message = refreshed.reason === "read_failed" ? DRAFT_REREAD_FAILED
         : refreshed.reason === "unconfirmed" ? "Telegram didn't confirm the card. Check Telegram before using it. Nothing was sent."
           : "Telegram rejected the card, so nothing was sent.";
-      return { ok: false, message, failure: refreshed.reason === "unconfirmed" ? "uncertain" : "miss" };
+      return { ok: false, message, failure: refreshed.reason === "unconfirmed" ? "uncertain" : "miss", reason: cardRefreshReason(refreshed.reason) };
     }
     const subject = oneLine(action.subject?.trim() || "(no subject)");
     const message = `Not sent: ${others.length + 1} drafts are waiting for your approval. Tap Send on the card for '${subject}' to ${recipient} to send that one.`;
     console.log(`Approval action ${action.id}: card, not sent (${others.length} other draft(s) awaiting approval)`);
     noteEmailNotice(message);
-    return { ok: false, message };
+    return { ok: false, message, reason: "approval_required" };
   }
   activeActions.add(action.id);
   try {
@@ -1759,12 +1783,12 @@ export async function sendPendingDraftByText(
           const message = refreshed.reason === "read_failed" ? DRAFT_REREAD_FAILED
             : refreshed.reason === "unconfirmed" ? "Telegram didn't confirm the refreshed card. Check Telegram before using it."
               : "The draft was updated, but Telegram rejected its refreshed card.";
-          return { ok: false, message, failure: refreshed.reason === "unconfirmed" ? "uncertain" : "miss" };
+          return { ok: false, message, failure: refreshed.reason === "unconfirmed" ? "uncertain" : "miss", reason: cardRefreshReason(refreshed.reason) };
         }
       }
       const message = cardReason(verdict, to);
       noteEmailNotice(message);
-      return { ok: false, message };
+      return { ok: false, message, reason: "approval_required" };
     }
     const outcome = await performDraftSend(action, liveTo, verdict, options[OWNER_TO_EDIT], acknowledged);
     if (!outcome.ok && outcome.reason === "recent_send") {
@@ -1776,13 +1800,13 @@ export async function sendPendingDraftByText(
         ? `Not sent: ${line} Tap Send on the new card to send it.`
         : `Not sent: ${line} I couldn't post a new card, so ask me to show it again.`;
       noteEmailNotice(message);
-      return { ok: false, message };
+      return { ok: false, message, reason: refreshed.ok ? "approval_required" : "card_not_shown" };
     }
     if (!outcome.ok) {
       const failure = outcome.reason === "reread_failed" ? "miss"
         : outcome.reason === "unconfirmed" || outcome.reason === "in_progress"
           ? "uncertain" : "refusal";
-      return { ok: false, failure, message: sendFailureText(outcome.reason, outcome.detail) };
+      return { ok: false, failure, message: sendFailureText(outcome.reason, outcome.detail), reason: SEND_STOP_REASON[outcome.reason] };
     }
     if (action.telegram_message_id) {
       try {
@@ -1896,15 +1920,16 @@ async function markCardDiscarded(action: PendingAction): Promise<void> {
 function discardRefusal(reason: Extract<DiscardOutcome, { ok: false }>["reason"]): string {
   switch (reason) {
     case "in_progress":
-      return failedAction("Too late to discard: that email is already being sent.");
+      return failedAction(refuseEmail("Too late to discard: that email is already being sent.", "draft_closed"));
     case "already_sent":
-      return failedAction("Too late to discard: that email already went out.");
+      return failedAction(refuseEmail("Too late to discard: that email already went out.", "draft_closed"));
     case "no_draft":
-      return declined("Not discarded: that card has no Gmail draft.");
+      return refuseEmail("Not discarded: that card has no Gmail draft.", "draft_missing");
     case "delete_uncertain":
+      // performDraftDiscard stated the unresolved deletion (write_unconfirmed).
       return unconfirmedAction("Deletion unresolved. Check Gmail before taking further action.");
     case "delete_failed":
-      return failedAction("Discarding failed. The draft is still pending; please try again.");
+      return failedAction(refuseEmail("Discarding failed. The draft is still pending; please try again.", "provider_rejected"));
     case "status_update_failed":
       // The Gmail draft is gone: the discard happened; only its card record lags.
       return completed("The draft was discarded, but its approval status could not be updated.");
@@ -1924,14 +1949,14 @@ export async function discardPendingDraftByText(
     );
     return {
       ok: false,
-      message:
-        "Not discarded: that draft_id is not in the pending set you were shown before this message.",
+      message: refuseEmail("Not discarded: that draft_id is not in the pending set you were shown before this message.", "draft_missing"),
     };
   }
   identifyDiscard(action);
   if (activeActions.has(action.id)) {
     checkpointDiscard({ status: "refused" });
-    return { ok: false, message: declined("That draft is already being processed.") };
+    // Another operation on this draft is under way: this one was not attempted.
+    return { ok: false, message: refuseEmail("That draft is already being processed.", "write_blocked") };
   }
   activeActions.add(action.id);
   try {
@@ -1967,8 +1992,8 @@ export async function resendDraftCard(
     );
     return {
       ok: false,
-      message:
-        "Not resent: that draft_id is not in the pending set you were shown before this message.",
+      message: "Not resent: that draft_id is not in the pending set you were shown before this message.",
+      reason: "draft_missing",
     };
   }
   // The draft as it is in Gmail now (he may have changed its people there).
@@ -1977,6 +2002,7 @@ export async function resendDraftCard(
     return {
       ok: false,
       failure: refreshed.reason === "unconfirmed" ? "uncertain" : "miss",
+      reason: cardRefreshReason(refreshed.reason),
       message: refreshed.reason === "read_failed" ? DRAFT_REREAD_FAILED
         : refreshed.reason === "unconfirmed" ? "Telegram didn't confirm the card. Check Telegram before requesting another."
           : "Not resent: Telegram rejected the card. Read the draft in Gmail to check it.",

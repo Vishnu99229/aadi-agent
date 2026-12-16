@@ -1,6 +1,7 @@
 import type { LlmTool } from "../llm.js";
 import { applyTelegramReaction } from "../telegram_react.js";
 import type { ToolTurn } from "./index.js";
+import { completed, declined, failedAction } from "../receipt.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -23,15 +24,15 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   const values = (input ?? {}) as { emoji?: unknown };
   const raw = typeof values.emoji === "string" ? values.emoji : "";
   if (!raw.trim()) {
-    return "Not reacted: I need an emoji.";
+    return declined("Not reacted: I need an emoji.");
   }
   const ctx = turn.ctx;
   if (!ctx?.react) {
-    return "Not reacted: no Telegram message to react to.";
+    return declined("Not reacted: no Telegram message to react to.");
   }
   const applied = await applyTelegramReaction(ctx.react, raw);
   if (!applied) {
-    return "Not reacted: Telegram rejected the reaction.";
+    return failedAction("Not reacted: Telegram rejected the reaction.");
   }
-  return `Reacted with ${applied}.`;
+  return completed(`Reacted with ${applied}.`);
 }

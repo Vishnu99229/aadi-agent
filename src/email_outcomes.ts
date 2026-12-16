@@ -979,10 +979,35 @@ export class EmailOperationError extends Error {
     /** What Vishnu reads when `message` is written for the model; the tool result keeps
      *  `message`. Unset: he reads `message` as written. */
     readonly ownerText?: string,
+    /** `message` is written for the model and there is no owner text: he reads a plain
+     *  line for the action instead (email_recovery.ownerMessage). */
+    readonly forModel = false,
   ) {
     super(message);
     this.name = "EmailOperationError";
   }
+}
+
+/**
+ * Reasons whose stop text is written for the model (an argument to pass, a draft id it got
+ * wrong, another tool to use), not for him: unless the stop gives owner text, he reads a
+ * plain line for the action.
+ */
+const MODEL_FACING_REASONS: ReadonlySet<EmailFailureReason> = new Set(["input_needed", "draft_missing", "refused"]);
+
+/**
+ * An email tool's stop, stated where it happens (plan step 6): its reason says what it
+ * establishes (dispatch EMAIL_FAILURE_STATE) and which recovery applies. Never read back
+ * from the text. Returns the text, for the tool result.
+ */
+export function refuseEmail(
+  message: string,
+  reason: EmailFailureReason,
+  evidence: EmailOperationError["evidence"] = {},
+  ownerText?: string,
+): string {
+  return noteEmailFailure(new EmailOperationError(message, reason, evidence, ownerText,
+    ownerText === undefined && MODEL_FACING_REASONS.has(reason)));
 }
 
 export function noteEmailFailure(failure: EmailOperationError): string {

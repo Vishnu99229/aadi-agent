@@ -8,7 +8,7 @@ import { currentCorrelation, trace } from "../execution_trace.js";
 import { withExecutionScope, type ExecutionRef } from "../provenance.js";
 import type { ToolCall } from "../llm.js";
 import {
-  completedLines, legacyToolStatus, outcomeStatus, runStatedBody, satisfied, settledForReuse, STATUS_WORDS,
+  completedLines, outcomeStatus, runStatedBody, satisfied, settledForReuse, STATUS_WORDS,
   type ExecutionStatus, type Outcome, type OutcomeState, type StatedCall,
 } from "../receipt.js";
 import {
@@ -328,19 +328,15 @@ function stableKey(name: string, input: unknown): string {
 }
 
 /**
- * What nothing stated means (combine rule 1). A read completed. A tool that declared it
- * states its result and stated nothing is uncertain: never success, and visible. An email
- * write with no journal entry, failure or statement changed nothing it could show (its
- * remaining text returns are converted in plan step 6). A silent tool has no line either way.
+ * What nothing stated means (combine rule 1). A read completed. Every other tool states
+ * each outcome where it happens (a receipt helper, its email journal, refuseEmail), so one
+ * that stated nothing is uncertain: never success, never a refusal, and visible. Never
+ * read from the text it returned.
  */
-function statedNothing(tool: string, contract: ReturnType<typeof contractOf>, content: string): OutcomeState {
+function statedNothing(tool: string, contract: ReturnType<typeof contractOf>): OutcomeState {
   if (contract === "read") return "completed";
-  if (contract === "stated") {
-    console.warn(`agent dispatch: ${tool} returned without stating its result; reported uncertain.`);
-    return "uncertain";
-  }
-  if (contract === "email_journal") return "declined";
-  return legacyToolStatus(content);
+  console.warn(`agent dispatch: ${tool} returned without stating its result; reported uncertain.`);
+  return "uncertain";
 }
 
 function contractOf(ownership: NonNullable<ReturnType<typeof toolOwnership>>): "read" | "stated" | "email_journal" | "silent" {
@@ -830,7 +826,7 @@ async function runCall(
     ];
     // Nothing stated (combine rule 1) is itself recorded, so the status is always combine()
     // over the record's own outcomes.
-    if (outcomeStatus(outcomes) === undefined) outcomes.push({ state: statedNothing(call.name, contract, content) });
+    if (outcomeStatus(outcomes) === undefined) outcomes.push({ state: statedNothing(call.name, contract) });
     outcome = { ...identity, content, outcomes, status: outcomeStatus(outcomes)! };
     if (stated.withdrawn?.length && satisfied(outcome.status)) outcome.withdrawn = stated.withdrawn;
     if (!outcome.isError) {
@@ -886,7 +882,7 @@ async function runCall(
       (statedBySelf === "pending_approval" || statedBySelf === "unchanged" || statedBySelf === "declined");
     const recovery = settledByTool || (ok && observation.writes.length && !observation.failure)
       ? undefined
-      : emailRecoveryFor(call.name, input, turn, outcome.content, observation.failure, outcome.isError, target.resolved);
+      : emailRecoveryFor(call.name, input, turn, outcome.content, observation.failure, outcome.isError ? outcome.status : undefined, target.resolved);
     // A later step can throw after the producer already recorded Gmail's
     // message ID. Only the current call's delivery receipt can establish this.
     if (recovery && outcome.isError && (call.name === "send_email" || call.name === "confirm_send_pending_draft")

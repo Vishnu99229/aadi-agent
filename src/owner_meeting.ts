@@ -723,9 +723,9 @@ export async function bookResolvedMeeting(input: {
   attendees: ParsedMailbox[];
   account?: "work" | "personal";
   now: Date;
-}): Promise<{ text: string; booked: boolean; eventId?: string }> {
+}): Promise<{ text: string; booked: boolean; eventId?: string; open?: true }> {
   if (new Date(input.startIso).getTime() < input.now.getTime() - PAST_GRACE_MS) {
-    return { text: declined("Not booked: that time has already passed.", "Not booked: that time has already passed."), booked: false };
+    return { text: declined("Not booked: that time has already passed.", "Not booked: that time has already passed."), booked: false, open: true };
   }
   const title =
     input.title?.trim() ||
@@ -743,7 +743,8 @@ export async function bookResolvedMeeting(input: {
     resolved: new Set(input.attendees.map((item) => item.email.toLowerCase())),
   });
   if (!result.ok) {
-    return { text: statedCommandFailure("Not booked", result), booked: false };
+    // Not booked and not in doubt: the request stays open for another try.
+    return { text: statedCommandFailure("Not booked", result), booked: false, ...(result.outcome === "uncertain" ? {} : { open: true as const }) };
   }
   const booked = [
     `Booked: ${title}`,

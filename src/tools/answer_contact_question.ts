@@ -1,7 +1,7 @@
 import type { LlmTool } from "../llm.js";
 import { answerContactQuestion } from "../contact_questions.js";
 import type { ToolTurn } from "./index.js";
-import { declined } from "../receipt.js";
+import { completed, declined } from "../receipt.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -37,12 +37,12 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     turn.userText ?? "",
   );
   if (answer.kind === "resume") {
-    return `${answer.note}\nHis earlier request: ${JSON.stringify(answer.request)}`;
+    return completed(`${answer.note}\nHis earlier request: ${JSON.stringify(answer.request)}`);
   }
   if (answer.kind === "reply") {
     // A question asked again is a new open question: the loop ends the turn on it and
     // posts it with its buttons (contactQuestionAsked), as for the first time it was asked.
-    return answer.text;
+    return completed(answer.text);
   }
   return declined("Nothing to answer.");
 }
