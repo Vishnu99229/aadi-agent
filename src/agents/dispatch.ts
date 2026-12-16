@@ -193,7 +193,7 @@ export interface TurnContext {
   /** Results of writes already done this turn, so a repeated call can't do it twice. */
   doneWrites: Map<string, { content: string; status: ToolStatus }>;
   /** Every successful call this turn, so a provider fallback can be handed the same result. */
-  doneCalls: Map<string, { content: string; status: ToolStatus }>;
+  doneCalls: Map<string, { content: string; status: ToolStatus; executionId?: string }>;
   /** The model answering this step is a fallback. An identical call is not run again. */
   suppressRepeat: boolean;
   /** One entry per call, in order: what ran and who ran it. */
@@ -299,6 +299,25 @@ function recordsView(operation: string, title: string, content: string, executio
     text: truncated ? `${text.slice(0, text.lastIndexOf("\n", RECORDS_VIEW_LIMIT) > 0 ? text.lastIndexOf("\n", RECORDS_VIEW_LIMIT) : RECORDS_VIEW_LIMIT)}` : text,
     ...(truncated ? { truncated: true } : {}),
   };
+}
+
+/**
+ * What a read returns to the caller that owns presentation: the one record-rendering
+ * contract for a fresh read, a cache hit and a reused result alike. A read he asked to
+ * see (callRole "report") is marked so, and a presenting read carries its records as a
+ * bounded, attributed section, unless the tool already recorded its own view.
+ */
+function presentedRead(
+  name: string,
+  ownership: NonNullable<ReturnType<typeof toolOwnership>>,
+  turn: ToolTurn,
+  outcome: Pick<ToolOutcome, "content" | "status" | "ownerViews">,
+  executionId: string | null,
+): Pick<ToolOutcome, "report" | "ownerViews"> {
+  if (callRole(name, turn.displayRead === true) !== "report") return {};
+  if (!ownership.presents || outcome.status !== "ok" || outcome.ownerViews?.length) return { report: true };
+  const view = recordsView(name, ownership.presents, outcome.content, { executionId, operation: name, resource: null, source: "tool", origin: null });
+  return view ? { report: true, ownerViews: [view] } : { report: true };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -444,7 +463,11 @@ export async function dispatchTool(
     console.log(
       `agent dispatch: duplicate skipped agent=${ownership.owner} capability=${call.name} fallback=${ctx.suppressRepeat}`,
     );
-    return { content: prior.content, status: prior.status };
+    // A reused read he asked to see still shows its records, attributed to the read that
+    // ran, in the foreground and in delegated workflow reporting.
+    const reused: ToolOutcome = { content: prior.content, status: prior.status, ...presentedRead(call.name, ownership, turn, prior, prior.executionId ?? null) };
+    if (repeatable && reused.report) noteWorkflowToolRun(ctx, { tool: call.name, ok: true, ...reused });
+    return reused;
   }
 
   // The same write started twice in one step (parallel calls): the second waits
@@ -454,7 +477,12 @@ export async function dispatchTool(
     const first = await running;
     ctx.trace.push({ tool: call.name, owner: ownership.owner, ok: toolSucceeded(first.status), reused: true, ms: 0 });
     console.log(`agent dispatch: duplicate joined agent=${ownership.owner} capability=${call.name}`);
-    return { ...first, emailOutcomes: undefined, ownerQuestions: undefined, ownerViews: undefined };
+    // The first call reports its own effects and views; a joined read he asked to see
+    // shows the same records (deduplicated by content), never a second effect.
+    const joined: ToolOutcome = { ...first, emailOutcomes: undefined, ownerQuestions: undefined, ownerViews: undefined, report: undefined,
+      ...(repeatable ? presentedRead(call.name, ownership, turn, { content: first.content, status: first.status }, first.executionId ?? null) : {}) };
+    if (repeatable && joined.report) noteWorkflowToolRun(ctx, { tool: call.name, ok: toolSucceeded(joined.status), ...joined });
+    return joined;
   }
   const operationId = beginExecution();
   const execution = captureDiscard(operationId, () => runCall(call, input, key, repeatable, fresh, retryOf, operationId, ownership, turn, ctx));
@@ -490,12 +518,16 @@ async function runCall(
     const hit = cacheGet(call.name, input, ctx.actor);
     if (hit) {
       // Only a successful read is ever cached.
-      ctx.doneCalls.set(key, { content: hit.result, status: "ok" });
+      ctx.doneCalls.set(key, { content: hit.result, status: "ok", executionId: operationId });
       ctx.cacheHits += 1;
       ctx.trace.push({ tool: call.name, owner: ownership.owner, ok: true, cached: true, ms: 0 });
-      noteWorkflowToolRun(ctx, { tool: call.name, ok: true, content: hit.result, status: "ok" });
+      // A cached read he asked to see is rendered exactly as a fresh one, here and in
+      // delegated workflow reporting.
+      const cached: ToolOutcome = { content: hit.result, status: "ok" };
+      Object.assign(cached, presentedRead(call.name, ownership, turn, cached, operationId));
+      noteWorkflowToolRun(ctx, { tool: call.name, ok: true, ...cached });
       console.log(`agent dispatch: cache hit actor=${ctx.actor} capability=${call.name} key=${hit.cacheKey}`);
-      return { content: hit.result, status: "ok" };
+      return cached;
     }
   }
   const askChat = turn.confirmation?.chatId ?? ctx.chatId;
@@ -640,15 +672,9 @@ async function runCall(
   // (email_outcomes.holdForOwnerChoice): a later call on one of them is held, not run.
   if (observation.questions?.length && !toolSucceeded(outcome.status)) outcome.ownerQuestions = observation.questions;
   if (observation.views?.length && toolSucceeded(outcome.status)) outcome.ownerViews = observation.views;
-  if (callRole(call.name, turn.displayRead === true) === "report") {
-    outcome.report = true;
-    // A read of his own records he asked to see beside changes: the records as the tool
-    // formatted them, bounded, attributed to the read. Never a receipt.
-    if (ownership.presents && outcome.status === "ok" && !outcome.ownerViews?.length) {
-      const view = recordsView(call.name, ownership.presents, outcome.content, { executionId: operationId, operation: call.name, resource: null, source: "tool", origin: null });
-      if (view) outcome.ownerViews = [view];
-    }
-  }
+  // A read of his own records he asked to see beside changes: the records as the tool
+  // formatted them, bounded, attributed to the read. Never a receipt.
+  Object.assign(outcome, presentedRead(call.name, ownership, turn, outcome, operationId));
   if (observation.failure?.reason === "write_unconfirmed") outcome.status = "uncertain";
   // A write tool that stated nothing: a completed change it did not confirm is unverified.
   if (outcome.status === "uncertain") ctx.emailTurn.uncertain = true;
@@ -727,7 +753,7 @@ async function runCall(
   }
   const ms = Date.now() - startedAt;
   if (ok) {
-    ctx.doneCalls.set(key, { content: outcome.content, status: outcome.status });
+    ctx.doneCalls.set(key, { content: outcome.content, status: outcome.status, executionId: operationId });
     if (!repeatable) {
       ctx.doneWrites.set(key, { content: outcome.content, status: outcome.status });
       // Something changed: this agent's cached reads may no longer be true.
