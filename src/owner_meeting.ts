@@ -20,7 +20,7 @@ import { allowOwnerChatCreateEvent } from "./security/send_approval.js";
 import { assertTestSeam } from "./test_seam.js";
 import { confirmAction, declined, failedAction, noChange, unconfirmedAction } from "./receipt.js";
 import { askOwner, holdAddressForOwnerChoice } from "./email_outcomes.js";
-import { createOnce, NO_RETRY, rejectionReason, UNRESOLVED_CREATE_TEXT } from "./calendar_writes.js";
+import { createOnce, sendOnce, rejectionReason, UNRESOLVED_CREATE_TEXT } from "./calendar_writes.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 const WORK_SEARCH = "-in:chats";
@@ -278,7 +278,7 @@ async function prepareWorkMeeting(
           },
         },
       },
-    }, NO_RETRY);
+    }, sendOnce());
     return {
       hangoutLink: meetLinkFromEvent(created.data),
       htmlLink: created.data.htmlLink ?? undefined,
@@ -545,7 +545,7 @@ async function prepareCommandEvent(
             }
           : {}),
       },
-    }, NO_RETRY);
+    }, sendOnce());
     return {
       id: created.data.id ?? undefined,
       hangoutLink: meetLinkFromEvent(created.data),

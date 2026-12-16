@@ -3,6 +3,7 @@ import { google } from "googleapis";
 import { claimCommandSend, dropCommandSend, markCommandSendUnconfirmed, releaseCommandSend } from "./db.js";
 import { definitelyRejectedWrite } from "./email_outcomes.js";
 import { getGoogleAccount, type GoogleAccountId } from "./google/auth.js";
+import { noteProviderAttempt } from "./receipt.js";
 
 /**
  * What a calendar write establishes, for every path that makes one.
@@ -13,8 +14,15 @@ import { getGoogleAccount, type GoogleAccountId } from "./google/auth.js";
  * when nothing was ever sent. Every other failure may have taken effect.
  */
 
-/** Passed with every calendar write. */
-export const NO_RETRY = { retry: false } as const;
+/**
+ * Passed with every calendar write, evaluated as the request is sent: no client retry, and
+ * the call running now is marked as having sent a provider write (receipt.ts), so an error
+ * it then throws is classified from that evidence and never read as "nothing happened".
+ */
+export function sendOnce(): { retry: false } {
+  noteProviderAttempt();
+  return { retry: false };
+}
 
 /** A step before the request failed (finding the account): nothing was sent. */
 export class CalendarNotSent extends Error {

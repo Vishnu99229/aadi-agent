@@ -233,7 +233,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     body,
     googleAccount: account.id,
     ...(signature ? { signature } : {}),
-  });
+  }, { followOn: true });
   if (turn.confirmation) {
     linkPublishedDraft({
       chatId: turn.confirmation.chatId,

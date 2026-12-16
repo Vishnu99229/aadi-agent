@@ -2,7 +2,7 @@ import { deliveryApi } from "./telegram_transport.js";
 import { randomUUID } from "node:crypto";
 import { awaitingApproval, declined, failedAction, unconfirmedAction } from "./receipt.js";
 import {
-  calendarWriteFailure, createOnce, NO_RETRY, rejectionReason, UNRESOLVED_CREATE_TEXT,
+  calendarWriteFailure, createOnce, sendOnce, rejectionReason, UNRESOLVED_CREATE_TEXT,
 } from "./calendar_writes.js";
 import { InlineKeyboard, type Api, type Context } from "grammy";
 import { installOutgoingTextGuard } from "./telegram_io.js";
@@ -932,7 +932,7 @@ async function createHolds(proposal: MeetingProposalRecord): Promise<void> {
         end: { dateTime: slot.end.toISOString(), timeZone: config.meetingTimezone },
         status: "tentative",
       },
-    }, NO_RETRY);
+    }, sendOnce());
     if (created.data.id) {
       ids.push(created.data.id);
     }
@@ -956,7 +956,7 @@ async function removeHolds(proposal: MeetingProposalRecord): Promise<void> {
         calendarId: "primary",
         eventId,
         sendUpdates: "none",
-      }, NO_RETRY);
+      }, sendOnce());
     } catch {
       console.log(`Meeting hold delete skipped: proposal=${proposal.id}`);
     }
@@ -1053,7 +1053,7 @@ async function queueProposalDraft(
     body,
     googleAccount: "work",
     extraLines: ["Meeting proposal — Send stores the offered slots."],
-  });
+  }, { followOn: true });
 }
 
 /** Everything before the request happens here; the returned call only sends it. */
@@ -1084,7 +1084,7 @@ async function prepareWorkEvent(slot: TimeSlot, proposal: MeetingProposalRecord)
           },
         },
       },
-    }, NO_RETRY);
+    }, sendOnce());
     const eventId = created.data.id;
     if (!eventId) {
       throw new Error("calendar insert returned no event id");
@@ -1979,7 +1979,7 @@ async function defaultPatchInvite(eventId: string): Promise<void> {
     eventId,
     sendUpdates: "all",
     requestBody: { status: "confirmed" },
-  }, NO_RETRY);
+  }, sendOnce());
 }
 
 /**
@@ -2179,7 +2179,7 @@ async function deleteWorkEvent(eventId: string, sendUpdates: "none" | "all"): Pr
     calendarId: "primary",
     eventId,
     sendUpdates,
-  }, NO_RETRY);
+  }, sendOnce());
 }
 
 /** What deleting a booked event established. "removed" includes already gone. */

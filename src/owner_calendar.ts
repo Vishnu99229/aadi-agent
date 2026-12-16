@@ -14,7 +14,7 @@ import {
 import { routeMiss, type PreRouteResult } from "./pre_route.js";
 import { assertTestSeam } from "./test_seam.js";
 import { confirmAction, declined, failedAction, noChange, unconfirmedAction } from "./receipt.js";
-import { beforeSending, calendarWriteFailure, NO_RETRY, rejectionReason } from "./calendar_writes.js";
+import { beforeSending, calendarWriteFailure, sendOnce, rejectionReason } from "./calendar_writes.js";
 import { askOwner, holdAddressForOwnerChoice, holdForOwnerChoice } from "./email_outcomes.js";
 
 const TIME_ZONE = "Asia/Kolkata";
@@ -799,7 +799,7 @@ async function tryUpdateEventAttendees(input: AttendeeUpdate): Promise<PreRouteR
         eventId: input.event.eventId,
         sendUpdates: policy.mode,
         requestBody: { attendees: next },
-      }, NO_RETRY);
+      }, sendOnce());
     }
   } catch (error) {
     const failure = calendarWriteFailure(error);
@@ -961,7 +961,7 @@ async function deleteEvent(event: OwnerCalendarEvent): Promise<void> {
     calendarId: "primary",
     eventId: event.eventId,
     sendUpdates: event.attendeeCount > 0 ? "all" : "none",
-  }, NO_RETRY);
+  }, sendOnce());
 }
 
 async function connectedCalendar(accountId: GoogleAccountId) {
@@ -1155,7 +1155,7 @@ async function applyAttendeePatch(
     eventId: event.eventId,
     sendUpdates: "all",
     requestBody: { attendees },
-  }, NO_RETRY);
+  }, sendOnce());
   const currentAttendees = patched.data.attendees || [];
   if (!hasAttendeeEmail(currentAttendees, email)) {
     throw new Error(PATCH_APPLY_ERROR);
@@ -1292,7 +1292,7 @@ async function moveEvent(event: OwnerCalendarEvent, startIso: string, endIso: st
       start: { dateTime: startIso, timeZone: TIME_ZONE },
       end: { dateTime: endIso, timeZone: TIME_ZONE },
     },
-  }, NO_RETRY);
+  }, sendOnce());
 }
 
 /** Moves one matched event, keeping its length unless he gave an end. */

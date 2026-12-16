@@ -427,7 +427,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
       ...(conversationNote ? [conversationNote] : []),
       ...(scheduleNote ? [scheduleNote] : []),
     ],
-  });
+  }, { followOn: true });
   // His own edit this turn: a "send it" in the same message may now confirm this draft.
   noteDraftEditedThisTurn(turn?.confirmation, savedDraftId);
 

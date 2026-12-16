@@ -253,7 +253,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     body,
     googleAccount: account.id,
     extraLines: cc ? [`Cc: ${cc}`] : undefined,
-  });
+  }, { followOn: true });
   if (turn.confirmation) {
     linkPublishedDraft({
       chatId: turn.confirmation.chatId,

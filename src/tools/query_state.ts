@@ -1,7 +1,7 @@
 import { cardsAwaitingApproval } from "../approvals.js";
 import { config } from "../config.js";
 import { db, listOpenScheduledSends, listSendingScheduledSends, unconfirmedDraftDelivery } from "../db.js";
-import { currentEmailTurn, noteEmailNotice, oneLine, scheduleResultLine } from "../email_outcomes.js";
+import { currentEmailTurn, oneLine, RECORDS_VIEW_LIMIT, scheduleResultLine, showOwnerView } from "../email_outcomes.js";
 import { accountsForFilter, type GoogleAccountId } from "../google/auth.js";
 import { gmailClient } from "../google/mail.js";
 import type { LlmTool } from "../llm.js";
@@ -166,10 +166,15 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   }
   const text = [query.account ? `Mailbox · ${query.account}` : "", ...snapshot.lines].filter(Boolean).join("\n");
   // Only this renderer can contribute the state report. A dispatcher error,
-  // the model's terminal text and prior assistant messages cannot supply rows.
-  // A lookup (more_steps) is context for the model's own answer: not rendered.
+  // the model's terminal text and prior assistant messages cannot supply rows. The view is
+  // captured with the call; a lookup (more_steps) is context for the model's own answer and
+  // presentation does not render it.
+  showOwnerView({
+    kind: "records", operation: "query_state", title: "your email records",
+    text: text.length > RECORDS_VIEW_LIMIT ? text.slice(0, RECORDS_VIEW_LIMIT) : text,
+    ...(text.length > RECORDS_VIEW_LIMIT ? { truncated: true } : {}),
+  });
   if (turn.displayRead) {
-    noteEmailNotice(text);
     const report = currentEmailTurn()?.report;
     if (report && snapshot.partial) report.partialRead = true;
   }

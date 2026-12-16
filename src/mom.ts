@@ -176,7 +176,7 @@ export async function draftMomForNote(
     body: draft.body,
     googleAccount: "work",
     extraLines: extra,
-  });
+  }, { followOn: true });
 
   return JSON.stringify({
     draft_id: created.draftId,

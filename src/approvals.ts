@@ -62,7 +62,7 @@ import { plainTextBody, stripSignature } from "./google/mail.js";
 import { collectAttachmentParts } from "./gmail_attachments.js";
 import { evaluateCommandSendGate } from "./security/command_send.js";
 import { assertTestSeam } from "./test_seam.js";
-import { createOnce, NO_RETRY } from "./calendar_writes.js";
+import { createOnce, sendOnce } from "./calendar_writes.js";
 import { messageTime } from "./chat_history.js";
 import {
   definitelyRejectedWrite, emailOutcomeTime, writeGmailDraft, EmailOperationError,
@@ -558,6 +558,11 @@ export async function queueDraftApproval(
     onShown?: (actionId: number) => void;
     commandKey?: string;
     repeated?: boolean;
+    /**
+     * The caller was asked to write the draft, so its Send card offers a follow-on
+     * operation (receipt.ts gate). Without it the card is the asked operation, pending.
+     */
+    followOn?: boolean;
   } = {},
 ): Promise<number> {
   const previous = getPendingActionForDraft(preview.draftId, preview.googleAccount);
@@ -613,7 +618,7 @@ export async function queueDraftApproval(
     recentSends, recentSendWarningsForMessage(draftRecentSendWarningKey(preview.googleAccount, preview.draftId), messageId),
   )) {
     try {
-      await postConfirmCard(spec, { api: telegram, editMessageId: messageId, onShown: () => shown(action.id) });
+      await postConfirmCard(spec, { api: telegram, editMessageId: messageId, onShown: () => shown(action.id), followOn: options.followOn });
       console.log(`Approval action ${action.id}: preview updated`);
       return action.id;
     } catch (error) {
@@ -626,6 +631,7 @@ export async function queueDraftApproval(
   const posted = await postConfirmCard(spec, {
     api: telegram,
     repeated: options.repeated,
+    followOn: options.followOn,
     onShown: (messageId) => {
       setPendingActionTelegramMessage(draftActionId, messageId);
       shown(draftActionId);
@@ -1281,7 +1287,7 @@ async function performEventInsert(action: PendingAction): Promise<EventOutcome> 
         attendees: attendees.length ? attendees : undefined,
       },
       sendUpdates: attendees.length ? "all" : "none",
-    }, NO_RETRY));
+    }, sendOnce()));
   if (result.kind === "created") {
     htmlLink = result.value.data.htmlLink ?? undefined;
   } else if (result.kind === "exists") {

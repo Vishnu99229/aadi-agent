@@ -23,7 +23,7 @@ import {
 import type { WorkflowToolRun } from "./dispatch.js";
 import {
   addEmailOutcomes, addOwnerQuestion, addOwnerView, composeEmailOutcomes, currentEmailTurn, dropConfirmation,
-  hasOwnerQuestion, hasOwnerView, holdChoices, newEmailTurn, noteConfirmation, noteSettled, noteUnanswered, validOwnerQuestion, withEmailTurn,
+  hasOwnerQuestion, hasOwnerView, holdChoices, newEmailTurn, noteConfirmation, noteNoticeKind, noteSettled, noteUnanswered, validOwnerQuestion, withEmailTurn,
   type EmailTurnOutcomes, type OwnerQuestion,
 } from "../email_outcomes.js";
 import { normalizeSpans, wholeSpan, type ComposedText, type ExecutionRef } from "../provenance.js";
@@ -312,8 +312,9 @@ function taskRecords(taskId: string, runs: readonly WorkflowToolRun[]) {
   const own = runs.filter(run => run.taskId === taskId);
   const questions = own.flatMap((run, index) =>
     own.slice(index + 1).some(later => later.tool === run.tool && settledForReuse(later.status)) ? [] : run.ownerQuestions ?? []);
+  // Every read records its view; only a report he asked to see shows it.
   const views = own.flatMap((run, index) =>
-    own.slice(index + 1).some(later => isAction(later.tool)) ? [] : run.ownerViews ?? []);
+    !run.report || own.slice(index + 1).some(later => isAction(later.tool)) ? [] : run.ownerViews ?? []);
   return { questions, views };
 }
 
@@ -683,6 +684,12 @@ function delegateTool(
             }
             if (run.status === "completed" || run.status === "unchanged") {
               for (const line of run.withdrawn ?? []) dropConfirmation(lateJournal, line);
+            }
+            // What the call noted, unless the foreground turn already showed it.
+            for (const note of run.notes ?? []) {
+              if (foregroundJournal?.notices.has(note.text)) continue;
+              lateJournal.notices.add(note.text);
+              if (note.kind) noteNoticeKind(lateJournal, note.text, note.kind);
             }
           }
           workflowReport(late, true, foregroundJournal);

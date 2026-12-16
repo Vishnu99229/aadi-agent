@@ -11,7 +11,7 @@ import {
   type EmailRecovery, type EmailRecoveryUpdate,
 } from "./email_recovery.js";
 import { isRawPayload } from "./raw_text_guard.js";
-import { declined } from "./receipt.js";
+import { declined, noteProviderAttempt } from "./receipt.js";
 
 /**
  * Which Gmail draft one outcome line is about, and what happened to it. Presentation
@@ -129,8 +129,16 @@ export interface EmailToolObservation {
   target?: EmailExecutionFacts;
   /** What the owner must answer before this operation can go on (askOwner). */
   questions?: OwnerQuestion[];
-  /** A verified read the owner asked to see (showOwnerView). */
+  /** A verified read for the owner (showOwnerView). Captured always; presentation decides. */
   views?: OwnerView[];
+  /** Code-written context the call noted that is not an outcome (noteEmailNotice). */
+  notes?: RecordNote[];
+}
+
+/** A note an execution made, with what it states when the code that wrote it knows. */
+export interface RecordNote {
+  text: string;
+  kind?: SpanKind;
 }
 
 /** One candidate the owner can pick, rendered from an actual record. */
@@ -374,8 +382,14 @@ export function recordEmailOutcome(id: string, line: string, draft?: DraftOutcom
 }
 
 export function noteEmailNotice(message: string, kind?: SpanKind): void {
+  if (!message.trim()) return;
+  // Kept on the call's own record too, so it travels with it wherever it is reported.
+  const observation = operations.getStore();
+  if (observation && !observation.notes?.some(note => note.text === message)) {
+    (observation.notes ??= []).push({ text: message, ...(kind ? { kind } : {}) });
+  }
   const journal = currentEmailTurn();
-  if (!journal || !message.trim()) return;
+  if (!journal) return;
   journal.notices.add(message);
   if (kind) noteNoticeKind(journal, message, kind);
 }
@@ -420,6 +434,8 @@ export function emailCardAcknowledgement(
   line: string,
   draft?: DraftOutcomeRef,
   schedule?: { id: number; status: "held" | "scheduled" },
+  /** Declared by the poster: the card offers a follow-on to the operation it was asked for. */
+  gate = false,
 ): (messageId: number) => void {
   const journal = currentEmailTurn();
   const observation = operations.getStore();
@@ -433,6 +449,7 @@ export function emailCardAcknowledgement(
       ...(schedule ? { scheduleId: schedule.id, scheduleCard: schedule.status } : {}),
       execution: scope ? { ...scope, resource: id } : executionForOutcome(id),
       card: true,
+      ...(gate ? { gate: true as const } : {}),
     };
     observation?.writes.push(outcome);
     if (journal) withEmailTurn(journal, () => addEmailOutcomes([outcome]));
@@ -981,6 +998,8 @@ export async function trackEmailProviderWrite<T>(operation: () => Promise<T>): P
   requireWritableEmailTurn();
   const journal = currentEmailTurn();
   if (journal) journal.inFlight += 1;
+  // From here the write may reach the provider: a later error is no proof nothing happened.
+  noteProviderAttempt();
   try {
     return await providerWrites.run(true, operation);
   } finally {

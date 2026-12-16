@@ -1039,6 +1039,12 @@ async function runAgentLoop(
           addEmailOutcomes(run.emailOutcomes.filter(outcome => outcome.recordedAt >= turnContext.emailTurn.startedAt));
         }
         if (run.emailRecoveryUpdate) recordEmailRecovery(turnContext.emailTurn, run.emailRecoveryUpdate);
+        // What the delegated call noted travels with its record: its job may have run on a
+        // journal of its own.
+        for (const note of run.notes ?? []) {
+          turnContext.emailTurn.notices.add(note.text);
+          if (note.kind) noteNoticeKind(turnContext.emailTurn, note.text, note.kind);
+        }
         // An earlier run's failure that this run resolved (its dispatcher already cleared it
         // in the delegated journal) is cleared here too, so it is not shown as unfinished.
         if (run.resolves?.length && hasEmailRecovery(run.tool)) clearResolvedRecoveries(turnContext.emailTurn, run.resolves);
@@ -1478,7 +1484,8 @@ async function runAgentLoop(
         // His own turn: what the call asks him, and the read he asked to see, from records.
         if (ownership) {
           for (const question of result.ownerQuestions ?? []) addOwnerQuestion(journal, question);
-          for (const view of result.ownerViews ?? []) addOwnerView(journal, view);
+          // Every read records its view; only a report he asked to see shows it.
+          if (decision.shown.has(call.id)) for (const view of result.ownerViews ?? []) addOwnerView(journal, view);
         }
         if (call.name === "web_search" && success) {
           const hits = parseSearchSources(result.content);

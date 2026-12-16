@@ -42,7 +42,8 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     const latest = cardsAwaitingApproval().find(card => card.type === "send_draft");
     if (!latest || latest.type !== "send_draft" || !latest.draft_id) {
       const empty = "No draft is waiting for approval in Aadi.";
-      if (turn?.displayRead) showOwnerView({ kind: "draft", status: "none_waiting" });
+      // Captured with the call; presentation shows it for a read he asked to see.
+      showOwnerView({ kind: "draft", status: "none_waiting" });
       return empty;
     }
     draftId = latest.draft_id;
@@ -62,8 +63,9 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   const body = source.whole ? source.text : `${source.text}\n[truncated]`;
 
   noteShownPeople(turn, headerPeople(messageHeader(headers, "To"), messageHeader(headers, "Cc")), "draft", draftId);
-  // Only a read he asked to see is shown. A read for reasoning or editing stays the model's.
-  if (turn?.displayRead) {
+  // Captured with the call, whatever it is for. Presentation shows it only for a read he
+  // asked to see; a read for reasoning or editing stays the model's.
+  {
     showOwnerView({
       kind: "draft",
       status: "read",
