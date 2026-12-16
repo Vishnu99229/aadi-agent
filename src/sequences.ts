@@ -60,6 +60,7 @@ import {
   emailCardAcknowledgement, emailProviderWrite, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget, oneLine,
   recordEmailOutcome, requireWritableEmailTurn,
 } from "./email_outcomes.js";
+import { awaitingApproval, declined } from "./receipt.js";
 import {
   companyFromDomain,
   countManualFollowups,
@@ -1233,12 +1234,18 @@ export async function startSequenceFromTool(
       cta: request.settings.cta ?? undefined, cc_first_only: request.settings.ccFirstOnly,
     };
     if (card?.status === "pending" && setPendingActionFollowups(card.id, JSON.stringify(deferred), key)) {
+      // The settings are committed to the send card's row: pending on his Send tap, then on
+      // the Start card it offers. Neither failed nor started (F9).
       const message = "The follow-ups will be offered on a Start card after this email goes out.";
       for (const adjustment of request.adjustments) noteEmailNotice(adjustment);
-      return [message, ...request.adjustments].join(" ");
+      return awaitingApproval([message, ...request.adjustments].join(" "),
+        "Follow-ups saved, not started: once this email is sent, a Start card offers them.", `pending_action:${card.id}`);
     }
   }
-  return sent && sent.state !== "sent" ? SEND_STATE_TEXT[sent.state] : SEND_STATE_TEXT.pending;
+  // Nothing was saved: the email they follow hasn't gone out, so they are not set up.
+  const state = sent && sent.state !== "sent" ? sent.state : "pending";
+  const text = SEND_STATE_TEXT[state];
+  return declined(text, text);
 }
 
 export async function offerFollowupsAfterCardSend(

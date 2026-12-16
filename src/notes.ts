@@ -9,6 +9,7 @@ import {
   type NoteActionItem,
 } from "./db.js";
 import { runAgent } from "./agent.js";
+import { confirmAction } from "./receipt.js";
 import { complete } from "./llm.js";
 import { offerAccountUpdateAfterWrapUp } from "./accounts.js";
 import { DEAL_STAGES, parseDealStage, type DealStage } from "./account_logic.js";
@@ -134,6 +135,8 @@ export async function deliverWrapUp(
     meeting ? JSON.stringify(meeting) : null,
   );
   console.log(`Note ${note.id}: stored`);
+  // The note is on record: confirmed here, at the write (outside a tool call it records nothing).
+  confirmAction(`Meeting notes filed: ${analysis.title}.`, `note:${note.id}`);
 
   const reply = `${analysis.title} (${analysis.tag})\n\n${analysis.content}\n\nNote id: ${note.id}`;
   await ctx.reply(reply, {

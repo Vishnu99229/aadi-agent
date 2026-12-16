@@ -1,4 +1,5 @@
 import { config } from "../config.js";
+import { declined } from "../receipt.js";
 import type { LlmTool } from "../llm.js";
 import { createOwnerCalendarEvent } from "../owner_meeting.js";
 import type { ToolTurn } from "./index.js";
@@ -29,7 +30,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   if (!config.sendOnCommandEnabled) {
-    return "Not created: this is switched off. Use propose_calendar_event.";
+    return declined("Not created: this is switched off. Use propose_calendar_event.");
   }
   const values = (input ?? {}) as Record<string, unknown>;
   const text = (key: string) => (typeof values[key] === "string" ? (values[key] as string) : undefined);

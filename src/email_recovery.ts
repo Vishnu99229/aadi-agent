@@ -483,7 +483,10 @@ export function emailRecoveryFor(
     return { reason: "draft_closed", state, next: readSent, read_only: readOnly, terminal: true, userMessage };
   }
   let next: NextAction;
-  if (readOnly) next = draftId && tool === "update_draft" && !uncertainty ? readDraft : search;
+  if (reason === "write_blocked") {
+    // Nothing was attempted: an earlier write is the unresolved one, and only he settles it.
+    next = { owner_input: "Nothing was attempted. An earlier email write is unresolved and only Vishnu can settle it. If he asks, call check_unresolved_draft_writes for a draft write, or check Gmail with read-only tools." };
+  } else if (readOnly) next = draftId && tool === "update_draft" && !uncertainty ? readDraft : search;
   else if (reason === "approval_required") next = { owner_input: tool === "start_sequence" ? "Wait for Vishnu to tap Start." : "Wait for Vishnu to tap Send or Confirm on the shown card." };
   else if (reason === "choice_required" && choice) next = { owner_input: "Wait for Vishnu to choose the intended address on the posted card." };
   else if (reason === "choice_required" || reason === "input_needed") next = { owner_input: detail.replace(/\bTry again\./gi, "").trim() };
@@ -498,7 +501,7 @@ export function emailRecoveryFor(
   } else next = search;
   return {
     reason, state, next, read_only: readOnly,
-    terminal: readOnly || ["approval_required", "excluded", "refused", "choice_required", "already_handled", "draft_closed"].includes(reason),
+    terminal: readOnly || ["approval_required", "excluded", "refused", "choice_required", "already_handled", "draft_closed", "write_blocked"].includes(reason),
     userMessage, scheduleId,
   };
 }

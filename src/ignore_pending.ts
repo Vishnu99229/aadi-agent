@@ -1,3 +1,4 @@
+import { declined } from "./receipt.js";
 import { deleteSetting, getSetting, setSetting } from "./db.js";
 import {
   applyIgnore,
@@ -172,12 +173,15 @@ export function ignoreChosen(
   const spill = spillover(chosen, shown, excluded);
   if (spill.length > 0) {
     const wide = [...new Set(chosen.filter((item) => spill.some((other) => ignoreInputCovers(item.input, other))).map((item) => item.confirmLabel))];
+    const listed = spill.map((other) => `- ${other.label}`).join("\n");
     return {
       applied: false,
-      text:
+      // Stated where it stopped: nothing changed, and why, from the shown records.
+      text: declined(
         `Ignoring ${wide.join(" and ")} would also hide ${spill.length === 1 ? "this one" : `these ${spill.length}`} on the list:\n` +
-        spill.map((other) => `- ${other.label}`).join("\n") +
-        `\nNothing changed. He can choose all ${shown.length}, or others.`,
+        `${listed}\nNothing changed. He can choose all ${shown.length}, or others.`,
+        `Nothing ignored: ignoring ${wide.join(" and ")} would also hide ${spill.length === 1 ? "this one" : `these ${spill.length}`} on the list:\n${listed}\nChoose all ${shown.length}, or others.`,
+      ),
     };
   }
   return { applied: true, text: ignoreCandidates(chosen, instruction, authRef, shown.length) };

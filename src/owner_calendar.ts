@@ -13,7 +13,8 @@ import {
 } from "./security/send_approval.js";
 import { routeMiss, type PreRouteResult } from "./pre_route.js";
 import { assertTestSeam } from "./test_seam.js";
-import { confirmAction, toolOutcome } from "./receipt.js";
+import { confirmAction, declined, failedAction, noChange, toolOutcome } from "./receipt.js";
+import { askOwner, holdForOwnerChoice } from "./email_outcomes.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 
@@ -613,9 +614,12 @@ export async function changeMeetingAttendees(input: MeetingAttendeeChange): Prom
     const missing = text
       ? `no booked meeting matches ${JSON.stringify(text)}${pending?.status === "open" && pending.meeting ? ", and the meeting being scheduled is not booked yet, so it has no guest list to change" : ""}`
       : "no meeting is being worked on now and none was named";
-    return routeMiss(`Not changed: ${missing}. Ask him which meeting, by title or day.`, { scope: "read_only" });
+    return routeMiss(`Not changed: ${missing}. Say which meeting, by title or day.`, { scope: "read_only" });
   }
   const booked = resolved.ref;
+  // The resource guard: a meeting he is choosing between is never changed for him.
+  const held = holdForOwnerChoice(`calendar_event:${booked.accountId}:${booked.eventId}`, booked.title);
+  if (held) return { kind: "handled", text: held };
   const current = await currentAttendees(booked);
   if (!current) {
     return routeMiss(`Not changed: I couldn't read the current guest list for ${booked.title}.`, { scope: "read_only" });
@@ -653,7 +657,8 @@ export async function changeMeetingAttendees(input: MeetingAttendeeChange): Prom
       return person;
     }
     if (next.some((item) => item.email === person.email)) {
-      return { kind: "handled", text: `${person.email} is already on ${booked.title}.` };
+      const text = `${person.email} is already on ${booked.title}.`;
+      return { kind: "handled", text: noChange(text, text) };
     }
     next = [...next, { ...person, resource: false }];
   } else {
@@ -763,7 +768,8 @@ async function tryUpdateEventAttendees(input: AttendeeUpdate): Promise<PreRouteR
   const added = expected.filter((email) => !before.includes(email)).length;
   const removed = before.filter((email) => !expected.includes(email)).length;
   if (added === 0 && removed === 0) {
-    return { kind: "handled", text: `Updated ${input.event.title}. Attendees: ${expected.join(", ")}. The guest list was already that.` };
+    const text = `Updated ${input.event.title}. Attendees: ${expected.join(", ")}. The guest list was already that.`;
+    return { kind: "handled", text: noChange(text, `No change: ${input.event.title} already has exactly those guests.`) };
   }
   const policy = chooseSendUpdates(input.notify ?? "default", added, removed);
   try {
@@ -936,15 +942,15 @@ export async function deleteOwnerCalendarEvent(input: {
   try {
     allowOwnerChatDeleteEvent(input.confirmation);
   } catch {
-    return "Not deleted: only Vishnu's own chat message can delete a calendar event.";
+    return declined("Not deleted: only Vishnu's own chat message can delete a calendar event.", "Not deleted: only Vishnu's own chat message can delete a calendar event.");
   }
 
   const title = input.eventTitle.trim();
   if (!title) {
-    return "Not deleted: I need the event title.";
+    return declined("Not deleted: I need the event title.");
   }
   if (input.date && !/^\d{4}-\d{2}-\d{2}$/.test(input.date)) {
-    return "Not deleted: date must be YYYY-MM-DD.";
+    return declined("Not deleted: date must be YYYY-MM-DD.");
   }
 
   let matches: OwnerCalendarEvent[];
@@ -953,29 +959,34 @@ export async function deleteOwnerCalendarEvent(input: {
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.log(`delete_calendar_event: list failed (${errorType})`);
-    return "Not deleted: I could not search the calendars. Try again.";
+    return failedAction("Not deleted: I could not search the calendars. Try again.", "Not deleted: I could not search the calendars. Try again.");
   }
 
   if (matches.length === 0) {
-    return `Not deleted: no matching event named "${title}".`;
+    { const text = `Not deleted: no matching event named "${title}".`; return noChange(text, text); }
   }
   if (matches.length > 1) {
     const lines = matches.map((event, index) => formatMatch(event, index));
-    return `Not deleted: several matches — which one?\n${lines.join("\n")}`;
+    // His choice, from the calendar's own records: nothing is deleted and none is picked for him.
+    askOwner({ kind: "choice", author: "code", operation: "delete_calendar_event", choices: eventChoices(matches),
+      text: "More than one event matched, so nothing was deleted. Which one do you mean?" });
+    return declined(`Not deleted: several matches — which one?\n${lines.join("\n")}`);
   }
 
   const event = matches[0]!;
+  const held = heldEvent(event);
+  if (held) return held;
   try {
     await deleteEvent(event);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const forbidden = /403|insufficient|insufficientPermissions/i.test(message);
     if (forbidden && event.accountId === "personal") {
-      return "Not deleted: the personal calendar is read-only. Delete it in Google Calendar, or add calendar.events to personal (needs re-auth).";
+      return declined("Not deleted: the personal calendar is read-only. Delete it in Google Calendar, or add calendar.events to personal (needs re-auth).", "Not deleted: the personal calendar is read-only. Delete it in Google Calendar, or add calendar.events to personal (needs re-auth).");
     }
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.log(`delete_calendar_event: delete failed (${errorType})`);
-    return "Not deleted: Google Calendar refused the delete. Nothing was changed.";
+    return failedAction("Not deleted: Google Calendar refused the delete. Nothing was changed.", "Not deleted: Google Calendar refused the delete. Nothing was changed.");
   }
   const deleted = `Deleted event: ${event.title} on ${formatEventDate(event.start)}.`;
   confirmAction(deleted);
@@ -1017,7 +1028,20 @@ async function wait(ms: number): Promise<void> {
 
 function failedAdd(email: string, title: string, error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  return toolOutcome("failed", `Failed to add ${email} to ${title}. Error: ${message}`);
+  return failedAction(`Failed to add ${email} to ${title}. Error: ${message}`, `Not added: adding ${email} to ${title} didn't go through.`);
+}
+
+/** The events he can choose between, from the calendar's own records. */
+function eventChoices(events: readonly OwnerCalendarEvent[]) {
+  return events.map((event) => ({
+    label: `[${event.accountId}] ${event.title} — ${formatEventDate(event.start)}`,
+    ref: `calendar_event:${event.accountId}:${event.eventId}`,
+  }));
+}
+
+/** The resource guard: an event he is choosing between is held, never chosen for him. */
+function heldEvent(event: OwnerCalendarEvent): string | undefined {
+  return holdForOwnerChoice(`calendar_event:${event.accountId}:${event.eventId}`, `${event.title} on ${formatEventDate(event.start)}`);
 }
 
 async function calendarFor(accountId: GoogleAccountId) {
@@ -1111,19 +1135,19 @@ export async function addOwnerCalendarAttendee(input: {
   try {
     allowOwnerChatAddAttendee(input.confirmation);
   } catch {
-    return "Not added: only Vishnu's own chat message can add a calendar attendee.";
+    return declined("Not added: only Vishnu's own chat message can add a calendar attendee.", "Not added: only Vishnu's own chat message can add a calendar attendee.");
   }
 
   const title = input.eventTitle.trim();
   const email = input.attendeeEmail.trim();
   if (!title) {
-    return "Not added: I need the event title.";
+    return declined("Not added: I need the event title.");
   }
   if (!EMAIL_RE.test(email)) {
-    return "Not added: attendee_email must be an email address.";
+    return declined("Not added: attendee_email must be an email address.");
   }
   if (input.date && !/^\d{4}-\d{2}-\d{2}$/.test(input.date)) {
-    return "Not added: date must be YYYY-MM-DD.";
+    return declined("Not added: date must be YYYY-MM-DD.");
   }
 
   let matches: OwnerCalendarEvent[];
@@ -1136,14 +1160,19 @@ export async function addOwnerCalendarAttendee(input: {
   }
 
   if (matches.length === 0) {
-    return `Not added: no matching work event named "${title}".`;
+    { const text = `Not added: no matching work event named "${title}".`; return noChange(text, text); }
   }
   if (matches.length > 1) {
     const lines = matches.map((event, index) => formatMatch(event, index));
-    return `Not added: several matches — which one?\n${lines.join("\n")}`;
+    // His choice, from the calendar's own records: nothing is added and none is picked for him.
+    askOwner({ kind: "choice", author: "code", operation: "add_calendar_attendee", choices: eventChoices(matches),
+      text: "More than one event matched, so nothing was added. Which one do you mean?" });
+    return declined(`Not added: several matches — which one?\n${lines.join("\n")}`);
   }
 
   const event = matches[0]!;
+  const held = heldEvent(event);
+  if (held) return held;
   let loaded: { attendees: CalendarAttendee[]; created?: string | null };
   try {
     loaded = await loadWorkEvent(event);
@@ -1155,7 +1184,8 @@ export async function addOwnerCalendarAttendee(input: {
 
   const currentAttendees = loaded.attendees || [];
   if (hasAttendeeEmail(currentAttendees, email)) {
-    return `Not added: ${email} is already on ${event.title}.`;
+    const text = `Not added: ${email} is already on ${event.title}.`;
+    return noChange(text, text);
   }
 
   const nextAttendees = [...currentAttendees, { email }];
@@ -1210,21 +1240,21 @@ export async function moveOwnerCalendarEvent(input: {
   try {
     allowOwnerChatMoveEvent(input.confirmation);
   } catch {
-    return "Not moved: only Vishnu's own message can move a calendar event.";
+    return declined("Not moved: only Vishnu's own message can move a calendar event.", "Not moved: only Vishnu's own message can move a calendar event.");
   }
   const title = input.eventTitle.trim();
   if (!title) {
-    return "Not moved: I need the event title.";
+    return declined("Not moved: I need the event title.");
   }
   if (input.date && !/^\d{4}-\d{2}-\d{2}$/.test(input.date)) {
-    return "Not moved: date must be YYYY-MM-DD.";
+    return declined("Not moved: date must be YYYY-MM-DD.");
   }
   const newStart = new Date(input.newStart);
   if (!Number.isFinite(newStart.getTime())) {
-    return "Not moved: new_start must be ISO 8601 with a +05:30 offset.";
+    return declined("Not moved: new_start must be ISO 8601 with a +05:30 offset.");
   }
   if (newStart.getTime() < (input.now ?? new Date()).getTime() - 5 * 60 * 1000) {
-    return "Not moved: that time has already passed.";
+    return declined("Not moved: that time has already passed.", "Not moved: that time has already passed.");
   }
   let matches: OwnerCalendarEvent[];
   try {
@@ -1232,34 +1262,40 @@ export async function moveOwnerCalendarEvent(input: {
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.log(`move_event: list failed (${errorType})`);
-    return "Not moved: I could not search the calendars. Try again.";
+    return failedAction("Not moved: I could not search the calendars. Try again.", "Not moved: I could not search the calendars. Try again.");
   }
   if (matches.length === 0) {
-    return `Not moved: no matching event named "${title}".`;
+    { const text = `Not moved: no matching event named "${title}".`; return noChange(text, text); }
   }
   if (matches.length > 1) {
     const lines = matches.map((event, index) => formatMatch(event, index));
-    return `Not moved: several matches — which one?\n${lines.join("\n")}`;
+    // His choice, from the calendar's own records: nothing is moved and none is picked for him.
+    askOwner({ kind: "choice", author: "code", operation: "move_event", choices: eventChoices(matches),
+      text: "More than one event matched, so nothing was moved. Which one do you mean?" });
+    return declined(`Not moved: several matches — which one?\n${lines.join("\n")}`);
   }
   const event = matches[0]!;
+  const held = heldEvent(event);
+  if (held) return held;
   if (!event.start.includes("T")) {
-    return `Not moved: ${event.title} is an all-day event, so move it in Google Calendar.`;
+    const text = `Not moved: ${event.title} is an all-day event, so move it in Google Calendar.`;
+    return declined(text, text);
   }
   const lengthMs = new Date(event.end ?? "").getTime() - new Date(event.start).getTime();
   const newEnd = input.newEnd ? new Date(input.newEnd) : new Date(newStart.getTime() + lengthMs);
   if (!Number.isFinite(newEnd.getTime()) || newEnd.getTime() <= newStart.getTime()) {
-    return "Not moved: I couldn't work out when it should end. Ask Vishnu for the end time.";
+    return declined("Not moved: I couldn't work out when it should end. Ask Vishnu for the end time.");
   }
   try {
     await moveEvent(event, newStart.toISOString(), newEnd.toISOString());
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (/403|insufficient/i.test(message) && event.accountId === "personal") {
-      return "Not moved: the personal calendar is read-only. Move it in Google Calendar, or add calendar.events to personal (needs re-auth).";
+      return declined("Not moved: the personal calendar is read-only. Move it in Google Calendar, or add calendar.events to personal (needs re-auth).", "Not moved: the personal calendar is read-only. Move it in Google Calendar, or add calendar.events to personal (needs re-auth).");
     }
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.log(`move_event: patch failed (${errorType})`);
-    return "Not moved: Google Calendar refused it. Nothing was changed.";
+    return failedAction("Not moved: Google Calendar refused it. Nothing was changed.", "Not moved: Google Calendar refused it. Nothing was changed.");
   }
   const clock = new Intl.DateTimeFormat("en-GB", {
     timeZone: TIME_ZONE,

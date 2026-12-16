@@ -4,12 +4,14 @@ import {
   confirmationForIgnore,
   ownerMayChangeIgnore,
   resolveIgnoreTarget,
+  ignoreTargetRef,
   type IgnoreTarget,
 } from "../ignore.js";
 import { presentedByRef, type ReferentEntity } from "../referents.js";
 import { chooseFromPendingIgnore, savePendingIgnoreQuestion } from "../ignore_pending.js";
 import type { ToolTurn } from "./index.js";
-import { toolOutcome } from "../receipt.js";
+import { declined, toolOutcome } from "../receipt.js";
+import { askOwner, holdForOwnerChoice } from "../email_outcomes.js";
 
 const ENTITY_TYPES = [
   "bill",
@@ -87,7 +89,7 @@ function expiryOf(value: unknown, now = Date.now()): string | null {
 
 export function handler(input: unknown, turn: ToolTurn): string {
   if (!ownerMayChangeIgnore(turn)) {
-    return "Ignore preferences can only be changed from Vishnu's own chat or voice message.";
+    return declined("Ignore preferences can only be changed from Vishnu's own chat or voice message.", "Not changed: ignore settings change only from your own message.");
   }
   const values = input as {
     query?: unknown;
@@ -142,11 +144,18 @@ export function handler(input: unknown, turn: ToolTurn): string {
     if (resolved.candidates && chatId !== undefined) {
       savePendingIgnoreQuestion(chatId, instruction, resolved.candidates);
     }
-    return resolved.question;
+    // His to answer, from the records (or code's fixed question): nothing is ignored yet.
+    askOwner(resolved.candidates
+      ? { kind: "choice", author: "code", operation: "ignore_item", text: "More than one item matched, so nothing was ignored. Which one?",
+          choices: resolved.candidates.map((candidate) => ({ label: candidate.label, ref: ignoreTargetRef(candidate.input) })) }
+      : { kind: "input_required", author: "code", operation: "ignore_item", text: `Nothing ignored yet. ${resolved.question}` });
+    return declined(resolved.question);
   }
   if (resolved.kind === "none") {
-    return resolved.message;
+    return declined(resolved.message, resolved.message);
   }
+  const held = holdForOwnerChoice(ignoreTargetRef(resolved.input), resolved.label);
+  if (held) return held;
   const result = applyIgnore({ ...resolved.input, instruction, authRef });
   console.log(
     `Ignore rule ${result.rule.id}: ${result.duplicate ? "duplicate" : "created"} ` +

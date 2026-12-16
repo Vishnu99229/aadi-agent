@@ -1540,7 +1540,7 @@ export async function editAndSendPendingDraft(
     return {
       ok: false,
       failure: error instanceof EmailOperationError && error.reason === "write_unconfirmed" ? "uncertain" : "miss",
-      message: error instanceof EmailOperationError ? error.message : "I couldn't update the draft's recipients, so nothing was sent.",
+      message: error instanceof EmailOperationError ? error.ownerText ?? error.message : "I couldn't update the draft's recipients, so nothing was sent.",
     };
   } finally {
     activeActions.delete(action.id);

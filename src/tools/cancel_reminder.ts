@@ -1,5 +1,6 @@
 import type { LlmTool } from "../llm.js";
-import { confirmAction } from "../receipt.js";
+import { confirmAction, noChange } from "../receipt.js";
+import { holdForOwnerChoice } from "../email_outcomes.js";
 import { quoted } from "../confirm_text.js";
 import {
   getReminder,
@@ -38,13 +39,15 @@ export function handler(input: unknown): string {
     throw new Error(`Reminder ${values.id} was not found.`);
   }
   if (reminder.status === "cancelled") {
-    return JSON.stringify({
+    return noChange(JSON.stringify({
       id: reminder.id,
       tag: reminder.tag,
       status: "cancelled",
       already_cancelled: true,
-    });
+    }), `Already cancelled: ${quoted(reminder.text)}.`, `reminder:${reminder.id}`);
   }
+  const held = holdForOwnerChoice(`reminder:${reminder.id}`, quoted(reminder.text));
+  if (held) return held;
   if (reminder.status !== "pending") {
     throw new Error(`Reminder ${reminder.id} has already been sent.`);
   }

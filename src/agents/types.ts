@@ -140,6 +140,8 @@ export interface TaskError {
     | "interrupted"
     | "remote_error"
     | "canceled"
+    /** A delegated goal used every step it was allowed before finishing. */
+    | "step_limit"
     | "failed";
   message: string;
   /** Safe to try again as-is. */

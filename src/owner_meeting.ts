@@ -18,7 +18,8 @@ import {
 import { isSelfEmail } from "./mom_logic.js";
 import { allowOwnerChatCreateEvent } from "./security/send_approval.js";
 import { assertTestSeam } from "./test_seam.js";
-import { confirmAction } from "./receipt.js";
+import { confirmAction, declined, failedAction, noChange, unconfirmedAction } from "./receipt.js";
+import { askOwner } from "./email_outcomes.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 const WORK_SEARCH = "-in:chats";
@@ -224,11 +225,16 @@ function offerSlots(now: Date, busy: BusyInterval[], durationMinutes: number): s
     slotsToOffer: config.meetingSlotsToOffer,
     timezone: config.meetingTimezone,
   });
+  // Asking for a time is his to answer: the slots come from the calendars, as data.
   if (slots.length === 0) {
-    return "No free 30-minute slots on either calendar in the next week. Give me a time.";
+    askOwner({ kind: "input_required", author: "code", operation: "meeting_time", fields: ["time"],
+      text: "Nothing booked yet: there are no free slots on either calendar in the next week. What time should it be?" });
+    return declined("No free 30-minute slots on either calendar in the next week. Give me a time.");
   }
   const lines = slots.map((slot) => formatSlotIst(slot));
-  return `I have not created anything. Free slots: ${lines.join("; ")}. Which one?`;
+  askOwner({ kind: "input_required", author: "code", operation: "meeting_time", fields: ["time"],
+    text: "Nothing booked yet: which time? Free on your calendars:", choices: lines.map((label) => ({ label })) });
+  return declined(`I have not created anything. Free slots: ${lines.join("; ")}. Which one?`);
 }
 
 function meetLinkFromEvent(event: calendar_v3.Schema$Event): string | undefined {
@@ -299,21 +305,25 @@ export async function createOwnerMeeting(
   try {
     allowOwnerChatCreateEvent(input.confirmation);
   } catch {
-    return "Not created: only Vishnu's own chat message can create a meeting.";
+    return declined("Not created: only Vishnu's own chat message can create a meeting.", "Not created: only Vishnu's own chat message can create a meeting.");
   }
 
   const person = input.person.trim();
   if (!person) {
-    return "Not created: I need the person's name or email.";
+    return declined("Not created: I need the person's name or email.");
   }
 
   const lookup = await lookupPerson(person);
   if (lookup.kind === "none") {
-    return `Not created: no work-mail From/To/Cc match for "${person}". Paste their email.`;
+    const text = `Not created: no work-mail From/To/Cc match for "${person}". Paste their email.`;
+    return declined(text, text);
   }
   if (lookup.kind === "several") {
     const options = lookup.mailboxes.map(formatMailboxOption).join(" or ");
-    return `Not created: several matches — ${options}?`;
+    askOwner({ kind: "choice", author: "code", operation: "create_meeting",
+      text: `More than one address matched "${person}", so nothing was created. Which one?`,
+      choices: lookup.mailboxes.map((mailbox) => ({ label: formatMailboxOption(mailbox), ref: `mailbox:${mailbox.email.toLowerCase()}` })) });
+    return declined(`Not created: several matches — ${options}? Vishnu is shown them to choose from; do not pick one.`);
   }
 
   const mailbox = lookup.mailbox;
@@ -337,14 +347,14 @@ export async function createOwnerMeeting(
   }
 
   if (!isValidIso(startIso)) {
-    return "Not created: start_time must be ISO 8601 with a +05:30 offset.";
+    return declined("Not created: start_time must be ISO 8601 with a +05:30 offset.");
   }
   const start = new Date(startIso);
   const end = endIso && isValidIso(endIso)
     ? new Date(endIso)
     : new Date(start.getTime() + duration * 60_000);
   if (!(end.getTime() > start.getTime())) {
-    return "Not created: end_time must be after start_time.";
+    return declined("Not created: end_time must be after start_time.");
   }
 
   const busy = await loadBusy(
@@ -357,7 +367,7 @@ export async function createOwnerMeeting(
       now.getTime() + config.meetingHorizonDays * 24 * 60 * 60 * 1000,
     );
     const weekBusy = await loadBusy(now, horizon);
-    return `Not created: that time clashes with an existing event. ${offerSlots(now, weekBusy, duration)}`;
+    return declined(`Not created: that time clashes with an existing event. ${offerSlots(now, weekBusy, duration)}`, "Not created: that time clashes with something already on your calendar.");
   }
 
   const insert: OwnerMeetingInsert = {
@@ -548,12 +558,12 @@ export async function createCommandEvent(input: {
   resolved: ReadonlySet<string>;
 }): Promise<
   | { ok: true; eventId?: string; hangoutLink?: string; clash: string[] }
-  | { ok: false; text: string }
+  | { ok: false; text: string; outcome: "refused" | "no_op" | "failed" | "uncertain" }
 > {
   try {
     allowOwnerChatCreateEvent(input.confirmation);
   } catch {
-    return { ok: false, text: "only Vishnu's own message can do that." };
+    return { ok: false, text: "only Vishnu's own message can do that.", outcome: "refused" };
   }
   const gate = evaluateCommandEventGate({
     enabled: config.sendOnCommandEnabled,
@@ -561,10 +571,10 @@ export async function createCommandEvent(input: {
     resolved: input.resolved,
   });
   if (!gate.ok) {
-    return { ok: false, text: `a delivery check refused it (${gate.reason}).` };
+    return { ok: false, text: `a delivery check refused it (${gate.reason}).`, outcome: "refused" };
   }
   if (!claimCommandSend({ key: input.key, account: input.event.account === "personal" ? "personal" : "work", threadId: null })) {
-    return { ok: false, text: "this command was already handled." };
+    return { ok: false, text: "this command was already handled.", outcome: "no_op" };
   }
   const clash = await clashNote(input.event.startIso, input.event.endIso);
   let created: { id?: string; hangoutLink?: string };
@@ -575,18 +585,30 @@ export async function createCommandEvent(input: {
     if (status !== undefined && status >= 400 && status < 500 && status !== 408) {
       releaseCommandSend(input.key);
       console.error(`Command event: provider=calendar status=rejected code=${status}`);
-      return { ok: false, text: `Google Calendar refused it (${status}).` };
+      return { ok: false, text: `Google Calendar refused it (${status}).`, outcome: "failed" };
     }
     markCommandSendUnconfirmed(input.key);
     console.error("Command event: provider=calendar status=unconfirmed");
     return {
       ok: false,
       text: "Google Calendar didn't answer, so it may or may not exist. I won't try again. Check your calendar.",
+      outcome: "uncertain",
     };
   }
   recordCommandSendSent(input.key, created.id ?? "unknown");
   console.log("Command event: provider=calendar status=created");
   return { ok: true, eventId: created.id, hangoutLink: created.hangoutLink, clash };
+}
+
+/** A calendar command that didn't complete, stated as what its record shows. */
+function statedCommandFailure(lead: string, result: { text: string; outcome: "refused" | "no_op" | "failed" | "uncertain" }): string {
+  if (result.outcome === "uncertain") {
+    return unconfirmedAction(`Not confirmed: ${result.text}`, `Outcome unknown: ${result.text}`);
+  }
+  const text = `${lead}: ${result.text}`;
+  if (result.outcome === "no_op") return noChange(text, text);
+  if (result.outcome === "failed") return failedAction(text, text);
+  return declined(text, text);
 }
 
 /** Calendar only: nobody is invited or emailed. */
@@ -601,14 +623,14 @@ export async function createOwnerCalendarEvent(input: {
 }): Promise<string> {
   const title = input.title.trim();
   if (!title) {
-    return "Not created: I need a title.";
+    return declined("Not created: I need a title.");
   }
   let event: CommandEventInsert;
   let when: string;
   const date = input.date?.trim() ?? "";
   if (date) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-      return "Not created: date must be YYYY-MM-DD.";
+      return declined("Not created: date must be YYYY-MM-DD.");
     }
     const next = new Date(`${date}T00:00:00Z`);
     next.setUTCDate(next.getUTCDate() + 1);
@@ -616,11 +638,11 @@ export async function createOwnerCalendarEvent(input: {
     when = `${date}, all day`;
   } else {
     if (!input.startTime?.trim()) {
-      return "Not created: I need a time. Ask Vishnu when.";
+      return declined("Not created: I need a time. Ask Vishnu when.");
     }
     const times = parseCommandTimes({ ...input, now: input.now });
     if ("problem" in times) {
-      return `Not created: ${times.problem}`;
+      return declined(`Not created: ${times.problem}`);
     }
     event = { title, startIso: times.startIso, endIso: times.endIso, attendees: [] };
     when = formatWhen(times.startIso, times.endIso);
@@ -633,7 +655,7 @@ export async function createOwnerCalendarEvent(input: {
     resolved: new Set(),
   });
   if (!result.ok) {
-    return `Not created: ${result.text}`;
+    return statedCommandFailure("Not created", result);
   }
   const created = [`Created: ${title}`, `When: ${when}`, "Nobody was invited."];
   confirmAction(created.join("\n"));
@@ -653,7 +675,7 @@ export async function bookResolvedMeeting(input: {
   now: Date;
 }): Promise<{ text: string; booked: boolean; eventId?: string }> {
   if (new Date(input.startIso).getTime() < input.now.getTime() - PAST_GRACE_MS) {
-    return { text: "Not booked: that time has already passed.", booked: false };
+    return { text: declined("Not booked: that time has already passed.", "Not booked: that time has already passed."), booked: false };
   }
   const title =
     input.title?.trim() ||
@@ -671,7 +693,7 @@ export async function bookResolvedMeeting(input: {
     resolved: new Set(input.attendees.map((item) => item.email.toLowerCase())),
   });
   if (!result.ok) {
-    return { text: `Not booked: ${result.text}`, booked: false };
+    return { text: statedCommandFailure("Not booked", result), booked: false };
   }
   const booked = [
     `Booked: ${title}`,

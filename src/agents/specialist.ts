@@ -2,12 +2,12 @@ import type { Api } from "grammy";
 import { readFile } from "node:fs/promises";
 import type { MetaTool } from "../agent.js";
 import type { LlmTool, ToolCall } from "../llm.js";
-import { toolSucceeded } from "../receipt.js";
+import { runStatedBody, toolSucceeded } from "../receipt.js";
 import { tools as toolRegistry, type ToolTurn } from "../tools/index.js";
 import { authorize } from "./auth.js";
-import { dispatchTool, newTurnContext, type TurnContext } from "./dispatch.js";
+import { dispatchTool, newTurnContext, noteCapabilityRun, type TurnContext } from "./dispatch.js";
 import type { AgentHandle, ExecutionEnv, ReconcileVerdict } from "./handle.js";
-import { validateSchema } from "./schema.js";
+import { normalizeOptionalNulls, validateSchema } from "./schema.js";
 import { capsForTask, goalLimits, goalMeter } from "./goal_policy.js";
 import { recordGoalRun, taskDependents } from "./store.js";
 import { validOwnerQuestion } from "../email_outcomes.js";
@@ -19,7 +19,7 @@ import { formatTaskForAgent, measureTask } from "./context.js";
 import { approvalStateNote } from "../approval_state.js";
 import { taskMessage } from "./protocol.js";
 import { parseRef } from "./refs.js";
-import { findCapability } from "./registry.js";
+import { findCapability, type ToolDeclaration } from "./registry.js";
 import { acquire } from "../governor.js";
 import {
   AgentTaskError,
@@ -71,13 +71,12 @@ export interface LocalCapability {
   reconcile?(input: Record<string, unknown>, ctx: CapabilityContext): Promise<ReconcileVerdict>;
 }
 
-export interface OwnedTool {
-  name: string;
-  effect: CapabilityEffect;
-  retry: RetryPolicy;
-  /** May be offered to other agents over A2A. Only ever true for reads. */
-  remoteExposed?: boolean;
-}
+/**
+ * A tool an agent owns. remoteExposed (offered to other agents over A2A) is only ever set
+ * on a read. Every tool that can change anything declares how it states its result
+ * (registry.ResultContract), so its outcome is never inferred from its text.
+ */
+export type OwnedTool = ToolDeclaration;
 
 /** A scheduled job an agent owns. */
 export interface Stoppable {
@@ -556,8 +555,13 @@ export class LocalSpecialist implements AgentHandle {
       if (!toolRegistry[tool.name]) {
         throw new Error(`Agent ${definition.id} lists unknown tool ${tool.name}.`);
       }
-      if (tool.remoteExposed && tool.effect !== "read") {
-        throw new Error(`Agent ${definition.id}: only read tools may be offered to other agents (${tool.name}).`);
+      // The types already require both; this holds for definitions built at runtime too.
+      const declared = tool as { name: string; effect: string; remoteExposed?: unknown; result?: unknown };
+      if (declared.remoteExposed && declared.effect !== "read") {
+        throw new Error(`Agent ${definition.id}: only read tools may be offered to other agents (${declared.name}).`);
+      }
+      if (declared.effect !== "read" && !["stated", "email_journal", "silent"].includes(String(declared.result))) {
+        throw new Error(`Agent ${definition.id}: ${declared.name} can change something but doesn't declare how it states its result.`);
       }
       this.toolEffects.set(tool.name, tool);
     }
@@ -630,14 +634,15 @@ export class LocalSpecialist implements AgentHandle {
   /** Capabilities another agent may call over A2A. */
   remoteCapabilities(): CapabilityDescriptor[] {
     const exposed = new Set<string>([
-      ...this.definition.tools.filter((tool) => tool.remoteExposed).map((tool) => tool.name),
+      ...this.definition.tools.filter((tool) => "remoteExposed" in tool && tool.remoteExposed).map((tool) => tool.name),
       ...[...this.capabilities.values()].filter((item) => item.remoteExposed).map((item) => item.name),
     ]);
     return this.getCapabilities().filter((item) => exposed.has(item.name));
   }
 
   isRemoteExposed(capability: string): boolean {
-    return this.toolEffects.get(capability)?.remoteExposed === true || this.capabilities.get(capability)?.remoteExposed === true;
+    const owned = this.toolEffects.get(capability);
+    return (!!owned && "remoteExposed" in owned && owned.remoteExposed === true) || this.capabilities.get(capability)?.remoteExposed === true;
   }
 
   retryPolicy(capability: string): RetryPolicy {
@@ -675,8 +680,7 @@ export class LocalSpecialist implements AgentHandle {
     });
   }
 
-  private context(request: DelegationRequest, env: ExecutionEnv): CapabilityContext {
-    const turnContext = this.turnContext(request, env);
+  private context(request: DelegationRequest, env: ExecutionEnv, turnContext = this.turnContext(request, env)): CapabilityContext {
     return {
       ...env,
       request,
@@ -696,7 +700,32 @@ export class LocalSpecialist implements AgentHandle {
     };
   }
 
-  private async run(request: DelegationRequest, env: ExecutionEnv): Promise<AgentTaskResult> {
+  /**
+   * A capability's own body, under the shared result contract: a write it makes itself
+   * (not through ctx.runTool, whose calls are dispatched and recorded on their own) is
+   * stated where it commits, and recorded as one of the workflow's runs, even when a later
+   * step of the body throws.
+   */
+  private async runCapabilityBody(request: DelegationRequest, env: ExecutionEnv, effect: CapabilityEffect): Promise<CapabilityReturn> {
+    const turnContext = this.turnContext(request, env);
+    const ran = await runStatedBody(() => this.capabilities.get(request.capability)!.handler(request.input, this.context(request, env, turnContext)));
+    const name = `${this.definition.id}.${request.capability}`;
+    noteCapabilityRun(turnContext, name, effect, ran.stated, "value" in ran ? ran.value.text ?? "" : String(ran.error instanceof Error ? ran.error.message : ran.error));
+    if ("error" in ran) {
+      // A committed change stated before the failure means the step partly ran.
+      if (ran.stated.confirmation && ran.error instanceof AgentTaskError && !ran.error.detail.uncertain) {
+        throw new AgentTaskError({ ...ran.error.detail, retryable: false, uncertain: true });
+      }
+      throw ran.error;
+    }
+    return ran.value;
+  }
+
+  private async run(given: DelegationRequest, env: ExecutionEnv): Promise<AgentTaskResult> {
+    // An optional input sent as null is an absent one, before validation and for the run
+    // (schema.normalizeOptionalNulls). A required one still fails.
+    const schema = this.getCapabilities().find((item) => item.name === given.capability)?.inputSchema;
+    const request: DelegationRequest = { ...given, input: normalizeOptionalNulls(given.input, schema) };
     const effect = this.effectOf(request.capability);
     if (!effect) {
       return {
@@ -751,7 +780,7 @@ export class LocalSpecialist implements AgentHandle {
       }
       const produced = tool
         ? await this.runOwnedTool(tool, request, env)
-        : await this.capabilities.get(request.capability)!.handler(request.input, this.context(request, env));
+        : await this.runCapabilityBody(request, env, effect);
       const outputProblems = validateSchema(produced.output ?? {}, descriptor.outputSchema, "output");
       if (descriptor.outputSchema && outputProblems.length > 0) {
         throw new AgentTaskError({

@@ -1,9 +1,8 @@
 import type { CompleteResult, LlmTool, ToolCall } from "./llm.js";
 import type { JsonSchema } from "./agents/types.js";
 import { toolOwnership } from "./agents/registry.js";
-import { validateSchema } from "./agents/schema.js";
+import { normalizeOptionalNulls, validateSchema } from "./agents/schema.js";
 import { isRawPayload } from "./raw_text_guard.js";
-import { isSilentTool } from "./turn_outcomes.js";
 
 const questions = {
   recipient: "Who should receive the email?",
@@ -22,19 +21,32 @@ const questions = {
 export const DECISION_FORMAT = [
   "Select intent on every step. execute = native action calls. query = query_state for email status or other registered reports. Use native lookups for context.",
   "Email mutations, read_draft, show_panel and query_state finish the turn, and code shows the record or outcome. Use more_steps:true when you read to reason, advise or edit: then you answer, or act, yourself. Code reports outcomes.",
-  'Without calls return ONLY {"intent":"conversation","text":"natural answer"} or {"intent":"clarify","field":"..."} (field: ' + Object.keys(questions).join(",") + ").",
+  "After any action your own text is not shown: code reports the outcome. When he also asked to see records a lookup with a show flag returns (his calendar, tasks), call it with show:true and code shows them.",
+  'Without calls return ONLY {"intent":"conversation","text":"natural answer"} or {"intent":"clarify","field":"..."} (field: ' + Object.keys(questions).join(",") + "). After an action, if part of his message needs your own words, add \"unanswered\":true to the conversation object.",
 ].join(" ");
 
+/** Calls whose records code shows him (callRole "report"), by call id. */
+type Shown = ReadonlySet<string>;
+
 export type Decision =
-  | { intent: "execute"; calls: ToolCall[]; terminal: boolean }
-  | { intent: "query"; calls: ToolCall[]; terminal: boolean }
-  | { intent: "conversation"; calls: ToolCall[]; terminal: false }
-  | { intent: "conversation"; text: string }
+  | { intent: "execute"; calls: ToolCall[]; terminal: boolean; shown: Shown }
+  | { intent: "query"; calls: ToolCall[]; terminal: boolean; shown: Shown }
+  | { intent: "conversation"; calls: ToolCall[]; terminal: false; shown: Shown }
+  /** unanswered: the model said its words answer part of his message that code reports
+   *  cannot. Shown only while presentation is open; otherwise reported as unanswered. */
+  | { intent: "conversation"; text: string; unanswered?: true }
   | { intent: "clarify"; question: string; field: string };
 
+/** A registered tool that can change something and is reported to him (registry.ResultContract). */
 export function isAction(name: string): boolean {
   const owner = toolOwnership(name);
-  return !!owner && owner.effect !== "read" && !isSilentTool(name) && name !== "answer_contact_question";
+  return !!owner && owner.effect !== "read" && owner.result !== "silent";
+}
+
+/** A read whose whole result is his own records, formatted by code (registry presents). */
+export function presentsRecords(name: string): boolean {
+  const owner = toolOwnership(name);
+  return owner?.effect === "read" && !!owner.presents && !terminalOperation(name);
 }
 
 export function terminalOperation(name: string): boolean {
@@ -52,9 +64,9 @@ export function terminalOperation(name: string): boolean {
  */
 export type CallRole = "mutation" | "report" | "lookup";
 
-export function callRole(name: string, terminal: boolean): CallRole {
+export function callRole(name: string, shown: boolean): CallRole {
   if (isAction(name)) return "mutation";
-  return terminal && terminalOperation(name) ? "report" : "lookup";
+  return shown && (terminalOperation(name) || presentsRecords(name)) ? "report" : "lookup";
 }
 
 /** Whether a call's role hands the turn's presentation to the runtime. */
@@ -62,17 +74,21 @@ export function bindsPresentation(role: CallRole): boolean {
   return role !== "lookup";
 }
 
+/** Presentation flags, never business arguments: stripped before dispatch and dedupe. */
+const PRESENTATION_FLAGS = ["more_steps", "show"] as const;
+
 export function decisionTools(tools: LlmTool[]): LlmTool[] {
-  return tools.map(tool => terminalOperation(tool.name) ? {
-    ...tool, inputSchema: {
-      ...tool.inputSchema, properties: { ...tool.inputSchema.properties, more_steps: { type: "boolean" } },
-    },
-  } : tool);
+  return tools.map(tool => {
+    const flag = terminalOperation(tool.name) ? "more_steps" : presentsRecords(tool.name) ? "show" : undefined;
+    return flag ? {
+      ...tool, inputSchema: { ...tool.inputSchema, properties: { ...tool.inputSchema.properties, [flag]: { type: "boolean" } } },
+    } : tool;
+  });
 }
 
 export function validArguments(input: unknown, schema: JsonSchema): boolean {
   return !!input && typeof input === "object" && !Array.isArray(input) &&
-    validateSchema(input, schema, "input", true).length === 0;
+    validateSchema(normalizeOptionalNulls(input, schema), schema, "input", true).length === 0;
 }
 
 const exclusive = new Set(["hand_off_to_agent", "escalate_to_aadi", "report_result", "request_input", "delegate_tasks", "continue_task", "cancel_task"]);
@@ -86,41 +102,55 @@ export function decodeDecision(response: CompleteResult, offered: readonly LlmTo
     const ids = new Set<string>();
     let terminal = false;
     let more = false;
+    const requests: ToolCall[] = [];
+    const flagged = new Set<string>();
     for (const call of calls) {
       const tool = offered.find(t => t.type === "function" && t.name === call.name);
-      if (call.execution !== "client" || typeof call.id !== "string" || !call.id.trim() || ids.has(call.id) || tool?.type !== "function" ||
-          !validArguments(call.input, tool.inputSchema as JsonSchema)) return;
+      if (call.execution !== "client" || typeof call.id !== "string" || !call.id.trim() || ids.has(call.id) || tool?.type !== "function") return;
+      // An optional argument sent as null is an absent one (schema.normalizeOptionalNulls).
+      const schema = tool.inputSchema as JsonSchema;
+      const input = isPlainObject(call.input) ? normalizeOptionalNulls(call.input, schema) : call.input;
+      if (!validArguments(input, schema)) return;
       ids.add(call.id);
+      const values = input as Record<string, unknown>;
       if (terminalOperation(call.name)) {
         terminal = true;
-        more ||= (call.input as { more_steps?: boolean }).more_steps === true;
+        more ||= values.more_steps === true;
+      } else if (presentsRecords(call.name) && values.show === true) {
+        flagged.add(call.id);
       }
+      // These flags control the existing loop and presentation. They are never business
+      // arguments, part of the dedupe key, or a way to regain ownership of the reply.
+      const business = { ...values };
+      for (const flag of PRESENTATION_FLAGS) delete business[flag];
+      requests.push({ ...call, input: business });
     }
-    const requests = calls.map(call => {
-      if (!terminalOperation(call.name)) return call;
-      // This flag controls the existing loop. It is never a business argument,
-      // part of the dedupe key, or a way to regain ownership of the reply.
-      const { more_steps, ...input } = call.input as Record<string, unknown>;
-      return { ...call, input };
-    });
     // Context reads, including a report tool called with more_steps (a read to
     // reason, advise or edit), do not request a state report. They can precede a
-    // later action, query or natural answer.
+    // later action, query or natural answer. A record read flagged show is shown as
+    // its records, beside any changes; it does not by itself finish the turn.
     const final = terminal && !more;
-    const roles = calls.map(call => callRole(call.name, final));
-    if (roles.includes("mutation")) return { intent: "execute", calls: requests, terminal: final };
-    if (roles.includes("report")) return { intent: "query", calls: requests, terminal: true };
-    return { intent: "conversation", calls: requests, terminal: false };
+    const shown = new Set(calls.filter(call => terminalOperation(call.name) ? final : flagged.has(call.id)).map(call => call.id));
+    const roles = calls.map(call => callRole(call.name, shown.has(call.id)));
+    if (roles.includes("mutation")) return { intent: "execute", calls: requests, terminal: final, shown };
+    if (roles.includes("report")) return { intent: "query", calls: requests, terminal: final, shown };
+    return { intent: "conversation", calls: requests, terminal: false, shown };
   }
   if (response.stopReason !== "end_turn" || calls.length) return;
   let value: unknown;
   try { value = JSON.parse(response.textParts.join("\n")); } catch { return; }
-  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length !== 2) return;
-  const { intent, text, field } = value as Record<string, unknown>;
-  if (intent === "conversation" && typeof text === "string" && text.trim() && !isRawPayload(text)) {
-    return { intent, text: text.trim() };
+  if (!isPlainObject(value)) return;
+  const { intent, text, field, unanswered } = value;
+  const keys = Object.keys(value).length;
+  if (intent === "conversation" && typeof text === "string" && text.trim() && !isRawPayload(text) &&
+      (keys === 2 || (keys === 3 && typeof unanswered === "boolean"))) {
+    return { intent, text: text.trim(), ...(unanswered === true ? { unanswered: true as const } : {}) };
   }
-  if (intent === "clarify" && typeof field === "string" && Object.hasOwn(questions, field)) {
+  if (keys === 2 && intent === "clarify" && typeof field === "string" && Object.hasOwn(questions, field)) {
     return { intent, question: questions[field as keyof typeof questions], field };
   }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
 }

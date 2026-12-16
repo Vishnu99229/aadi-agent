@@ -87,7 +87,7 @@ import {
 import { holdForVoiceNote } from "./voice_cards.js";
 import { sameConversation } from "./subject_logic.js";
 import type { ToolTurn } from "./tools/index.js";
-import { toolOutcome } from "./receipt.js";
+import { declined, toolOutcome } from "./receipt.js";
 import {
   emailCardAcknowledgement, emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure,
   noteEmailTarget, outcomeRecipient, recordEmailOutcome, requireWritableEmailTurn, scheduleResultLine, trackEmailProviderWrite,
@@ -814,6 +814,14 @@ export async function writeAndSend(
   }
 }
 
+/**
+ * A meeting booking that stopped before Google Calendar, stated where it stopped
+ * (book_meeting's result contract). An email command's stops are the email journal's.
+ */
+function meetingStop(request: CommandRequest, status: "refused", text: string, line?: string): string {
+  return request.kind === "meeting" ? declined(text, line) : text;
+}
+
 function notDone(request: CommandRequest): string {
   if (request.sendAt) {
     return "Not scheduled";
@@ -1176,8 +1184,9 @@ async function resolveAndContinue(
       continue;
     }
     if (options.length > MAX_BUTTONS) {
+      const text = `${notDone(request)}: "${slot.query}" matches ${options.length} addresses, so nothing went out.`;
       return {
-        text: `${notDone(request)}: "${slot.query}" matches ${options.length} addresses, so nothing went out.`,
+        text: meetingStop(request, "refused", text, `Not booked: "${slot.query}" matches ${options.length} addresses. Say the full name or address.`),
         hint: "Ask Vishnu for the person's full name or address.",
       };
     }
@@ -1209,14 +1218,16 @@ async function resolveAndContinue(
       { account: request.account, choiceId },
     ));
     return {
-      text: `${notDone(request)} yet: ${found}"${first.slot.query}" matches ${first.options.length} people and I've asked with buttons.${extra}`,
+      // The card's question is his (its line is the email journal's choice_required).
+      text: meetingStop(request, "refused", `${notDone(request)} yet: ${found}"${first.slot.query}" matches ${first.options.length} people and I've asked with buttons.${extra}`),
       hint: "Tell him to tap one, and don't pick one yourself.",
       shown: true,
     };
   }
   if (missing.length > 0) {
+    const text = `${notDone(request)}: I found no address for ${missing.map((name) => `"${name}"`).join(", ")}, so nothing went out.`;
     return {
-      text: `${notDone(request)}: I found no address for ${missing.map((name) => `"${name}"`).join(", ")}, so nothing went out.`,
+      text: meetingStop(request, "refused", text, text),
       hint: "Ask Vishnu for the address.",
     };
   }
@@ -1508,11 +1519,11 @@ export async function bookMeetingFromTool(
   now = new Date(),
 ): Promise<string> {
   if (!config.sendOnCommandEnabled) {
-    return "Not booked: this is switched off. Use create_meeting.";
+    return declined("Not booked: this is switched off. Use create_meeting.");
   }
   const confirmation = turn.confirmation;
   if (!confirmation) {
-    return "Not booked: only Vishnu's own message can book a meeting.";
+    return declined("Not booked: only Vishnu's own message can book a meeting.", "Not booked: only your own message can book a meeting.");
   }
   const ownWords = turn.userText?.trim() ?? "";
   // Whether he wants it booked now is the model's reading; with no attendees named, the
@@ -1531,7 +1542,7 @@ export async function bookMeetingFromTool(
     queries = pending.meeting.attendees.map((item) => item.query);
   }
   if (queries.length === 0) {
-    return "Not booked: he didn't name anyone. For a calendar-only event use create_event.";
+    return declined("Not booked: he didn't name anyone. For a calendar-only event use create_event.");
   }
   const slots = await recipientSlots(
     queries,
@@ -1540,7 +1551,8 @@ export async function bookMeetingFromTool(
     "Not booked",
   );
   if (typeof slots === "string") {
-    return slots;
+    // No single address for someone he named: stated as not booked (the runtime's line).
+    return declined(slots);
   }
   const calendar = pending?.meeting?.calendar === "personal" ? "personal" : "work";
   const duration =
@@ -1555,7 +1567,7 @@ export async function bookMeetingFromTool(
   if (!startTime.trim()) {
     const resolved = await resolveAttendeesForPending(slots, now);
     if (typeof resolved === "string") {
-      return resolved;
+      return declined(resolved);
     }
     savePendingAction(confirmation.chatId, {
       action: "create_meeting",
@@ -1577,6 +1589,7 @@ export async function bookMeetingFromTool(
       .map((item) => `${item.name} at ${item.email}`)
       .join(", ");
     const prefix = found ? `I found ${found}. ` : "";
+    // freeSlotsText asks him for a time (askOwner) and states that nothing was booked.
     return `${prefix}${await freeSlotsText(duration, now)}`;
   }
   const times = parseCommandTimes({
@@ -1586,7 +1599,7 @@ export async function bookMeetingFromTool(
     now,
   });
   if ("problem" in times) {
-    return `Not booked: ${times.problem}`;
+    return declined(`Not booked: ${times.problem}`);
   }
   const request: CommandRequest = {
     kind: "meeting",

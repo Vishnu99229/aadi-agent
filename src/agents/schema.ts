@@ -108,3 +108,40 @@ function check(value: unknown, schema: JsonSchema, path: string, problems: strin
     }
   }
 }
+
+/** Whether a schema itself admits null: a null type, a nullable flag, a null enum value or a null form. */
+function admitsNull(schema: JsonSchema): boolean {
+  if (schema.type === "null" || (Array.isArray(schema.type) && schema.type.includes("null"))) return true;
+  if ((schema as { nullable?: unknown }).nullable === true) return true;
+  if (schema.enum?.some(option => option === null)) return true;
+  return Array.isArray(schema.oneOf) && (schema.oneOf as JsonSchema[]).some(admitsNull);
+}
+
+/**
+ * The value with every optional property sent as null removed, at every depth the schema
+ * describes, before validation. Structural only: a required property keeps its null (and
+ * fails as before), and a property whose own schema admits null keeps it. Nothing else
+ * changes, and the caller's value is never modified.
+ */
+export function normalizeOptionalNulls<T>(value: T, schema: JsonSchema | undefined): T {
+  if (!schema || value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    return (schema.items ? value.map(item => normalizeOptionalNulls(item, schema.items)) : value) as T;
+  }
+  const properties = schema.properties ?? {};
+  const required = new Set(schema.required ?? []);
+  const record = value as Record<string, unknown>;
+  let changed = false;
+  const next: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(record)) {
+    const child = properties[key];
+    if (item === null && child && !required.has(key) && !admitsNull(child)) {
+      changed = true;
+      continue;
+    }
+    const normalized = child ? normalizeOptionalNulls(item, child) : item;
+    if (normalized !== item) changed = true;
+    next[key] = normalized;
+  }
+  return (changed ? next : value) as T;
+}

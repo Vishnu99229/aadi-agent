@@ -1,3 +1,4 @@
+import { confirmAction, noChange } from "./receipt.js";
 import { deliverDiscardTranscript } from "./discard_evidence.js";
 import { transport, DeliveryUncertain, pollTransportMs } from "./telegram_transport.js";
 import { postRecordedNotice } from "./telegram_notice.js";
@@ -52,6 +53,7 @@ import {
   handleSequenceStopCallback,
   sequencesPanel,
 } from "./sequence_runner.js";
+import { handleDraftReconciliationCallback } from "./draft_reconciliation.js";
 import {
   createReactionSession,
   startContextualReaction,
@@ -626,6 +628,8 @@ async function sendOpenTasks(ctx: Context): Promise<void> {
 
 async function setReplyKeyboard(ctx: Context, on: boolean): Promise<void> {
   setSetting(KEYBOARD_SETTING, on ? "on" : "off");
+  // Confirmed at the write: a reply that fails after it doesn't undo the setting.
+  confirmAction(on ? "Quick-action keyboard turned on." : "Quick-action keyboard turned off.", "setting:keyboard");
   if (on) {
     setSetting(KEYBOARD_LAYOUT_SETTING, KEYBOARD_LAYOUT);
     await ctx.reply("Keyboard on.", { reply_markup: replyKeyboard() });
@@ -675,6 +679,7 @@ async function sendSettingsPanel(ctx: Context): Promise<void> {
 
 async function setVoiceReplies(ctx: Context, on: boolean): Promise<void> {
   setVoiceRepliesEnabled(on);
+  confirmAction(on ? "Voice replies turned on." : "Voice replies turned off.", "setting:voice_replies");
   await ctx.reply(
     on ? "Voice replies on. I'll speak after your voice notes." : "Voice replies off. Text only after voice notes.",
   );
@@ -771,7 +776,11 @@ registerOwnerSurface({
   },
   sendBackup: async (ctx) => {
     const result = await whileTyping(ctx, () => sendDatabaseBackup(ctx.api, "on-demand"));
-    return result === "skipped" ? "No backup sent: BACKUP_PASSWORD is not set." : "Encrypted backup sent to the chat.";
+    if (result === "skipped") {
+      return noChange("No backup sent: BACKUP_PASSWORD is not set.", "No backup sent: no backup password is set.");
+    }
+    confirmAction("Encrypted backup sent to the chat.");
+    return "Encrypted backup sent to the chat.";
   },
   askClearHistory: async (ctx) => {
     await ctx.reply("Clear the saved conversation history? Memories, tasks and records stay.", {
@@ -1019,6 +1028,11 @@ bot.callbackQuery(/^cmdsend:(?:hold|cancelsched|confirmsched):/, async (ctx) => 
 
 bot.callbackQuery(/^cmdsend:/, async (ctx) => {
   await handleCommandSendCallback(ctx);
+});
+
+// His settlement of an unresolved draft write, from the card that showed Gmail's evidence.
+bot.callbackQuery(/^dwr:/, async (ctx) => {
+  await handleDraftReconciliationCallback(ctx);
 });
 
 bot.callbackQuery(/^seq:stop:/, async (ctx) => {

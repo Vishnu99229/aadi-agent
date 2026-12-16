@@ -1,5 +1,6 @@
 import { deliveryApi } from "./telegram_transport.js";
 import { randomUUID } from "node:crypto";
+import { awaitingApproval, declined, failedAction, unconfirmedAction } from "./receipt.js";
 import { InlineKeyboard, type Api, type Context } from "grammy";
 import { installOutgoingTextGuard } from "./telegram_io.js";
 import { everyMs, type IntervalJob } from "./scheduler.js";
@@ -2355,7 +2356,7 @@ export async function postMeetingSlotsCard(
 ): Promise<string> {
   const email = normalizeEmail(input.email);
   if (!email) {
-    return "Not posted: that is not a usable email address.";
+    return declined("Not posted: that is not a usable email address.", "Not posted: that isn't a usable email address.");
   }
   const duration = input.durationMinutes && Number.isFinite(input.durationMinutes) && input.durationMinutes > 0
     ? Math.round(input.durationMinutes)
@@ -2366,7 +2367,7 @@ export async function postMeetingSlotsCard(
     processedAs: "card",
   });
   if (!inbound) {
-    return "Not posted: no meeting card could be created.";
+    return failedAction("Not posted: no meeting card could be created.", "Not posted: the meeting card couldn't be created.");
   }
   const card: CardPayload = {
     fromEmail: email,
@@ -2387,9 +2388,11 @@ export async function postMeetingSlotsCard(
   };
   try {
     await sendMeetingCard(api, inbound.id, card, "other");
-    return `Posted a card with ${duration}-minute slots for ${email}. Nothing is emailed until he taps. Stop here.`;
+    return awaitingApproval(`Posted a card with ${duration}-minute slots for ${email}. Nothing is emailed until he taps. Stop here.`,
+      `Nothing emailed yet: the card with ${duration}-minute slots for ${email} waits for your tap.`, `meeting_inbound:${inbound.id}`);
   } catch {
-    return "Meeting-card creation was not confirmed. Check its state without posting another.";
+    return unconfirmedAction("Meeting-card creation was not confirmed. Check its state without posting another.",
+      "Outcome unknown: the meeting card may not have posted. Nothing was emailed.", `meeting_inbound:${inbound.id}`);
   }
 }
 

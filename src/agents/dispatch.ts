@@ -1,12 +1,12 @@
 import { callRole, validArguments } from "../turn_decision.js";
-import type { JsonSchema } from "./types.js";
+import type { CapabilityEffect, JsonSchema } from "./types.js";
 import { beginDiscard, checkpointDiscard, discardTurnOrigin, noteDiscardException } from "../discard_evidence.js";
 import { repliedToSentEmail } from "../sent_email_reference.js";
 import { checkExecution } from "../execution_budget.js";
 import { currentCorrelation, trace } from "../execution_trace.js";
 import { withExecutionScope, type ExecutionRef } from "../provenance.js";
 import type { ToolCall } from "../llm.js";
-import { legacyToolStatus, runToolCall, toolSucceeded, type ToolStatus } from "../receipt.js";
+import { legacyToolStatus, runToolCall, toolSucceeded, type SettledOutcome, type StatedCall, type ToolStatus } from "../receipt.js";
 import {
   allocateEmailExecutionId,
   clearLinkedRecoverableFailure,
@@ -23,10 +23,11 @@ import {
   type EmailRecovery, type EmailRecoveryUpdate, type UntargetedRefusal,
 } from "../email_recovery.js";
 import {
-  currentEmailTurn, EmailOperationError, newEmailTurn, observeEmailTool, withEmailTurn,
-  type DraftReadView, type EmailExecutionTarget, type EmailOutcome, type EmailToolObservation, type EmailTurnOutcomes,
-  type OwnerQuestion,
+  currentEmailTurn, EmailOperationError, newEmailTurn, observeEmailTool, RECORDS_VIEW_LIMIT, TURN_WRITE_BLOCKED, withEmailTurn,
+  type EmailExecutionTarget, type EmailOutcome, type EmailToolObservation, type EmailTurnOutcomes,
+  type OwnerQuestion, type OwnerView, type RecordsView,
 } from "../email_outcomes.js";
+import { isRawPayload } from "../raw_text_guard.js";
 import { assertTestSeam } from "../test_seam.js";
 import { tools as toolRegistry, type ToolTurn } from "../tools/index.js";
 import { authorize, type AuthGrant } from "./auth.js";
@@ -96,7 +97,10 @@ export interface ToolOutcome {
    *  (askOwner). Carried through delegation; never a receipt. */
   ownerQuestions?: readonly OwnerQuestion[];
   /** A verified read the caller marked owner-facing (showOwnerView). Never a receipt. */
-  ownerViews?: readonly DraftReadView[];
+  ownerViews?: readonly OwnerView[];
+  /** What the call settled where it happened, other than a completed change (receipt.ts
+   *  noChange, declined, failedAction, awaitingApproval), each with its own line. */
+  settled?: readonly SettledOutcome[];
   /** The call was a terminal report he asked to see (turn_decision.callRole), not a
    *  lookup. Delegated reporting reads this; it carries no evidence of an effect. */
   report?: true;
@@ -117,6 +121,8 @@ export interface WorkflowToolRun extends ToolOutcome {
   taskId?: string;
   tool: string;
   ok: boolean;
+  /** A capability's own run (noteCapabilityRun): its declared effect, as it isn't a tool. */
+  effect?: CapabilityEffect;
 }
 
 const MAX_TRACKED_WORKFLOWS = 50;
@@ -137,6 +143,23 @@ function noteWorkflowToolRun(ctx: TurnContext, run: WorkflowToolRun): void {
   if (runs.length < MAX_RUNS_PER_WORKFLOW) {
     runs.push({ ...run, taskId: parentTaskId });
   }
+}
+
+/**
+ * A capability's own write, made in its body rather than through a tool and stated there
+ * (confirmAction, noChange, ...): recorded as one of the workflow's runs, with a fresh
+ * execution id, so the foreground reports it under the same contract as any tool's.
+ * Nothing stated, nothing recorded: a capability's return is never read as a write.
+ */
+export function noteCapabilityRun(ctx: TurnContext, capability: string, effect: CapabilityEffect, stated: StatedCall, content: string): void {
+  if (!stated.confirmation && !stated.settled?.length) return;
+  const status: ToolStatus = stated.stated ?? "ok";
+  const executionId = allocateExecutionId();
+  noteWorkflowToolRun(ctx, {
+    tool: capability, ok: status === "ok", status, content: content.slice(0, 2000), executionId, effect,
+    ...(status === "ok" && stated.confirmation ? { confirmation: stated.confirmation, confirmationResources: stated.confirmationResources } : {}),
+    ...(stated.settled?.length ? { settled: stated.settled } : {}),
+  });
 }
 
 /**
@@ -185,9 +208,6 @@ export interface TurnContext {
   emailTurn: EmailTurnOutcomes;
   /** Each call this context dispatched, by execution id: what a later call may resolve. */
   executions?: Map<string, ToolExecution>;
-  /** Operations that asked Vishnu to choose between records this turn, with what they
-   *  asked. The choice is his: the same operation does not run again until he answers. */
-  awaitingChoice?: Map<string, readonly OwnerQuestion[]>;
 }
 
 /** His own chat turn: an owner_chat grant with his confirmation, at the top level of
@@ -256,6 +276,29 @@ function stableKey(name: string, input: unknown): string {
     return emailWriteDedupeKey(name, operation);
   }
   return emailWriteDedupeKey(name, input);
+}
+
+/**
+ * The status of a write tool that declared it states its result and returned without
+ * stating any: never success. The text's historical "Not …" convention may still say it
+ * refused; otherwise the change is unverified (the composer reports it as such).
+ */
+function statedNothing(tool: string, content: string): ToolStatus {
+  const legacy = legacyToolStatus(content);
+  console.warn(`agent dispatch: ${tool} returned without stating its result (legacy=${legacy}); reported unverified.`);
+  return legacy;
+}
+
+/** The owner's records a presenting read returned, for a record section. Raw payloads never. */
+function recordsView(operation: string, title: string, content: string, execution: ExecutionRef): RecordsView | undefined {
+  const text = content.replace(/\r\n?/g, "\n").trim();
+  if (!text || isRawPayload(text)) return undefined;
+  const truncated = text.length > RECORDS_VIEW_LIMIT;
+  return {
+    kind: "records", operation, title, execution,
+    text: truncated ? `${text.slice(0, text.lastIndexOf("\n", RECORDS_VIEW_LIMIT) > 0 ? text.lastIndexOf("\n", RECORDS_VIEW_LIMIT) : RECORDS_VIEW_LIMIT)}` : text,
+    ...(truncated ? { truncated: true } : {}),
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -339,15 +382,19 @@ export async function dispatchTool(
   const captureDiscard = <T>(id: string, work: () => T): T => call.name === "discard_pending_draft"
     ? beginDiscard("tool", id, discardTurnOrigin(ctx.emailTurn, turn.confirmation ?? ctx.grant?.confirmation, ctx.correlationId), work, ctx.emailTurn)
     : work();
-  const deny = (content: string, reason: "not_authorized" | "write_unconfirmed"): ToolOutcome => {
+  const deny = (content: string, reason: "not_authorized" | "write_blocked", ownerText?: string): ToolOutcome => {
     const operationId = beginExecution();
     if (call.name === "discard_pending_draft") captureDiscard(operationId, () => checkpointDiscard({ status: "refused" }));
-    const recovery = emailRecoveryFor(call.name, input, turn, content, new EmailOperationError(content, reason));
+    const recovery = emailRecoveryFor(call.name, input, turn, content, new EmailOperationError(content, reason, {}, ownerText));
     const emailRecoveryUpdate = recovery && operationId ? { operation: operationId, recovery } : undefined;
     if (emailRecoveryUpdate) {
       recordEmailRecovery(ctx.emailTurn, emailRecoveryUpdate);
     }
-    const outcome: ToolOutcome = { content, status: "refused", isError: true, emailRecovery: recovery, executionId: operationId, emailRecoveryUpdate };
+    const outcome: ToolOutcome = {
+      content, status: "refused", isError: true, emailRecovery: recovery, executionId: operationId, emailRecoveryUpdate,
+      // A tool with no email recovery still gets its own line: blocked, nothing attempted.
+      ...(!recovery && ownerText ? { settled: [{ status: "refused" as const, line: ownerText }] } : {}),
+    };
     // On record, so the same operation allowed later (another agent's tool, after a hand-off) resolves it.
     recordExecution(ctx, toolExecution(operationId, call.name, key, input, outcome.status));
     noteWorkflowToolRun(ctx, { tool: call.name, ok: false, ...outcome });
@@ -360,14 +407,6 @@ export async function dispatchTool(
   const ownership = toolOwnership(call.name);
   if (!tool || !ownership) {
     return { content: `Unknown tool: ${call.name}`, status: "refused", isError: true };
-  }
-  const choice = ctx.awaitingChoice?.get(call.name);
-  if (choice) {
-    // Not a new question: the same one, still open. Nothing runs, nothing is picked for him.
-    return {
-      content: "Not done: Vishnu has to choose between the matches first. Do not pick one; his answer comes in a later message.",
-      status: "refused", isError: true, ownerQuestions: choice,
-    };
   }
   if (ownership.owner === "email" && !validArguments(call.input, tool.definition.inputSchema as JsonSchema)) {
     return deny("Invalid email operation parameters.", "not_authorized");
@@ -389,7 +428,9 @@ export async function dispatchTool(
     return deny("That email has already been sent. Ask for a fresh instruction before composing another email.", "not_authorized");
   }
   if (ctx.emailTurn.uncertain && ownership.effect !== "read") {
-    return deny("An email write is unconfirmed. Use read-only tools to check what happened.", "write_unconfirmed");
+    // The earlier write is the uncertain one. This call attempted nothing.
+    return deny("An email write earlier in this turn is unconfirmed, so this one was not attempted. Use read-only tools to check what happened.",
+      "write_blocked", TURN_WRITE_BLOCKED);
   }
 
   const repeatable = ownership.effect === "read";
@@ -517,27 +558,38 @@ async function runCall(
       executionId: operationId, operation: call.name, resource: null, source: "tool",
       origin: turnConfirmation ? `telegram:${turnConfirmation.chatId}:${turnConfirmation.messageId}` : ctx.correlationId ?? currentCorrelation() ?? null,
     };
-    const { value: content, status, confirmation, confirmationResources, withdrawn } = intercepted !== undefined ? { value: intercepted, status: undefined, confirmation: undefined, confirmationResources: undefined, withdrawn: undefined } : await runToolCall(() =>
+    const ran = intercepted !== undefined ? { value: intercepted } : await runToolCall(() =>
       withExecutionScope(execution, () => withEmailTurn(ctx.emailTurn, () =>
         observeEmailTool(observation, () => {
           if (!repeatable && ctx.emailTurn.uncertain) {
-            throw new EmailOperationError("An email write is unconfirmed. Use read-only tools to check what happened.", "write_unconfirmed");
+            throw new EmailOperationError("An email write earlier in this turn is unconfirmed, so this one was not attempted. Use read-only tools to check what happened.",
+              "write_blocked", {}, TURN_WRITE_BLOCKED);
           }
           return tool.handler(input, handlerTurn);
         }),
       )),
     );
-    // A string return is not a successful email mutation. Existing handler
-    // confirmations and journal entries are emitted at their settlement sites.
-    const mutation = ownership.owner === "email" && !repeatable;
+    const { value: content, status, confirmation, confirmationResources, withdrawn } = ran;
+    const stated = "stated" in ran ? ran.stated : undefined;
+    const settled = "settled" in ran ? ran.settled : undefined;
+    // The status comes from what the tool stated where it happened (registry.ResultContract):
+    // never from a normal return. An email provider write is read from its journal; a
+    // failure it observed outranks anything else it stated.
     const failure = observation.failure?.reason;
     const observed: ToolStatus = failure === "write_unconfirmed" ? "uncertain"
       : failure === "approval_required" ? "awaiting_approval"
       : failure === "provider_rejected" || failure === "provider_read_failed" || failure === "card_not_shown" ? "failed"
       : failure ? "refused"
       : confirmation || observation.writes.some(write => !write.card) ? "ok"
-      : observation.writes.length ? "awaiting_approval" : "refused";
-    outcome = { content, status: status ?? (mutation ? observed : legacyToolStatus(content)) };
+      : observation.writes.length ? "awaiting_approval" : stated ?? "refused";
+    const contract = repeatable ? undefined : ownership.result;
+    outcome = {
+      content,
+      status: status ?? (contract === "email_journal" ? observed
+        : contract === "stated" ? stated ?? statedNothing(call.name, content)
+        : stated ?? legacyToolStatus(content)),
+    };
+    if (settled?.length) outcome.settled = settled;
     if (confirmation && outcome.status === "ok") {
       outcome.confirmation = confirmation;
       if (confirmationResources?.length) outcome.confirmationResources = confirmationResources;
@@ -558,15 +610,22 @@ async function runCall(
     slot.release();
   }
   if (observation.writes.length) outcome.emailOutcomes = observation.writes;
-  // A question or a view rides with the call that produced it; presentation decides.
-  if (observation.questions?.length && !toolSucceeded(outcome.status)) {
-    outcome.ownerQuestions = observation.questions;
-    const choices = observation.questions.filter(question => question.kind === "choice");
-    if (choices.length) (ctx.awaitingChoice ??= new Map()).set(call.name, choices);
-  }
+  // A question or a view rides with the call that produced it; presentation decides. The
+  // candidates a choice offers are held on the journal from the moment they were offered
+  // (email_outcomes.holdForOwnerChoice): a later call on one of them is held, not run.
+  if (observation.questions?.length && !toolSucceeded(outcome.status)) outcome.ownerQuestions = observation.questions;
   if (observation.views?.length && toolSucceeded(outcome.status)) outcome.ownerViews = observation.views;
-  if (callRole(call.name, turn.displayRead === true) === "report") outcome.report = true;
+  if (callRole(call.name, turn.displayRead === true) === "report") {
+    outcome.report = true;
+    // A read of his own records he asked to see beside changes: the records as the tool
+    // formatted them, bounded, attributed to the read. Never a receipt.
+    if (ownership.presents && outcome.status === "ok" && !outcome.ownerViews?.length) {
+      const view = recordsView(call.name, ownership.presents, outcome.content, { executionId: operationId, operation: call.name, resource: null, source: "tool", origin: null });
+      if (view) outcome.ownerViews = [view];
+    }
+  }
   if (observation.failure?.reason === "write_unconfirmed") outcome.status = "uncertain";
+  // A write tool that stated nothing: a completed change it did not confirm is unverified.
   if (outcome.status === "uncertain") ctx.emailTurn.uncertain = true;
   const ok = toolSucceeded(outcome.status);
   /** The earlier email execution this call's validated retry_of resolved: the same target,

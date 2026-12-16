@@ -11,6 +11,7 @@ import * as moveEvent from "./move_event.js";
 import * as createMeeting from "./create_meeting.js";
 import * as discardPendingDraft from "./discard_pending_draft.js";
 import * as resendDraftCard from "./resend_draft_card.js";
+import * as checkUnresolvedDraftWrites from "./check_unresolved_draft_writes.js";
 import * as addAccount from "./add_account.js";
 import * as addSalesFact from "./add_sales_fact.js";
 import * as addCalendarAttendee from "./add_calendar_attendee.js";
@@ -166,6 +167,7 @@ const modules = {
   propose_calendar_event: proposeCalendarEvent,
   react_to_message: reactToMessage,
   resend_draft_card: resendDraftCard,
+  check_unresolved_draft_writes: checkUnresolvedDraftWrites,
   read_attachment: readAttachment,
   read_document: readDocument,
   query_state: queryState,
@@ -259,6 +261,7 @@ export const TOOL_ORDER = [
   "confirm_send_pending_draft",
   "discard_pending_draft",
   "resend_draft_card",
+  "check_unresolved_draft_writes",
   "search_history",
   "start_sequence",
   "stop_sequence",

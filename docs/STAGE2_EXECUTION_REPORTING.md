@@ -65,7 +65,7 @@ The clarify envelope in the owner's own turn also becomes an `input_required` qu
 
 Stage 1 provenance remains version 1. `projectHistory` validates offsets and span coverage before clipping. Recent context, specialists, history folds, memory capture and semantic and keyword retrieval distinguish historical displays from assistant speech. Missing or corrupt attribution remains unverified. The original transcript is preserved. Quoted messages, summaries and model speech cannot satisfy an evidence requirement. Recreating a discarded draft from a saved card now requires a shown-to-owner source and a posted approval record. Older cards lacking provenance may be unavailable for recreation.
 
-One additive SQLite table, `draft_write_evidence`, fills a gap. A Gmail draft can be created or edited before any approval card exists. Transport claims can disappear once HTTP completes. Neither a posted card nor transport completion establishes that particular write. The table stores an attempt ID, optional execution link, mailbox, operation, hashed target, draft ID, status and observation time. It stores no body or raw recipient. A partial unique index protects unresolved targets. Thread or normalized recipient set identifies a creation target, and draft ID identifies an edit. A crash can leave a pending row even if Gmail never received the request. This conservative guard can block an unrelated future draft to the same target. Resolving such a row needs independent reconciliation. There is no automatic expiry, replay or provider-wide exactly-once guarantee.
+One additive SQLite table, `draft_write_evidence`, fills a gap. A Gmail draft can be created or edited before any approval card exists. Transport claims can disappear once HTTP completes. Neither a posted card nor transport completion establishes that particular write. The table stores an attempt ID, optional execution link, mailbox, operation, hashed target, draft ID, status and observation time. It stores no body or raw recipient. A partial unique index protects unresolved targets. Thread or normalized recipient set identifies a creation target, and draft ID identifies an edit. A crash can leave a pending row even if Gmail never received the request. This conservative guard can block an unrelated future draft to the same target. Only the owner resolves such a row, through the reconciliation path described under "Uncertain draft writes" below. There is no automatic expiry, replay or provider-wide exactly-once guarantee.
 
 Existing delivery, discard, sequence, scheduling and workflow records remain authoritative. No general operation ledger, backfill, history rewrite or provider reconciliation is required. Startup creates the table and index with the existing additive schema mechanism. The release schema remains at version 2. An older binary can ignore the additions but cannot enforce the new unresolved-write guard. Inspect unresolved attempts before rollback. No migration or production write was performed during development.
 
@@ -78,11 +78,94 @@ Existing delivery, discard, sequence, scheduling and workflow records remain aut
 - Questions and requested reads have these limits:
   - Recovery-tracked email writes (`send_email` and the draft tools) that are refused with `input_needed` still show only a fixed line saying nothing changed. Their detail is written for the model. An address choice keeps its posted card.
   - An ambiguous contact in `new_email_intent` still shows the tool's own text.
-  - The same-turn choice guard covers one turn context. Parallel tasks in one workflow each have their own context.
+  - The resource guard holds a record only while a choice offering it is open in the same journal: the turn, or one workflow and the tasks running in it. A question from another workflow running in parallel holds its own journal's records, and the foreground holds a delegated question's records once the workflow reports back.
   - Two candidates with identical labels cannot be told apart by name alone.
   - A model question is checked for shape only. Its wording remains the model's.
   - Whether a read is terminal, directly or in delegation, is still the model's `more_steps` decision. A model that omits `more_steps` before analysing gets the record rendered and loses its analysis. A model that sets it on a plain "show me" request gets a conversational answer instead of the rendered record. Either way, the status line still comes from records.
   - A failed lookup still counts as an unfinished tool. The status line reports it, even when the model then answers.
   - A workflow resumed after a restart is not delivered on its own, because no workflow listener is connected. Its paused question persists with the task and reappears on continuation and in the paused-task context.
+
+## Shared result contract (review 6366028135)
+
+This section records the corrections for findings F1 to F10 of the independent review on `c4f3814`.
+
+### Result contract for every mutation (F1, F2)
+
+Every registered tool whose effect is not `read` now declares a result contract in its registry entry (`registry.ResultContract`), and registration fails without one:
+
+- `email_journal`: the Email Agent's tools. Their outcome is what the email journal observed, as before.
+- `stated`: every other write, draft or external tool (35, including the core tools). The tool states its outcome where it happens, through the shared receipt helpers in `receipt.ts`:
+  - `confirmAction`: a committed change.
+  - `awaitingApproval`: a card or a saved setting waiting on a tap.
+  - `noChange`: nothing needed changing.
+  - `declined`: an actionable refusal.
+  - `failedAction`: a failure.
+  - `unconfirmedAction`: the provider never confirmed or refused the write.
+
+  A stated tool that returns normally without stating anything is never read as success. The dispatcher logs it and applies the historical text convention, which yields at best an unverified status.
+- `silent`: `react_to_message` and `answer_contact_question`.
+
+Evidence comes from the commit point, not from the tool returning. A voice-reply or keyboard setting is confirmed right after its write in `bot.ts`, and a meeting note right after `createNote`. A confirmation message that fails afterwards therefore cannot turn a committed change into a failure.
+
+A capability that writes in its own body, rather than through `ctx.runTool`, runs under the same contract (`specialist.runCapabilityBody`). These are `track_bill_with_reminder`'s bill write and `request_build`'s build row. What the body stated is recorded as one of the workflow's runs (`dispatch.noteCapabilityRun`), even when a later step of that body throws. The task is then marked as possibly partly run.
+
+Each settled outcome carries its own code-written line. The journal shows it after the confirmations, as a pending, statement, failed or uncertain span with its execution reference, and never as a receipt. A choice or a missing value is an `askOwner` question built from the records, as for the email tools. This now covers:
+
+- tasks, dates, accounts and sales facts;
+- bills, ignore and resume rules, and memories;
+- calendar delete, move and add-guest;
+- meeting creation, booking and attendee changes;
+- big jobs, builds, meeting-slot cards and maintenance.
+
+A save to memory is now confirmed with a fixed line ("Saved to memory."). The line never quotes the saved text, its tag or its id.
+
+### Resource guard (F3)
+
+The guard is no longer keyed by tool name. When a choice is offered (`askOwner` with record refs such as `task:12` or `calendar_event:work:<id>`), its records are held on the shared journal. Every tool calls `holdForOwnerChoice(ref, label)` after resolving its target and before changing anything. A held target is skipped with its own line ("Not done yet: … is one of the matches you're choosing between above, so it waits for your answer."). A different target goes ahead. Bulk operations (cancel all scheduled emails, stop several sequences) go ahead for the free targets and state each held one. Delegated questions hold their records in the foreground when the workflow reports.
+
+### Mixed requests (F4)
+
+Unrestricted prose is not reopened after a turn is locked. Instead:
+
+- A read that presents records (calendar, tasks, reminders, dates, accounts, sales facts, memories, the current time, ignored items) can be marked `show: true` in the decision. When it succeeds, its own result appears as a separately attributed section ("From your calendar:"), bounded at 2,500 characters with a stated cut. Raw payloads are never shown.
+- When the model's final text answers something the records can't, it sets `"unanswered": true`. The reply then says plainly that part of the message is not answered here, and the banner says so too.
+- A research step's written result inside an operational workflow is reported as not shown, rather than dropped.
+
+### Uncertain draft writes (F5)
+
+- **A blocked operation is no longer reported as uncertain.** A new operation refused before any attempt, because an earlier write to the same target is unresolved, is now `write_blocked`: "Not attempted: …". The earlier unresolved write keeps its own uncertain status.
+- **The owner reconciles on request.** On the owner's own message, `check_unresolved_draft_writes` reads what Gmail shows for each unresolved row: the draft's existence and save time for an update, or drafts matching the hashed thread or recipients for a creation. It posts one card per row with buttons. Only the owner's tap settles a row:
+  - "Draft N is the one" or "The update went through" settles it as `completed`, with the draft id from the stored evidence.
+  - "Nothing was saved" or "The update didn't land" settles it as `released`.
+
+  The update is conditional and runs in an immediate transaction. It never applies to a row this process is attempting.
+- **Definitive rejection needs evidence.** A connection failure counts as definitively rejected only when there was no provider response (`ENOTFOUND`, `EAI_AGAIN`, `ECONNREFUSED`).
+
+### Database changes
+
+All of these are additive, and they are made at startup:
+
+- **The status `released` on `draft_write_evidence`.** This records the owner's own settlement, which "completed" and "failed" cannot express. SQLite can't alter a CHECK constraint, so a table created before this change is rebuilt once in an immediate transaction, with every row copied and the open-target index recreated. An unexpected stored schema is left alone and logged. Settling then fails closed.
+- **The table `draft_write_reconciliations`.** This is an append-only audit of every settlement: the previous status, the decision, the draft, the evidence shown, the card and the deciding Telegram user. It is needed because the owner's settlement replaces a guard that protected Gmail, so who settled what, and from what evidence, must remain inspectable.
+- **The table `draft_write_checks`.** This holds the evidence each card showed and the card's message. A tap settles from exactly what that card showed, and a tap on an outdated card is refused.
+
+No row is expired, replayed or released by code. Bodies and raw addresses are never stored.
+
+### Other corrections
+
+- **F6, late notifications.** A late notification now names its job ("Job "…" finished."). It states each unfinished step from its durable record: agent, title, reason, and "It may have partly run" when the error says so.
+- **F7, background generators.** The morning brief runs as a read-only generator (`runAgent` `generator: true`). It gets no decision contract, only read tools, no meta-tools and no presentation lock. Its permissions are unchanged.
+- **F8, optional nulls.** An optional argument sent as `null` is removed before validation (`schema.normalizeOptionalNulls`). This applies to decisions, tool arguments and capability input. A required field, or one whose schema admits null (`type` null, `nullable`, a null enum member, a nullable `oneOf`), keeps its null.
+- **F9, deferred follow-ups.** Follow-up settings saved on a send card are reported as pending ("Follow-ups saved, not started: …"). They are not reported as failed or started.
+- **F10, iteration cap.** A delegated goal that reaches its step limit fails with `step_limit` and is reported as not finished, with its last notes marked unverified. It is never reported as completed.
+- **Question leads.** Questions now lead with what they are and whose they are: "Choose one · The Sales task "…" found several matches:", "Question · … needs your answer:" and "Go-ahead needed · … is waiting:".
+
+### Limits
+
+- A tool's line is only as specific as the tool makes it. Some argument-shape refusals show the runtime's plain line.
+- `ignore_bill` holds bills by `bill:<id>`, and `ignore_item` holds ignore targets by rule key. The same biller offered by one is not held against the other.
+- A meeting booking that waits on an address choice reports through the email journal's choice line.
+- The reconciliation card scans the latest 25 Gmail drafts for a creation. An older matching draft is not shown, and the owner decides from what is shown.
+- Whether a read is shown (`show`), or whether part of the message is unanswered (`unanswered`), is the model's decision in its single call. A model that omits `show` leaves the calendar records out. The reply then reports the unanswered part only if the model also set `unanswered`.
 
 Validation for this change is static inspection and TypeScript compilation only. No automated tests, CI, live provider exercise, merge or deployment are part of this change.

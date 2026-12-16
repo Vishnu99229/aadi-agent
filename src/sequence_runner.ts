@@ -76,7 +76,7 @@ import { ownAddressOf, workGmail } from "./sequences.js";
 import { assertTestSeam } from "./test_seam.js";
 import type { ToolTurn } from "./tools/index.js";
 import { confirmAction, toolOutcome } from "./receipt.js";
-import { askOwner, type OwnerChoice } from "./email_outcomes.js";
+import { askOwner, holdForOwnerChoice, type OwnerChoice } from "./email_outcomes.js";
 
 const TICK_INTERVAL_MS = 5 * 60 * 1000;
 const TICK_TIMEOUT_MS = 10 * 60 * 1000;
@@ -674,7 +674,13 @@ export async function stopSequenceFromTool(
     return toolOutcome("refused", `Nothing stopped yet: "${target}" matches more than one sequence. Ask Vishnu which:\n${options(match.rows)}`);
   }
   const stopped: SalesSequenceRecord[] = [];
-  for (const row of match.rows) {
+  // The resource guard: a sequence he is choosing between is never stopped for him; each
+  // one held states so in its own line.
+  const free = match.rows.filter((row) => holdForOwnerChoice(`sales_sequence:${row.id}`, listLine(row)) === undefined);
+  if (free.length === 0) {
+    return toolOutcome("refused", "Nothing stopped: that sequence is among the matches Vishnu is choosing between. Do not pick one.");
+  }
+  for (const row of free) {
     if (await stopSequence(row, "owner_stop")) {
       stopped.push(row);
     }
@@ -806,6 +812,8 @@ export function setSequenceTimezoneFromTool(
     return toolOutcome("refused", `Nothing changed yet: "${input.target}" matches more than one sequence. Ask Vishnu which:\n${options(match.rows)}`);
   }
   const row = match.rows[0]!;
+  const held = holdForOwnerChoice(`sales_sequence:${row.id}`, zoneLine(row));
+  if (held) return held;
   setSalesSequenceTimezone(row.id, zone, "owner");
   console.log(`Sequence ${row.id}: timezone set by owner`);
   const line = `Set: ${zoneLine({ ...row, prospect_timezone: zone, prospect_timezone_source: "owner" })}. Follow-ups now go out Mon-Fri 9am-5pm their time.`;

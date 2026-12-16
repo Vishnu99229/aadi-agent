@@ -23,10 +23,10 @@ import {
 import type { WorkflowToolRun } from "./dispatch.js";
 import {
   addEmailOutcomes, addOwnerQuestion, addOwnerView, composeEmailOutcomes, currentEmailTurn, dropConfirmation,
-  hasOwnerQuestion, hasOwnerView, newEmailTurn, noteConfirmation, validOwnerQuestion, withEmailTurn,
+  hasOwnerQuestion, hasOwnerView, holdChoices, newEmailTurn, noteConfirmation, noteSettled, noteUnanswered, validOwnerQuestion, withEmailTurn,
   type EmailTurnOutcomes, type OwnerQuestion,
 } from "../email_outcomes.js";
-import { normalizeSpans, wholeSpan, type ComposedText } from "../provenance.js";
+import { normalizeSpans, wholeSpan, type ComposedText, type ExecutionRef } from "../provenance.js";
 import type { CardButton } from "./helpers.js";
 import { localSpecialists } from "./index.js";
 import { contactQuestionContext, openContactQuestionId, settleContactQuestion } from "../contact_questions.js";
@@ -40,6 +40,7 @@ import { GOAL_CAPABILITY } from "./types.js";
 import {
   getCheckpoint,
   getTask,
+  getWorkflow,
   listGoalRuns,
   listPausedTasks,
   parseTaskResult,
@@ -203,6 +204,7 @@ const UNFINISHED_REASON: Readonly<Record<TaskError["code"], string>> = {
   interrupted: "it was interrupted",
   remote_error: "a service it relies on returned an error",
   canceled: "it was cancelled",
+  step_limit: "it used every step it was allowed before finishing",
   failed: "it ran into a problem",
 };
 
@@ -273,18 +275,18 @@ const GENERIC_AUTH = "A task needs your go-ahead before it can continue.";
  * the task's own tool calls already offered him choices from records. A question that is
  * missing or fails validation becomes a fixed line, still tied to the task.
  */
-function taskQuestions(task: ReportedTask, asked: readonly OwnerQuestion[]): OwnerQuestion[] {
+function taskQuestions(task: ReportedTask, asked: readonly OwnerQuestion[], identity: OwnerQuestion["task"]): OwnerQuestion[] {
   const operation = `${task.agentId}.${task.capability}`;
   if (task.state === "auth-required") {
     // Only code pauses a task for authorization (AuthRequiredSignal or the grant check).
     const text = validOwnerQuestion(task.text) ?? GENERIC_AUTH;
-    return [{ kind: "auth_required", author: "code", text, taskId: task.taskId, operation }];
+    return [{ kind: "auth_required", author: "code", text, taskId: task.taskId, operation, task: identity }];
   }
   const request = task.inputRequired;
   const capability = findCapability(task.agentId, task.capability);
   // Tasks paused before authorship was recorded: a model may have written the question.
   const author = request?.author === "model" || (!request?.author && capability?.usesLlm !== false) ? "model" : "code";
-  const tied = asked.map(question => ({ ...question, taskId: task.taskId }));
+  const tied = asked.map(question => ({ ...question, taskId: task.taskId, task: identity }));
   const answerable = tied.some(question => question.kind === "choice" || question.kind === "input_required");
   if (answerable && author === "model") return tied;
   const text = validOwnerQuestion(request?.question);
@@ -294,6 +296,7 @@ function taskQuestions(task: ReportedTask, asked: readonly OwnerQuestion[]): Own
     text: text ?? GENERIC_INPUT,
     taskId: task.taskId,
     operation,
+    task: identity,
     ...(request?.fields?.length ? { fields: request.fields } : {}),
     ...(request?.refs?.length ? { refs: request.refs } : {}),
   }];
@@ -320,7 +323,7 @@ function taskRecords(taskId: string, runs: readonly WorkflowToolRun[]) {
  * what it showed is not shown again.
  */
 function workflowReport(
-  summary: { tasks: readonly ReportedTask[]; toolsRun?: readonly WorkflowToolRun[] },
+  summary: { tasks: readonly ReportedTask[]; toolsRun?: readonly WorkflowToolRun[]; title?: string; workflowId?: string; state?: string },
   late = false,
   shown?: EmailTurnOutcomes,
 ): void {
@@ -331,22 +334,50 @@ function workflowReport(
   report.locked = true;
   const runs = summary.toolsRun ?? [];
   const ask = (question: OwnerQuestion): void => {
+    // The records a delegated choice offers are held here too (holdForOwnerChoice).
+    holdChoices(journal, question);
     if (!hasOwnerQuestion(shown, question)) addOwnerQuestion(journal, question);
   };
+  const title = summary.title?.trim() ? oneLineTitle(summary.title) : undefined;
+  if (late && summary.workflowId) {
+    // The job's durable identity heads a notification that arrives after its turn.
+    journal.headline = {
+      text: `Job${title ? ` "${title}"` : ""} ${summary.state === "working" ? "is waiting for its next step" : "finished"}.`,
+      execution: { executionId: null, operation: "workflow", resource: `workflow:${summary.workflowId}`, source: "worker", origin: null, ...(summary.state ? { state: summary.state } : {}) },
+    };
+  }
   for (const task of summary.tasks) {
     if (task.error?.uncertain) journal.uncertain = true;
+    const agent = getAgent(task.agentId)?.manifest.name ?? task.agentId;
+    const identity: OwnerQuestion["task"] = { agent, ...(title ? { title } : {}) };
+    const execution: ExecutionRef = {
+      executionId: null, operation: `${task.agentId}.${task.capability}`, resource: `task:${task.taskId}`,
+      source: "worker", origin: null, state: task.state,
+    };
     const records = taskRecords(task.taskId, runs);
     for (const view of records.views) {
       if (!hasOwnerView(shown, view)) addOwnerView(journal, view);
     }
     if (task.state === "auth-required" || task.state === "input-required") {
       report.deferred = true;
-      for (const question of taskQuestions(task, records.questions)) ask(question);
+      for (const question of taskQuestions(task, records.questions, identity)) ask(question);
       continue;
     }
-    for (const question of records.questions) ask({ ...question, taskId: task.taskId });
+    for (const question of records.questions) ask({ ...question, taskId: task.taskId, task: identity });
     if (task.state !== "completed") {
       report.incomplete = true;
+      // Which step did not finish and why, from its durable record: never a fixed sentence.
+      const reason = task.error ? UNFINISHED_REASON[task.error.code] : task.state === "canceled" ? UNFINISHED_REASON.canceled : undefined;
+      const partly = task.error?.uncertain === true;
+      noteSettled(journal,
+        `Not finished · ${agent} step${title ? ` of "${title}"` : ""}${reason ? `: ${reason}` : ""}.${partly ? " It may have partly run, so check before trying again." : ""}`,
+        partly ? "uncertain" : "failed", execution);
+    } else if (!operationalStep(task) && findCapability(task.agentId, task.capability)?.kind !== "tool" && task.text?.trim()) {
+      // A research step's written result beside reported changes: not shown as prose, and
+      // not silently dropped either.
+      noteUnanswered(journal,
+        `Not shown here: the ${agent} step's written result${title ? ` for "${title}"` : ""}, which isn't shown next to the changes. Ask for it on its own.`,
+        execution);
     } else if (task.agentId === "email" && task.capability === "outbox") {
       if (task.reused) {
         report.incomplete = true;
@@ -365,12 +396,24 @@ function workflowReport(
   const resolved = new Set(runs.flatMap(run => run.resolves ?? []));
   for (const run of runs) {
     if (run.executionId && resolved.has(run.executionId)) continue;
+    // What each call settled where it happened, in its own line (as the foreground shows it).
+    for (const item of run.settled ?? []) {
+      if (!item.line || (shown?.settled?.has(item.line) ?? false)) continue;
+      noteSettled(journal, item.line,
+        item.status === "awaiting_approval" || item.waitsOnChoice ? "pending" : item.status === "no_op" ? "statement" : "failed",
+        run.executionId ? { executionId: run.executionId, operation: run.tool, source: "tool", origin: null, resource: item.resource ?? null } : undefined);
+    }
     if (run.emailRecoveryUpdate) recordEmailRecovery(journal, run.emailRecoveryUpdate);
     if (run.status === "uncertain") journal.uncertain = true;
     // A call that stopped to ask him changed nothing and failed nothing: its question is shown.
-    if ((run.status === "failed" || run.status === "refused") && !run.ownerQuestions?.length) report.incomplete = true;
+    if ((run.status === "failed" || run.status === "refused") && !run.ownerQuestions?.length && !run.settled?.every(item => item.waitsOnChoice)) report.incomplete = true;
     if (run.status === "awaiting_approval") report.pendingApproval = true;
   }
+}
+
+/** A job title for one report line: one line, bounded. */
+function oneLineTitle(title: string): string {
+  return title.replace(/[\r\n]+/g, " ").trim().slice(0, 80);
 }
 
 function ownerGrant(turn: ToolTurn, ownerText: string | undefined): AuthGrant | undefined {
@@ -768,6 +811,8 @@ function continueTool(chatId: number | undefined, postCard: CardPoster | undefin
       workflowReport({
         tasks: [{ ...result, agentId: task.agent_id, capability: task.capability }],
         toolsRun: result.toolsRun,
+        title: getWorkflow(task.workflow_id)?.title,
+        workflowId: task.workflow_id,
       });
       const buttons = buttonsOf(result.output);
       if (result.state === "completed" && buttons.length > 0 && postCard) {

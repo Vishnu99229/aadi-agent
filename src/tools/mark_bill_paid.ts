@@ -1,5 +1,6 @@
 import type { LlmTool } from "../llm.js";
-import { confirmAction } from "../receipt.js";
+import { confirmAction, noChange } from "../receipt.js";
+import { holdForOwnerChoice } from "../email_outcomes.js";
 import { getBill, transitionBillStatus } from "../db.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
@@ -29,8 +30,10 @@ export function handler(input: unknown): string {
     throw new Error(`Bill ${values.id} was not found.`);
   }
   if (bill.status === "paid") {
-    return JSON.stringify({ id: bill.id, status: "paid", already_paid: true });
+    return noChange(JSON.stringify({ id: bill.id, status: "paid", already_paid: true }), `Already marked paid: ${bill.biller}.`, `bill:${bill.id}`);
   }
+  const held = holdForOwnerChoice(`bill:${bill.id}`, bill.biller);
+  if (held) return held;
   if (!transitionBillStatus(bill.id, "upcoming", "paid")) {
     throw new Error(`Bill ${bill.id} could not be marked paid.`);
   }

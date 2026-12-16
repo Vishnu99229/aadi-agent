@@ -11,6 +11,7 @@ import {
   type EmailRecovery, type EmailRecoveryUpdate,
 } from "./email_recovery.js";
 import { isRawPayload } from "./raw_text_guard.js";
+import { declined } from "./receipt.js";
 
 /**
  * Which Gmail draft one outcome line is about, and what happened to it. Presentation
@@ -96,7 +97,22 @@ export interface EmailTurnOutcomes {
   /** What the owner must answer before work can go on (askOwner). Never a receipt. */
   questions?: Map<string, OwnerQuestion>;
   /** Verified reads the owner asked to see (showOwnerView). Never a receipt. */
-  views?: Map<string, DraftReadView>;
+  views?: Map<string, OwnerView>;
+  /**
+   * Outcomes other than completed changes, as each tool settled them where they happened
+   * (receipt.ts noChange, declined, failedAction, awaitingApproval), with what each states.
+   */
+  settled?: Map<string, { kind: SpanKind; execution?: ExecutionRef }>;
+  /**
+   * Records he is choosing between (askOwner choice refs), with the question that offered
+   * them. Shared by every call and every parallel task on this journal: an operation whose
+   * target is one of them is held, never chosen for him (holdForOwnerChoice).
+   */
+  held?: Map<string, OwnerQuestion>;
+  /** What the report is about, first under the status (a delegated job, by its durable identity). */
+  headline?: { text: string; execution?: ExecutionRef };
+  /** Parts of his message this reply does not answer, in code's words. */
+  unanswered?: Map<string, ExecutionRef | undefined>;
   onLateOutcome?: (outcome: EmailOutcome) => void;
 }
 
@@ -108,7 +124,7 @@ export interface EmailToolObservation {
   /** What the owner must answer before this operation can go on (askOwner). */
   questions?: OwnerQuestion[];
   /** A verified read the owner asked to see (showOwnerView). */
-  views?: DraftReadView[];
+  views?: OwnerView[];
 }
 
 /** One candidate the owner can pick, rendered from an actual record. */
@@ -141,6 +157,9 @@ export interface OwnerQuestion {
   taskId?: string;
   /** The operation that asked (a tool or agent.capability). */
   operation?: string;
+  /** The asking task as its durable record names it (the job's title and the agent), so
+   *  two tasks' questions read apart. Never evidence of anything. */
+  task?: { title?: string; agent?: string };
 }
 
 /** A Gmail draft read the owner asked to see, from the provider read itself. */
@@ -159,29 +178,79 @@ export interface DraftReadView {
   truncated?: boolean;
 }
 
+/**
+ * The owner's own records a read returned, as code formatted them (a read whose registry
+ * entry presents records: his calendar, his tasks), shown beside reported changes when the
+ * model marked the read show. Content, never a receipt.
+ */
+export interface RecordsView {
+  kind: "records";
+  /** The read that returned them. */
+  operation: string;
+  /** What they are, from the registry ("your calendar"). */
+  title: string;
+  text: string;
+  truncated?: boolean;
+  /** The read's execution, for provenance. */
+  execution?: ExecutionRef;
+}
+
+export type OwnerView = DraftReadView | RecordsView;
+
+/** The most a record section carries, so the report stays one readable message. */
+export const RECORDS_VIEW_LIMIT = 2500;
+
 function questionKey(question: OwnerQuestion): string {
   return [question.kind, question.taskId ?? "", question.operation ?? "", question.text,
     ...(question.choices ?? []).map(choice => choice.ref ?? choice.label)].join("\u0000");
 }
 
-function viewKey(view: DraftReadView): string {
+function viewKey(view: OwnerView): string {
+  if (view.kind === "records") return `records:${view.operation}:${createHash("sha256").update(view.text).digest("hex").slice(0, 16)}`;
   return view.status === "read" ? `draft:${view.account ?? ""}:${view.draftId ?? ""}` : "draft:none_waiting";
 }
 
 /** Records a question for the owner: on the running tool call when there is one (the
  *  caller that owns presentation decides), else on the turn's journal. */
 export function askOwner(question: OwnerQuestion): void {
+  // The candidates are held from the moment they are offered, for every call and task
+  // sharing this journal, whatever presentation later does with the question.
+  const journal = currentEmailTurn();
+  if (journal) holdChoices(journal, question);
   const observation = operations.getStore();
   if (observation) {
     (observation.questions ??= []).push(question);
     return;
   }
-  const journal = currentEmailTurn();
   if (journal) addOwnerQuestion(journal, question);
 }
 
+/** Holds the records a choice offers him, on this journal. */
+export function holdChoices(journal: EmailTurnOutcomes, question: OwnerQuestion): void {
+  if (question.kind !== "choice") return;
+  for (const choice of question.choices ?? []) {
+    if (choice.ref && !journal.held?.has(choice.ref)) (journal.held ??= new Map()).set(choice.ref, question);
+  }
+}
+
+/**
+ * The resource guard, called by a tool after it resolved its target and before it changes
+ * anything: when that record is one he is choosing between, the operation is held and
+ * stated as held, with its own line. An unrelated target goes ahead. Returns the text for
+ * the model, or undefined when the target is free.
+ */
+export function holdForOwnerChoice(ref: string, label: string): string | undefined {
+  const question = currentEmailTurn()?.held?.get(ref);
+  if (!question) return undefined;
+  return declined(
+    `Not done: ${label} is one of the matches Vishnu is choosing between. Do not pick one for him; his answer comes in a later message.`,
+    `Not done yet: ${oneLine(label)} is one of the matches you're choosing between above, so it waits for your answer.`,
+    { resource: ref, waitsOnChoice: true },
+  );
+}
+
 /** Records a verified read for the owner, like askOwner. */
-export function showOwnerView(view: DraftReadView): void {
+export function showOwnerView(view: OwnerView): void {
   const observation = operations.getStore();
   if (observation) {
     (observation.views ??= []).push(view);
@@ -197,13 +266,13 @@ export function addOwnerQuestion(journal: EmailTurnOutcomes, question: OwnerQues
   if (!questions.has(key)) questions.set(key, question);
 }
 
-export function addOwnerView(journal: EmailTurnOutcomes, view: DraftReadView): void {
+export function addOwnerView(journal: EmailTurnOutcomes, view: OwnerView): void {
   const views = journal.views ??= new Map();
   const key = viewKey(view);
   if (!views.has(key)) views.set(key, view);
 }
 
-export function hasOwnerView(journal: EmailTurnOutcomes | undefined, view: DraftReadView): boolean {
+export function hasOwnerView(journal: EmailTurnOutcomes | undefined, view: OwnerView): boolean {
   return journal?.views?.has(viewKey(view)) === true;
 }
 
@@ -294,6 +363,18 @@ export function noteNoticeKind(journal: EmailTurnOutcomes, message: string, kind
   (journal.noticeKinds ??= new Map()).set(message, kind);
 }
 
+/** An outcome a tool settled other than a completed change, with what it states. */
+export function noteSettled(journal: EmailTurnOutcomes, line: string, kind: SpanKind, execution?: ExecutionRef): void {
+  const settled = journal.settled ??= new Map();
+  if (!settled.has(line)) settled.set(line, { kind, ...(execution ? { execution } : {}) });
+}
+
+/** A part of his message this reply does not answer, in code's words. */
+export function noteUnanswered(journal: EmailTurnOutcomes, line: string, execution?: ExecutionRef): void {
+  const unanswered = journal.unanswered ??= new Map();
+  if (!unanswered.has(line)) unanswered.set(line, execution);
+}
+
 /** A tool's own confirmation of a completed change, with the execution it came from. */
 export function noteConfirmation(journal: EmailTurnOutcomes, line: string, execution?: ExecutionRef): void {
   journal.confirmations.add(line);
@@ -339,7 +420,8 @@ export function emailCardAcknowledgement(
 /** Code-written lines for this turn: deliveries, cards, notices and recoveries. */
 export function hasEmailOutcomeLines(journal: EmailTurnOutcomes): boolean {
   return !!journal.report || journal.writes.size > 0 || journal.confirmations.size > 0 || journal.notices.size > 0 ||
-    journal.recoveries.size > 0 || !!journal.questions?.size || !!journal.views?.size;
+    journal.recoveries.size > 0 || !!journal.questions?.size || !!journal.views?.size || !!journal.settled?.size ||
+    !!journal.headline || !!journal.unanswered?.size;
 }
 
 /** Something this turn may have changed: a recorded write, a write tool that went through, or one still in doubt. */
@@ -454,12 +536,33 @@ interface OutcomeLine {
   origin?: "code" | "model";
 }
 
-const QUESTION_LEADS: Readonly<Record<OwnerQuestion["kind"], string>> = {
-  choice: "",
-  no_match: "",
-  input_required: "A task is waiting for your answer:",
-  auth_required: "A task is waiting for your go-ahead:",
-};
+/** Which task asks, by its durable record, so two tasks' questions read apart. */
+function askingTask(question: OwnerQuestion): string {
+  const title = question.task?.title ? oneLine(question.task.title).slice(0, 80) : "";
+  const agent = question.task?.agent ? oneLine(question.task.agent).slice(0, 40) : "";
+  if (title && agent) return `The ${agent} task "${title}"`;
+  if (agent) return `The ${agent} task`;
+  if (title) return `The task "${title}"`;
+  return "A task";
+}
+
+/**
+ * The lead line, written by code, that says what kind of question follows: a choice
+ * between records (numbered candidates) reads apart from a task's question for details
+ * or for his go-ahead.
+ */
+function questionLead(question: OwnerQuestion): string | undefined {
+  switch (question.kind) {
+    case "choice":
+      return question.taskId ? `Choose one · ${askingTask(question)} found several matches:` : "Choose one · several records match:";
+    case "no_match":
+      return undefined;
+    case "input_required":
+      return question.taskId ? `Question · ${askingTask(question)} needs your answer:` : question.author === "model" ? "Question · your answer is needed:" : undefined;
+    case "auth_required":
+      return question.taskId ? `Go-ahead needed · ${askingTask(question)} is waiting:` : undefined;
+  }
+}
 
 /** A question as report lines: a model-written question keeps its author and is led by
  *  a code line tying it to its task; the candidates come from records. */
@@ -468,12 +571,13 @@ function questionLines(question: OwnerQuestion): OutcomeLine[] {
     ? { executionId: null, operation: question.operation ?? "task", resource: `task:${question.taskId}`, source: "worker", origin: null, state: question.kind }
     : undefined;
   const lines: OutcomeLine[] = [];
+  const lead = questionLead(question);
+  if (lead) lines.push({ text: lead, kind: "pending", ...(task ? { execution: task } : {}) });
   if (question.author === "model") {
-    lines.push({ text: QUESTION_LEADS[question.kind] || "Your answer is needed:", kind: "pending", ...(task ? { execution: task } : {}) });
     lines.push({ text: question.text, kind: "conversation", origin: "model" });
   } else {
     // Nothing matched: a list of what is open, not a pending step.
-    lines.push({ text: question.text, kind: question.kind === "no_match" ? "statement" : "pending", ...(task ? { execution: task } : {}) });
+    lines.push({ text: question.text, kind: question.kind === "no_match" ? "statement" : "pending", ...(!lead && task ? { execution: task } : {}) });
   }
   for (const [index, choice] of (question.choices ?? []).entries()) {
     lines.push({ text: `${question.kind === "no_match" ? "-" : `${index + 1}.`} ${oneLine(choice.label)}`, kind: "statement" });
@@ -481,8 +585,19 @@ function questionLines(question: OwnerQuestion): OutcomeLine[] {
   return lines;
 }
 
-/** A verified draft read, as he asked to see it. Content, never an approval. */
-function viewLines(view: DraftReadView): OutcomeLine[] {
+/** A verified read, as he asked to see it. Content, never an approval or a receipt. */
+function viewLines(view: OwnerView): OutcomeLine[] {
+  if (view.kind === "records") {
+    return [{
+      kind: "statement",
+      text: [
+        `From ${view.title}:`,
+        view.text,
+        ...(view.truncated ? ["(Shortened here. Ask for it on its own to see all of it.)"] : []),
+      ].join("\n"),
+      ...(view.execution ? { execution: view.execution } : {}),
+    }];
+  }
   if (view.status === "none_waiting") return [{ text: "No draft is waiting for approval in Aadi.", kind: "statement" }];
   return [{
     kind: "statement",
@@ -593,6 +708,10 @@ function outcomeLines(journal: EmailTurnOutcomes): OutcomeLine[] {
     const execution = journal.confirmationRefs?.get(confirmation);
     lines.push({ text: confirmation, kind: execution ? "receipt" : "statement", ...(execution ? { execution } : {}) });
   }
+  // What each tool settled where it happened, other than a completed change: never a receipt.
+  for (const [text, { kind, execution }] of journal.settled ?? []) {
+    lines.push({ text, kind, ...(execution ? { execution } : {}) });
+  }
   // A draft approval can also be reported by its owner-facing recovery.
   // Preserve separate recoveries, even when two attempts have identical text.
   const seenNotices = new Set(recoveries
@@ -620,6 +739,10 @@ function outcomeLines(journal: EmailTurnOutcomes): OutcomeLine[] {
   // Reads he asked to see, then what he must answer: content and questions, not effects.
   for (const view of journal.views?.values() ?? []) lines.push(...viewLines(view));
   for (const question of journal.questions?.values() ?? []) lines.push(...questionLines(question));
+  // What this reply does not answer, said in code's words rather than dropped.
+  for (const [text, execution] of journal.unanswered ?? []) {
+    lines.push({ text, kind: "statement", ...(execution ? { execution } : {}) });
+  }
   return lines;
 }
 
@@ -638,6 +761,8 @@ function statusLine(journal: EmailTurnOutcomes, lines: OutcomeLine[]): OutcomeLi
   const pending = report.pendingApproval || report.deferred || has("pending");
   const failed = report.incomplete || has("failed") || has("partial") ||
     tools.some(t => stillUnfinished(t) && journal.recoveries.get(t.executionId ?? "")?.reason !== "approval_required");
+  // Part of his message is not answered here: said under the banner, never "completed" alone.
+  const open = journal.unanswered?.size ? " Part of your message is not answered." : "";
   // The banner is code-authored. Only the individual linked lines are receipts.
   if (uncertain) return { state: "uncertain", kind: "uncertain", text: completed ? "⚠ Partly completed. An outcome is uncertain." : "⚠ Outcome uncertain." };
   if (failed) return completed || has("partial") || report.partialRead
@@ -647,15 +772,19 @@ function statusLine(journal: EmailTurnOutcomes, lines: OutcomeLine[]): OutcomeLi
   if (asks) return { state: "input_required", kind: "pending", text: completed ? "◷ Changes recorded. Waiting for your answer." : "◷ Waiting for your answer." };
   if (approval) return { state: "auth_required", kind: "pending", text: completed ? "◷ Changes recorded. Waiting for your go-ahead." : "◷ Waiting for your go-ahead." };
   if (pending) return { state: "pending", kind: "pending", text: completed ? "◷ Changes recorded. Further action pending." : "◷ Pending." };
-  if (completed) return { state: "completed", kind: "statement", text: "✓ Verified changes below." };
+  if (completed) return { state: "completed", kind: "statement", text: `✓ Verified changes below.${open}` };
   if (report.requested) return { state: "requested", kind: "pending", text: "◷ Action requested. No result yet." };
   if (tools.some(t => t.effect !== "read" && t.effect !== "task" && t.status === "ok")) {
     return { state: "uncertain", kind: "uncertain", text: "⚠ No change verified." };
   }
-  if (tools.some(t => t.effect === "read") || journal.views?.size) {
-    return { state: "read_only", kind: "statement", text: "ℹ Records checked. No changes made." };
+  // Every action this turn settled as needing no change (already done, nothing matched).
+  if (tools.some(t => t.effect !== "read" && t.effect !== "task" && t.status === "no_op")) {
+    return { state: "no_action", kind: "statement", text: `ℹ Nothing needed changing.${open}` };
   }
-  return { state: "no_action", kind: "statement", text: "ℹ No action performed this turn." };
+  if (tools.some(t => t.effect === "read") || journal.views?.size) {
+    return { state: "read_only", kind: "statement", text: `ℹ Records checked. No changes made.${open}` };
+  }
+  return { state: "no_action", kind: "statement", text: `ℹ No action performed this turn.${open}` };
 }
 
 /** The latch applies again at presentation, including timeouts and delegated turns. */
@@ -663,6 +792,8 @@ export function composeEmailOutcomes(journal: EmailTurnOutcomes, reply: string):
   const unchanged: ComposedEmailReply = { text: reply, report: "", body: reply, prefix: [], bodyStart: 0 };
   if (!hasEmailOutcomeLines(journal)) return unchanged;
   const lines = outcomeLines(journal);
+  // A delegated job's identity, from its durable record, directly under the status.
+  if (journal.headline) lines.unshift({ text: journal.headline.text, kind: "statement", ...(journal.headline.execution ? { execution: journal.headline.execution } : {}) });
   const banner = journal.report ? statusLine(journal, lines) : undefined;
   if (banner) lines.unshift(banner);
   if (lines.length === 0) return unchanged;
@@ -715,6 +846,9 @@ export type EmailFailureReason =
   | "input_needed" | "choice_required" | "not_authorized" | "refused" | "excluded"
   | "approval_required" | "already_handled" | "provider_read_failed" | "provider_rejected"
   | "write_unconfirmed" | "draft_closed" | "draft_missing" | "message_missing" | "card_not_shown"
+  /** Blocked before anything was attempted: an earlier write to the same target, or earlier
+   *  in this turn, is unresolved. Nothing was sent to Gmail by this call. */
+  | "write_blocked"
   /** A draft body was to be replaced before its whole current body had been read. Nothing was written. */
   | "body_not_read";
 
@@ -757,8 +891,20 @@ export function noteEmailFailure(failure: EmailOperationError): string {
   return failure.message;
 }
 
+/**
+ * Network failures that prove the request never left this machine: the provider's host name
+ * did not resolve, or the connection was refused before it opened. No byte of the write
+ * reached Gmail. A reset, timeout or dropped response proves nothing and stays uncertain.
+ */
+const NEVER_SENT_CODES: ReadonlySet<string> = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED"]);
+
+/** Whether the evidence establishes that no write occurred: a 4xx rejection (not 408 or
+ *  409), or a network failure before any request was sent (NEVER_SENT_CODES). */
 export function definitelyRejectedWrite(error: unknown): boolean {
-  const response = error as { error_code?: unknown; code?: unknown; status?: unknown; response?: { status?: unknown } } | null;
+  const response = error as { error_code?: unknown; code?: unknown; status?: unknown; response?: { status?: unknown }; cause?: { code?: unknown } } | null;
+  const code = typeof response?.code === "string" ? response.code : typeof response?.cause?.code === "string" ? response.cause.code : undefined;
+  // A response object means a request reached the server: only its status can prove a rejection.
+  if (code && NEVER_SENT_CODES.has(code) && response?.response === undefined) return true;
   const status = Number(response?.response?.status ?? response?.error_code ?? response?.status ?? response?.code);
   return status >= 400 && status < 500 && status !== 408 && status !== 409;
 }
@@ -767,9 +913,14 @@ export function emailProviderWriteInProgress(): boolean {
   return providerWrites.getStore() === true;
 }
 
+/** What he reads when a write is blocked because an earlier one this turn is unconfirmed. */
+export const TURN_WRITE_BLOCKED = "Not attempted: an email change earlier in this message is unconfirmed, so nothing else was changed. Check Gmail first.";
+
 export function requireWritableEmailTurn(): void {
   if (currentEmailTurn()?.uncertain) {
-    throw new EmailOperationError("An email write is unconfirmed. Use read-only tools to check its status.", "write_unconfirmed");
+    // This call attempted nothing: the earlier write is the uncertain one.
+    throw new EmailOperationError("An email write earlier in this turn is unconfirmed, so this one was not attempted. Use read-only tools to check its status.",
+      "write_blocked", {}, TURN_WRITE_BLOCKED);
   }
 }
 
@@ -810,18 +961,34 @@ export async function writeGmailDraft<T extends { data: { id?: string | null } }
   requireWritableEmailTurn();
   const { account, draftId, threadId, recipient } = input.evidence;
   const target = draftId ?? threadId ?? (parseAddressList(recipient).map(r => r.email.toLowerCase()).sort().join(",") || recipient);
-  const hash = createHash("sha256").update(target).digest("hex");
+  const hash = draftTargetHash(target);
   const id = randomUUID();
+  const writeKind = draftId ? "updated" : "created";
   const claimed = db.prepare(`INSERT INTO draft_write_evidence
     (id, execution_id, account, operation, target_hash, draft_id, status)
     VALUES (?, ?, ?, ?, ?, ?, 'pending') ON CONFLICT DO NOTHING`)
-    .run(id, currentExecutionScope()?.executionId ?? null, account, draftId ? "updated" : "created", hash, draftId ?? null);
+    .run(id, currentExecutionScope()?.executionId ?? null, account, writeKind, hash, draftId ?? null);
   const unknown = (message: string): EmailOperationError => {
     const error = new EmailOperationError(message, "write_unconfirmed", input.evidence);
     noteEmailFailure(error);
     return error;
   };
-  if (!claimed.changes) throw unknown("An earlier draft write is unresolved. I did not repeat it. Check Gmail.");
+  if (!claimed.changes) {
+    // Blocked before anything was sent: the earlier write is the unresolved one, and only
+    // he settles it (draft_reconciliation.ts). This call is never reported as uncertain.
+    const earlier = db.prepare(`SELECT id, observed_at FROM draft_write_evidence
+      WHERE account=? AND operation=? AND target_hash=? AND status IN ('pending','uncertain') LIMIT 1`)
+      .get(account, writeKind, hash) as { id: string; observed_at: string } | undefined;
+    const when = emailOutcomeTime(earlier?.observed_at);
+    const error = new EmailOperationError(
+      `An earlier draft ${writeKind === "created" ? "creation" : "update"} for this ${draftId ? "draft" : threadId ? "thread" : "recipient"} is unresolved${earlier ? ` (unresolved write ${earlier.id})` : ""}. This call attempted nothing. Only Vishnu can settle it: if he asks, call check_unresolved_draft_writes.`,
+      "write_blocked", input.evidence,
+      `Not attempted: an earlier draft ${writeKind === "created" ? "creation" : "update"} for this ${draftId ? "draft" : threadId ? "thread" : "recipient"}${when ? ` (${when} IST)` : ""} is unresolved, so I didn't try again. Ask me to check it in Gmail, and you can settle it there.`,
+    );
+    noteEmailFailure(error);
+    throw error;
+  }
+  activeDraftClaims.add(id);
   try {
     const result = await emailProviderWrite(operation, input);
     const savedId = result.data.id;
@@ -840,7 +1007,22 @@ export async function writeGmailDraft<T extends { data: { id?: string | null } }
     }
     if (cause instanceof EmailOperationError) throw cause;
     throw unknown("I couldn't verify the saved draft. Check Gmail before making another change.");
+  } finally {
+    activeDraftClaims.delete(id);
   }
+}
+
+/** Draft write claims this process is attempting right now. A pending row not in here
+ *  outlived its attempt (a crash or restart) and can be reconciled by him. */
+const activeDraftClaims = new Set<string>();
+
+export function draftClaimInProgress(id: string): boolean {
+  return activeDraftClaims.has(id);
+}
+
+/** The evidence row's target key: a hash of the draft id, thread id or sorted recipients. */
+export function draftTargetHash(target: string): string {
+  return createHash("sha256").update(target).digest("hex");
 }
 
 export async function emailProviderWrite<T>(operation: () => Promise<T>, input: {

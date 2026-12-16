@@ -1809,12 +1809,64 @@ db.exec(`
     operation TEXT NOT NULL CHECK (operation IN ('created','updated')),
     target_hash TEXT NOT NULL,
     draft_id TEXT,
-    status TEXT NOT NULL CHECK (status IN ('pending','completed','failed','uncertain')),
+    status TEXT NOT NULL CHECK (status IN ('pending','completed','failed','uncertain','released')),
     observed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CHECK (status <> 'completed' OR length(trim(coalesce(draft_id, ''))) > 0)
   );
   CREATE UNIQUE INDEX IF NOT EXISTS idx_open_draft_write ON draft_write_evidence(account, operation, target_hash)
     WHERE status IN ('pending','uncertain');
+`);
+
+// 'released': Vishnu settled an unresolved draft write himself after seeing the Gmail
+// evidence, and no write was found or he chose to release the block. It is never set by
+// code alone (no expiry, no replay). A table made before this status existed is rebuilt
+// with every row kept (SQLite can't ALTER a CHECK).
+db.transaction(() => {
+  const schema = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'draft_write_evidence'").get() as { sql: string } | undefined;
+  if (!schema || schema.sql.includes("'released'")) return;
+  const rebuilt = schema.sql
+    .replace(/^CREATE TABLE\s+(?:IF NOT EXISTS\s+)?["`]?draft_write_evidence["`]?/i, "CREATE TABLE draft_write_evidence_replacement")
+    .replace("'uncertain')", "'uncertain','released')");
+  // An unexpected stored shape is left as it is, loudly: settling a write then fails
+  // closed (the constraint refuses 'released'), and nothing else changes.
+  if (!rebuilt.startsWith("CREATE TABLE draft_write_evidence_replacement") || !rebuilt.includes("'released'")) {
+    console.error("draft_write_evidence: status migration skipped (unexpected schema).");
+    return;
+  }
+  db.exec(`
+    ${rebuilt};
+    INSERT INTO draft_write_evidence_replacement SELECT * FROM draft_write_evidence;
+    DROP TABLE draft_write_evidence;
+    ALTER TABLE draft_write_evidence_replacement RENAME TO draft_write_evidence;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_open_draft_write ON draft_write_evidence(account, operation, target_hash)
+      WHERE status IN ('pending','uncertain');
+  `);
+}).immediate();
+
+// The audit trail of every reconciliation Vishnu made: append-only. The evidence is what
+// he was shown (draft ids, times and counts from Gmail), never a body or an address.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS draft_write_reconciliations (
+    id INTEGER PRIMARY KEY,
+    evidence_id TEXT NOT NULL,
+    previous_status TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK (decision IN ('completed','released')),
+    draft_id TEXT,
+    evidence_json TEXT NOT NULL,
+    card_chat_id INTEGER,
+    card_message_id INTEGER,
+    decided_by INTEGER NOT NULL,
+    decided_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE INDEX IF NOT EXISTS idx_draft_reconciliations_evidence ON draft_write_reconciliations(evidence_id);
+  CREATE TABLE IF NOT EXISTS draft_write_checks (
+    id INTEGER PRIMARY KEY,
+    evidence_id TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    card_chat_id INTEGER,
+    card_message_id INTEGER,
+    checked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
 `);
 
 // Stage 1 provenance. No backfill. Missing attribution is unverified conversation.

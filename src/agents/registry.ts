@@ -13,12 +13,39 @@ import {
  * from the meaning of his message, whether to hand work to one; adding an agent
  * is a registration, not a change to the orchestrator.
  */
+/**
+ * How a tool that can change anything states its result. Required for every such tool, so
+ * a new one cannot fall through to a result inferred from its text:
+ * - stated: the tool states each outcome where it happens, with the shared helpers
+ *   (receipt.ts confirmAction, noChange, declined, failedAction, awaitingApproval and
+ *   toolOutcome; email_outcomes.ts askOwner). Returning normally without a statement is
+ *   unverified, never success.
+ * - email_journal: an email provider write; the email journal records its writes, cards and
+ *   recoveries (email_outcomes.ts), and it may state outcomes like a stated tool.
+ * - silent: not an action he is reported (a reaction, a recorded answer to a question).
+ */
+export type ResultContract = "stated" | "email_journal" | "silent";
+
+/** A registered tool, as its owner declares it. A tool that can change anything says how
+ *  it states its result; a read may name the records it presents (turn_decision.callRole). */
+export type ToolDeclaration =
+  | { name: string; effect: "read"; retry: RetryPolicy; remoteExposed?: boolean; presents?: string }
+  | { name: string; effect: Exclude<CapabilityEffect, "read">; retry: RetryPolicy; result: ResultContract };
+
 export interface ToolOwnership {
   owner: AgentId;
   effect: CapabilityEffect;
   retry: RetryPolicy;
   /** A read with nothing private in it, which another agent may ask for. */
   remoteExposed?: boolean;
+  /** For a tool that can change anything: how it states its result. */
+  result?: ResultContract;
+  /**
+   * For a read whose whole result is the owner's own records, formatted by code (never a
+   * model's or a web page's words): what they are, as he reads it ("your calendar").
+   * Such a read can be shown to him as a record section beside reported changes.
+   */
+  presents?: string;
 }
 
 interface Registration {
@@ -29,26 +56,33 @@ const agents = new Map<AgentId, Registration>();
 const toolOwners = new Map<string, ToolOwnership>();
 
 /** Tools that belong to no single domain. Any agent may be given them. */
-const CORE_TOOLS: Record<string, { effect: CapabilityEffect; retry: RetryPolicy }> = {
-  get_current_time: { effect: "read", retry: "safe" },
-  react_to_message: { effect: "write", retry: "never" },
+const CORE_TOOLS: readonly ToolDeclaration[] = [
+  { name: "get_current_time", effect: "read", retry: "safe", presents: "the current time" },
+  { name: "react_to_message", effect: "write", retry: "never", result: "silent" },
   // Who Vishnu means by a name: the same lookup for every agent that works with people.
-  resolve_contact: { effect: "read", retry: "safe" },
-  list_ignored: { effect: "read", retry: "safe" },
-  ignore_item: { effect: "write", retry: "never" },
-  resume_item: { effect: "write", retry: "never" },
+  { name: "resolve_contact", effect: "read", retry: "safe" },
+  { name: "list_ignored", effect: "read", retry: "safe", presents: "what you've ignored" },
+  { name: "ignore_item", effect: "write", retry: "never", result: "stated" },
+  { name: "resume_item", effect: "write", retry: "never", result: "stated" },
   // Aadi's own chat surface, in place of the slash commands (owner_surface_tools.ts).
-  show_panel: { effect: "read", retry: "never" },
-  change_setting: { effect: "write", retry: "never" },
-  manage_big_job: { effect: "write", retry: "never" },
-  file_meeting_notes: { effect: "write", retry: "never" },
-  run_maintenance: { effect: "write", retry: "never" },
-  answer_contact_question: { effect: "write", retry: "never" },
-  propose_meeting_slots: { effect: "draft", retry: "never" },
-};
+  { name: "show_panel", effect: "read", retry: "never" },
+  { name: "change_setting", effect: "write", retry: "never", result: "stated" },
+  { name: "manage_big_job", effect: "write", retry: "never", result: "stated" },
+  { name: "file_meeting_notes", effect: "write", retry: "never", result: "stated" },
+  { name: "run_maintenance", effect: "write", retry: "never", result: "stated" },
+  // His answer to a contact question, recorded for the next turn: not an action he is reported.
+  { name: "answer_contact_question", effect: "write", retry: "never", result: "silent" },
+  { name: "propose_meeting_slots", effect: "draft", retry: "never", result: "stated" },
+];
 
-for (const [name, detail] of Object.entries(CORE_TOOLS)) {
-  toolOwners.set(name, { owner: CORE_OWNER, ...detail });
+function ownershipOf(owner: AgentId, tool: ToolDeclaration): ToolOwnership {
+  return tool.effect === "read"
+    ? { owner, effect: tool.effect, retry: tool.retry, remoteExposed: tool.remoteExposed === true, ...(tool.presents ? { presents: tool.presents } : {}) }
+    : { owner, effect: tool.effect, retry: tool.retry, result: tool.result };
+}
+
+for (const tool of CORE_TOOLS) {
+  toolOwners.set(tool.name, ownershipOf(CORE_OWNER, tool));
 }
 
 export function isCoreTool(name: string): boolean {
@@ -59,7 +93,7 @@ export function registerAgent(
   handle: AgentHandle,
   options: {
     /** The tools this agent owns. Each tool has exactly one owner. */
-    ownedTools?: ReadonlyArray<{ name: string; effect: CapabilityEffect; retry: RetryPolicy; remoteExposed?: boolean }>;
+    ownedTools?: readonly ToolDeclaration[];
   } = {},
 ): void {
   const id = handle.manifest.id;
@@ -74,12 +108,7 @@ export function registerAgent(
     if (existing) {
       throw new Error(`Tool ${tool.name} is owned by ${existing.owner}; ${id} can't also own it.`);
     }
-    toolOwners.set(tool.name, {
-      owner: id,
-      effect: tool.effect,
-      retry: tool.retry,
-      remoteExposed: tool.remoteExposed === true && tool.effect === "read",
-    });
+    toolOwners.set(tool.name, ownershipOf(id, tool));
   }
   agents.set(id, { handle });
 }

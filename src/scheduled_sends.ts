@@ -46,7 +46,7 @@ import { recipientFingerprint } from "./security/send_decision.js";
 import { cardRecipientsForMessage, recentSendWarningsForMessage } from "./db.js";
 import { postConfirmCard, scheduleCardKey, type ConfirmCardSpec } from "./confirm_cards.js";
 import type { ToolTurn } from "./tools/index.js";
-import { askOwner, noteEmailNotice, oneLine, recordEmailOutcome, scheduleLineKind, scheduleResultLine, type OwnerChoice } from "./email_outcomes.js";
+import { askOwner, holdForOwnerChoice, noteEmailNotice, oneLine, recordEmailOutcome, scheduleLineKind, scheduleResultLine, type OwnerChoice } from "./email_outcomes.js";
 import { receiptText, textWithReceipt, wholeSpan, type ComposedText, type ExecutionRef } from "./provenance.js";
 import { editPresented, present } from "./receipt_delivery.js";
 import { confirmAction, toolOutcome } from "./receipt.js";
@@ -470,7 +470,13 @@ export function cancelScheduledSendFromTool(
   }
   const cancelled: ScheduledSendRecord[] = [];
   const missed = inProgress.map(scheduleResultLine);
-  for (const row of matched) {
+  // The resource guard: a schedule he is choosing between (in this turn or a parallel
+  // task's question) is never cancelled for him. Each one held says so in its own line.
+  const heldRows = matched.filter((row) => holdForOwnerChoice(`scheduled_send:${row.id}`, oneLine(row.item_text)) !== undefined);
+  if (heldRows.length === matched.length && heldRows.length > 0 && !inProgress.length) {
+    return toolOutcome("refused", `Nothing cancelled: ${heldRows.length === 1 ? "it is" : "they are"} among the matches Vishnu is choosing between. Do not pick one.`);
+  }
+  for (const row of matched.filter((item) => !heldRows.includes(item))) {
     // Retain the change if cleanup or a later cancellation fails.
     if (cancelRow(row, () => {
       recordEmailOutcome(`cancel_schedule:${row.id}`, `Cancelled: ${oneLine(row.item_text)}`, undefined, row.id);
@@ -570,6 +576,8 @@ function editScheduledSend(
     return toolOutcome("refused", `Nothing changed yet: "${input.target}" matches more than one. Ask Vishnu which:\n${list(matched)}`);
   }
   const row = matched[0]!;
+  const held = holdForOwnerChoice(`scheduled_send:${row.id}`, oneLine(row.item_text));
+  if (held) return held;
   const request = requestOf(row) as CommandRequest & { draftId?: string };
   if (request.draftId) {
     return toolOutcome("refused", `Nothing changed: this scheduled email is Gmail draft ${request.draftId}. Change it with update_draft on that draft, and the scheduled copy follows.`);

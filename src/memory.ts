@@ -1,5 +1,5 @@
 import { deliveryApi } from "./telegram_transport.js";
-import { confirmAction } from "./receipt.js";
+import { awaitingApproval, confirmAction, declined, failedAction, noChange } from "./receipt.js";
 import { quoted } from "./confirm_text.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import { getRoleModel, JOB } from "./model_settings.js";
@@ -76,6 +76,9 @@ export const SENSITIVE_REFUSAL =
   "Not saved: it holds a code, password, account or card number, and I don't keep those.";
 
 /** What a memory write tool answers on any turn that isn't his own message. */
+/** His confirmation of a save: never the saved text, its tag or its id. */
+export const SAVED_LINE = "Saved to memory.";
+
 export const OWN_MESSAGE_ONLY =
   "Not changed: memories are saved, changed or forgotten only from Vishnu's own typed or voice message.";
 
@@ -290,6 +293,11 @@ function noteSavedThisTurn(confirmation: { chatId: number; messageId: number }, 
   const entry = savedThisTurn.get(key) ?? { ids: new Set<number>(), at: now };
   entry.ids.add(id);
   savedThisTurn.set(key, entry);
+}
+
+/** Whether save_memory still has a save of its own standing in this turn. */
+export function savesStandThisTurn(confirmation: { chatId: number; messageId: number }): boolean {
+  return (savedThisTurn.get(turnKey(confirmation))?.ids.size ?? 0) > 0;
 }
 
 /** Removes a memory save_memory created in this same turn. False for any other id. */
@@ -880,7 +888,8 @@ export async function forgetMemoriesFromTool(input: {
     .filter((memory): memory is MemoryRecord => memory !== undefined);
   const missing = ids.filter((id) => !found.some((memory) => memory.id === id));
   if (found.length === 0) {
-    return `Not deleted: no memory has ${ids.length === 1 ? "that id" : "those ids"} (${ids.map((id) => `#${id}`).join(", ")}). Nothing was changed.`;
+    return noChange(`Not deleted: no memory has ${ids.length === 1 ? "that id" : "those ids"} (${ids.map((id) => `#${id}`).join(", ")}). Nothing was changed.`,
+      "Nothing forgotten: that memory isn't on record.");
   }
   const shown = shownForgetIds(input.chatId);
   const fromCard = shown !== undefined && found.every((memory) => shown.has(memory.id));
@@ -889,7 +898,7 @@ export async function forgetMemoriesFromTool(input: {
     if (removed.length > 0) noteDeliberateForget(removed);
     dropFromShownForget(input.chatId, removed);
     if (removed.length === 0) {
-      return "Not deleted: those memories were already gone. Nothing was changed.";
+      return noChange("Not deleted: those memories were already gone. Nothing was changed.", "Nothing forgotten: those memories were already gone.");
     }
     confirmAction(`Forgotten: ${found.filter((memory) => removed.includes(memory.id)).map((memory) => quoted(memory.content)).join(" and ")}.`);
     return JSON.stringify({
@@ -902,20 +911,20 @@ export async function forgetMemoriesFromTool(input: {
   // In card order, so his answer in words ("the second one") can be resolved next turn.
   const listed = (memories: readonly MemoryRecord[]) => memories.map((memory) => ({ id: memory.id, memory: memory.content }));
   if (shownCards.shown.length === 0) {
-    return JSON.stringify({
+    return failedAction(JSON.stringify({
       forgotten: [],
       not_shown: listed(shownCards.notShown),
       hint: `Nothing was deleted. The card could not be posted, so there are no Forget buttons: give him this list and ask which.\n${found.map(forgetLine).join("\n")}`,
-    });
+    }), "Nothing forgotten: the card with Forget buttons couldn't be posted.");
   }
-  return JSON.stringify({
+  return awaitingApproval(JSON.stringify({
     forgotten: [],
     shown_for_choice: listed(shownCards.shown),
     ...(shownCards.notShown.length > 0 ? { not_shown: listed(shownCards.notShown) } : {}),
     hint: `Nothing was deleted. Vishnu ${shownCards.held ? "will see" : "was shown"} these memories with a Forget button each. Ask which in one short line and don't repeat the list.${
       shownCards.notShown.length > 0 ? " The ones in not_shown have no button: tell him those in words." : ""
     }`,
-  });
+  }), `Nothing forgotten yet: ${shownCards.shown.length === 1 ? "the memory has" : `${shownCards.shown.length} memories have`} a Forget button for you to tap.`);
 }
 
 /** "Forget everything": the confirm card only. Nothing is deleted until he taps Delete all. */
@@ -926,11 +935,11 @@ export async function offerForgetEverything(chatId: number): Promise<string> {
     new InlineKeyboard().text("Delete all", "mem:wipe:yes").text("Keep them", "mem:wipe:no"),
   );
   return posted
-    ? JSON.stringify({
+    ? awaitingApproval(JSON.stringify({
         forgotten: [],
         hint: "Nothing was deleted. Vishnu was asked to confirm with Delete all or Keep them. Say so in one short line.",
-      })
-    : "Not shown: the confirm card could not be posted. Nothing was deleted.";
+      }), "Nothing deleted yet: tap Delete all or Keep them on the card.")
+    : failedAction("Not shown: the confirm card could not be posted. Nothing was deleted.", "Nothing deleted: the confirm card couldn't be posted.");
 }
 
 /**
@@ -950,15 +959,15 @@ export async function saveMemoryFromTool(input: {
 }): Promise<string> {
   const content = input.content.trim();
   if (isSensitiveMemoryText(content)) {
-    return SENSITIVE_REFUSAL;
+    return declined(SENSITIVE_REFUSAL, SENSITIVE_REFUSAL);
   }
   const same = identicalMemory(content);
   if (same) {
-    return JSON.stringify({
+    return noChange(JSON.stringify({
       already_saved: same.id,
       memory: same.content,
-      hint: "Nothing new was saved: it was already kept. Nothing was shown to him. Say in a few natural words that you already have it.",
-    });
+      hint: "Nothing new was saved: it was already kept. Code tells him so.",
+    }), "Already in your memory.", `memory:${same.id}`);
   }
   // Found before the save, so the new memory is never its own candidate.
   const { memories: similar, checked } = await memoryCandidates(content);
@@ -971,9 +980,11 @@ export async function saveMemoryFromTool(input: {
   });
   noteSavedThisTurn(input.confirmation, memory.id);
   noteDeliberateMemoryWrite(memory.id);
-  // Memory writes are silent: no confirmation line or card is shown to him (no
-  // confirmAction). He asked for this one, so the model acknowledges it in its own words.
-  const quiet = "Saved quietly: nothing was shown to him. He asked you to keep it, so a few natural words are enough (\"Got it.\"); don't quote the saved text, its tag or its id.";
+  // The save is on record: a short code line confirms it, without quoting what was saved,
+  // its tag or its id (memory stays out of his chat). A later update that merges it
+  // withdraws this line (update_memory with replaces_saved_id).
+  confirmAction(SAVED_LINE, `memory:${memory.id}`);
+  const quiet = "Saved. Code confirms it to him in one short line; don't quote the saved text, its tag or its id.";
   if (similar.length > 0) {
     return JSON.stringify({
       id: memory.id,

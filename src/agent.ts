@@ -44,17 +44,18 @@ import {
 } from "./agents/dispatch.js";
 import { specialistFor } from "./agents/index.js";
 import { toolOwnership } from "./agents/registry.js";
-import { AgentTaskError } from "./agents/types.js";
+import { AgentTaskError, type CapabilityEffect } from "./agents/types.js";
 import type { ReactionSession } from "./contextual_react.js";
-import { toolSucceeded, type ToolReceipt, type ToolStatus } from "./receipt.js";
+import { toolSucceeded, type SettledOutcome, type ToolReceipt, type ToolStatus } from "./receipt.js";
+import { isRawPayload } from "./raw_text_guard.js";
 import { clearResolvedRecoveries, emailRecoveryForModel, hasEmailRecovery, recordEmailRecovery, type EmailRecovery } from "./email_recovery.js";
 import {
   addEmailOutcomes, addOwnerQuestion, addOwnerView, composeEmailOutcomes, currentEmailTurn, dropConfirmation, hasEmailOutcomeLines, newEmailTurn,
   noteConfirmation, noteNoticeKind, ownerVisibleOutcomes, renderEmailOutcomes, withEmailTurn, type ComposedEmailReply,
-  type DraftReadView, type OwnerQuestion,
+  holdChoices, noteSettled, noteUnanswered, type OwnerQuestion, type OwnerView,
 } from "./email_outcomes.js";
 import { currentCorrelation } from "./execution_trace.js";
-import { authoredSpan, normalizeSpans, spansLength, wholeSpan, type ReplySpan } from "./provenance.js";
+import { authoredSpan, normalizeSpans, spansLength, wholeSpan, type ExecutionRef, type ReplySpan, type SpanKind } from "./provenance.js";
 import { didNotFinish, failureLine, isSilentTool, markRetried, stillUnfinished, type TurnTool, type TurnToolStatus } from "./turn_outcomes.js";
 import { acceptsRetryLink, retryRecordArgument } from "./tool_executions.js";
 import { FORMAT_PROBLEM_TEXT } from "./raw_text_guard.js";
@@ -152,8 +153,10 @@ function standingInstructions(agent: ReturnType<typeof specialistFor>): string {
 }
 
 /** An agent's prompt with its standing instructions: the system text that is cached. */
-function cacheablePrompt(prompt: string, agent: ReturnType<typeof specialistFor>): string {
-  return `${prompt.trim()}\n\n${standingInstructions(agent)}\n\n${DECISION_FORMAT}`;
+/** The decision contract is for interactive turns; a read-only generator (the morning
+ *  brief) answers in plain text and never gets it (RunAgentOptions.generator). */
+function cacheablePrompt(prompt: string, agent: ReturnType<typeof specialistFor>, generator = false): string {
+  return `${prompt.trim()}\n\n${standingInstructions(agent)}${generator ? "" : `\n\n${DECISION_FORMAT}`}`;
 }
 
 function formatCurrentTime(): string {
@@ -316,7 +319,9 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   /** What the owner must answer before the call can go on, from its records. */
   ownerQuestions?: readonly OwnerQuestion[];
   /** A verified read he asked to see. */
-  ownerViews?: readonly DraftReadView[];
+  ownerViews?: readonly OwnerView[];
+  /** What the call settled where it happened, other than a completed change. Never sent to the model. */
+  settled?: readonly SettledOutcome[];
 };
 
 /**
@@ -324,7 +329,7 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
  * always comes from the journal, independent of this model context.
  */
 function toolResultForModel(result: AgentToolResult): LlmMessage {
-  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ownerQuestions: _questions, ownerViews: _views, ...raw } = result;
+  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ownerQuestions: _questions, ownerViews: _views, settled: _settled, ...raw } = result;
   const content = emailRecovery
     ? raw.content.replace(/\bTry again\./gi, "").trim() + emailRecoveryForModel(emailRecovery, executionId)
     : raw.content + (retryLink && executionId ? retryLinkForModel(executionId, retryLink) : "");
@@ -413,6 +418,7 @@ async function runTool(
     ...(outcome.withdrawn?.length ? { withdrawn: outcome.withdrawn } : {}),
     ...(outcome.ownerQuestions?.length ? { ownerQuestions: outcome.ownerQuestions } : {}),
     ...(outcome.ownerViews?.length ? { ownerViews: outcome.ownerViews } : {}),
+    ...(outcome.settled?.length ? { settled: outcome.settled } : {}),
     ...(outcome.isError ? { isError: true } : {}),
   };
 }
@@ -535,6 +541,13 @@ export interface RunAgentOptions {
   modelRole?: string;
   /** A goal's complexity, which replaces the agent's own tier for this run. */
   modelTier?: ReasoningTier;
+  /**
+   * A background generator that writes text from his records and changes nothing (the
+   * morning brief). It answers in plain text, outside the chat decision contract: no
+   * decision envelope, no status line, no outcome report. It is offered and may run only
+   * read tools, and no meta tools: its permissions are never wider than a read.
+   */
+  generator?: true;
 }
 
 type FoldSummaryResult = {
@@ -754,9 +767,9 @@ export async function runAgent(
     return withEmailTurn(journal, async () => {
       try {
         const reply = await runAgent(userText, options);
-        return options.delegation ? reply : renderEmailOutcomes(journal, reply);
+        return options.delegation || options.generator ? reply : renderEmailOutcomes(journal, reply);
       } catch (error) {
-        if (options.delegation || !hasEmailOutcomeLines(journal)) throw error;
+        if (options.delegation || options.generator || !hasEmailOutcomeLines(journal)) throw error;
         const composed = composeEmailOutcomes(journal, "");
         const reply = composed.text;
         // Every outcome is already on its card: the failure is still reported as a failure.
@@ -829,7 +842,7 @@ async function runAgentLoop(
   const saveReply = (reply: string, save: boolean, parts?: DiscardReplyPart[]): string => {
     if (save) {
       const journal = currentEmailTurn();
-      const composed = journal && !options.delegation ? composeEmailOutcomes(journal, reply) : undefined;
+      const composed = journal && !options.delegation && !options.generator ? composeEmailOutcomes(journal, reply) : undefined;
       presentedState = composed?.status;
       const text = composed ? composed.text : reply;
       // A schedule card already went through outbound history. Its silent
@@ -959,7 +972,7 @@ async function runAgentLoop(
       .filter(Boolean)
       .join("\n");
   const system = {
-    cacheable: cacheablePrompt(basePrompt, specialist),
+    cacheable: cacheablePrompt(basePrompt, specialist, options.generator === true),
     dynamic: dynamicContext(history.summary, historyRefs, history.records ?? ""),
   };
 
@@ -1005,6 +1018,11 @@ async function runAgentLoop(
       : toolDefinitions),
     ...metaDefinitions,
   ];
+  if (options.generator) {
+    // Reads only, and no meta tools: a generator never hands off, delegates or writes.
+    activeTools = activeTools.filter((tool) => toolOwnership(tool.name)?.effect === "read");
+    metaTools.clear();
+  }
   // Aadi issues one grant per turn. Agents only ever see its ref.
   const ownGrant = options.delegation
     ? undefined
@@ -1020,7 +1038,7 @@ async function runAgentLoop(
     title: options.delegation ? `${specialist?.definition.id ?? "aadi"} goal` : "chat turn",
     chatId: options.sendConfirmation?.chatId,
     grant: options.delegation ? options.delegation.grant : ownGrant,
-    allowed: scopedNames ? new Set(scopedNames) : undefined,
+    allowed: options.generator ? new Set(activeTools.map((tool) => tool.name)) : scopedNames ? new Set(scopedNames) : undefined,
     notAllowedMessage: options.toolNames
       ? undefined
       : specialist
@@ -1073,7 +1091,12 @@ async function runAgentLoop(
           recordIds: run.emailOutcomes?.map((item) => item.id),
           asksOwner: !!run.ownerQuestions?.length,
           report: run.report === true,
+          settled: run.settled,
+          effect: run.effect,
         });
+        // The records a delegated call offered him are held for this turn too: a later
+        // call here on one of them is held, not run (email_outcomes.holdForOwnerChoice).
+        for (const question of run.ownerQuestions ?? []) holdChoices(turnContext.emailTurn, question);
       }
     },
   };
@@ -1165,7 +1188,7 @@ async function runAgentLoop(
   let succeeded = false;
   /** Shared through hand-offs. A delegated goal reports its tools to the owning turn. */
   const journal = turnContext.emailTurn;
-  const ownership = options.delegation ? undefined : (journal.report ??= { locked: false, tools: [] });
+  const ownership = options.delegation || options.generator ? undefined : (journal.report ??= { locked: false, tools: [] });
   const turnTools: TurnTool[] = ownership?.tools ?? [];
   function noteToolReceipt(
     receipt: ToolReceipt,
@@ -1186,11 +1209,17 @@ async function runAgentLoop(
       asksOwner?: boolean;
       /** The call was a terminal report he asked to see (callRole), not a lookup. */
       report?: boolean;
+      /** What the call settled where it happened, other than a completed change. */
+      settled?: readonly SettledOutcome[];
+      /** A capability's own run (not a tool): its declared effect (dispatch.noteCapabilityRun). */
+      effect?: CapabilityEffect;
     } = {},
   ): void {
-    const effect = toolOwnership(receipt.name)?.effect;
-    // A call that stopped to ask him is neither a failure nor a change: its question is shown.
-    const status = extra.asksOwner && !toolSucceeded(receipt.status) && receipt.status !== "uncertain"
+    const effect = toolOwnership(receipt.name)?.effect ?? extra.effect;
+    // A call that stopped to ask him, or that is held because its target is among the
+    // records he is choosing between, is neither a failure nor a change: the question is shown.
+    const waits = extra.asksOwner || (!!extra.settled?.length && extra.settled.every(item => item.waitsOnChoice));
+    const status = waits && !toolSucceeded(receipt.status) && receipt.status !== "uncertain"
       ? "no_op" : toolStatus(receipt.status, extra.recovery);
     const tool: TurnTool = {
       name: receipt.name,
@@ -1219,7 +1248,8 @@ async function runAgentLoop(
     // The shared rule (turn_decision.callRole): a mutation or a terminal report binds the
     // turn's presentation; a lookup for the model's own answer leaves it open. Nothing
     // here ever clears the latch.
-    if (ownership && bindsPresentation(callRole(receipt.name, extra.report === true))) {
+    // A capability's own write is a mutation too, though no tool by its name is registered.
+    if (ownership && (bindsPresentation(callRole(receipt.name, extra.report === true)) || (extra.effect !== undefined && extra.effect !== "read"))) {
       ownership.locked = true;
       if (receipt.status === "awaiting_approval" && !extra.recordIds?.length && !extra.recovery?.scheduleId) {
         ownership.pendingApproval = true;
@@ -1229,7 +1259,22 @@ async function runAgentLoop(
         ownership.unverified = true;
       }
     }
-    if (effect && effect !== "read" && didNotFinish(tool) && !extra.recovery) {
+    // What the tool settled where it happened, each in its own code-written line, with what
+    // it states: a held or pending step, a no-op, a refusal or a failure. Never a receipt.
+    const execution: ExecutionRef | undefined = extra.executionId
+      ? { executionId: extra.executionId, operation: receipt.name, source: "tool", origin: replyOrigin(options), resource: null }
+      : undefined;
+    let specific = false;
+    for (const item of extra.settled ?? []) {
+      if (!item.line || isSilentTool(receipt.name)) continue;
+      const kind: SpanKind = item.status === "awaiting_approval" || item.waitsOnChoice ? "pending"
+        : item.status === "no_op" ? "statement" : item.status === "uncertain" ? "uncertain" : "failed";
+      noteSettled(turnContext.emailTurn, item.line, kind, execution && {
+        ...execution, ...(item.resource ? { resource: item.resource } : {}), state: item.waitsOnChoice ? "input_required" : item.status,
+      });
+      if (kind === "failed" || kind === "uncertain" || item.waitsOnChoice) specific = true;
+    }
+    if (effect && effect !== "read" && didNotFinish(tool) && !extra.recovery && !specific) {
       // A write that did not finish gets its line from the records, in plain words; the
       // tool's own text (an exception, a tool name) stays in the log. Email write failures
       // live in recoveries (keyed by execution), never also in the unkeyed notices set.
@@ -1262,7 +1307,7 @@ async function runAgentLoop(
   let releaseSources: SearchHit[] = [];
 
   // Loop health controls reactions and metrics only. Never use it to confirm a write.
-  const turnSucceeded = (): boolean => !ownership?.incomplete && !ownership?.unverified && !journal.uncertain &&
+  const turnSucceeded = (): boolean => !ownership?.incomplete && !ownership?.unverified && !journal.uncertain && !journal.unanswered?.size &&
     turnTools.every(tool => isSilentTool(tool.name) || !stillUnfinished(tool));
   const controlledReply = (notice?: string, incomplete = false): string => {
     if (!ownership) return saveReply(notice ?? "", saveAssistantMessage);
@@ -1274,6 +1319,8 @@ async function runAgentLoop(
   };
 
   const maxIterations = Math.max(1, Math.min(MAX_ITERATIONS, options.maxIterations ?? MAX_ITERATIONS));
+  /** The model's last words this run: data for Aadi when a delegated goal runs out of steps. */
+  let lastModelText = "";
   let spentUsd = 0;
 
   try {
@@ -1368,6 +1415,29 @@ async function runAgentLoop(
       `Agent iteration ${iteration}: agent=${turnContext.actor}, backend=${response.servedBy ?? primaryKey}, tools=[${calledTools.join(", ")}], input_tokens=${response.usage.inputTokens}, output_tokens=${response.usage.outputTokens}, cache_creation_input_tokens=${cacheCreationTokens}, cache_read_input_tokens=${cacheReadTokens}, estimated_cost_usd=${response.usage.estimatedCostUsd.toFixed(6)}`,
     );
 
+    lastModelText = response.textParts.join(" ").replace(/\s+/g, " ").trim() || lastModelText;
+    if (options.generator) {
+      // Plain text from his records. Its reads run together; anything else was never offered.
+      if (response.stopReason === "tool_use" && response.toolCalls.length) {
+        const turn: ToolTurn = {
+          iteration, calledTools, userText: options.guardText ?? userText, ctx: options.ctx, modelCalled: true,
+        };
+        const results = await Promise.all(response.toolCalls.map((call) => runTool(call, turn, allowedTools)));
+        messages.push({
+          role: "assistant", textParts: response.textParts, toolCalls: response.toolCalls,
+          ...(response.providerItems ? { providerItems: response.providerItems } : {}),
+        });
+        messages.push(...results.map(toolResultForModel));
+        continue;
+      }
+      const text = response.textParts.join("\n").trim();
+      // No text is a failure the caller handles (the brief's own fallback), never a note.
+      if (response.stopReason !== "end_turn" || !text || isRawPayload(text)) {
+        throw new Error("The generator returned no usable text.");
+      }
+      succeeded = true;
+      return saveReply(text, saveAssistantMessage, [{ origin: "model", length: text.length }]);
+    }
     const decision = decodeDecision(response, iterationTools);
     if (!decision) {
       if (options.delegation) throw new AgentTaskError({ code: "invalid_output", message: FORMAT_PROBLEM_TEXT, retryable: false });
@@ -1397,19 +1467,19 @@ async function runAgentLoop(
         ctx: options.ctx,
         // These calls came from the model's own response, not from code.
         modelCalled: true,
-        // A query decision is a terminal report (callRole), in his turn or a delegated
-        // loop. A read with more_steps (to reason, advise or edit) is a lookup and stays internal.
-        displayRead: decision.intent === "query",
       };
+      // Per call: a report (callRole) shows its record to him, in his turn or a delegated
+      // loop. A read with more_steps, or one without show, is a lookup and stays internal.
+      const callTurn = (call: ToolCall): ToolTurn => ({ ...turn, displayRead: decision.shown.has(call.id) });
       const toolResults: AgentToolResult[] = [];
       if (decision.intent === "execute") {
         // An uncertain result must be observed before starting a second
         // write from this same batch. The normal dispatcher still dedupes it.
         for (const call of clientToolCalls) {
-          toolResults.push(await runTool(call, turn, allowedTools));
+          toolResults.push(await runTool(call, callTurn(call), allowedTools));
         }
       } else {
-        toolResults.push(...await Promise.all(clientToolCalls.map(call => runTool(call, turn, allowedTools))));
+        toolResults.push(...await Promise.all(clientToolCalls.map(call => runTool(call, callTurn(call), allowedTools))));
       }
       if (widened) {
         widened = false;
@@ -1435,7 +1505,8 @@ async function runAgentLoop(
           recovery: result.emailRecovery,
           recordIds: result.recordIds,
           asksOwner: !!result.ownerQuestions?.length,
-          report: decision.intent === "query",
+          report: decision.shown.has(call.id),
+          settled: result.settled,
         });
         // His own turn: what the call asks him, and the read he asked to see, from records.
         if (ownership) {
@@ -1510,6 +1581,11 @@ async function runAgentLoop(
       return controlledReply();
     }
     if (ownership && (ownership.locked || journal.writes.size || journal.confirmations.size || journal.recoveries.size || journal.uncertain)) {
+      // Presentation is the runtime's: the model's words are not shown. When it said they
+      // answer part of his message the records cannot, that part is reported unanswered.
+      if (decision.unanswered) {
+        noteUnanswered(journal, "Not answered here: part of your message needs a written answer, which isn't shown next to the outcomes above. Ask it again on its own.");
+      }
       return controlledReply();
     }
     succeeded = turnSucceeded();
@@ -1518,6 +1594,18 @@ async function runAgentLoop(
       { origin: "model", length: prose.length },
       { origin: "code", length: citations.length },
     ]);
+  }
+  if (options.generator) throw new Error("The generator ran out of steps.");
+  if (options.delegation) {
+    // A delegated goal that ran out of steps did not finish: never "completed" with a note.
+    // The tools it ran are reported from their own records; the model's last words reach
+    // Aadi as data only.
+    throw new AgentTaskError({
+      code: "step_limit",
+      message: `Stopped: this task reached its step limit (${maxIterations}) before finishing.${lastModelText ? ` Its last notes, unverified: ${lastModelText.slice(0, 600)}` : ""}`,
+      retryable: false,
+      uncertain: turnContext.trace.some((entry) => entry.ok && isAction(entry.tool)),
+    });
   }
   return controlledReply(PARTIAL_REPLY_NOTE, true);
   } catch (error) {

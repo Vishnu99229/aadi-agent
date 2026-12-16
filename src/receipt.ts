@@ -31,12 +31,32 @@ export function toolSucceeded(status: ToolStatus): boolean {
   return status === "ok" || status === "awaiting_approval";
 }
 
+/** An outcome other than a completed change, settled by the tool where it happened. */
+export type SettledStatus = "awaiting_approval" | "no_op" | "refused" | "failed" | "uncertain";
+
+/**
+ * What a tool settled at its commit (or stop) point, other than a completed change
+ * (confirmAction): a card or deferred setting waiting on his tap, a no-op, a refusal or a
+ * failure. The line is written by code from the record, in plain words; it is shown to him
+ * as code's and never as a receipt. Without a line the runtime's plain line for the status
+ * is shown.
+ */
+export interface SettledOutcome {
+  status: SettledStatus;
+  line?: string;
+  /** The record the line is about (provenance only). */
+  resource?: string;
+  /** Held only because he is choosing between candidates this one is among (askOwner). */
+  waitsOnChoice?: boolean;
+}
+
 interface CallSlot {
   status?: ToolStatus;
   confirmations?: string[];
   /** The records the confirmations are about, when the tool names them (provenance only). */
   resources?: string[];
   withdrawn?: string[];
+  settled?: SettledOutcome[];
 }
 
 const callStatus = new AsyncLocalStorage<CallSlot>();
@@ -72,6 +92,53 @@ export function confirmAction(line: string, resource?: string): void {
   }
 }
 
+const SETTLED_ORDER: readonly SettledStatus[] = ["uncertain", "failed", "refused", "awaiting_approval", "no_op"];
+
+function settle(outcome: SettledOutcome): void {
+  const slot = callStatus.getStore();
+  if (!slot) return;
+  const line = outcome.line ? confirmationText(outcome.line) : undefined;
+  const settled = slot.settled ??= [];
+  if (line && settled.some(item => item.line === line)) return;
+  settled.push({ ...outcome, ...(line ? { line } : { line: undefined }) });
+}
+
+/**
+ * Nothing changed and nothing needed to: the record was already in the asked state, or
+ * nothing matched. Returns the tool's text for the model.
+ */
+export function noChange(text: string, line?: string, resource?: string): string {
+  settle({ status: "no_op", line, resource });
+  return text;
+}
+
+/** A rule, a missing value or his pending choice stopped it before anything changed. */
+export function declined(text: string, line?: string, options: { resource?: string; waitsOnChoice?: boolean } = {}): string {
+  settle({ status: "refused", line, ...options });
+  return text;
+}
+
+/** It was tried and did not happen. */
+export function failedAction(text: string, line?: string, resource?: string): string {
+  settle({ status: "failed", line, resource });
+  return text;
+}
+
+/**
+ * It is set up and waits on his tap or a later step: a proposal card he must approve, or a
+ * setting saved to apply once an approval goes through. Nothing outside changed yet.
+ */
+/** The write was attempted and its provider never confirmed or refused it: it may exist. */
+export function unconfirmedAction(text: string, line: string, resource?: string): string {
+  settle({ status: "uncertain", line, resource });
+  return text;
+}
+
+export function awaitingApproval(text: string, line: string, resource?: string): string {
+  settle({ status: "awaiting_approval", line, resource });
+  return text;
+}
+
 /**
  * Records, for the tool call running now, that a confirmation an earlier call in the turn
  * recorded no longer holds, because this call undid that change from its record (a memory
@@ -96,10 +163,50 @@ function confirmationText(line: string): string {
  */
 export async function runToolCall<T>(
   run: () => T | Promise<T>,
-): Promise<{ value: T; status?: ToolStatus; confirmation?: string; confirmationResources?: string[]; withdrawn?: string[] }> {
+): Promise<{
+  value: T; status?: ToolStatus; stated?: ToolStatus; confirmation?: string; confirmationResources?: string[];
+  withdrawn?: string[]; settled?: SettledOutcome[];
+}> {
   const slot: CallSlot = {};
   const value = await callStatus.run(slot, run);
-  return { value, status: slot.status, confirmation: slot.confirmations?.join("\n"), confirmationResources: slot.resources, withdrawn: slot.withdrawn };
+  return {
+    value, status: slot.status, stated: statedStatus(slot), confirmation: slot.confirmations?.join("\n"),
+    confirmationResources: slot.resources, withdrawn: slot.withdrawn, settled: slot.settled,
+  };
+}
+
+/** What a call stated, as runToolCall returns it (without its value). */
+export type StatedCall = Omit<Awaited<ReturnType<typeof runToolCall>>, "value">;
+
+/**
+ * Like runToolCall, for a capability's own body: what it stated is kept even when it then
+ * throws (a bill tracked before its reminder step failed is still a committed change).
+ */
+export async function runStatedBody<T>(run: () => Promise<T>): Promise<{ stated: StatedCall } & ({ value: T } | { error: unknown })> {
+  const slot: CallSlot = {};
+  const statedOf = (): StatedCall => ({
+    status: slot.status, stated: statedStatus(slot), confirmation: slot.confirmations?.join("\n"),
+    confirmationResources: slot.resources, withdrawn: slot.withdrawn, settled: slot.settled,
+  });
+  try {
+    const value = await callStatus.run(slot, run);
+    return { value, stated: statedOf() };
+  } catch (error) {
+    return { error, stated: statedOf() };
+  }
+}
+
+/**
+ * The status a call's own statements establish: a completed change it confirmed, else
+ * the weightiest outcome it settled. Undefined when the tool stated nothing, which is
+ * never read as success.
+ */
+function statedStatus(slot: CallSlot): ToolStatus | undefined {
+  if (slot.confirmations?.length) return "ok";
+  for (const status of SETTLED_ORDER) {
+    if (slot.settled?.some(item => item.status === status)) return status;
+  }
+  return undefined;
 }
 
 /**
