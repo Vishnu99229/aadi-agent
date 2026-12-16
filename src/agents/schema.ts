@@ -2,19 +2,20 @@ import type { JsonSchema } from "./types.js";
 
 /**
  * Checks a value against the JSON Schema subset the tool definitions use: type,
- * properties, required, items and enum. Small on purpose: the phone doesn't need
+ * properties, required, items, enum, oneOf and nullable alternatives. Small on purpose: the phone doesn't need
  * a schema library for this.
  */
 export function validateSchema(
   value: unknown,
   schema: JsonSchema | undefined,
   path = "input",
+  closed = false,
 ): string[] {
   if (!schema) {
     return [];
   }
   const problems: string[] = [];
-  check(value, schema, path, problems);
+  check(value, schema, path, problems, closed);
   return problems;
 }
 
@@ -28,12 +29,22 @@ function typeOf(value: unknown): string {
   return typeof value;
 }
 
-function check(value: unknown, schema: JsonSchema, path: string, problems: string[]): void {
+function check(value: unknown, schema: JsonSchema, path: string, problems: string[], closed: boolean): void {
   if (problems.length >= 8) {
     return;
   }
   if (schema.enum && !schema.enum.some((option) => option === value)) {
     problems.push(`${path} must be one of ${schema.enum.map((option) => JSON.stringify(option)).join(", ")}`);
+    return;
+  }
+  if (Array.isArray(schema.oneOf)) {
+    const matches = (schema.oneOf as JsonSchema[]).filter(option => !validateSchema(value, option, path, closed).length);
+    if (matches.length !== 1) problems.push(`${path} must match one allowed form`);
+  }
+  if (Array.isArray(schema.type)) {
+    if (!schema.type.some(type => !validateSchema(value, { ...schema, type }, path, closed).length)) {
+      problems.push(`${path} has an invalid type`);
+    }
     return;
   }
   const actual = typeOf(value);
@@ -64,7 +75,7 @@ function check(value: unknown, schema: JsonSchema, path: string, problems: strin
       }
       if (schema.items) {
         (value as unknown[]).forEach((item, index) =>
-          check(item, schema.items!, `${path}[${index}]`, problems),
+          check(item, schema.items!, `${path}[${index}]`, problems, closed),
         );
       }
       return;
@@ -76,16 +87,16 @@ function check(value: unknown, schema: JsonSchema, path: string, problems: strin
       }
       const record = value as Record<string, unknown>;
       for (const key of schema.required ?? []) {
-        if (record[key] === undefined || record[key] === null) {
+        if (!Object.hasOwn(record, key) || record[key] === undefined) {
           problems.push(`${path}.${key} is required`);
         }
       }
       for (const [key, child] of Object.entries(schema.properties ?? {})) {
-        if (record[key] !== undefined && record[key] !== null) {
-          check(record[key], child, `${path}.${key}`, problems);
+        if (Object.hasOwn(record, key)) {
+          check(record[key], child, `${path}.${key}`, problems, closed);
         }
       }
-      if (schema.additionalProperties === false) {
+      if (schema.additionalProperties === false || (schema.properties && schema.additionalProperties !== true && closed)) {
         const known = new Set(Object.keys(schema.properties ?? {}));
         for (const key of Object.keys(record)) {
           if (!known.has(key)) {

@@ -32,7 +32,7 @@ import { parseAddressList } from "../address_list.js";
 import { composeGreeting, greetingField, greetingNames, parseRecipientNameClaims, recipientNamesField, requestedGreetingField, threadIdentityNames } from "../email_grounding.js";
 import { photoOnlyRecipients } from "../email_references.js";
 import {
-  emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget,
+  emailProviderRead, writeGmailDraft, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget,
   oneLine, outcomeRecipient, recordEmailOutcome,
 } from "../email_outcomes.js";
 
@@ -353,7 +353,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     if (edited && !edited.ok) throw new EmailOperationError(edited.message, "body_not_read", evidence);
   }
   if (greetingRefused) throw new EmailOperationError(greetingRefused, "refused", { draftId, account: account.id, recipient: to });
-  const result = await emailProviderWrite(() => gmail.users.drafts.update({
+  const result = await writeGmailDraft(() => gmail.users.drafts.update({
     userId: "me",
     id: draftId,
     requestBody: {
@@ -369,7 +369,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     evidence: { draftId, account: account.id, recipient: to, threadId },
   });
 
-  const savedDraftId = result.data.id ?? draftId;
+  const savedDraftId = result.data.id;
   const changed = changedFields(
     { to: header(headers, "To"), cc: header(headers, "Cc"), subject: header(headers, "Subject"), body: current.body },
     { to, cc, subject, body },

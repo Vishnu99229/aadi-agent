@@ -1,3 +1,5 @@
+import { validArguments } from "../turn_decision.js";
+import type { JsonSchema } from "./types.js";
 import { beginDiscard, checkpointDiscard, discardTurnOrigin, noteDiscardException } from "../discard_evidence.js";
 import { repliedToSentEmail } from "../sent_email_reference.js";
 import { checkExecution } from "../execution_budget.js";
@@ -347,6 +349,9 @@ export async function dispatchTool(
   if (!tool || !ownership) {
     return { content: `Unknown tool: ${call.name}`, status: "refused", isError: true };
   }
+  if (ownership.owner === "email" && !validArguments(call.input, tool.definition.inputSchema as JsonSchema)) {
+    return deny("Invalid email operation parameters.", "not_authorized");
+  }
   // Under another agent's request, only a tool that is itself open to other agents runs.
   const decision = authorize(ctx.grant, {
     effect: ownership.effect,
@@ -502,7 +507,17 @@ async function runCall(
         }),
       )),
     );
-    outcome = { content, status: status ?? legacyToolStatus(content) };
+    // A string return is not a successful email mutation. Existing handler
+    // confirmations and journal entries are emitted at their settlement sites.
+    const mutation = ownership.owner === "email" && !repeatable;
+    const failure = observation.failure?.reason;
+    const observed: ToolStatus = failure === "write_unconfirmed" ? "uncertain"
+      : failure === "approval_required" ? "awaiting_approval"
+      : failure === "provider_rejected" || failure === "provider_read_failed" || failure === "card_not_shown" ? "failed"
+      : failure ? "refused"
+      : confirmation || observation.writes.some(write => !write.card) ? "ok"
+      : observation.writes.length ? "awaiting_approval" : "refused";
+    outcome = { content, status: status ?? (mutation ? observed : legacyToolStatus(content)) };
     if (confirmation && outcome.status === "ok") {
       outcome.confirmation = confirmation;
       if (confirmationResources?.length) outcome.confirmationResources = confirmationResources;
@@ -523,6 +538,8 @@ async function runCall(
     slot.release();
   }
   if (observation.writes.length) outcome.emailOutcomes = observation.writes;
+  if (observation.failure?.reason === "write_unconfirmed") outcome.status = "uncertain";
+  if (outcome.status === "uncertain") ctx.emailTurn.uncertain = true;
   const ok = toolSucceeded(outcome.status);
   /** The earlier email execution this call's validated retry_of resolved: the same target,
    *  or an untargeted refusal it corrects (email_recovery). */
@@ -530,7 +547,11 @@ async function runCall(
   if (tracksRecovery && !stubbed) {
     const target = executionTargetFromInput(call.name, input, observation.target);
     rememberEmailExecution(ctx.emailTurn, operationId, target);
-    const recovery = emailRecoveryFor(call.name, input, turn, outcome.content, observation.failure, outcome.isError, target.resolved);
+    // Legacy negative diagnostics can still supply recovery guidance, but
+    // presentation text cannot reclassify an acknowledged effect.
+    const recovery = ok && observation.writes.length && !observation.failure
+      ? undefined
+      : emailRecoveryFor(call.name, input, turn, outcome.content, observation.failure, outcome.isError, target.resolved);
     // A later step can throw after the producer already recorded Gmail's
     // message ID. Only the current call's delivery receipt can establish this.
     if (recovery && outcome.isError && (call.name === "send_email" || call.name === "confirm_send_pending_draft")
@@ -610,16 +631,17 @@ async function runCall(
   noteWorkflowToolRun(ctx, { tool: call.name, ok, ...outcome });
   if (taskId) {
     try {
+      const failed = outcome.isError || (ownership.owner === "email" && !ok && outcome.status !== "no_op");
       endInlineTask(taskId, {
-        state: outcome.isError ? "failed" : "completed",
+        state: failed ? "failed" : "completed",
         preview: outcome.content.slice(0, PREVIEW_CHARS),
-        ...(outcome.isError
+        ...(failed
           ? {
               error: {
                 code: "failed" as const,
                 message: outcome.content.slice(0, PREVIEW_CHARS),
                 retryable: false,
-                uncertain: ownership.effect === "external",
+                uncertain: ownership.owner === "email" ? outcome.status === "uncertain" : ownership.effect === "external",
               },
             }
           : {}),

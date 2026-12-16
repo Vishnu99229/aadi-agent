@@ -1,4 +1,4 @@
-import { beginDiscard, currentDiscardExecution, identifyDiscard, checkpointDiscard, noteDiscardException } from "./discard_evidence.js";
+import { discardCheckpointSaved, earlierDiscardUnsettled, beginDiscard, currentDiscardExecution, identifyDiscard, checkpointDiscard, noteDiscardException } from "./discard_evidence.js";
 import { currentExecutionScope, receiptText, textWithReceipt, wholeSpan, withEarlierReceipts, type ExecutionRef } from "./provenance.js";
 import { editPresented, present } from "./receipt_delivery.js";
 import { allocateExecutionId } from "./tool_executions.js";
@@ -39,7 +39,6 @@ import {
   draftHasCardRecords,
   recentSendWarningsForMessage,
   recentSendWarningsShownBefore,
-  recordImmediateDraftSend,
 } from "./db.js";
 import { draftRecentSendWarningKey, recentSendsFor, sameRecentSendWarnings, toAddresses } from "./recent_sends.js";
 import { getGoogleClientFor } from "./google/auth.js";
@@ -65,7 +64,7 @@ import { evaluateCommandSendGate } from "./security/command_send.js";
 import { assertTestSeam } from "./test_seam.js";
 import { messageTime } from "./chat_history.js";
 import {
-  definitelyRejectedWrite, emailOutcomeTime, emailProviderWrite, EmailOperationError,
+  definitelyRejectedWrite, emailOutcomeTime, writeGmailDraft, EmailOperationError,
   currentEmailTurn, noteEmailFailure, noteEmailNotice, noteEmailTarget, oneLine, outcomeRecipient, recordEmailOutcome,
   sentOutcomeLine, trackEmailProviderWrite,
 } from "./email_outcomes.js";
@@ -1073,10 +1072,11 @@ async function performDraftSend(
         commandKey: action.command_key, schedule: claim.state === "claimed" ? claim : undefined,
       });
       unconfirmed = false;
-    } finally {
-      // Do not depend on another successful database read to report Gmail's receipt.
-      recordEmailOutcome(`send:${action.google_account}:${sentMessageId}`, sentOutcomeLine(to, deliveredAt, subject || action.subject));
+    } catch {
+      noteEmailFailure(new EmailOperationError("Gmail acknowledged a send but I couldn't verify the saved delivery. Do not resend.", "write_unconfirmed"));
+      return { ok: false, reason: "unconfirmed" };
     }
+    recordEmailOutcome(`send:${action.google_account}:${sentMessageId}`, sentOutcomeLine(to, deliveredAt, subject || action.subject));
     markRecipientsKnown(recipients);
   } finally {
     deliveryClaim.release(unconfirmed);
@@ -1211,19 +1211,18 @@ export async function sendCreatedDraftNow(params: {
     }
     sentMessageId = delivery.id;
     const deliveredAt = new Date().toISOString();
-    // No card means no pending_actions row: record the delivery where the recent-send
-    // check reads it.
-    recordImmediateDraftSend({
-      key: `draftnow:${params.googleAccount}:${params.draftId}`, account: params.googleAccount,
-      threadId: delivery.threadId ?? null, to, sentMessageId,
-    });
     settleDraftDelivery({
+      immediate: true,
       account: params.googleAccount, to, draftId: params.draftId, sentMessageId, sentThreadId: delivery.threadId, origin: params.confirmation,
       schedule: claim.state === "claimed" ? claim : undefined,
     });
     unconfirmed = false;
     recordEmailOutcome(`send:${params.googleAccount}:${sentMessageId}`, sentOutcomeLine(to, deliveredAt, subject));
     markRecipientsKnown(recipients);
+  } catch (error) {
+    if (!sentMessageId || !unconfirmed) throw error;
+    noteEmailFailure(new EmailOperationError("Gmail acknowledged a send but I couldn't verify the saved delivery. Do not resend.", "write_unconfirmed"));
+    return { ok: false, reason: "unconfirmed", message: unconfirmedMessage };
   } finally {
     deliveryClaim.release(unconfirmed);
   }
@@ -1513,7 +1512,7 @@ export async function editAndSendPendingDraft(
         : "That draft is no longer waiting for approval." };
       if (!draftToMatchesApproval(fresh, previousTo)) return { ok: false, message: sendFailureText("to_changed") };
       if (updated !== headers) {
-        await emailProviderWrite(() => gmail.users.drafts.update({
+        await writeGmailDraft(() => gmail.users.drafts.update({
           userId: "me", id: draftId,
           requestBody: { id: draftId, message: {
             ...(message.threadId ? { threadId: message.threadId } : {}),
@@ -1788,7 +1787,7 @@ export async function sendPendingDraftByText(
 
 type DiscardOutcome =
   | { ok: true }
-  | { ok: false; reason: "no_draft" | "delete_failed" | "status_update_failed" | "in_progress" | "already_sent" };
+  | { ok: false; reason: "no_draft" | "delete_uncertain" | "delete_failed" | "status_update_failed" | "in_progress" | "already_sent" };
 
 async function performDraftDiscard(action: PendingAction): Promise<DiscardOutcome> {
   const draftId = action.draft_id;
@@ -1796,6 +1795,12 @@ async function performDraftDiscard(action: PendingAction): Promise<DiscardOutcom
     checkpointDiscard({ status: "refused" });
     return { ok: false, reason: "no_draft" };
   }
+  const uncertain = (): DiscardOutcome => {
+    noteEmailFailure(new EmailOperationError("The previous deletion is unresolved. Check Gmail before taking further action.",
+      "write_unconfirmed", { account: action.google_account, draftId }));
+    return { ok: false, reason: "delete_uncertain" };
+  };
+  if (earlierDiscardUnsettled(draftId, action.google_account)) return uncertain();
   const blocked = draftDeliveryBlocksDiscard(draftId, action.google_account);
   if (blocked) {
     if (blocked === "already_sent") {
@@ -1805,16 +1810,20 @@ async function performDraftDiscard(action: PendingAction): Promise<DiscardOutcom
     return { ok: false, reason: blocked };
   }
   let cancelled = 0;
-  cancelOpenDraftSchedules(draftId, action.google_account, () => checkpointDiscard({ cancelled: ++cancelled }));
+  cancelOpenDraftSchedules(draftId, action.google_account, row => {
+    checkpointDiscard({ cancelled: ++cancelled });
+    recordEmailOutcome(`cancel_schedule:${row.id}`, `Cancelled schedule for ${oneLine(row.item_text)}.`, undefined, row.id);
+  });
   let requested = false;
   try {
     const gmail = await gmailFor(action.google_account);
-    requested = true;
     checkpointDiscard({ gmail: "uncertain" });
-    await gmail.users.drafts.delete({
+    if (!discardCheckpointSaved("uncertain")) throw new Error("Discard claim missing");
+    requested = true;
+    await trackEmailProviderWrite(() => gmail.users.drafts.delete({
       userId: "me",
       id: draftId,
-    });
+    }, { retry: false }));
   } catch (error) {
     const unknown = requested && !definitelyRejectedWrite(error);
     checkpointDiscard({ gmail: unknown ? "uncertain" : requested ? "rejected" : "unattempted",
@@ -1822,9 +1831,10 @@ async function performDraftDiscard(action: PendingAction): Promise<DiscardOutcom
     console.log(
       `Approval action ${action.id}: discard failed; status -> pending`,
     );
-    return { ok: false, reason: "delete_failed" };
+    return unknown ? uncertain() : { ok: false, reason: "delete_failed" };
   }
   checkpointDiscard({ gmail: "confirmed", status: "partial" });
+  if (!discardCheckpointSaved("confirmed")) return uncertain();
   if (!transitionPendingAction(action.id, "pending", "discarded")) {
     console.log(`Approval action ${action.id}: discarded; status update failed`);
     return { ok: false, reason: "status_update_failed" };
@@ -1868,6 +1878,8 @@ function discardRefusal(reason: Extract<DiscardOutcome, { ok: false }>["reason"]
       return toolOutcome("failed", "Too late to discard: that email already went out.");
     case "no_draft":
       return toolOutcome("refused", "Not discarded: that card has no Gmail draft.");
+    case "delete_uncertain":
+      return toolOutcome("uncertain", "Deletion unresolved. Check Gmail before taking further action.");
     case "delete_failed":
       return toolOutcome("failed", "Discarding failed. The draft is still pending; please try again.");
     case "status_update_failed":
@@ -1902,6 +1914,12 @@ export async function discardPendingDraftByText(
   try {
     const outcome = await performDraftDiscard(action);
     if (!outcome.ok) {
+      if (outcome.reason === "status_update_failed") {
+        recordEmailOutcome(`discard:${action.google_account}:${draftId}`, "Gmail confirmed deletion of the draft.");
+        const journal = currentEmailTurn();
+        if (journal?.report) journal.report.incomplete = true;
+        noteEmailNotice("The approval status could not be updated.");
+      }
       return { ok: false, message: discardRefusal(outcome.reason) };
     }
     await markCardDiscarded(action);
@@ -1936,6 +1954,7 @@ export async function resendDraftCard(
   if (!refreshed.ok) {
     return {
       ok: false,
+      failure: refreshed.reason === "unconfirmed" ? "uncertain" : "miss",
       message: refreshed.reason === "read_failed" ? DRAFT_REREAD_FAILED
         : refreshed.reason === "unconfirmed" ? "Telegram didn't confirm the card. Check Telegram before requesting another."
           : "Not resent: Telegram rejected the card. Read the draft in Gmail to check it.",
@@ -1964,7 +1983,9 @@ async function discardDraft(
       return;
     }
     const text =
-      outcome.reason === "delete_failed"
+      outcome.reason === "delete_uncertain"
+        ? "Deletion unresolved. Check Gmail before taking further action."
+        : outcome.reason === "delete_failed"
         ? "Discarding failed. The draft is still pending; please try again."
         : outcome.reason === "in_progress"
           ? "That email is already being sent, so I didn't discard it."

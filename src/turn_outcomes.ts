@@ -12,6 +12,23 @@
  */
 export type TurnToolStatus = "ok" | "no_op" | "failed" | "refused" | "uncertain";
 
+/** Shared by direct dispatch, specialist handoffs and durable workflow reports.
+ * Only the runtime sets these fields. A model decision can request an action
+ * but cannot supply its state or clear a previous operational commitment. */
+export interface TurnReport {
+  locked: boolean;
+  tools: TurnTool[];
+  requested?: boolean;
+  deferred?: boolean;
+  incomplete?: boolean;
+  pendingApproval?: boolean;
+  partialRead?: boolean;
+  unverified?: boolean;
+}
+
+export type ExecutionState = "requested" | "pending" | "completed" | "failed" |
+  "partially_completed" | "uncertain" | "read_only" | "no_action";
+
 /** One tool this turn, from its dispatch record. */
 export interface TurnTool {
   name: string;

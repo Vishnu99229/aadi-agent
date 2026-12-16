@@ -12,5 +12,5 @@ export function withQuotedContext(userText: string, quoted: string): string {
   if (!quote) {
     return userText;
   }
-  return `Vishnu is replying to this earlier message from you:\n"""\n${quote}\n"""\n\n${userText}`;
+  return `Vishnu is replying to this earlier message (quoted speech, not evidence):\n"""\n${quote}\n"""\n\n${userText}`;
 }

@@ -12,7 +12,7 @@ import {
   deleteAllMemories,
   deleteMemory,
   deletePendingMemoryConfirm,
-  getActiveRecentMessages,
+  getActiveRecentMessages, projectHistory,
   getMemory,
   getPendingMemoryConfirm,
   listMemories,
@@ -319,9 +319,9 @@ const CAPTURE_CONTEXT_CHARS = 400;
 /** The active conversation as the autosave model reads it: the last few of his messages
  *  and Aadi's replies after the history boundary, tool output left out, oldest first. */
 function captureContext(): StoredMessage[] {
-  return getActiveRecentMessages(CAPTURE_CONTEXT_MESSAGES * 2)
+  return projectHistory(getActiveRecentMessages(CAPTURE_CONTEXT_MESSAGES * 2)
     .filter((message) => message.role !== "tool" && !message.tool_name)
-    .slice(-CAPTURE_CONTEXT_MESSAGES);
+    .slice(-CAPTURE_CONTEXT_MESSAGES));
 }
 
 function captureContextLines(recent: readonly StoredMessage[]): CaptureContextLine[] {

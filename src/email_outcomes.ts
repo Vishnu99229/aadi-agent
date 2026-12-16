@@ -1,5 +1,7 @@
+import { stillUnfinished, type TurnReport, type ExecutionState } from "./turn_outcomes.js";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { getScheduledSend, type ScheduledSendRecord } from "./db.js";
+import { createHash, randomUUID } from "node:crypto";
+import { db, getScheduledSend, latestDraftAction, type ScheduledSendRecord } from "./db.js";
 import { parseAddressList } from "./address_list.js";
 import { DRAFT_CARD_ONLY } from "./draft_confirm.js";
 import { currentCorrelation } from "./execution_trace.js";
@@ -71,6 +73,7 @@ export interface EmailExecutionFacts {
 export type EmailExecutionRecord = EmailExecutionTarget;
 
 export interface EmailTurnOutcomes {
+  report?: TurnReport;
   startedAt: number;
   writes: Map<string, EmailOutcome>;
   notices: Set<string>;
@@ -160,8 +163,11 @@ export function recordEmailOutcome(id: string, line: string, draft?: DraftOutcom
   addEmailOutcomes([outcome]);
 }
 
-export function noteEmailNotice(message: string): void {
-  if (message.trim()) currentEmailTurn()?.notices.add(message);
+export function noteEmailNotice(message: string, kind?: SpanKind): void {
+  const journal = currentEmailTurn();
+  if (!journal || !message.trim()) return;
+  journal.notices.add(message);
+  if (kind) noteNoticeKind(journal, message, kind);
 }
 
 /** Records what a notice states, for provenance only. Its words are unchanged. */
@@ -213,7 +219,7 @@ export function emailCardAcknowledgement(
 
 /** Code-written lines for this turn: deliveries, cards, notices and recoveries. */
 export function hasEmailOutcomeLines(journal: EmailTurnOutcomes): boolean {
-  return journal.writes.size > 0 || journal.confirmations.size > 0 || journal.notices.size > 0 || journal.recoveries.size > 0;
+  return !!journal.report || journal.writes.size > 0 || journal.confirmations.size > 0 || journal.notices.size > 0 || journal.recoveries.size > 0;
 }
 
 /** Something this turn may have changed: a recorded write, a write tool that went through, or one still in doubt. */
@@ -288,8 +294,9 @@ export function ownerVisibleOutcomes(outcomes: readonly EmailOutcome[]): string[
 export function scheduleLineKind(row: ScheduledSendRecord | undefined): SpanKind {
   if (!row) return "uncertain";
   switch (row.status) {
-    case "scheduled":
     case "sent":
+      return row.sent_message_id && row.sent_message_id !== "unknown" ? "receipt" : "uncertain";
+    case "scheduled":
     case "cancelled":
       return "receipt";
     case "held":
@@ -310,7 +317,7 @@ export function scheduleResultLine(row: ScheduledSendRecord | undefined): string
     case "scheduled": return `Scheduled: ${item}`;
     case "held": return `Held for your confirmation: ${item}`;
     case "sending": return `Sending is in progress. Delivery is still unconfirmed: ${item}`;
-    case "sent": return `Sent: ${item}`;
+    case "sent": return scheduleLineKind(row) === "receipt" ? `Sent: ${item}` : `Delivery unverified: ${item}`;
     case "cancelled": return `Cancelled: ${item}`;
     case "failed": return row.claimed_at
       ? `I can't confirm whether this went out. Check Sent mail: ${item}`
@@ -327,6 +334,8 @@ interface OutcomeLine {
 
 /** A reply with the turn's recorded outcomes above it, and who wrote each part. */
 export interface ComposedEmailReply {
+  /** Separate from receipt spans and from the conversational body. */
+  status?: { state: ExecutionState; length: number };
   text: string;
   /** The code-written report (empty when there is none). */
   report: string;
@@ -350,8 +359,24 @@ function recoveryKind(journal: EmailTurnOutcomes, operation: string, recovery: E
 /** The report lines renderEmailOutcomes has always produced, in the same order. */
 function outcomeLines(journal: EmailTurnOutcomes): OutcomeLine[] {
   const writes = [...journal.writes.values()];
-  const lines: OutcomeLine[] = presentedOutcomes(writes.filter(write => write.scheduleId === undefined))
-    .map((outcome) => ({ text: outcome.line, kind: outcome.card ? "pending" : "receipt", execution: outcome.execution }));
+  const ordinary = writes.filter(write => write.scheduleId === undefined);
+  // A later step can send or discard a draft whose card appeared earlier.
+  // Never present that earlier card as a current pending approval.
+  const visible = journal.report ? ordinary.filter(write => {
+    if (!write.card || !write.draft) return true;
+    const { draftId, account } = write.draft;
+    try {
+      const action = latestDraftAction(draftId, account);
+      return action?.status === "pending" && !!action.telegram_message_id;
+    } catch {
+      journal.report!.incomplete = true;
+      journal.notices.add("I couldn't verify the current approval card.");
+      return false;
+    }
+  }) : presentedOutcomes(ordinary);
+  const lines: OutcomeLine[] = visible.map(outcome => ({
+    text: outcome.line, kind: outcome.card ? "pending" : "receipt", execution: outcome.execution,
+  }));
   const schedules = new Set<number>();
   const cards = new Map(writes.flatMap(write =>
     write.scheduleId !== undefined && write.scheduleCard ? [[write.scheduleId, write.scheduleCard] as const] : []));
@@ -376,7 +401,7 @@ function outcomeLines(journal: EmailTurnOutcomes): OutcomeLine[] {
     } catch {
       console.error("Unable to read the schedule for an email reply.");
     }
-    if (row && cards.get(id) === row.status) return;
+    if (!journal.report && row && cards.get(id) === row.status) return;
     const source = writes.find(write => write.scheduleId === id && !write.card)?.execution ??
       writes.find(write => write.scheduleId === id)?.execution;
     const execution: ExecutionRef = source
@@ -429,20 +454,45 @@ function outcomeLines(journal: EmailTurnOutcomes): OutcomeLine[] {
   return lines;
 }
 
-/**
- * Put recorded outcomes, notices and unresolved failures before the reply, leaving its
- * prose intact, and say who wrote each part. Owner-facing text only: execution ids and
- * identity marks stay in the journal, the model's recovery payload, the diagnostic log
- * and the provenance spans.
- */
+/** A tool ending normally (including a legacy string result) never mints a receipt.
+ * Keep independent outcomes below this summary, including simultaneous failures. */
+function statusLine(journal: EmailTurnOutcomes, lines: OutcomeLine[]): OutcomeLine & { state: ExecutionState } {
+  const report = journal.report!;
+  const tools = report.tools;
+  const has = (kind: SpanKind) => lines.some(line => line.kind === kind);
+  const completed = has("receipt");
+  const uncertain = report.unverified || journal.uncertain || journal.inFlight > 0 || has("uncertain") ||
+    tools.some(t => t.status === "uncertain");
+  const pending = report.pendingApproval || report.deferred || has("pending");
+  const failed = report.incomplete || has("failed") || has("partial") ||
+    tools.some(t => stillUnfinished(t) && journal.recoveries.get(t.executionId ?? "")?.reason !== "approval_required");
+  // The banner is code-authored. Only the individual linked lines are receipts.
+  if (uncertain) return { state: "uncertain", kind: "uncertain", text: completed ? "⚠ Partly completed. An outcome is uncertain." : "⚠ Outcome uncertain." };
+  if (failed) return completed || has("partial") || report.partialRead
+    ? { state: "partially_completed", kind: "partial", text: "◐ Partly completed." }
+    : { state: "failed", kind: "failed", text: "⚠ Request failed or incomplete." };
+  if (pending) return { state: "pending", kind: "pending", text: completed ? "◷ Changes recorded. Further action pending." : "◷ Pending." };
+  if (completed) return { state: "completed", kind: "statement", text: "✓ Verified changes below." };
+  if (report.requested) return { state: "requested", kind: "pending", text: "◷ Action requested. No result yet." };
+  if (tools.some(t => t.effect !== "read" && t.effect !== "task" && t.status === "ok")) {
+    return { state: "uncertain", kind: "uncertain", text: "⚠ No change verified." };
+  }
+  if (tools.some(t => t.effect === "read")) return { state: "read_only", kind: "statement", text: "ℹ Records checked. No changes made." };
+  return { state: "no_action", kind: "statement", text: "ℹ No action performed this turn." };
+}
+
+/** The latch applies again at presentation, including timeouts and delegated turns. */
 export function composeEmailOutcomes(journal: EmailTurnOutcomes, reply: string): ComposedEmailReply {
   const unchanged: ComposedEmailReply = { text: reply, report: "", body: reply, prefix: [], bodyStart: 0 };
   if (!hasEmailOutcomeLines(journal)) return unchanged;
   const lines = outcomeLines(journal);
+  const banner = journal.report ? statusLine(journal, lines) : undefined;
+  if (banner) lines.unshift(banner);
   if (lines.length === 0) return unchanged;
   const report = lines.map((line) => line.text).join("\n");
   // The card-only marker means the model had nothing to add: the report is the reply.
-  const body = reply === "" || reply === DRAFT_CARD_ONLY ? "" : reply;
+  const controlled = journal.report && (journal.report.locked || journal.writes.size || journal.confirmations.size || journal.recoveries.size || journal.uncertain);
+  const body = controlled || reply === "" || reply === DRAFT_CARD_ONLY ? "" : reply;
   const spans: ReplySpan[] = [];
   lines.forEach((line, index) => {
     if (index > 0) spans.push({ origin: "code", kind: "statement", length: 1 });
@@ -452,17 +502,14 @@ export function composeEmailOutcomes(journal: EmailTurnOutcomes, reply: string):
   return {
     text: body ? `${report}\n\n${body}` : report,
     report,
+    ...(banner ? { status: { state: banner.state, length: banner.text.length } } : {}),
     body,
     prefix: normalizeSpans(spans),
     bodyStart: body ? report.length + 2 : report.length,
   };
 }
 
-/**
- * Put recorded outcomes, notices and unresolved failures before the reply, leaving its
- * prose intact. Owner-facing text only: execution ids and identity marks stay in the
- * journal, the model's recovery payload and the diagnostic log.
- */
+/** Text-only surfaces follow the same runtime ownership rule as Telegram. */
 export function renderEmailOutcomes(journal: EmailTurnOutcomes, reply: string): string {
   return composeEmailOutcomes(journal, reply).text;
 }
@@ -569,6 +616,53 @@ export async function trackEmailProviderWrite<T>(operation: () => Promise<T>): P
     return await providerWrites.run(true, operation);
   } finally {
     if (journal) journal.inFlight -= 1;
+  }
+}
+
+/** Acknowledge draft writes only after both the provider and SQLite accept them.
+ * The partial unique index closes the restart window before a provider response.
+ * No body, address or provider payload is copied to the evidence table. */
+export async function writeGmailDraft<T extends { data: { id?: string | null } }>(
+  operation: () => Promise<T>,
+  input: {
+    rejected: string;
+    unconfirmed: string;
+    evidence: EmailOperationError["evidence"] & { account: string; recipient: string };
+  },
+): Promise<T & { data: { id: string } }> {
+  requireWritableEmailTurn();
+  const { account, draftId, threadId, recipient } = input.evidence;
+  const target = draftId ?? threadId ?? (parseAddressList(recipient).map(r => r.email.toLowerCase()).sort().join(",") || recipient);
+  const hash = createHash("sha256").update(target).digest("hex");
+  const id = randomUUID();
+  const claimed = db.prepare(`INSERT INTO draft_write_evidence
+    (id, execution_id, account, operation, target_hash, draft_id, status)
+    VALUES (?, ?, ?, ?, ?, ?, 'pending') ON CONFLICT DO NOTHING`)
+    .run(id, currentExecutionScope()?.executionId ?? null, account, draftId ? "updated" : "created", hash, draftId ?? null);
+  const unknown = (message: string): EmailOperationError => {
+    const error = new EmailOperationError(message, "write_unconfirmed", input.evidence);
+    noteEmailFailure(error);
+    return error;
+  };
+  if (!claimed.changes) throw unknown("An earlier draft write is unresolved. I did not repeat it. Check Gmail.");
+  try {
+    const result = await emailProviderWrite(operation, input);
+    const savedId = result.data.id;
+    if (!savedId?.trim() || (draftId && savedId !== draftId)) throw unknown(input.unconfirmed);
+    const saved = db.prepare(`UPDATE draft_write_evidence SET status='completed', draft_id=?, observed_at=CURRENT_TIMESTAMP
+      WHERE id=? AND status='pending'`).run(savedId, id);
+    if (saved.changes !== 1) throw unknown(input.unconfirmed);
+    return { ...result, data: { ...result.data, id: savedId } };
+  } catch (cause) {
+    const rejected = cause instanceof EmailOperationError && cause.reason === "provider_rejected";
+    try {
+      db.prepare("UPDATE draft_write_evidence SET status=?, observed_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'")
+        .run(rejected ? "failed" : "uncertain", id);
+    } catch {
+      // The original pending claim remains blocking even when settlement fails.
+    }
+    if (cause instanceof EmailOperationError) throw cause;
+    throw unknown("I couldn't verify the saved draft. Check Gmail before making another change.");
   }
 }
 

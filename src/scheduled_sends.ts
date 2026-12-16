@@ -472,7 +472,7 @@ export function cancelScheduledSendFromTool(
   }
   if (cancelled.length > 0) {
     const partial = missed.length ? `Other requests I couldn't cancel:\n${missed.join("\n")}` : "";
-    if (partial) noteEmailNotice(partial);
+    if (partial) noteEmailNotice(partial, "partial");
     return toolOutcome("ok", [`Cancelled:\n${list(cancelled)}`, partial].filter(Boolean).join("\n"));
   }
   if (matched.length === 1 && !inProgress.length) return tooLateToCancel(matched[0]!);

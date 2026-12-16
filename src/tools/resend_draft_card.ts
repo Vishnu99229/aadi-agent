@@ -1,3 +1,4 @@
+import { noteEmailNotice } from "../email_outcomes.js";
 import type { LlmTool } from "../llm.js";
 import { resendDraftCard } from "../approvals.js";
 import type { ToolTurn } from "./index.js";
@@ -36,5 +37,9 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     return toolOutcome("refused", "No card posted: pass draft_id from the pending-draft list in your context.");
   }
   const result = await resendDraftCard(turn.confirmation, draftId);
-  return result.message;
+  if (result.ok) {
+    noteEmailNotice(result.message, "pending");
+    return toolOutcome("awaiting_approval", result.message);
+  }
+  return toolOutcome(result.failure === "uncertain" ? "uncertain" : "failed", result.message);
 }

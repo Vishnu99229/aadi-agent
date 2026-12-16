@@ -56,6 +56,7 @@ import * as webSearch from "./web_search.js";
 import * as updateMemory from "./update_memory.js";
 import * as reactToMessage from "./react_to_message.js";
 import * as readDocument from "./read_document.js";
+import * as queryState from "./query_state.js";
 import * as readDraft from "./read_draft.js";
 import * as readDriveFile from "./read_drive_file.js";
 import * as removeAccount from "./remove_account.js";
@@ -101,6 +102,8 @@ export interface ToolTurn {
   /** Set only by the agent loop on the model's own tool calls. The command-guarantee
    *  fallback, workflows and other code paths never set it. */
   modelCalled?: boolean;
+  /** A terminal state query. An intermediate read for an edit stays internal. */
+  displayRead?: boolean;
   /** Telegram context for the current user message (react only). */
   ctx?: { react: (emoji: string) => Promise<unknown> };
 }
@@ -165,6 +168,7 @@ const modules = {
   resend_draft_card: resendDraftCard,
   read_attachment: readAttachment,
   read_document: readDocument,
+  query_state: queryState,
   read_draft: readDraft,
   read_drive_file: readDriveFile,
   remove_account: removeAccount,
@@ -249,6 +253,7 @@ export const TOOL_ORDER = [
   "update_memory",
   "update_draft",
   "delete_task",
+  "query_state",
   "read_draft",
   "draft_new_email",
   "confirm_send_pending_draft",

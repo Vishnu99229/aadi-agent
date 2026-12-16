@@ -222,7 +222,6 @@ export async function postConfirmCard(
   const evidence = spec.kind === "draft_send" ? { draftId: spec.key, recipient: spec.to } :
     spec.kind === "schedule_confirm" || spec.kind === "schedule_pick" ? { scheduleId: spec.scheduleId } : {};
   const shown = (messageId: number): void => {
-    if (!options.repeated) acknowledged(messageId);
     recordCardRecipients(messageId, card.key, card.confirms.join(","));
     // What this message now says about recent sends, and nothing it said before.
     const warningKey = spec.kind === "draft_send"
@@ -230,6 +229,7 @@ export async function postConfirmCard(
       : card.key;
     if (warningKey) recordCardRecentSendWarnings(messageId, warningKey, card.recentSends);
     options.onShown?.(messageId);
+    if (!options.repeated) acknowledged(messageId);
   };
   if (options.editMessageId !== undefined) {
     const messageId = options.editMessageId;

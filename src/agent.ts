@@ -8,12 +8,13 @@ import { historyForSpecialist, type ContextMeasure } from "./agents/context.js";
 import { readFile } from "node:fs/promises";
 import { JOB, noModelMessage } from "./model_settings.js";
 import { contactQuestionAsked, contactQuestionMark } from "./contact_questions.js";
-import { draftBodyFromCall, DRAFT_CARD_ONLY, REACTION_ONLY, shortenDraftReply } from "./draft_confirm.js";
+import { DRAFT_CARD_ONLY } from "./draft_confirm.js";
+import { DECISION_FORMAT, decisionTools, decodeDecision, terminalOperation, isAction } from "./turn_decision.js";
 import {
   CONVERSATION_SUMMARY_KEY,
   CONVERSATION_SUMMARY_UNTIL_KEY,
   getActiveRecentMessages,
-  getRecentMessages,
+  getRecentMessages, projectHistory,
   getSetting,
   saveMessage, saveDiscardReply, type DiscardReplyPart, type StoredProvenance,
   setSetting,
@@ -45,7 +46,7 @@ import { specialistFor } from "./agents/index.js";
 import { toolOwnership } from "./agents/registry.js";
 import { AgentTaskError } from "./agents/types.js";
 import type { ReactionSession } from "./contextual_react.js";
-import { legacyToolStatus, toolSucceeded, type ToolReceipt, type ToolStatus } from "./receipt.js";
+import { toolSucceeded, type ToolReceipt, type ToolStatus } from "./receipt.js";
 import { clearResolvedRecoveries, emailRecoveryForModel, hasEmailRecovery, recordEmailRecovery, type EmailRecovery } from "./email_recovery.js";
 import {
   addEmailOutcomes, composeEmailOutcomes, currentEmailTurn, dropConfirmation, hasEmailOutcomeLines, newEmailTurn,
@@ -53,9 +54,9 @@ import {
 } from "./email_outcomes.js";
 import { currentCorrelation } from "./execution_trace.js";
 import { authoredSpan, normalizeSpans, spansLength, wholeSpan, type ReplySpan } from "./provenance.js";
-import { didNotFinish, failureLine, failureLines, isSilentTool, markRetried, mayWrite, stillUnfinished, type TurnTool, type TurnToolStatus } from "./turn_outcomes.js";
+import { didNotFinish, failureLine, isSilentTool, markRetried, stillUnfinished, type TurnTool, type TurnToolStatus } from "./turn_outcomes.js";
 import { acceptsRetryLink, retryRecordArgument } from "./tool_executions.js";
-import { FORMAT_PROBLEM_TEXT, isRawPayload } from "./raw_text_guard.js";
+import { FORMAT_PROBLEM_TEXT } from "./raw_text_guard.js";
 import type { WorkflowToolRun } from "./agents/dispatch.js";
 import {
   parseSearchSources,
@@ -129,7 +130,7 @@ const WRITTEN_ANSWER_NOTE =
 const VOICE_ANSWER_NOTE = `${SPOKEN_ANSWER_NOTE} If he asks for the answer in writing (as text, written down, as a list he can keep), or says yes to your earlier offer to send something in writing, call answer_in_writing first and then give the full written answer instead: ${WRITTEN_ANSWER_NOTE}`;
 
 const SEND_ON_COMMAND_NOTE =
-  "Sending email: when Vishnu tells you in this message, in any language, to send an email or to reply to someone, call send_email straight away with the names as he said them. It finds the address and writes the email, so never ask him for an address or for wording first, and don't look the address up yourself. Ask him only when send_email tells you to. Use confirm_send_pending_draft for delivery of an existing draft. A bare affirmation can confirm only the live card the current message replies to. Resolve references to an existing email against its delivery record. Report a completed delivery when asked to act on that same email. Only a distinct owner request for another delivery can authorize composing again. When the owner asks for follow-ups on this turn’s delivery, call start_sequence with source current_send after the send tool returns. draft_new_email and draft_reply are for when he says draft, write or prepare. \"Remind me to email X\" stays set_reminder, and \"follow up on my email to X\" or \"remind me to follow up with X\" is start_sequence. Calendar: when he tells you to create an event, block his calendar or add something to it, call create_event right away, on the work calendar and 30 minutes unless he said otherwise, and don't ask which calendar or how long; to meet with someone, call book_meeting with the names as he said them; to delete, cancel or move an event, call delete_calendar_event or move_event. None of these needs a card or a tap, and create_meeting is unavailable. Use propose_calendar_event only when he says propose or park. For add_calendar_attendee, pass the name as he said it in attendee_email. Sending later: when he says send on Monday or a date or time, call send_email with send_on (and send_time if he gave one), and a short subject for a new email; these timers do exist. A date inside what the email should say isn't a send date. To cancel one, call cancel_scheduled_send; to change one that has no Gmail draft, call edit_scheduled_email (one scheduled from a draft changes with update_draft).";
+  "Sending email: when Vishnu tells you in this message, in any language, to send an email or to reply to someone, call send_email straight away with the names as he said them. It finds the address and writes the email, so never ask him for an address or for wording first, and don't look the address up yourself. Ask him only when send_email tells you to. Use confirm_send_pending_draft for delivery of an existing draft. A bare affirmation can confirm only the live card the current message replies to. Resolve references to an existing email against its delivery record. Use query_state to report an earlier delivery. Only a distinct owner request for another delivery can authorize composing again. When the owner asks for follow-ups on this turn’s delivery, call start_sequence with source current_send after the send tool returns. draft_new_email and draft_reply are for when he says draft, write or prepare. \"Remind me to email X\" stays set_reminder, and \"follow up on my email to X\" or \"remind me to follow up with X\" is start_sequence. Calendar: when he tells you to create an event, block his calendar or add something to it, call create_event right away, on the work calendar and 30 minutes unless he said otherwise, and don't ask which calendar or how long; to meet with someone, call book_meeting with the names as he said them; to delete, cancel or move an event, call delete_calendar_event or move_event. None of these needs a card or a tap, and create_meeting is unavailable. Use propose_calendar_event only when he says propose or park. For add_calendar_attendee, pass the name as he said it in attendee_email. Sending later: when he says send on Monday or a date or time, call send_email with send_on (and send_time if he gave one), and a short subject for a new email; these timers do exist. A date inside what the email should say isn't a send date. To cancel one, call cancel_scheduled_send; to change one that has no Gmail draft, call edit_scheduled_email (one scheduled from a draft changes with update_draft).";
 
 /**
  * What every turn of one agent is told, word for word the same on each turn: it goes after
@@ -139,7 +140,6 @@ const SEND_ON_COMMAND_NOTE =
  */
 function standingInstructions(agent: ReturnType<typeof specialistFor>): string {
   return [
-    "Report a delivery as new only after a send succeeded in this turn. When a mail lookup shows an earlier delivery, answer about that message and its date.",
     config.sendOnCommandEnabled && (!agent || agent.usesCommandTools())
       ? SEND_ON_COMMAND_NOTE
       : "",
@@ -152,7 +152,7 @@ function standingInstructions(agent: ReturnType<typeof specialistFor>): string {
 
 /** An agent's prompt with its standing instructions: the system text that is cached. */
 function cacheablePrompt(prompt: string, agent: ReturnType<typeof specialistFor>): string {
-  return `${prompt.trim()}\n\n${standingInstructions(agent)}`;
+  return `${prompt.trim()}\n\n${standingInstructions(agent)}\n\n${DECISION_FORMAT}`;
 }
 
 function formatCurrentTime(): string {
@@ -310,9 +310,8 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
 };
 
 /**
- * The presentation contract for the model: code owns the announcement of every recorded
- * outcome (the approval card, the delivery line), so the model's reply adds only what
- * they leave out. Built from the outcome records, never from the reply's words.
+ * Evidence for planning the next dependent step. The owner-facing report
+ * always comes from the journal, independent of this model context.
  */
 function toolResultForModel(result: AgentToolResult): LlmMessage {
   const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ...raw } = result;
@@ -323,7 +322,7 @@ function toolResultForModel(result: AgentToolResult): LlmMessage {
     run.emailRecovery ? [emailRecoveryForModel(run.emailRecovery, run.executionId)] : [],
   ).join("") ?? "";
   const shown = shownToOwner && shownToOwner.length > 0
-    ? `\n\nAlready shown to Vishnu on Telegram by code: ${JSON.stringify(shownToOwner)}. Do not repeat or describe these in your reply; say only what they leave out (an answer, a question, a caveat), or nothing.`
+    ? `\n\nRecorded outcomes: ${JSON.stringify(shownToOwner)}.`
     : "";
   return { ...raw, content: content + delegatedRecoveries + shown };
 }
@@ -352,6 +351,10 @@ async function runTool(
     }
     try {
       const result = await meta.handler(call.input, turn);
+      if (result.deferred && state.turnContext.emailTurn.report) {
+        state.turnContext.emailTurn.report.deferred = true;
+        state.turnContext.emailTurn.report.locked = true;
+      }
       if (result.widen) {
         state.widen();
       }
@@ -408,7 +411,8 @@ function toolStatus(status: ToolStatus, recovery: EmailRecovery | undefined): Tu
   if (reason === "write_unconfirmed") {
     return "uncertain";
   }
-  // A card waiting on his tap is a finished draft-effect call.
+  // Approval is a separate pending step, never a failed draft creation.
+  if (reason === "approval_required") return "ok";
   if (toolSucceeded(status) && !recovery) {
     return "ok";
   }
@@ -433,12 +437,6 @@ function toolStatus(status: ToolStatus, recovery: EmailRecovery | undefined): Tu
 
 /** Under a reply cut short by a step limit: that it is partial, in his words, not the loop's. */
 const PARTIAL_REPLY_NOTE = "I couldn't get through all of that in one go, so this may be incomplete.";
-
-/** Instead of a reply the model never wrote, when no code-written line covers the turn. */
-const NO_ANSWER_TEXT = "Sorry, I couldn't put an answer together for that. Could you ask again?";
-
-const FORMAT_RETRY_PROMPT =
-  "Your last reply was raw data (JSON, or a tool call written out as text), so it was not sent and nothing in it was run. To use a tool, make a real tool call. Otherwise answer Vishnu in plain words.";
 
 function saveAssistantReply(reply: string, save: boolean, parts?: DiscardReplyPart[], provenance?: StoredProvenance): string {
   if (!save) return reply;
@@ -539,7 +537,7 @@ async function summariseOlderMessages(
   previous: string,
 ): Promise<FoldSummaryResult> {
   // Tool rows go in as their call lines, never their results (summarizerTurns).
-  const input = buildSummarizerInput(summarizerTurns(attributeDiscardReplies(older)), previous);
+  const input = buildSummarizerInput(summarizerTurns(projectHistory(attributeDiscardReplies(older))), previous);
   const result = await complete({
     role: JOB.conversationSummary,
     effort: "low",
@@ -652,7 +650,7 @@ async function historyForAgent(skipHistory: boolean): Promise<{
   const kept = all.filter((message) => message.id > storedUntil).slice(dropped);
   return {
     summary,
-    messages: stubLongToolOutputs(kept),
+    messages: stubLongToolOutputs(projectHistory(kept)),
     // From the stored rows: their ids are what the log points to, and a stub has none.
     // Calls on one email draft are grouped under it, with its state on record now.
     records: toolRecordsContext(kept, draftOnRecord),
@@ -771,8 +769,11 @@ export async function runAgent(
     );
     saveTurnOpening(userText, options.saveUserMessage ?? true, options.saveAssistantMessage ?? true);
     if (options.saveAssistantMessage ?? true) {
-      // The laptop loop does not record who wrote which part of its answer.
-      saveMessage("assistant", reply, null, { source: "local_model", originId: replyOrigin(options), spans: wholeSpan(reply, "unattributed") });
+      const composed = composeEmailOutcomes(currentEmailTurn()!, reply);
+      saveMessage("assistant", composed.text, null, {
+        source: "local_model", originId: replyOrigin(options),
+        spans: replySpans(composed.text, composed, authoredSpan("model", composed.body.length)),
+      });
     }
     if (options.report && localReport) {
       Object.assign(options.report, localReport);
@@ -812,17 +813,19 @@ async function runAgentLoop(
 ): Promise<string> {
   const saveUserMessage = options.saveUserMessage ?? true;
   const saveAssistantMessage = options.saveAssistantMessage ?? true;
+  let presentedState: ComposedEmailReply["status"];
   const saveReply = (reply: string, save: boolean, parts?: DiscardReplyPart[]): string => {
     if (save) {
       const journal = currentEmailTurn();
       const composed = journal && !options.delegation ? composeEmailOutcomes(journal, reply) : undefined;
+      presentedState = composed?.status;
       const text = composed ? composed.text : reply;
       // A schedule card already went through outbound history. Its silent
       // delivery marker is not another conversational response.
       const scheduleOnly = text === DRAFT_CARD_ONLY && !options.delegation &&
         journal && [...journal.writes.values()].some(write => write.scheduleCard);
       if (text.trim() && !scheduleOnly) {
-        const body = reply === DRAFT_CARD_ONLY && text !== reply ? [] : parts ?? [{ origin: "code" as const, length: reply.length }];
+        const body = composed?.body === "" ? [] : parts ?? [{ origin: "code" as const, length: reply.length }];
         const prefix = text.length - body.reduce((sum, part) => sum + part.length, 0);
         saveAssistantReply(text, true, options.delegation ? undefined : [{ origin: "code", length: prefix }, ...body], {
           source: options.delegation ? "delegation" : "agent",
@@ -877,7 +880,7 @@ async function runAgentLoop(
   // conversation steers the search: nothing from before the history boundary.
   const memoriesPending = memoryContextBlock(
     userText,
-    getActiveRecentMessages(6).filter((message) => !message.tool_name),
+    projectHistory(getActiveRecentMessages(6).filter((message) => !message.tool_name)),
   ).catch((error: unknown) => {
     console.error(`memory-retrieval: failed (${error instanceof Error ? error.name : "UnknownError"}).`);
     return "Memory search failed for this message, so saved memories weren't searched. If he asks about something saved, say memory search is degraded.";
@@ -892,7 +895,7 @@ async function runAgentLoop(
     const storedUntil = Number(getSetting(CONVERSATION_SUMMARY_UNTIL_KEY) ?? 0);
     // The stored rows: references come from them before any stub (historyForSpecialist).
     const recent = getRecentMessages(historyLimits().keepMax).filter((message) => message.id > storedUntil);
-    return historyForSpecialist(options.guardText ?? userText, recent, getSetting(CONVERSATION_SUMMARY_KEY) ?? "", compressStarted);
+    return historyForSpecialist(options.guardText ?? userText, projectHistory(recent), getSetting(CONVERSATION_SUMMARY_KEY) ?? "", compressStarted);
   };
   const historyLoaded = !options.delegation && options.skipHistory !== true;
   if (specialist && historyLoaded) {
@@ -949,7 +952,6 @@ async function runAgentLoop(
   let historyCount = messages.length;
   messages.push({ role: "user", content: userText });
 
-  const collectedText: string[] = [];
   const task = options.task ?? "chat";
   const startedAt = Date.now();
   let effort = resolved.effort;
@@ -1053,8 +1055,6 @@ async function runAgentLoop(
           withdrawn: run.withdrawn,
           recovery: run.emailRecovery,
           recordIds: run.emailOutcomes?.map((item) => item.id),
-          // Recorded into this journal just above, under the run's execution id.
-          recoveryRecorded: run.emailRecoveryUpdate !== undefined && "recovery" in run.emailRecoveryUpdate,
         });
       }
     },
@@ -1145,16 +1145,10 @@ async function runAgentLoop(
     return true;
   };
   let succeeded = false;
-  let formatRetryUsed = false;
-  /** This turn's tools as the dispatcher recorded them: the source of every code-written line. */
-  const turnTools: TurnTool[] = [];
-  /**
-   * Tools this turn that did not finish as asked (failed, refused or uncertain) and whose
-   * outcome no code-written line shows Vishnu: a failed read, a refusal that exists only in
-   * the tool's own result, a write without a recorded recovery. Counted from the dispatch
-   * records, never from any reply's words.
-   */
-  const unreportedFailures: TurnTool[] = [];
+  /** Shared through hand-offs. A delegated goal reports its tools to the owning turn. */
+  const journal = turnContext.emailTurn;
+  const ownership = options.delegation ? undefined : (journal.report ??= { locked: false, tools: [] });
+  const turnTools: TurnTool[] = ownership?.tools ?? [];
   function noteToolReceipt(
     receipt: ToolReceipt,
     extra: {
@@ -1170,9 +1164,6 @@ async function runAgentLoop(
       withdrawn?: readonly string[];
       recovery?: EmailRecovery;
       recordIds?: readonly string[];
-      /** The dispatcher put this call's recovery in the turn's email journal under its
-       *  execution id, so renderEmailOutcomes shows it (or a linked retry resolved it). */
-      recoveryRecorded?: boolean;
     } = {},
   ): void {
     const effect = toolOwnership(receipt.name)?.effect;
@@ -1200,9 +1191,18 @@ async function runAgentLoop(
         console.log(`agent loop: ${earlier.name} failure resolved by a linked call`);
       }
     }
-    turnTools.push(tool);
-    let shownByCode = Boolean(extra.recovery && extra.recoveryRecorded) || isSilentTool(receipt.name);
-    if (effect && effect !== "read" && didNotFinish(tool) && !hasEmailRecovery(receipt.name)) {
+    if (!isSilentTool(receipt.name) && receipt.name !== "answer_contact_question") turnTools.push(tool);
+    if (ownership && (isAction(receipt.name) || terminalOperation(receipt.name))) {
+      ownership.locked = true;
+      if (receipt.status === "awaiting_approval" && !extra.recordIds?.length && !extra.recovery?.scheduleId) {
+        ownership.pendingApproval = true;
+      }
+      if (isAction(receipt.name) && status === "ok" && !extra.recordIds?.length &&
+          !extra.confirmation && receipt.status !== "awaiting_approval" && extra.executionId) {
+        ownership.unverified = true;
+      }
+    }
+    if (effect && effect !== "read" && didNotFinish(tool) && !extra.recovery) {
       // A write that did not finish gets its line from the records, in plain words; the
       // tool's own text (an exception, a tool name) stays in the log. Email write failures
       // live in recoveries (keyed by execution), never also in the unkeyed notices set.
@@ -1211,7 +1211,6 @@ async function runAgentLoop(
       if (line) {
         turnContext.emailTurn.notices.add(line);
         noteNoticeKind(turnContext.emailTurn, line, status === "uncertain" ? "uncertain" : "failed");
-        shownByCode = true;
       }
     }
     if (effect && effect !== "read" && receipt.success && !extra.recovery) {
@@ -1230,56 +1229,21 @@ async function runAgentLoop(
         dropConfirmation(turnContext.emailTurn, line);
       }
     }
-    if (didNotFinish(tool) && !shownByCode) {
-      unreportedFailures.push(tool);
-    }
   }
-  const draftBodies: string[] = [];
   let searchSources: SearchHit[] = [];
   /** The official release pages a release check read. They are cited ahead of search hits. */
   let releaseSources: SearchHit[] = [];
 
-  const journal = turnContext.emailTurn;
-  /**
-   * Execution is stated from records, never from a model's claim. The turn journal's lines
-   * (completed changes in the tools' own words, cards, deliveries, notices, recoveries) go
-   * above every reply (saveReply). These are the rest, for a turn whose own reply can't be
-   * used or never came: each tool that did not finish and that no line shows.
-   */
-  const recordLines = (): string[] => failureLines(unreportedFailures);
-  /**
-   * The turn did what was asked: no tool is still unfinished (a reaction aside). A failed or
-   * refused call counts as done only when the dispatcher linked a later completed call to it
-   * (the same operation on the same target); an uncertain call never does.
-   */
-  const turnSucceeded = (): boolean => turnTools.every((tool) => isSilentTool(tool.name) || !stillUnfinished(tool));
-  /**
-   * A write that did not finish and that no code-written line shows: stated from the records
-   * above any reply, so a failed write never rests on the model's words. A failed read is the
-   * model's to explain from the error result it was given.
-   */
-  const unreportedWriteLines = (): string[] => failureLines(unreportedFailures.filter(mayWrite));
-  const formatProblem = (): string => [...recordLines(), FORMAT_PROBLEM_TEXT].join("\n\n");
-  /** The reply of a run cut short (a step or continuation limit): what the model wrote, marked as partial. */
-  const savePartial = (): string => {
-    const text = collectedText.join("\n\n");
-    if (options.delegation) {
-      return saveReply(`${text || "I couldn't finish the request."}\n\n${PARTIAL_REPLY_NOTE}`, saveAssistantMessage);
-    }
-    if (text && isRawPayload(text)) {
-      console.log("agent loop: partial reply was raw data; not sent");
-      return saveReply(formatProblem(), saveAssistantMessage);
-    }
-    if (!text) {
-      return saveReply([...recordLines(), PARTIAL_REPLY_NOTE].join("\n\n"), saveAssistantMessage);
-    }
-    const partial = `${text}\n\n${PARTIAL_REPLY_NOTE}`;
-    const reply = [...unreportedWriteLines(), partial].join("\n\n");
-    return saveReply(reply, saveAssistantMessage, [
-      { origin: "code", length: reply.length - partial.length },
-      { origin: "model", length: text.length },
-      { origin: "code", length: partial.length - text.length },
-    ]);
+  // Loop health controls reactions and metrics only. Never use it to confirm a write.
+  const turnSucceeded = (): boolean => !ownership?.incomplete && !ownership?.unverified && !journal.uncertain &&
+    turnTools.every(tool => isSilentTool(tool.name) || !stillUnfinished(tool));
+  const controlledReply = (notice?: string, incomplete = false): string => {
+    if (!ownership) return saveReply(notice ?? "", saveAssistantMessage);
+    ownership.locked = true;
+    if (incomplete) ownership.incomplete = true;
+    if (notice) journal.notices.add(notice);
+    succeeded = !incomplete && turnSucceeded();
+    return saveReply(DRAFT_CARD_ONLY, saveAssistantMessage);
   };
 
   const maxIterations = Math.max(1, Math.min(MAX_ITERATIONS, options.maxIterations ?? MAX_ITERATIONS));
@@ -1307,9 +1271,10 @@ async function runAgentLoop(
         uncertain: turnContext.trace.some((entry) => entry.ok),
       });
     }
-    const iterationTools = turnContext.emailTurn.uncertain
-      ? activeTools.filter(tool => tool.type === "function" && toolOwnership(tool.name)?.effect === "read")
-      : activeTools;
+    const iterationTools = decisionTools(activeTools.filter(tool =>
+      (tool.name !== "query_state" || (!!options.sendConfirmation && !options.delegation)) &&
+      (!journal.uncertain || toolOwnership(tool.name)?.effect === "read"),
+    ));
     const response = local
       ? await completeOnLocalModel({
           system,
@@ -1329,7 +1294,7 @@ async function runAgentLoop(
         });
     if (localAllowed) {
       // Checked before anything runs: a write the laptop model reaches for is never made by it.
-      const outside = response.toolCalls.find((call) => !localAllowed.has(call.name));
+      const outside = response.toolCalls.find((call) => call.name && !localAllowed.has(call.name));
       if (outside) {
         const ownWrite = activeSpecialist?.definition.tools.some((tool) => tool.name === outside.name && tool.effect !== "read");
         throw new LocalRunAbort(ownWrite ? "memory" : "tool", outside.name);
@@ -1339,11 +1304,6 @@ async function runAgentLoop(
     // those calls would run the side effect twice, so identical calls are replayed.
     // This holds whichever provider or agent model the fallback lands on.
     turnContext.suppressRepeat = response.servedBy !== undefined && response.servedBy !== primaryKey;
-
-    const responseText = response.textParts.join("\n").trim();
-    if (responseText) {
-      collectedText.push(responseText);
-    }
 
     const calledTools = response.toolCalls.map((call) => call.name);
     for (const name of calledTools) {
@@ -1381,14 +1341,18 @@ async function runAgentLoop(
       `Agent iteration ${iteration}: agent=${turnContext.actor}, backend=${response.servedBy ?? primaryKey}, tools=[${calledTools.join(", ")}], input_tokens=${response.usage.inputTokens}, output_tokens=${response.usage.outputTokens}, cache_creation_input_tokens=${cacheCreationTokens}, cache_read_input_tokens=${cacheReadTokens}, estimated_cost_usd=${response.usage.estimatedCostUsd.toFixed(6)}`,
     );
 
-    if (response.stopReason === "tool_use") {
-      const clientToolCalls = response.toolCalls.filter(
-        (call) => call.execution === "client",
-      );
-      if (clientToolCalls.length === 0) {
-        throw new Error("LLM requested tool use without a client tool call.");
+    const decision = decodeDecision(response, iterationTools);
+    if (!decision) {
+      if (options.delegation) throw new AgentTaskError({ code: "invalid_output", message: FORMAT_PROBLEM_TEXT, retryable: false });
+      return controlledReply(ownership?.locked || response.stopReason === "pause_turn"
+        ? PARTIAL_REPLY_NOTE : FORMAT_PROBLEM_TEXT, true);
+    }
+    if ("calls" in decision) {
+      const clientToolCalls = decision.calls;
+      if (ownership && decision.intent !== "conversation") {
+        ownership.locked = true;
+        ownership.requested = decision.intent === "execute";
       }
-
       const taskTools = calledTools.filter((name) => name !== "react_to_message");
       if (taskTools.length > 0) {
         options.reactions?.noteWorking();
@@ -1406,9 +1370,10 @@ async function runAgentLoop(
         ctx: options.ctx,
         // These calls came from the model's own response, not from code.
         modelCalled: true,
+        displayRead: !options.delegation && decision.intent === "query" && decision.terminal,
       };
       const toolResults: AgentToolResult[] = [];
-      if (clientToolCalls.some(call => hasEmailRecovery(call.name))) {
+      if (decision.intent === "execute") {
         // An uncertain result must be observed before starting a second
         // write from this same batch. The normal dispatcher still dedupes it.
         for (const call of clientToolCalls) {
@@ -1429,8 +1394,8 @@ async function runAgentLoop(
       for (let i = 0; i < clientToolCalls.length; i += 1) {
         const call = clientToolCalls[i]!;
         const result = toolResults[i]!;
-        // The dispatcher's recorded status; only a meta tool's plain text falls back.
-        const status = result.status ?? legacyToolStatus(result.content, result.isError);
+        // Meta calls can fail, but their text can never confer completion.
+        const status = result.status ?? (result.isError ? "failed" : "ok");
         const success = toolSucceeded(status);
         noteToolReceipt({ name: call.name, success, status, content: result.content }, {
           executionId: result.executionId,
@@ -1440,14 +1405,7 @@ async function runAgentLoop(
           withdrawn: result.withdrawn,
           recovery: result.emailRecovery,
           recordIds: result.recordIds,
-          // dispatchTool records a recovery in the journal exactly when it allocates an
-          // execution id for it (recordEmailRecovery with { operation, recovery }).
-          recoveryRecorded: result.emailRecovery !== undefined && result.executionId !== undefined,
         });
-        const draftBody = draftBodyFromCall(call.name, call.input, success);
-        if (draftBody) {
-          draftBodies.push(draftBody);
-        }
         if (call.name === "web_search" && success) {
           const hits = parseSearchSources(result.content);
           if (hits.length > 0) {
@@ -1485,75 +1443,47 @@ async function runAgentLoop(
           report.stopped = stoppedReply;
         }
         succeeded = turnSucceeded();
-        return saveReply(stoppedReply, saveAssistantMessage, [{ origin: whichPerson ? "code" : "unattributed", length: stoppedReply.length }]);
+        if (ownership) ownership.requested = false;
+        if (ownership && whichPerson) {
+          ownership.deferred = true;
+          return controlledReply(whichPerson.text);
+        }
+        // Internal task plumbing (report_result / request_input) and laptop hand-off.
+        return saveReply(stoppedReply, saveAssistantMessage, [{ origin: "unattributed", length: stoppedReply.length }]);
+      }
+      if (ownership) {
+        ownership.requested = false;
+        if (decision.terminal || journal.uncertain || ownership.deferred ||
+            (ownership.locked && clientToolCalls.some(call => call.name === "delegate_tasks" || call.name === "continue_task" || call.name === "cancel_task"))) {
+          return controlledReply();
+        }
       }
       continue;
     }
 
-    if (response.stopReason === "pause_turn") {
-      console.log("agent loop: provider continuation limit reached; reply is partial");
-      succeeded = turnSucceeded();
-      return savePartial();
+    if (decision.intent === "clarify") {
+      if (options.delegation && report) report.stopped = decision.question;
+      if (ownership?.locked) ownership.deferred = true;
+      return controlledReply(decision.question);
     }
-
-    // The model wrote nothing: code-written lines are the reply. The email journal's (a card,
-    // a delivery line, a notice; saveReply puts them in) and, from the records, any write with
-    // no line of its own and any tool that did not finish. With none, a plain line.
-    if (!responseText && collectedText.length === 0 && !options.delegation) {
-      succeeded = turnSucceeded();
-      const lines = recordLines();
-      if (lines.length > 0) {
-        return saveReply(lines.join("\n\n"), saveAssistantMessage);
-      }
-      if (hasEmailOutcomeLines(journal)) {
-        return saveReply(DRAFT_CARD_ONLY, saveAssistantMessage);
-      }
-      if (toolsUsed.has("react_to_message")) {
-        // The reaction is the answer: a non-empty marker the sender drops, so the turn is
-        // neither sent as text nor treated as an empty (failed) reply.
-        return REACTION_ONLY;
-      }
-      return saveReply(NO_ANSWER_TEXT, saveAssistantMessage);
-    }
-    const finalReply = responseText || collectedText.at(-1) || (toolsUsed.has("react_to_message") ? "" : "I couldn't produce a text response.");
-    if (!finalReply) {
-      // A delegated run whose reaction was its whole answer: nothing to hand back.
-      succeeded = turnSucceeded();
-      return "";
-    }
-    if (!options.delegation) {
-      // Raw data is never a reply, and a tool call written as text is never run.
-      if (isRawPayload(finalReply)) {
-        if (!formatRetryUsed) {
-          formatRetryUsed = true;
-          console.log("agent loop: reply was raw data; asked once for plain words");
-          messages.push({ role: "assistant", textParts: response.textParts, toolCalls: [] });
-          messages.push({ role: "user", content: FORMAT_RETRY_PROMPT });
-          continue;
-        }
-        console.log("agent loop: reply was raw data again; not sent");
-        succeeded = false;
-        return saveReply(formatProblem(), saveAssistantMessage);
-      }
+    if (ownership && (ownership.locked || journal.writes.size || journal.confirmations.size || journal.recoveries.size || journal.uncertain)) {
+      return controlledReply();
     }
     succeeded = turnSucceeded();
-    // Sources come from the search tool's own results, never from the reply's words.
-    // When the release list itself was read, it is the source.
-    const { prose, citations } = replyCitationParts(
-      turnContext.emailTurn.writes.size > 0 ? finalReply : shortenDraftReply(finalReply, draftBodies),
-      releaseSources.length > 0 ? releaseSources : searchSources,
-    );
-    const reply = prose + citations;
-    const visible = options.delegation ? reply : [...unreportedWriteLines(), reply].join("\n\n");
-    return saveReply(visible, saveAssistantMessage, [
-      { origin: "code", length: visible.length - reply.length },
-      { origin: responseText || collectedText.length ? "model" : "code", length: prose.length },
+    const { prose, citations } = replyCitationParts(decision.text, releaseSources.length ? releaseSources : searchSources);
+    return saveReply(prose + citations, saveAssistantMessage, [
+      { origin: "model", length: prose.length },
       { origin: "code", length: citations.length },
     ]);
   }
-
-  console.log(`agent loop: stopped at the ${maxIterations}-iteration limit; reply is partial`);
-  return savePartial();
+  return controlledReply(PARTIAL_REPLY_NOTE, true);
+  } catch (error) {
+    if (ownership && !(error instanceof LocalRunAbort || error instanceof LocalModelUnavailable)) {
+      ownership.incomplete = true;
+      if (ownership.requested) journal.uncertain = true;
+      if (!ownership.locked && !turnTools.length) journal.report = undefined;
+    }
+    throw error;
   } finally {
     if (report) {
       report.tools = turnContext.trace;
@@ -1563,7 +1493,10 @@ async function runAgentLoop(
     }
     closeTurnContext(turnContext);
     revokeGrant(ownGrant?.ref);
-    void Promise.resolve(options.reactions?.finish(succeeded)).catch(
+    // A done reaction is itself an assertion. A pending approval, interrupted
+    // job or unverified change cannot earn it from a healthy model loop.
+    const done = succeeded && (!ownership?.locked || presentedState?.state === "completed" || presentedState?.state === "read_only");
+    void Promise.resolve(options.reactions?.finish(done)).catch(
       () => undefined,
     );
   }

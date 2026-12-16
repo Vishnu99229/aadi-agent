@@ -428,8 +428,8 @@ async function sendPitchCard(api: Api, row: SalesSequenceRecord, cardText?: stri
     const acknowledged = emailCardAcknowledgement(`sequence:${row.id}`,
       `Start card posted for ${oneLine(prospectLabel(row))}. Waiting for your Start tap.`);
     const onPosted = (messageId: number): void => {
-      acknowledged(messageId);
       setSalesSequenceCardMessage(row.id, messageId);
+      acknowledged(messageId);
     };
     if (
       holdForVoiceNote({

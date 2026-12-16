@@ -186,15 +186,10 @@ export function parseResponsesOutput(response: ResponseLike): ParsedResponse {
     }
   }
   const stopReason: LlmStopReason =
-    toolCalls.length > 0
-      ? "tool_use"
-      : refused || response.incomplete_details?.reason === "content_filter"
-        ? "refusal"
-        : response.status === "incomplete" && response.incomplete_details?.reason === "max_output_tokens"
-          ? "max_tokens"
-          : response.status === "completed" || response.status === undefined || response.status === null
-            ? "end_turn"
-            : "other";
+    refused || response.incomplete_details?.reason === "content_filter" ? "refusal" :
+    response.status === "incomplete" && response.incomplete_details?.reason === "max_output_tokens" ? "max_tokens" :
+    response.status != null && response.status !== "completed" ? "other" :
+    toolCalls.length > 0 ? "tool_use" : "end_turn";
   return {
     textParts,
     toolCalls,

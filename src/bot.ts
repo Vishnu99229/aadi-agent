@@ -277,7 +277,7 @@ async function sendPlainText(ctx: Context, text: string, presentation?: Presenta
 /** A composed reply for delivery: the report's spans as composed, the body as the
  *  agent returned it (its authorship was recorded where it was saved). */
 function presentReply(composed: ComposedEmailReply): Presentation {
-  return present({ text: composed.text, spans: normalizeSpans([...composed.prefix, ...wholeSpan(composed.body, "unattributed")]) });
+  return present({ text: composed.text, statusLength: composed.status?.length, spans: normalizeSpans([...composed.prefix, ...wholeSpan(composed.body, "unattributed")]) });
 }
 
 /** A late outcome line, as recorded: a receipt unless it is a card waiting for his tap. */
@@ -365,6 +365,10 @@ async function completeChatReply(
       journal.uncertain = true;
       journal.notices.add("An email write was still in progress. Check Gmail or Telegram before any further action.");
     }
+    if (journal.report && settled.status !== "ok") {
+      journal.report.incomplete = true;
+      if (journal.report.requested) journal.uncertain = true;
+    }
     const prose = settled.status === "ok" ? settled.reply : "";
     const composed = composeEmailOutcomes(journal, prose);
     const reply = composed.text;
@@ -417,7 +421,7 @@ async function completeChatReply(
           sourceText: options.voiceSourceText ?? userText,
           // The caption carries the receipts; the spoken words are unchanged.
           receipt: presented.entities.length > 0 ? {
-            head: present({ text: composed.report, spans: sliceSpans(composed.prefix, 0, composed.report.length) }),
+            head: present({ text: composed.report, statusLength: composed.status?.length, spans: sliceSpans(composed.prefix, 0, composed.report.length) }),
             body: composed.body,
           } : undefined,
           cards: journal.uncertain ? cards.filter(card => !card.emailCard) : cards,

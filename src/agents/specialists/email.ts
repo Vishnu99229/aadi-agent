@@ -80,6 +80,7 @@ export const emailAgent: SpecialistDefinition = {
   tools: [
     { name: "search_emails", effect: "read", retry: "safe" },
     { name: "read_email", effect: "read", retry: "safe" },
+    { name: "query_state", effect: "read", retry: "safe" },
     { name: "read_draft", effect: "read", retry: "safe" },
     { name: "draft_reply", effect: "draft", retry: "never" },
     { name: "draft_new_email", effect: "draft", retry: "never" },

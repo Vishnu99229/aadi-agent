@@ -63,6 +63,21 @@ export function checkpointDiscard(fields: Partial<Pick<Attempt, "status" | "gmai
   }
 }
 
+/** A failed audit write cannot allow an untracked delete. Verify the
+ * checkpoint before crossing the provider boundary, including after restart. */
+export function discardCheckpointSaved(state: Attempt["gmail"]): boolean {
+  const attempt = active.getStore();
+  if (!attempt?.draft || !attempt.account) return false;
+  return !!db.prepare(`SELECT 1 FROM draft_discard_evidence
+    WHERE execution_id=? AND draft_id=? AND account=? AND gmail_delete=?`)
+    .get(attempt.id, attempt.draft, attempt.account, state);
+}
+
+export function earlierDiscardUnsettled(draft: string, account: string): boolean {
+  return !!db.prepare(`SELECT 1 FROM draft_discard_evidence WHERE draft_id=? AND account=?
+    AND gmail_delete IN ('uncertain','confirmed') LIMIT 1`).get(draft, account);
+}
+
 /** An exception before a Gmail request is a known failure. After the request,
  * keep the last provider checkpoint even if card presentation or cleanup threw. */
 export function noteDiscardException(): void {

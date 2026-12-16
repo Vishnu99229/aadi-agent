@@ -1,11 +1,10 @@
 import type { LlmTool } from "../llm.js";
 import type { ToolTurn } from "./index.js";
+import { noteEmailNotice, oneLine } from "../email_outcomes.js";
+import { cardsAwaitingApproval } from "../approvals.js";
 import { headerPeople, noteShownPeople } from "../conversation_people.js";
 import { COMPLETE_BODY_LIMIT, revisableBody } from "../draft_body.js";
-import {
-  getLatestPendingSendAction,
-  getPendingActionForDraft,
-} from "../db.js";
+import { getPendingActionForDraft } from "../db.js";
 import {
   messageHeader,
   plainTextBody,
@@ -40,9 +39,11 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   let draftId =
     typeof values.draft_id === "string" ? values.draft_id.trim() : "";
   if (!draftId) {
-    const latest = getLatestPendingSendAction();
+    const latest = cardsAwaitingApproval().find(card => card.type === "send_draft");
     if (!latest || latest.type !== "send_draft" || !latest.draft_id) {
-      return "No draft is waiting for approval.";
+      const empty = "No draft is waiting for approval in Aadi.";
+      if (turn?.displayRead) noteEmailNotice(empty);
+      return empty;
     }
     draftId = latest.draft_id;
   }
@@ -61,6 +62,15 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   const body = source.whole ? source.text : `${source.text}\n[truncated]`;
 
   noteShownPeople(turn, headerPeople(messageHeader(headers, "To"), messageHeader(headers, "Cc")), "draft", draftId);
+  if (turn?.displayRead) {
+    noteEmailNotice([
+      `Gmail draft · ${account.label}`,
+      `To · ${oneLine(messageHeader(headers, "To"))}`,
+      `Cc · ${oneLine(messageHeader(headers, "Cc")) || "(none)"}`,
+      `Subject · ${oneLine(messageHeader(headers, "Subject"))}`,
+      "", body || "(No plain-text body found.)",
+    ].join("\n"));
+  }
   return [
     `Draft ID: ${draftId}`,
     `Account: ${account.label}`,
