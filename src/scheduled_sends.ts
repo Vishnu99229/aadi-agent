@@ -46,7 +46,7 @@ import { recipientFingerprint } from "./security/send_decision.js";
 import { cardRecipientsForMessage, recentSendWarningsForMessage } from "./db.js";
 import { postConfirmCard, scheduleCardKey, type ConfirmCardSpec } from "./confirm_cards.js";
 import type { ToolTurn } from "./tools/index.js";
-import { noteEmailNotice, oneLine, recordEmailOutcome, scheduleLineKind, scheduleResultLine } from "./email_outcomes.js";
+import { askOwner, noteEmailNotice, oneLine, recordEmailOutcome, scheduleLineKind, scheduleResultLine, type OwnerChoice } from "./email_outcomes.js";
 import { receiptText, textWithReceipt, wholeSpan, type ComposedText, type ExecutionRef } from "./provenance.js";
 import { editPresented, present } from "./receipt_delivery.js";
 import { confirmAction, toolOutcome } from "./receipt.js";
@@ -413,6 +413,11 @@ function openLine(row: ScheduledSendRecord): string {
   return `${row.item_text}${row.status === "held" ? " (held, waiting on you)" : ""}`;
 }
 
+/** Open schedules as choices he can pick from, each from its own row. */
+function scheduleChoices(rows: readonly ScheduledSendRecord[]): OwnerChoice[] {
+  return rows.map((row) => ({ label: openLine(row), ref: `scheduled_send:${row.id}` }));
+}
+
 function matchesTarget(row: ScheduledSendRecord, words: readonly string[]): boolean {
   const request = requestOf(row);
   const known = new Set(
@@ -450,12 +455,17 @@ export function cancelScheduledSendFromTool(
     if (claimed.length > 0) {
       return tooLateToCancel(claimed[0]!);
     }
-    noteEmailNotice(rows.length === 0 ? "No scheduled emails were open to cancel." : "I couldn't match a schedule to cancel.");
+    if (rows.length === 0) noteEmailNotice("No scheduled emails were open to cancel.");
+    else askOwner({ kind: "no_match", author: "code", operation: "cancel_scheduled_send", choices: scheduleChoices(rows),
+      text: "No scheduled email matched, so nothing was cancelled. Open scheduled emails:" });
     return toolOutcome("no_op", rows.length === 0
       ? "Nothing cancelled: there are no scheduled emails."
       : `Nothing cancelled: no scheduled email matches "${target}". Scheduled:\n${listOpen(rows)}`);
   }
   if (matched.length > 1 && !everything) {
+    // Nothing is cancelled until he picks one: the choices are the matching rows.
+    askOwner({ kind: "choice", author: "code", operation: "cancel_scheduled_send", choices: scheduleChoices(matched),
+      text: "More than one scheduled email matched, so nothing was cancelled. Which one should I cancel?" });
     return toolOutcome("refused", `Nothing cancelled yet: "${target}" matches more than one. Ask Vishnu which:\n${listOpen(matched)}`);
   }
   const cancelled: ScheduledSendRecord[] = [];
@@ -546,11 +556,17 @@ function editScheduledSend(
     if (claimed.length > 0) {
       return toolOutcome("failed", `Too late: that scheduled email is already being sent with the previous version, so I didn't change anything. (${claimed[0]!.item_text})`);
     }
+    if (rows.length > 0) {
+      askOwner({ kind: "no_match", author: "code", operation: "edit_scheduled_email", choices: scheduleChoices(rows),
+        text: "No scheduled email matched, so nothing changed. Open scheduled emails:" });
+    }
     return toolOutcome("no_op", rows.length === 0
       ? "Nothing changed: there are no scheduled emails."
       : `Nothing changed: no scheduled email ${words.length > 0 ? `matches "${input.target}"` : "is open in this chat"}. Scheduled:\n${list(rows)}`);
   }
   if (matched.length > 1) {
+    askOwner({ kind: "choice", author: "code", operation: "edit_scheduled_email", choices: scheduleChoices(matched),
+      text: "More than one scheduled email matched, so nothing changed. Which one do you mean?" });
     return toolOutcome("refused", `Nothing changed yet: "${input.target}" matches more than one. Ask Vishnu which:\n${list(matched)}`);
   }
   const row = matched[0]!;

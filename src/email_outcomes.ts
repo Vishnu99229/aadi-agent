@@ -10,6 +10,7 @@ import {
   recoveryNoticesForOwner,
   type EmailRecovery, type EmailRecoveryUpdate,
 } from "./email_recovery.js";
+import { isRawPayload } from "./raw_text_guard.js";
 
 /**
  * Which Gmail draft one outcome line is about, and what happened to it. Presentation
@@ -92,6 +93,10 @@ export interface EmailTurnOutcomes {
   confirmationRefs?: Map<string, ExecutionRef>;
   /** What a notice states, when the code that added it knows (noteNoticeKind). */
   noticeKinds?: Map<string, SpanKind>;
+  /** What the owner must answer before work can go on (askOwner). Never a receipt. */
+  questions?: Map<string, OwnerQuestion>;
+  /** Verified reads the owner asked to see (showOwnerView). Never a receipt. */
+  views?: Map<string, DraftReadView>;
   onLateOutcome?: (outcome: EmailOutcome) => void;
 }
 
@@ -100,6 +105,120 @@ export interface EmailToolObservation {
   failure?: EmailOperationError;
   recoveryTool?: string;
   target?: EmailExecutionFacts;
+  /** What the owner must answer before this operation can go on (askOwner). */
+  questions?: OwnerQuestion[];
+  /** A verified read the owner asked to see (showOwnerView). */
+  views?: DraftReadView[];
+}
+
+/** One candidate the owner can pick, rendered from an actual record. */
+export interface OwnerChoice {
+  label: string;
+  /** The record it names (scheduled_send:<id>, sales_sequence:<id>, a task ref). Never shown. */
+  ref?: string;
+}
+
+/**
+ * Something the owner must answer before work can go on, carried as data and rendered
+ * by the runtime. It is never evidence of an effect: a turn with only questions has
+ * changed nothing, and a question never becomes a receipt.
+ * - choice: several records match; nothing was changed.
+ * - no_match: no record matched; the open candidates are listed; nothing was changed.
+ * - input_required: a paused task needs his answer.
+ * - auth_required: a paused task needs his go-ahead.
+ */
+export interface OwnerQuestion {
+  kind: "choice" | "no_match" | "input_required" | "auth_required";
+  text: string;
+  /** code: fixed wording or record fields. model: a validated question a model wrote. */
+  author: "code" | "model";
+  choices?: OwnerChoice[];
+  /** Named fields his answer fills (input_required). */
+  fields?: string[];
+  /** Validated references the question is about (input_required). Never shown. */
+  refs?: string[];
+  /** The durable task waiting on his answer. */
+  taskId?: string;
+  /** The operation that asked (a tool or agent.capability). */
+  operation?: string;
+}
+
+/** A Gmail draft read the owner asked to see, from the provider read itself. */
+export interface DraftReadView {
+  kind: "draft";
+  /** read: the draft was read. none_waiting: no draft awaits approval in Aadi. */
+  status: "read" | "none_waiting";
+  account?: "work" | "personal";
+  /** The mailbox's display label. */
+  mailbox?: string;
+  draftId?: string;
+  to?: string;
+  cc?: string;
+  subject?: string;
+  body?: string;
+  truncated?: boolean;
+}
+
+function questionKey(question: OwnerQuestion): string {
+  return [question.kind, question.taskId ?? "", question.operation ?? "", question.text,
+    ...(question.choices ?? []).map(choice => choice.ref ?? choice.label)].join("\u0000");
+}
+
+function viewKey(view: DraftReadView): string {
+  return view.status === "read" ? `draft:${view.account ?? ""}:${view.draftId ?? ""}` : "draft:none_waiting";
+}
+
+/** Records a question for the owner: on the running tool call when there is one (the
+ *  caller that owns presentation decides), else on the turn's journal. */
+export function askOwner(question: OwnerQuestion): void {
+  const observation = operations.getStore();
+  if (observation) {
+    (observation.questions ??= []).push(question);
+    return;
+  }
+  const journal = currentEmailTurn();
+  if (journal) addOwnerQuestion(journal, question);
+}
+
+/** Records a verified read for the owner, like askOwner. */
+export function showOwnerView(view: DraftReadView): void {
+  const observation = operations.getStore();
+  if (observation) {
+    (observation.views ??= []).push(view);
+    return;
+  }
+  const journal = currentEmailTurn();
+  if (journal) addOwnerView(journal, view);
+}
+
+export function addOwnerQuestion(journal: EmailTurnOutcomes, question: OwnerQuestion): void {
+  const questions = journal.questions ??= new Map();
+  const key = questionKey(question);
+  if (!questions.has(key)) questions.set(key, question);
+}
+
+export function addOwnerView(journal: EmailTurnOutcomes, view: DraftReadView): void {
+  const views = journal.views ??= new Map();
+  const key = viewKey(view);
+  if (!views.has(key)) views.set(key, view);
+}
+
+export function hasOwnerView(journal: EmailTurnOutcomes | undefined, view: DraftReadView): boolean {
+  return journal?.views?.has(viewKey(view)) === true;
+}
+
+export function hasOwnerQuestion(journal: EmailTurnOutcomes | undefined, question: OwnerQuestion): boolean {
+  return journal?.questions?.has(questionKey(question)) === true;
+}
+
+const QUESTION_LIMIT = 500;
+
+/** A model-written question the owner may read: one bounded, non-empty, non-payload
+ *  text. Validation only: it never decides what happens next. */
+export function validOwnerQuestion(text: unknown): string | undefined {
+  if (typeof text !== "string") return undefined;
+  const clean = text.replace(/\r\n?/g, "\n").trim();
+  return clean && clean.length <= QUESTION_LIMIT && !isRawPayload(clean) ? clean : undefined;
 }
 
 const turns = new AsyncLocalStorage<EmailTurnOutcomes>();
@@ -219,7 +338,8 @@ export function emailCardAcknowledgement(
 
 /** Code-written lines for this turn: deliveries, cards, notices and recoveries. */
 export function hasEmailOutcomeLines(journal: EmailTurnOutcomes): boolean {
-  return !!journal.report || journal.writes.size > 0 || journal.confirmations.size > 0 || journal.notices.size > 0 || journal.recoveries.size > 0;
+  return !!journal.report || journal.writes.size > 0 || journal.confirmations.size > 0 || journal.notices.size > 0 ||
+    journal.recoveries.size > 0 || !!journal.questions?.size || !!journal.views?.size;
 }
 
 /** Something this turn may have changed: a recorded write, a write tool that went through, or one still in doubt. */
@@ -325,11 +445,57 @@ export function scheduleResultLine(row: ScheduledSendRecord | undefined): string
   }
 }
 
-/** One code-written line of the report above a reply, with what it establishes. */
+/** One line of the report above a reply, with what it establishes. Code writes every
+ *  line except a validated model-written question, which stays the model's. */
 interface OutcomeLine {
   text: string;
   kind: SpanKind;
   execution?: ExecutionRef;
+  origin?: "code" | "model";
+}
+
+const QUESTION_LEADS: Readonly<Record<OwnerQuestion["kind"], string>> = {
+  choice: "",
+  no_match: "",
+  input_required: "A task is waiting for your answer:",
+  auth_required: "A task is waiting for your go-ahead:",
+};
+
+/** A question as report lines: a model-written question keeps its author and is led by
+ *  a code line tying it to its task; the candidates come from records. */
+function questionLines(question: OwnerQuestion): OutcomeLine[] {
+  const task: ExecutionRef | undefined = question.taskId
+    ? { executionId: null, operation: question.operation ?? "task", resource: `task:${question.taskId}`, source: "worker", origin: null, state: question.kind }
+    : undefined;
+  const lines: OutcomeLine[] = [];
+  if (question.author === "model") {
+    lines.push({ text: QUESTION_LEADS[question.kind] || "Your answer is needed:", kind: "pending", ...(task ? { execution: task } : {}) });
+    lines.push({ text: question.text, kind: "conversation", origin: "model" });
+  } else {
+    // Nothing matched: a list of what is open, not a pending step.
+    lines.push({ text: question.text, kind: question.kind === "no_match" ? "statement" : "pending", ...(task ? { execution: task } : {}) });
+  }
+  for (const [index, choice] of (question.choices ?? []).entries()) {
+    lines.push({ text: `${question.kind === "no_match" ? "-" : `${index + 1}.`} ${oneLine(choice.label)}`, kind: "statement" });
+  }
+  return lines;
+}
+
+/** A verified draft read, as he asked to see it. Content, never an approval. */
+function viewLines(view: DraftReadView): OutcomeLine[] {
+  if (view.status === "none_waiting") return [{ text: "No draft is waiting for approval in Aadi.", kind: "statement" }];
+  return [{
+    kind: "statement",
+    text: [
+      `Gmail draft${view.mailbox ? ` · ${oneLine(view.mailbox)}` : ""}`,
+      `To · ${oneLine(view.to ?? "") || "(none)"}`,
+      `Cc · ${oneLine(view.cc ?? "") || "(none)"}`,
+      `Subject · ${oneLine(view.subject ?? "") || "(none)"}`,
+      "",
+      view.body || "(No plain-text body found.)",
+      ...(view.truncated ? ["", "(Only the start of this draft is shown: the body is longer.)"] : []),
+    ].join("\n"),
+  }];
 }
 
 /** A reply with the turn's recorded outcomes above it, and who wrote each part. */
@@ -451,6 +617,9 @@ function outcomeLines(journal: EmailTurnOutcomes): OutcomeLine[] {
       },
     });
   });
+  // Reads he asked to see, then what he must answer: content and questions, not effects.
+  for (const view of journal.views?.values() ?? []) lines.push(...viewLines(view));
+  for (const question of journal.questions?.values() ?? []) lines.push(...questionLines(question));
   return lines;
 }
 
@@ -463,6 +632,9 @@ function statusLine(journal: EmailTurnOutcomes, lines: OutcomeLine[]): OutcomeLi
   const completed = has("receipt");
   const uncertain = report.unverified || journal.uncertain || journal.inFlight > 0 || has("uncertain") ||
     tools.some(t => t.status === "uncertain");
+  const questions = [...journal.questions?.values() ?? []];
+  const asks = questions.some(question => question.kind === "choice" || question.kind === "input_required");
+  const approval = questions.some(question => question.kind === "auth_required");
   const pending = report.pendingApproval || report.deferred || has("pending");
   const failed = report.incomplete || has("failed") || has("partial") ||
     tools.some(t => stillUnfinished(t) && journal.recoveries.get(t.executionId ?? "")?.reason !== "approval_required");
@@ -471,13 +643,18 @@ function statusLine(journal: EmailTurnOutcomes, lines: OutcomeLine[]): OutcomeLi
   if (failed) return completed || has("partial") || report.partialRead
     ? { state: "partially_completed", kind: "partial", text: "◐ Partly completed." }
     : { state: "failed", kind: "failed", text: "⚠ Request failed or incomplete." };
+  // A question is never a result: it says what he must supply, not what happened.
+  if (asks) return { state: "input_required", kind: "pending", text: completed ? "◷ Changes recorded. Waiting for your answer." : "◷ Waiting for your answer." };
+  if (approval) return { state: "auth_required", kind: "pending", text: completed ? "◷ Changes recorded. Waiting for your go-ahead." : "◷ Waiting for your go-ahead." };
   if (pending) return { state: "pending", kind: "pending", text: completed ? "◷ Changes recorded. Further action pending." : "◷ Pending." };
   if (completed) return { state: "completed", kind: "statement", text: "✓ Verified changes below." };
   if (report.requested) return { state: "requested", kind: "pending", text: "◷ Action requested. No result yet." };
   if (tools.some(t => t.effect !== "read" && t.effect !== "task" && t.status === "ok")) {
     return { state: "uncertain", kind: "uncertain", text: "⚠ No change verified." };
   }
-  if (tools.some(t => t.effect === "read")) return { state: "read_only", kind: "statement", text: "ℹ Records checked. No changes made." };
+  if (tools.some(t => t.effect === "read") || journal.views?.size) {
+    return { state: "read_only", kind: "statement", text: "ℹ Records checked. No changes made." };
+  }
   return { state: "no_action", kind: "statement", text: "ℹ No action performed this turn." };
 }
 
@@ -496,7 +673,7 @@ export function composeEmailOutcomes(journal: EmailTurnOutcomes, reply: string):
   const spans: ReplySpan[] = [];
   lines.forEach((line, index) => {
     if (index > 0) spans.push({ origin: "code", kind: "statement", length: 1 });
-    spans.push({ origin: "code", kind: line.kind, length: line.text.length, ...(line.execution ? { execution: line.execution } : {}) });
+    spans.push({ origin: line.origin ?? "code", kind: line.kind, length: line.text.length, ...(line.execution ? { execution: line.execution } : {}) });
   });
   if (body) spans.push({ origin: "code", kind: "statement", length: 2 });
   return {

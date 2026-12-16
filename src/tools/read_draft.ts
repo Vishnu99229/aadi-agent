@@ -1,6 +1,6 @@
 import type { LlmTool } from "../llm.js";
 import type { ToolTurn } from "./index.js";
-import { noteEmailNotice, oneLine } from "../email_outcomes.js";
+import { showOwnerView } from "../email_outcomes.js";
 import { cardsAwaitingApproval } from "../approvals.js";
 import { headerPeople, noteShownPeople } from "../conversation_people.js";
 import { COMPLETE_BODY_LIMIT, revisableBody } from "../draft_body.js";
@@ -42,7 +42,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     const latest = cardsAwaitingApproval().find(card => card.type === "send_draft");
     if (!latest || latest.type !== "send_draft" || !latest.draft_id) {
       const empty = "No draft is waiting for approval in Aadi.";
-      if (turn?.displayRead) noteEmailNotice(empty);
+      if (turn?.displayRead) showOwnerView({ kind: "draft", status: "none_waiting" });
       return empty;
     }
     draftId = latest.draft_id;
@@ -62,14 +62,20 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   const body = source.whole ? source.text : `${source.text}\n[truncated]`;
 
   noteShownPeople(turn, headerPeople(messageHeader(headers, "To"), messageHeader(headers, "Cc")), "draft", draftId);
+  // Only a read he asked to see is shown. A read for reasoning or editing stays the model's.
   if (turn?.displayRead) {
-    noteEmailNotice([
-      `Gmail draft · ${account.label}`,
-      `To · ${oneLine(messageHeader(headers, "To"))}`,
-      `Cc · ${oneLine(messageHeader(headers, "Cc")) || "(none)"}`,
-      `Subject · ${oneLine(messageHeader(headers, "Subject"))}`,
-      "", body || "(No plain-text body found.)",
-    ].join("\n"));
+    showOwnerView({
+      kind: "draft",
+      status: "read",
+      account: account.id,
+      mailbox: account.label,
+      draftId,
+      to: messageHeader(headers, "To"),
+      cc: messageHeader(headers, "Cc"),
+      subject: messageHeader(headers, "Subject"),
+      body: source.text,
+      truncated: !source.whole,
+    });
   }
   return [
     `Draft ID: ${draftId}`,

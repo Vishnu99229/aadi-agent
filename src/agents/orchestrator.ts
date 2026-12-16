@@ -1,5 +1,6 @@
 import { isAction, terminalOperation } from "../turn_decision.js";
 import { recordEmailRecovery } from "../email_recovery.js";
+import { toolSucceeded } from "../receipt.js";
 import { trace } from "../execution_trace.js";
 import { executionBudget, milliseconds, waitForRead } from "../execution_budget.js";
 import { runDetachedJob } from "../scheduler.js";
@@ -20,7 +21,11 @@ import {
   type WorkflowSummary,
 } from "./engine.js";
 import type { WorkflowToolRun } from "./dispatch.js";
-import { addEmailOutcomes, composeEmailOutcomes, currentEmailTurn, dropConfirmation, newEmailTurn, noteConfirmation, withEmailTurn } from "../email_outcomes.js";
+import {
+  addEmailOutcomes, addOwnerQuestion, addOwnerView, composeEmailOutcomes, currentEmailTurn, dropConfirmation,
+  hasOwnerQuestion, hasOwnerView, newEmailTurn, noteConfirmation, validOwnerQuestion, withEmailTurn,
+  type EmailTurnOutcomes, type OwnerQuestion,
+} from "../email_outcomes.js";
 import { normalizeSpans, wholeSpan, type ComposedText } from "../provenance.js";
 import type { CardButton } from "./helpers.js";
 import { localSpecialists } from "./index.js";
@@ -233,41 +238,112 @@ export function summaryForOwner(summary: WorkflowSummary): string {
 
 /** Workflow completion and goal summaries are never delivery receipts. A
  * resumed job may have durable tasks but no in-memory dispatch journal. */
-function operationalStep(task: TaskSummary): boolean {
+function operationalStep(task: Pick<TaskSummary, "agentId" | "capability" | "state" | "output">): boolean {
   const capability = findCapability(task.agentId, task.capability);
   if (!capability) return true;
   if (task.agentId === "email" && (task.capability === "outbox" || task.capability === "query_state")) return true;
   if (capability.kind === "goal" && task.state === "completed") {
     // A goal has write authority even for pure research. The specialist
-    // supplies its own dispatch trace outside the model's report data.
+    // supplies its own dispatch trace outside the model's report data. A read,
+    // even one he asked to see (read_draft), is not a write to verify.
     const trace = task.output?.tools;
     if (Array.isArray(trace)) return trace.some(entry => {
       const name = entry?.tool;
-      return typeof name !== "string" || !toolOwnership(name) || isAction(name) || terminalOperation(name);
+      return typeof name !== "string" || !toolOwnership(name) || isAction(name);
     });
   }
   return capability.effect !== "read";
 }
 
-function operationalWorkflow(summary: Pick<WorkflowSummary, "tasks" | "toolsRun">): boolean {
+function operationalWorkflow(summary: { tasks: readonly Parameters<typeof operationalStep>[0][]; toolsRun?: readonly WorkflowToolRun[] }): boolean {
   return !!summary.toolsRun?.some(run => isAction(run.tool) || terminalOperation(run.tool)) ||
     summary.tasks.some(operationalStep);
 }
 
-function workflowReport(summary: Pick<WorkflowSummary, "tasks" | "toolsRun">, late = false): void {
+type ReportedTask = Pick<TaskSummary, "taskId" | "agentId" | "capability" | "state" | "text" | "output" | "inputRequired" | "error" | "reused">;
+
+const GENERIC_INPUT = "A task needs more details before it can continue.";
+const GENERIC_AUTH = "A task needs your go-ahead before it can continue.";
+
+/**
+ * What a paused task asks him, tied to that task. A question code or the runtime wrote is
+ * shown as written. A model's question is shown as the model's, after validation, unless
+ * the task's own tool calls already offered him choices from records. A question that is
+ * missing or fails validation becomes a fixed line, still tied to the task.
+ */
+function taskQuestions(task: ReportedTask, asked: readonly OwnerQuestion[]): OwnerQuestion[] {
+  const operation = `${task.agentId}.${task.capability}`;
+  if (task.state === "auth-required") {
+    // Only code pauses a task for authorization (AuthRequiredSignal or the grant check).
+    const text = validOwnerQuestion(task.text) ?? GENERIC_AUTH;
+    return [{ kind: "auth_required", author: "code", text, taskId: task.taskId, operation }];
+  }
+  const request = task.inputRequired;
+  const capability = findCapability(task.agentId, task.capability);
+  // Tasks paused before authorship was recorded: a model may have written the question.
+  const author = request?.author === "model" || (!request?.author && capability?.usesLlm !== false) ? "model" : "code";
+  const tied = asked.map(question => ({ ...question, taskId: task.taskId }));
+  const answerable = tied.some(question => question.kind === "choice" || question.kind === "input_required");
+  if (answerable && author === "model") return tied;
+  const text = validOwnerQuestion(request?.question);
+  return [...tied, {
+    kind: "input_required",
+    author: text ? author : "code",
+    text: text ?? GENERIC_INPUT,
+    taskId: task.taskId,
+    operation,
+    ...(request?.fields?.length ? { fields: request.fields } : {}),
+    ...(request?.refs?.length ? { refs: request.refs } : {}),
+  }];
+}
+
+/**
+ * The questions and owner-facing reads a task's own tool calls recorded, in order. A
+ * question a later call of the same tool in that task got past (it then completed) is
+ * spent. A read followed by a change in that task was the basis for the change, so it
+ * stays internal.
+ */
+function taskRecords(taskId: string, runs: readonly WorkflowToolRun[]) {
+  const own = runs.filter(run => run.taskId === taskId);
+  const questions = own.flatMap((run, index) =>
+    own.slice(index + 1).some(later => later.tool === run.tool && toolSucceeded(later.status)) ? [] : run.ownerQuestions ?? []);
+  const views = own.flatMap((run, index) =>
+    own.slice(index + 1).some(later => isAction(later.tool)) ? [] : run.ownerViews ?? []);
+  return { questions, views };
+}
+
+/**
+ * The runtime's report of a delegated job, written into the owning turn's journal.
+ * `shown` is a journal already presented to him (the foreground turn of a late job):
+ * what it showed is not shown again.
+ */
+function workflowReport(
+  summary: { tasks: readonly ReportedTask[]; toolsRun?: readonly WorkflowToolRun[] },
+  late = false,
+  shown?: EmailTurnOutcomes,
+): void {
   const journal = currentEmailTurn();
   const waiting = summary.tasks.some(task => task.state === "input-required" || task.state === "auth-required");
   if (!journal || (!waiting && !operationalWorkflow(summary))) return;
   const report = journal.report ??= { locked: true, tools: [] };
   report.locked = true;
+  const runs = summary.toolsRun ?? [];
+  const ask = (question: OwnerQuestion): void => {
+    if (!hasOwnerQuestion(shown, question)) addOwnerQuestion(journal, question);
+  };
   for (const task of summary.tasks) {
     if (task.error?.uncertain) journal.uncertain = true;
+    const records = taskRecords(task.taskId, runs);
+    for (const view of records.views) {
+      if (!hasOwnerView(shown, view)) addOwnerView(journal, view);
+    }
     if (task.state === "auth-required" || task.state === "input-required") {
       report.deferred = true;
-      const capability = findCapability(task.agentId, task.capability);
-      journal.notices.add(capability && !capability.usesLlm && task.inputRequired?.question
-        ? task.inputRequired.question : "A task needs more details before it can continue.");
-    } else if (task.state !== "completed") {
+      for (const question of taskQuestions(task, records.questions)) ask(question);
+      continue;
+    }
+    for (const question of records.questions) ask({ ...question, taskId: task.taskId });
+    if (task.state !== "completed") {
       report.incomplete = true;
     } else if (task.agentId === "email" && task.capability === "outbox") {
       if (task.reused) {
@@ -278,18 +354,19 @@ function workflowReport(summary: Pick<WorkflowSummary, "tasks" | "toolsRun">, la
         if (!buttonsOf(task.output).length && task.text) journal.notices.add(task.text);
       }
     } else if (operationalStep(task) &&
-        !summary.toolsRun?.some(run => run.taskId === task.taskId && (run.confirmation || run.emailOutcomes?.length || run.emailRecovery))) {
+        !runs.some(run => run.taskId === task.taskId && (run.confirmation || run.emailOutcomes?.length || run.emailRecovery || run.ownerQuestions?.length))) {
       journal.notices.add("No external change verified for a workflow step.");
       report.unverified = true;
     }
   }
   if (!late) return; // Foreground runs go through the normal receipt collector.
-  const resolved = new Set(summary.toolsRun?.flatMap(run => run.resolves ?? []));
-  for (const run of summary.toolsRun ?? []) {
+  const resolved = new Set(runs.flatMap(run => run.resolves ?? []));
+  for (const run of runs) {
     if (run.executionId && resolved.has(run.executionId)) continue;
     if (run.emailRecoveryUpdate) recordEmailRecovery(journal, run.emailRecoveryUpdate);
     if (run.status === "uncertain") journal.uncertain = true;
-    if (run.status === "failed" || run.status === "refused") report.incomplete = true;
+    // A call that stopped to ask him changed nothing and failed nothing: its question is shown.
+    if ((run.status === "failed" || run.status === "refused") && !run.ownerQuestions?.length) report.incomplete = true;
     if (run.status === "awaiting_approval") report.pendingApproval = true;
   }
 }
@@ -557,7 +634,7 @@ function delegateTool(
             }
             for (const line of run.withdrawn ?? []) dropConfirmation(lateJournal, line);
           }
-          workflowReport(late, true);
+          workflowReport(late, true, foregroundJournal);
           await postCards(late, postCard);
           logUnfinishedSteps(late);
           logLocalStep(late.workflowId, localStepModel(late.workflowId));
@@ -685,8 +762,9 @@ function continueTool(chatId: number | undefined, postCard: CardPoster | undefin
       if (result.state === "input-required" || result.state === "auth-required") {
         setCheckpoint(taskId, OWNER_WORDS, grant.ownerText ?? "");
       }
+      // The same durable task, re-paused or settled: its question stays tied to its id.
       workflowReport({
-        tasks: [{ ...result, key: task.task_key, agentId: task.agent_id, capability: task.capability, attempts: task.attempts }],
+        tasks: [{ ...result, agentId: task.agent_id, capability: task.capability }],
         toolsRun: result.toolsRun,
       });
       const buttons = buttonsOf(result.output);
@@ -881,9 +959,11 @@ function pausedContext(chatId: number | undefined): string {
     return "";
   }
   const lines = paused.map((task) => {
-    const question = parseTaskResult(task)?.inputRequired?.question ?? task.status_message ?? "";
-    const fields = parseTaskResult(task)?.inputRequired?.fields?.join(", ");
-    return `- task_id ${task.task_id} (${task.agent_id}.${task.capability}) asked: "${question}"${fields ? ` Fields it needs: ${fields}.` : ""}`;
+    const request = parseTaskResult(task)?.inputRequired;
+    const question = request?.question ?? task.status_message ?? "";
+    const fields = request?.fields?.join(", ");
+    const refs = request?.refs?.join(", ");
+    return `- task_id ${task.task_id} (${task.agent_id}.${task.capability}, ${task.state}) asked: "${question}"${fields ? ` Fields it needs: ${fields}.` : ""}${refs ? ` About: ${refs}.` : ""}`;
   });
   return `Tasks waiting on Vishnu:\n${lines.join("\n")}\nIf his message answers one, call continue_task with its task_id. If he says to drop it, call cancel_task. If his message is about something else, leave the task alone and answer the message.`;
 }

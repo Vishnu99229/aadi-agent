@@ -24,7 +24,8 @@ import {
 } from "../email_recovery.js";
 import {
   currentEmailTurn, EmailOperationError, newEmailTurn, observeEmailTool, withEmailTurn,
-  type EmailExecutionTarget, type EmailOutcome, type EmailToolObservation, type EmailTurnOutcomes,
+  type DraftReadView, type EmailExecutionTarget, type EmailOutcome, type EmailToolObservation, type EmailTurnOutcomes,
+  type OwnerQuestion,
 } from "../email_outcomes.js";
 import { assertTestSeam } from "../test_seam.js";
 import { tools as toolRegistry, type ToolTurn } from "../tools/index.js";
@@ -91,6 +92,11 @@ export interface ToolOutcome {
   emailRecovery?: EmailRecovery;
   emailRecoveryUpdate?: EmailRecoveryUpdate;
   emailOutcomes?: readonly EmailOutcome[];
+  /** What the owner must answer before this operation can go on, from its records
+   *  (askOwner). Carried through delegation; never a receipt. */
+  ownerQuestions?: readonly OwnerQuestion[];
+  /** A verified read the caller marked owner-facing (showOwnerView). Never a receipt. */
+  ownerViews?: readonly DraftReadView[];
 }
 
 type ToolInterceptor = (call: ToolCall, turn: ToolTurn) => string | undefined;
@@ -176,6 +182,9 @@ export interface TurnContext {
   emailTurn: EmailTurnOutcomes;
   /** Each call this context dispatched, by execution id: what a later call may resolve. */
   executions?: Map<string, ToolExecution>;
+  /** Operations that asked Vishnu to choose between records this turn, with what they
+   *  asked. The choice is his: the same operation does not run again until he answers. */
+  awaitingChoice?: Map<string, readonly OwnerQuestion[]>;
 }
 
 /** His own chat turn: an owner_chat grant with his confirmation, at the top level of
@@ -349,6 +358,14 @@ export async function dispatchTool(
   if (!tool || !ownership) {
     return { content: `Unknown tool: ${call.name}`, status: "refused", isError: true };
   }
+  const choice = ctx.awaitingChoice?.get(call.name);
+  if (choice) {
+    // Not a new question: the same one, still open. Nothing runs, nothing is picked for him.
+    return {
+      content: "Not done: Vishnu has to choose between the matches first. Do not pick one; his answer comes in a later message.",
+      status: "refused", isError: true, ownerQuestions: choice,
+    };
+  }
   if (ownership.owner === "email" && !validArguments(call.input, tool.definition.inputSchema as JsonSchema)) {
     return deny("Invalid email operation parameters.", "not_authorized");
   }
@@ -393,7 +410,7 @@ export async function dispatchTool(
     const first = await running;
     ctx.trace.push({ tool: call.name, owner: ownership.owner, ok: toolSucceeded(first.status), reused: true, ms: 0 });
     console.log(`agent dispatch: duplicate joined agent=${ownership.owner} capability=${call.name}`);
-    return { ...first, emailOutcomes: undefined };
+    return { ...first, emailOutcomes: undefined, ownerQuestions: undefined, ownerViews: undefined };
   }
   const operationId = beginExecution();
   const execution = captureDiscard(operationId, () => runCall(call, input, key, repeatable, fresh, retryOf, operationId, ownership, turn, ctx));
@@ -538,6 +555,13 @@ async function runCall(
     slot.release();
   }
   if (observation.writes.length) outcome.emailOutcomes = observation.writes;
+  // A question or a view rides with the call that produced it; presentation decides.
+  if (observation.questions?.length && !toolSucceeded(outcome.status)) {
+    outcome.ownerQuestions = observation.questions;
+    const choices = observation.questions.filter(question => question.kind === "choice");
+    if (choices.length) (ctx.awaitingChoice ??= new Map()).set(call.name, choices);
+  }
+  if (observation.views?.length && toolSucceeded(outcome.status)) outcome.ownerViews = observation.views;
   if (observation.failure?.reason === "write_unconfirmed") outcome.status = "uncertain";
   if (outcome.status === "uncertain") ctx.emailTurn.uncertain = true;
   const ok = toolSucceeded(outcome.status);

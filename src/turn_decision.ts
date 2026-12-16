@@ -30,7 +30,7 @@ export type Decision =
   | { intent: "query"; calls: ToolCall[]; terminal: boolean }
   | { intent: "conversation"; calls: ToolCall[]; terminal: false }
   | { intent: "conversation"; text: string }
-  | { intent: "clarify"; question: string };
+  | { intent: "clarify"; question: string; field: string };
 
 export function isAction(name: string): boolean {
   const owner = toolOwnership(name);
@@ -97,6 +97,6 @@ export function decodeDecision(response: CompleteResult, offered: readonly LlmTo
     return { intent, text: text.trim() };
   }
   if (intent === "clarify" && typeof field === "string" && Object.hasOwn(questions, field)) {
-    return { intent, question: questions[field as keyof typeof questions] };
+    return { intent, question: questions[field as keyof typeof questions], field };
   }
 }

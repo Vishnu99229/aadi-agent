@@ -27,7 +27,9 @@ export interface TurnReport {
 }
 
 export type ExecutionState = "requested" | "pending" | "completed" | "failed" |
-  "partially_completed" | "uncertain" | "read_only" | "no_action";
+  "partially_completed" | "uncertain" | "read_only" | "no_action" |
+  /** Waiting for his answer (a choice or a paused task's question), or his go-ahead. */
+  "input_required" | "auth_required";
 
 /** One tool this turn, from its dispatch record. */
 export interface TurnTool {

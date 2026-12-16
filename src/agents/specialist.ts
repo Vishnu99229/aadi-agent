@@ -9,7 +9,9 @@ import { dispatchTool, newTurnContext, type TurnContext } from "./dispatch.js";
 import type { AgentHandle, ExecutionEnv, ReconcileVerdict } from "./handle.js";
 import { validateSchema } from "./schema.js";
 import { capsForTask, goalLimits, goalMeter } from "./goal_policy.js";
-import { recordGoalRun } from "./store.js";
+import { recordGoalRun, taskDependents } from "./store.js";
+import { validOwnerQuestion } from "../email_outcomes.js";
+import { terminalOperation } from "../turn_decision.js";
 import { getAgentModelSetting, isReasoningTier, resolveAgentModel } from "../models/agent_models.js";
 import { getModel } from "../models/registry.js";
 import { recordAgentRun } from "../metrics.js";
@@ -168,6 +170,7 @@ async function runGoal(
   const text = formatTaskForAgent(message, new Set(agent.toolNames()), { asked });
   const contextMeasure = measureTask(message, ctx.dependencies, text, compressStarted);
   const reported: { value?: StructuredReport } = {};
+  const requested: RequestedInput = {};
   const startedAt = Date.now();
   let reply = "";
   let failure: unknown;
@@ -204,7 +207,7 @@ async function runGoal(
         budgetUsd: caps.goalUsd,
         meter: goalMeter(ctx.request.workflowId, caps.workflowUsd),
       },
-      metaTools: [requestInputTool, reportResultTool(reported)],
+      metaTools: [requestInputTool(requested), reportResultTool(reported)],
     });
   } catch (error) {
     failure = error;
@@ -300,30 +303,66 @@ async function runGoal(
   if (report.stopped !== undefined) {
     dialogue.push({ question: report.stopped });
     ctx.checkpoint.set(DIALOGUE_CHECKPOINT, dialogue);
-    throw new InputRequiredSignal({ question: report.stopped, from: "user" });
+    // Who wrote the question stays with the paused task, so it is never shown as code's.
+    const runtime = report.stoppedBy === "runtime";
+    throw new InputRequiredSignal({
+      question: report.stopped,
+      from: "user",
+      author: runtime ? "runtime" : "model",
+      ...(runtime && report.stoppedFields?.length ? { fields: report.stoppedFields } : {}),
+      ...(!runtime && requested.fields?.length ? { fields: requested.fields } : {}),
+      ...(!runtime && requested.refs?.length ? { refs: requested.refs } : {}),
+    });
   }
   return { text: reply, output: { tools, run } };
 }
 
-const requestInputTool: MetaTool = {
-  definition: {
-    type: "function",
-    name: "request_input",
-    description:
-      "Ask Vishnu one short question when the task can't go on without his answer. The task pauses and resumes with what he says.",
-    inputSchema: {
-      type: "object",
-      properties: { question: { type: "string", description: "The one thing you need to know." } },
-      required: ["question"],
+/** What request_input carried besides its question, after validation. */
+interface RequestedInput {
+  fields?: string[];
+  refs?: string[];
+}
+
+const FIELD_NAME = /^[a-z][a-z0-9_]{0,31}$/;
+
+/**
+ * The goal loop's question for Vishnu. The question stays the model's words (shown as
+ * the model's, never as code's); fields and refs are checked here and kept with the
+ * paused task so his answer resumes the same task.
+ */
+function requestInputTool(into: RequestedInput): MetaTool {
+  return {
+    definition: {
+      type: "function",
+      name: "request_input",
+      description:
+        "Ask Vishnu one short question when the task can't go on without his answer. The task pauses and resumes with what he says.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          question: { type: "string", description: "The one thing you need to know." },
+          fields: { type: "array", items: { type: "string" }, description: "Named values his answer supplies, in snake_case." },
+          refs: { type: "array", items: { type: "string" }, description: "References to the candidates he is choosing between, e.g. email:work:<id>." },
+        },
+        required: ["question"],
+      },
     },
-  },
-  handler: (raw) => {
-    const question = String((raw as { question?: unknown }).question ?? "").trim();
-    return question
-      ? { content: "Paused until Vishnu answers.", stop: question }
-      : { content: "A question is required.", isError: true };
-  },
-};
+    handler: (raw) => {
+      const values = (raw ?? {}) as { question?: unknown; fields?: unknown; refs?: unknown };
+      const question = validOwnerQuestion(values.question);
+      if (!question) {
+        return { content: "A short plain question (at most 500 characters) is required.", isError: true };
+      }
+      const fields = (Array.isArray(values.fields) ? values.fields : [])
+        .filter((field): field is string => typeof field === "string" && FIELD_NAME.test(field)).slice(0, 5);
+      const refs = (Array.isArray(values.refs) ? values.refs : [])
+        .filter((ref): ref is string => typeof ref === "string" && parseRef(ref) !== undefined).slice(0, 12);
+      into.fields = fields.length ? fields : undefined;
+      into.refs = refs.length ? refs : undefined;
+      return { content: "Paused until Vishnu answers.", stop: question };
+    },
+  };
+}
 
 interface StructuredReport {
   summary: string;
@@ -609,13 +648,14 @@ export class LocalSpecialist implements AgentHandle {
     return this.toolEffects.get(capability)?.effect ?? this.capabilities.get(capability)?.effect;
   }
 
-  private toolTurn(env: ExecutionEnv, calledTools: readonly string[]): ToolTurn {
+  private toolTurn(env: ExecutionEnv, calledTools: readonly string[], displayRead = false): ToolTurn {
     return {
       iteration: 1,
       calledTools,
       confirmation: env.grant?.confirmation,
       userText: env.grant?.ownerText,
       ctx: env.grant?.ctx,
+      ...(displayRead ? { displayRead } : {}),
     };
   }
 
@@ -760,7 +800,11 @@ export class LocalSpecialist implements AgentHandle {
       input: request.input,
       execution: "client",
     };
-    const outcome = await dispatchTool(call, this.toolTurn(env, [tool.name]), this.turnContext(request, env, true));
+    // A read capability that is itself a report (read_draft) and that no later step of
+    // the job consumes was asked for to be seen. One a dependent step uses stays internal.
+    const shown = tool.effect === "read" && terminalOperation(tool.name) && !!env.grant?.confirmation &&
+      taskDependents(request.taskId).length === 0;
+    const outcome = await dispatchTool(call, this.toolTurn(env, [tool.name], shown), this.turnContext(request, env, true));
     if (outcome.isError) {
       throw new AgentTaskError({
         code: "failed",

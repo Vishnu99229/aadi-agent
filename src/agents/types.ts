@@ -180,6 +180,15 @@ export interface InputRequest {
   fields?: string[];
   /** Who can answer: Vishnu, or another agent by id. */
   from?: "user" | AgentId;
+  /**
+   * Who wrote the question. code: a capability, from its records. runtime: the fixed
+   * question for a clarify field. model: a goal loop's request_input, validated but
+   * still the model's words. Unset on tasks recorded earlier: read from the capability
+   * (a capability that uses a model is treated as model-written).
+   */
+  author?: "code" | "runtime" | "model";
+  /** Validated references to what the question is about (parseRef). */
+  refs?: string[];
 }
 
 /** What an agent sends back. */

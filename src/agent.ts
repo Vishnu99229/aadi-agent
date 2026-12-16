@@ -49,8 +49,9 @@ import type { ReactionSession } from "./contextual_react.js";
 import { toolSucceeded, type ToolReceipt, type ToolStatus } from "./receipt.js";
 import { clearResolvedRecoveries, emailRecoveryForModel, hasEmailRecovery, recordEmailRecovery, type EmailRecovery } from "./email_recovery.js";
 import {
-  addEmailOutcomes, composeEmailOutcomes, currentEmailTurn, dropConfirmation, hasEmailOutcomeLines, newEmailTurn,
+  addEmailOutcomes, addOwnerQuestion, addOwnerView, composeEmailOutcomes, currentEmailTurn, dropConfirmation, hasEmailOutcomeLines, newEmailTurn,
   noteConfirmation, noteNoticeKind, ownerVisibleOutcomes, renderEmailOutcomes, withEmailTurn, type ComposedEmailReply,
+  type DraftReadView, type OwnerQuestion,
 } from "./email_outcomes.js";
 import { currentCorrelation } from "./execution_trace.js";
 import { authoredSpan, normalizeSpans, spansLength, wholeSpan, type ReplySpan } from "./provenance.js";
@@ -233,6 +234,11 @@ export interface RunReport {
   /** Aadi handed this turn to a specialist, which answered it. */
   handedOffTo?: string;
   stopped?: string;
+  /** Who wrote `stopped` when it is a question for him: the runtime (a clarify field's
+   *  fixed question) or a model (request_input). Unset: not a question, or a model. */
+  stoppedBy?: "runtime" | "model";
+  /** The named fields his answer to `stopped` fills, when the runtime asked. */
+  stoppedFields?: string[];
   /** The stop was "which person do you mean?": Vishnu's answer re-runs his request. */
   contactQuestion?: boolean;
   tools: Array<{ tool: string; owner: string; ok: boolean; reused?: boolean; ms: number }>;
@@ -307,6 +313,10 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   withdrawn?: string[];
   /** How the call ended, from the dispatcher's records (F05). Absent for a meta tool. */
   status?: ToolStatus;
+  /** What the owner must answer before the call can go on, from its records. */
+  ownerQuestions?: readonly OwnerQuestion[];
+  /** A verified read he asked to see. */
+  ownerViews?: readonly DraftReadView[];
 };
 
 /**
@@ -314,7 +324,7 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
  * always comes from the journal, independent of this model context.
  */
 function toolResultForModel(result: AgentToolResult): LlmMessage {
-  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ...raw } = result;
+  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ownerQuestions: _questions, ownerViews: _views, ...raw } = result;
   const content = emailRecovery
     ? raw.content.replace(/\bTry again\./gi, "").trim() + emailRecoveryForModel(emailRecovery, executionId)
     : raw.content + (retryLink && executionId ? retryLinkForModel(executionId, retryLink) : "");
@@ -401,6 +411,8 @@ async function runTool(
     ...(outcome.confirmation ? { confirmation: outcome.confirmation } : {}),
     ...(outcome.confirmationResources?.length ? { confirmationResources: outcome.confirmationResources } : {}),
     ...(outcome.withdrawn?.length ? { withdrawn: outcome.withdrawn } : {}),
+    ...(outcome.ownerQuestions?.length ? { ownerQuestions: outcome.ownerQuestions } : {}),
+    ...(outcome.ownerViews?.length ? { ownerViews: outcome.ownerViews } : {}),
     ...(outcome.isError ? { isError: true } : {}),
   };
 }
@@ -827,7 +839,11 @@ async function runAgentLoop(
       if (text.trim() && !scheduleOnly) {
         const body = composed?.body === "" ? [] : parts ?? [{ origin: "code" as const, length: reply.length }];
         const prefix = text.length - body.reduce((sum, part) => sum + part.length, 0);
-        saveAssistantReply(text, true, options.delegation ? undefined : [{ origin: "code", length: prefix }, ...body], {
+        // The report keeps its own authors: a model-written question in it stays the model's.
+        const head: DiscardReplyPart[] = composed && spansLength(composed.prefix) === prefix
+          ? composed.prefix.map(span => ({ origin: span.origin, length: span.length }))
+          : [{ origin: "code", length: prefix }];
+        saveAssistantReply(text, true, options.delegation ? undefined : [...head, ...body], {
           source: options.delegation ? "delegation" : "agent",
           originId: replyOrigin(options),
           spans: replySpans(text, composed, body),
@@ -1055,6 +1071,7 @@ async function runAgentLoop(
           withdrawn: run.withdrawn,
           recovery: run.emailRecovery,
           recordIds: run.emailOutcomes?.map((item) => item.id),
+          asksOwner: !!run.ownerQuestions?.length,
         });
       }
     },
@@ -1164,10 +1181,14 @@ async function runAgentLoop(
       withdrawn?: readonly string[];
       recovery?: EmailRecovery;
       recordIds?: readonly string[];
+      /** The call stopped to ask him (a choice or a missing value) and changed nothing. */
+      asksOwner?: boolean;
     } = {},
   ): void {
     const effect = toolOwnership(receipt.name)?.effect;
-    const status = toolStatus(receipt.status, extra.recovery);
+    // A call that stopped to ask him is neither a failure nor a change: its question is shown.
+    const status = extra.asksOwner && !toolSucceeded(receipt.status) && receipt.status !== "uncertain"
+      ? "no_op" : toolStatus(receipt.status, extra.recovery);
     const tool: TurnTool = {
       name: receipt.name,
       effect: effect ?? (metaTools.has(receipt.name) ? "task" : "unknown"),
@@ -1370,7 +1391,9 @@ async function runAgentLoop(
         ctx: options.ctx,
         // These calls came from the model's own response, not from code.
         modelCalled: true,
-        displayRead: !options.delegation && decision.intent === "query" && decision.terminal,
+        // A terminal read is one he asked to see, in his turn or a delegated loop; a read
+        // with more_steps (to reason or edit) stays internal. Presentation follows the owner.
+        displayRead: decision.intent === "query" && decision.terminal,
       };
       const toolResults: AgentToolResult[] = [];
       if (decision.intent === "execute") {
@@ -1405,7 +1428,13 @@ async function runAgentLoop(
           withdrawn: result.withdrawn,
           recovery: result.emailRecovery,
           recordIds: result.recordIds,
+          asksOwner: !!result.ownerQuestions?.length,
         });
+        // His own turn: what the call asks him, and the read he asked to see, from records.
+        if (ownership) {
+          for (const question of result.ownerQuestions ?? []) addOwnerQuestion(journal, question);
+          for (const view of result.ownerViews ?? []) addOwnerView(journal, view);
+        }
         if (call.name === "web_search" && success) {
           const hits = parseSearchSources(result.content);
           if (hits.length > 0) {
@@ -1462,9 +1491,16 @@ async function runAgentLoop(
     }
 
     if (decision.intent === "clarify") {
-      if (options.delegation && report) report.stopped = decision.question;
-      if (ownership?.locked) ownership.deferred = true;
-      return controlledReply(decision.question);
+      if (options.delegation && report) {
+        report.stopped = decision.question;
+        report.stoppedBy = "runtime";
+        report.stoppedFields = [decision.field];
+      }
+      if (!ownership) return controlledReply(decision.question);
+      if (ownership.locked) ownership.deferred = true;
+      // The runtime's own question for the field the model named: never an effect.
+      addOwnerQuestion(journal, { kind: "input_required", author: "code", text: decision.question, fields: [decision.field] });
+      return controlledReply();
     }
     if (ownership && (ownership.locked || journal.writes.size || journal.confirmations.size || journal.recoveries.size || journal.uncertain)) {
       return controlledReply();
