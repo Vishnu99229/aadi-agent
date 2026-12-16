@@ -22,7 +22,7 @@ export const DECISION_FORMAT = [
   "Select intent on every step. execute = native action calls. query = query_state for email status or other registered reports. Use native lookups for context.",
   "Email mutations, read_draft, show_panel and query_state finish the turn, and code shows the record or outcome. Use more_steps:true when you read to reason, advise or edit: then you answer, or act, yourself. Code reports outcomes.",
   "After any action your own text is not shown: code reports the outcome. When he also asked to see records a lookup with a show flag returns (his calendar, tasks), call it with show:true and code shows them.",
-  'Without calls return ONLY {"intent":"conversation","text":"natural answer"} or {"intent":"clarify","field":"..."} (field: ' + Object.keys(questions).join(",") + "). After an action, if part of his message needs your own words, add \"unanswered\":true to the conversation object.",
+  'Without calls return ONLY {"intent":"conversation","text":"natural answer"} or {"intent":"clarify","field":"..."} (field: ' + Object.keys(questions).join(",") + "). After any action or shown record, the conversation object must also carry \"unanswered\": false only when what code shows covers every part of his message, true when any part needs your own words (a question, advice, an explanation, something you looked up).",
 ].join(" ");
 
 /** Calls whose records code shows him (callRole "report"), by call id. */
@@ -32,9 +32,10 @@ export type Decision =
   | { intent: "execute"; calls: ToolCall[]; terminal: boolean; shown: Shown }
   | { intent: "query"; calls: ToolCall[]; terminal: boolean; shown: Shown }
   | { intent: "conversation"; calls: ToolCall[]; terminal: false; shown: Shown }
-  /** unanswered: the model said its words answer part of his message that code reports
-   *  cannot. Shown only while presentation is open; otherwise reported as unanswered. */
-  | { intent: "conversation"; text: string; unanswered?: true }
+  /** unanswered: whether its words answer part of his message that code reports cannot.
+   *  Once presentation is the runtime's the words are not shown, and only an explicit
+   *  false leaves that unsaid; absent means not established. */
+  | { intent: "conversation"; text: string; unanswered?: boolean }
   | { intent: "clarify"; question: string; field: string };
 
 /** A registered tool that can change something and is reported to him (registry.ResultContract). */
@@ -144,7 +145,7 @@ export function decodeDecision(response: CompleteResult, offered: readonly LlmTo
   const keys = Object.keys(value).length;
   if (intent === "conversation" && typeof text === "string" && text.trim() && !isRawPayload(text) &&
       (keys === 2 || (keys === 3 && typeof unanswered === "boolean"))) {
-    return { intent, text: text.trim(), ...(unanswered === true ? { unanswered: true as const } : {}) };
+    return { intent, text: text.trim(), ...(typeof unanswered === "boolean" ? { unanswered } : {}) };
   }
   if (keys === 2 && intent === "clarify" && typeof field === "string" && Object.hasOwn(questions, field)) {
     return { intent, question: questions[field as keyof typeof questions], field };

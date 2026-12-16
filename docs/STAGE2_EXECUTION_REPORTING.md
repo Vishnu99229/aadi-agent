@@ -128,7 +128,7 @@ The guard is no longer keyed by tool name. When a choice is offered (`askOwner` 
 Unrestricted prose is not reopened after a turn is locked. Instead:
 
 - A read that presents records (calendar, tasks, reminders, dates, accounts, sales facts, memories, the current time, ignored items) can be marked `show: true` in the decision. When it succeeds, its own result appears as a separately attributed section ("From your calendar:"), bounded at 2,500 characters with a stated cut. Raw payloads are never shown.
-- When the model's final text answers something the records can't, it sets `"unanswered": true`. The reply then says plainly that part of the message is not answered here, and the banner says so too.
+- After any action or shown record the model states `"unanswered": true` or `false`. On `true` the reply says part of the message is not answered here, and the banner says so too. A missing value, or `false` after a read he was not shown that no later change could have used, adds a shorter conditional line saying any written answer is not shown; the banner is unchanged.
 - A research step's written result inside an operational workflow is reported as not shown, rather than dropped.
 
 ### Uncertain draft writes (F5)
@@ -166,6 +166,6 @@ No row is expired, replayed or released by code. Bodies and raw addresses are ne
 - `ignore_bill` holds bills by `bill:<id>`, and `ignore_item` holds ignore targets by rule key. The same biller offered by one is not held against the other.
 - A meeting booking that waits on an address choice reports through the email journal's choice line.
 - The reconciliation card scans the latest 25 Gmail drafts for a creation. An older matching draft is not shown, and the owner decides from what is shown.
-- Whether a read is shown (`show`), or whether part of the message is unanswered (`unanswered`), is the model's decision in its single call. A model that omits `show` leaves the calendar records out. The reply then reports the unanswered part only if the model also set `unanswered`.
+- Mixed requests are not guaranteed an answer. Whether a read is shown (`show`) is the model's decision in its single call, and no written answer is delivered beside operational outcomes. A model that wrongly states `"unanswered": false`, having answered from context or from a read made before the last change, loses that part without a notice. A turn that ends on a terminal email action never produces written text, so there is nothing to flag. A model that omits the value on an action-only turn produces the conditional line although nothing was asked.
 
 Validation for this change is static inspection and TypeScript compilation only. No automated tests, CI, live provider exercise, merge or deployment are part of this change.

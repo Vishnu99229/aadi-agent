@@ -713,7 +713,7 @@ export class LocalSpecialist implements AgentHandle {
     noteCapabilityRun(turnContext, name, effect, ran.stated, "value" in ran ? ran.value.text ?? "" : String(ran.error instanceof Error ? ran.error.message : ran.error));
     if ("error" in ran) {
       // A committed change stated before the failure means the step partly ran.
-      if (ran.stated.confirmation && ran.error instanceof AgentTaskError && !ran.error.detail.uncertain) {
+      if (ran.stated.confirmation && ran.error instanceof AgentTaskError && !ran.error.detail.uncertain && ran.error.detail.code !== "step_limit") {
         throw new AgentTaskError({ ...ran.error.detail, retryable: false, uncertain: true });
       }
       throw ran.error;

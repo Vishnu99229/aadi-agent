@@ -1321,6 +1321,8 @@ async function runAgentLoop(
   const maxIterations = Math.max(1, Math.min(MAX_ITERATIONS, options.maxIterations ?? MAX_ITERATIONS));
   /** The model's last words this run: data for Aadi when a delegated goal runs out of steps. */
   let lastModelText = "";
+  /** A read he wasn't shown that no later change could have used: probably to answer him. */
+  let unshownLookup = false;
   let spentUsd = 0;
 
   try {
@@ -1446,6 +1448,11 @@ async function runAgentLoop(
     }
     if ("calls" in decision) {
       const clientToolCalls = decision.calls;
+      // A read in the same batch as a change, or after the last one, did not inform it.
+      const unshownRead = clientToolCalls.some(call =>
+        !decision.shown.has(call.id) && toolOwnership(call.name)?.effect === "read");
+      if (clientToolCalls.some(call => isAction(call.name))) unshownLookup = unshownRead;
+      else unshownLookup ||= unshownRead;
       if (ownership && decision.intent !== "conversation") {
         ownership.locked = true;
         ownership.requested = decision.intent === "execute";
@@ -1583,8 +1590,12 @@ async function runAgentLoop(
     if (ownership && (ownership.locked || journal.writes.size || journal.confirmations.size || journal.recoveries.size || journal.uncertain)) {
       // Presentation is the runtime's: the model's words are not shown. When it said they
       // answer part of his message the records cannot, that part is reported unanswered.
+      // When nothing establishes that they didn't, that is said too, without calling the
+      // turn incomplete.
       if (decision.unanswered) {
         noteUnanswered(journal, "Not answered here: part of your message needs a written answer, which isn't shown next to the outcomes above. Ask it again on its own.");
+      } else if (decision.unanswered !== false || unshownLookup) {
+        journal.notices.add("If your message also asked something that needs a written answer, it isn't answered here. Ask it again on its own.");
       }
       return controlledReply();
     }
@@ -1599,12 +1610,14 @@ async function runAgentLoop(
   if (options.delegation) {
     // A delegated goal that ran out of steps did not finish: never "completed" with a note.
     // The tools it ran are reported from their own records; the model's last words reach
-    // Aadi as data only.
+    // Aadi as data only. Unfinished is not uncertain: what completed stays completed, and
+    // only a call that actually ended uncertain makes the task so.
+    const acted = turnContext.trace.some((entry) => entry.ok && isAction(entry.tool));
     throw new AgentTaskError({
       code: "step_limit",
-      message: `Stopped: this task reached its step limit (${maxIterations}) before finishing.${lastModelText ? ` Its last notes, unverified: ${lastModelText.slice(0, 600)}` : ""}`,
+      message: `Stopped: this task reached its step limit (${maxIterations}) before finishing.${acted ? " The changes it completed are saved: do not repeat them." : ""}${lastModelText ? ` Its last notes, unverified: ${lastModelText.slice(0, 600)}` : ""}`,
       retryable: false,
-      uncertain: turnContext.trace.some((entry) => entry.ok && isAction(entry.tool)),
+      uncertain: turnContext.trace.some((entry) => entry.uncertain),
     });
   }
   return controlledReply(PARTIAL_REPLY_NOTE, true);

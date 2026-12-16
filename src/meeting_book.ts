@@ -1,6 +1,9 @@
 import { deliveryApi } from "./telegram_transport.js";
 import { randomUUID } from "node:crypto";
 import { awaitingApproval, declined, failedAction, unconfirmedAction } from "./receipt.js";
+import {
+  calendarWriteFailure, createOnce, NO_RETRY, rejectionReason, UNRESOLVED_CREATE_TEXT,
+} from "./calendar_writes.js";
 import { InlineKeyboard, type Api, type Context } from "grammy";
 import { installOutgoingTextGuard } from "./telegram_io.js";
 import { everyMs, type IntervalJob } from "./scheduler.js";
@@ -43,6 +46,11 @@ import {
   upsertMeetingThread,
   type MeetingProposalRecord,
   type MeetingThreadStatus,
+  claimCommandSend,
+  getCommandSendByKey,
+  markCommandSendUnconfirmed,
+  recordCommandSendSent,
+  releaseCommandSend,
 } from "./db.js";
 import {
   AUTO_HANDLE_SENDER_TYPES,
@@ -924,7 +932,7 @@ async function createHolds(proposal: MeetingProposalRecord): Promise<void> {
         end: { dateTime: slot.end.toISOString(), timeZone: config.meetingTimezone },
         status: "tentative",
       },
-    });
+    }, NO_RETRY);
     if (created.data.id) {
       ids.push(created.data.id);
     }
@@ -948,7 +956,7 @@ async function removeHolds(proposal: MeetingProposalRecord): Promise<void> {
         calendarId: "primary",
         eventId,
         sendUpdates: "none",
-      });
+      }, NO_RETRY);
     } catch {
       console.log(`Meeting hold delete skipped: proposal=${proposal.id}`);
     }
@@ -1048,37 +1056,41 @@ async function queueProposalDraft(
   });
 }
 
-async function insertWorkEvent(slot: TimeSlot, proposal: MeetingProposalRecord): Promise<string> {
-  if (testHooks.insertEvent) {
-    return testHooks.insertEvent(slot, proposal);
+/** Everything before the request happens here; the returned call only sends it. */
+async function prepareWorkEvent(slot: TimeSlot, proposal: MeetingProposalRecord): Promise<() => Promise<string>> {
+  const hook = testHooks.insertEvent;
+  if (hook) {
+    return async () => hook(slot, proposal);
   }
   const account = await getGoogleAccount("work");
   const calendar = google.calendar({ version: "v3", auth: account.client });
-  const created = await calendar.events.insert({
-    calendarId: "primary",
-    conferenceDataVersion: 1,
-    sendUpdates: "none",
-    requestBody: {
-      summary: eventTitle(proposal.recipient_name, proposal.recipient_email),
-      start: { dateTime: slot.start.toISOString(), timeZone: config.meetingTimezone },
-      end: { dateTime: slot.end.toISOString(), timeZone: config.meetingTimezone },
-      attendees: [
-        { email: WORK_EMAIL },
-        { email: proposal.recipient_email },
-      ],
-      conferenceData: {
-        createRequest: {
-          requestId: randomUUID(),
-          conferenceSolutionKey: { type: "hangoutsMeet" },
+  return async () => {
+    const created = await calendar.events.insert({
+      calendarId: "primary",
+      conferenceDataVersion: 1,
+      sendUpdates: "none",
+      requestBody: {
+        summary: eventTitle(proposal.recipient_name, proposal.recipient_email),
+        start: { dateTime: slot.start.toISOString(), timeZone: config.meetingTimezone },
+        end: { dateTime: slot.end.toISOString(), timeZone: config.meetingTimezone },
+        attendees: [
+          { email: WORK_EMAIL },
+          { email: proposal.recipient_email },
+        ],
+        conferenceData: {
+          createRequest: {
+            requestId: randomUUID(),
+            conferenceSolutionKey: { type: "hangoutsMeet" },
+          },
         },
       },
-    },
-  });
-  const eventId = created.data.id;
-  if (!eventId) {
-    throw new Error("calendar insert returned no event id");
-  }
-  return eventId;
+    }, NO_RETRY);
+    const eventId = created.data.id;
+    if (!eventId) {
+      throw new Error("calendar insert returned no event id");
+    }
+    return eventId;
+  };
 }
 
 function cancelKeyboard(bookingId: number): InlineKeyboard {
@@ -1131,7 +1143,23 @@ export async function bookSelectedSlot(input: {
     await sendOwner(input.api, "That slot is no longer available.");
     return undefined;
   }
-  const eventId = await insertWorkEvent(slot, input.proposal);
+  const send = await prepareWorkEvent(slot, input.proposal);
+  const inserted = await createOnce({
+    account: "work",
+    start: slot.start.toISOString(),
+    attendees: [WORK_EMAIL, input.proposal.recipient_email],
+    title: eventTitle(input.proposal.recipient_name, input.proposal.recipient_email),
+  }, send);
+  if (inserted.kind !== "created" && inserted.kind !== "exists") {
+    const who = `${input.proposal.recipient_name}, ${formatOfferSlot(slot, input.proposal.sender_timezone)}`;
+    await sendOwner(input.api, inserted.kind === "unconfirmed"
+      ? `Google Calendar didn't confirm booking ${who}. It may or may not be on your calendar; check it. No invite email was sent.`
+      : inserted.kind === "unresolved"
+        ? `Not booked (${who}): ${UNRESOLVED_CREATE_TEXT} No invite email was sent.`
+        : `Not booked (${who}): ${rejectionReason(inserted)}. Nothing was booked or sent.`);
+    return undefined;
+  }
+  const eventId = inserted.kind === "created" ? inserted.value : inserted.eventId;
   const sendAt = new Date(now.getTime() + config.autoBookDelayMinutes * 60 * 1000);
   const booking = createMeetingPendingBooking({
     proposalId: input.proposal.id,
@@ -1951,7 +1979,35 @@ async function defaultPatchInvite(eventId: string): Promise<void> {
     eventId,
     sendUpdates: "all",
     requestBody: { status: "confirmed" },
-  });
+  }, NO_RETRY);
+}
+
+/**
+ * The invite goes out once. A later tick sends it again only after Google rejected it;
+ * an unconfirmed attempt is never repeated ("held": reported when it happened).
+ */
+async function sendInviteOnce(
+  booking: { id: number; event_id: string },
+  patch: (eventId: string) => Promise<void>,
+): Promise<"sent" | "rejected" | "unconfirmed" | "held"> {
+  const key = `calendar-invite:${booking.id}`;
+  if (!claimCommandSend({ key, account: "work", threadId: null })) {
+    return getCommandSendByKey(key)?.status === "sent" ? "sent" : "held";
+  }
+  try {
+    await patch(booking.event_id);
+  } catch (error) {
+    const failure = calendarWriteFailure(error);
+    console.log(`Pending booking invite ${failure.kind}: id=${booking.id}`);
+    if (failure.kind === "unconfirmed") {
+      markCommandSendUnconfirmed(key);
+      return "unconfirmed";
+    }
+    releaseCommandSend(key);
+    return "rejected";
+  }
+  recordCommandSendSent(key, booking.event_id);
+  return "sent";
 }
 
 async function latestThreadHeaders(threadId: string): Promise<{
@@ -2032,8 +2088,21 @@ export async function processDuePendingBookings(
       continue;
     }
     const body = renderBookingConfirmBody(template);
+    const invite = await sendInviteOnce(booking, hooks.patchInvite ?? defaultPatchInvite);
+    if (invite === "unconfirmed") {
+      const text = `I couldn't confirm that the calendar invite to ${proposal.recipient_name} went out. I won't send it again${booking.skip_confirm ? "" : ", and the confirmation email is not sent"}. Check the event in your calendar.`;
+      if (hooks.notify) {
+        await hooks.notify(text);
+      } else if (hooks.api) {
+        await sendOwner(hooks.api, text, cancelKeyboard(booking.id));
+      } else {
+        await sendOwnerTelegram(text, cancelKeyboard(booking.id));
+      }
+    }
+    if (invite !== "sent") {
+      continue;
+    }
     try {
-      await (hooks.patchInvite ?? defaultPatchInvite)(booking.event_id);
       if (!booking.skip_confirm) {
         const headers = hooks.confirmSend
           ? {
@@ -2110,7 +2179,22 @@ async function deleteWorkEvent(eventId: string, sendUpdates: "none" | "all"): Pr
     calendarId: "primary",
     eventId,
     sendUpdates,
-  });
+  }, NO_RETRY);
+}
+
+/** What deleting a booked event established. "removed" includes already gone. */
+async function removeWorkEvent(
+  eventId: string,
+  sendUpdates: "none" | "all",
+): Promise<"removed" | "gone" | "rejected" | "unconfirmed"> {
+  try {
+    await deleteWorkEvent(eventId, sendUpdates);
+    return "removed";
+  } catch (error) {
+    const failure = calendarWriteFailure(error);
+    console.log(`Booking event delete ${failure.kind}`);
+    return failure.kind;
+  }
 }
 
 export async function handleMeetingBookCallback(
@@ -2233,12 +2317,13 @@ export async function handleMeetingBookCallback(
       await ctx.answerCallbackQuery("Proposal gone.");
       return true;
     }
-    await bookSelectedSlot({
+    const booked = await bookSelectedSlot({
       proposal,
       slotIndex: Number(book[2]),
       api: ctx.api,
     });
-    await ctx.answerCallbackQuery("Booking.");
+    // Why it wasn't booked was sent as a message; the toast doesn't say otherwise.
+    await ctx.answerCallbackQuery(booked === undefined ? "See the message." : "Booking.");
     return true;
   }
   const pignore = /^meet:pignore:(\d+)$/.exec(data);
@@ -2306,18 +2391,18 @@ async function undoBooking(ctx: Context, bookingId: number, now: Date): Promise<
     });
     return;
   }
-  try {
-    await deleteWorkEvent(booking.event_id, "none");
-  } catch {
-    console.log(`Undo delete skipped: id=${bookingId}`);
-  }
+  // The invite is held back either way; the event's removal is reported separately.
+  const removal = await removeWorkEvent(booking.event_id, "none");
   transitionMeetingPendingBooking(bookingId, "pending", "cancelled");
   if (proposal) {
     setMeetingProposalStatus(proposal.id, "open");
   }
+  const left = removal === "rejected"
+    ? " The event is still on your calendar: Google Calendar refused to remove it."
+    : removal === "unconfirmed" ? " I couldn't confirm the event was removed from your calendar; check it." : "";
   await ctx.answerCallbackQuery("Undone.");
   await ctx.reply(
-    `Undone. Nothing was sent to ${proposal?.recipient_name ?? "them"}.`,
+    `Undone. Nothing was sent to ${proposal?.recipient_name ?? "them"}.${left}`,
     proposal ? { reply_markup: draftAfterUndoKeyboard(proposal.id) } : {},
   );
   console.log(`Pending booking undone: id=${bookingId}`);
@@ -2329,20 +2414,25 @@ async function cancelSentBooking(ctx: Context, bookingId: number): Promise<void>
     await ctx.answerCallbackQuery("Already gone.");
     return;
   }
-  try {
-    await deleteWorkEvent(booking.event_id, "all");
-  } catch {
-    console.log(`Cancel delete failed: id=${bookingId}`);
-  }
+  const removal = await removeWorkEvent(booking.event_id, "all");
+  // He asked to cancel: an invite not yet sent is not sent, whatever the delete did.
   if (booking.status === "pending") {
     transitionMeetingPendingBooking(bookingId, "pending", "cancelled");
+  }
+  if (removal === "rejected" || removal === "unconfirmed") {
+    await ctx.answerCallbackQuery("Not confirmed.");
+    await ctx.reply(removal === "rejected"
+      ? "Not cancelled: Google Calendar refused it, so the event is unchanged and they weren't told."
+      : "Google Calendar didn't confirm the cancellation. The meeting may or may not be cancelled, and they may or may not have been told. Check your calendar.",
+    { reply_markup: cancelKeyboard(bookingId) });
+    return;
   }
   const proposal = getMeetingProposal(booking.proposal_id);
   if (proposal) {
     setMeetingProposalStatus(proposal.id, "cancelled");
   }
   await ctx.answerCallbackQuery("Cancelled.");
-  await ctx.reply("Meeting cancelled.");
+  await ctx.reply(removal === "gone" ? "That meeting was already off your calendar. Nothing was sent now." : "Meeting cancelled.");
 }
 
 /**

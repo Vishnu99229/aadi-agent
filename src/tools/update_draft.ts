@@ -367,6 +367,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     rejected: "Gmail rejected the draft edit. Read the draft to check its current wording.",
     unconfirmed: "Gmail didn't confirm the edit. Read the draft to see what was saved before making another change.",
     evidence: { draftId, account: account.id, recipient: to, threadId },
+    subject,
   });
 
   const savedDraftId = result.data.id;

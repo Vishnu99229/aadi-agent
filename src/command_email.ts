@@ -91,6 +91,7 @@ import { declined, toolOutcome } from "./receipt.js";
 import {
   emailCardAcknowledgement, emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure,
   noteEmailTarget, outcomeRecipient, recordEmailOutcome, requireWritableEmailTurn, scheduleResultLine, trackEmailProviderWrite,
+  askOwner, holdAddressForOwnerChoice, holdOfferedAddresses,
 } from "./email_outcomes.js";
 
 const CHOICE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -1193,6 +1194,7 @@ async function resolveAndContinue(
     ambiguous.push({ slot, options });
   }
   if (ambiguous.length > 0) {
+    holdOfferedAddresses(ambiguous.flatMap((item) => item.options.map((option) => option.email)));
     const first = ambiguous[0]!;
     const choiceId = createCommandChoice(JSON.stringify(request), now.toISOString());
     const extra =
@@ -1544,12 +1546,21 @@ export async function bookMeetingFromTool(
   if (queries.length === 0) {
     return declined("Not booked: he didn't name anyone. For a calendar-only event use create_event.");
   }
+  // What resolving would record (an answered address card, a remembered contact) waits:
+  // an address he hasn't chosen records nothing.
+  const effects: Array<() => void> = [];
   const slots = await recipientSlots(
     queries,
     { chatId: confirmation.chatId, messageId: confirmation.messageId, ownerText: ownWords },
     now,
     "Not booked",
+    (effect) => { effects.push(effect); },
   );
+  for (const slot of typeof slots === "string" ? [] : slots) {
+    const held = slot.mailbox ? holdAddressForOwnerChoice(slot.mailbox.email, ownWords) : undefined;
+    if (held) return held;
+  }
+  for (const effect of effects) effect();
   if (typeof slots === "string") {
     // No single address for someone he named: stated as not booked (the runtime's line).
     return declined(slots);
@@ -1658,6 +1669,11 @@ async function resolveAttendeesForPending(
     attendees.push({ query: slot.query, name: slot.query, email: "", resolved: false });
   }
   if (ambiguous.length > 0) {
+    askOwner({ kind: "choice", author: "code", operation: "book_meeting",
+      text: "More than one address matched, so nothing was booked. Which one?",
+      choices: slots.flatMap((slot) => (slot.options ?? []).map((option) => ({
+        label: formatMailbox(option), ref: `mailbox:${option.email.toLowerCase()}`,
+      }))) });
     const found = attendees
       .filter((item) => item.resolved)
       .map((item) => item.name)
@@ -1686,13 +1702,18 @@ export async function resolveCommandAttendee(
   // a quoted message and he hasn't typed it.
   const external = externalAddresses(context.chatId);
   const remembered = pendingResolvedEmails(context.chatId).get(typed ?? query.trim().toLowerCase());
+  // While he is choosing between addresses, one of them is never invited for him.
+  const resolvedTo = (email: string): { email: string } | { refused: string } => {
+    const held = holdAddressForOwnerChoice(email, context.ownerText);
+    return held ? { refused: held } : { email };
+  };
   if (remembered?.resolved && (!external.has(remembered.email.toLowerCase()) || ownWords.includes(remembered.email.toLowerCase()))) {
-    return { email: remembered.email };
+    return resolvedTo(remembered.email);
   }
   const { people, picked } = confirmedContacts(typed ? "" : query);
   if (typed) {
     if (ownWords.includes(typed) || people.has(typed)) {
-      return { email: typed };
+      return resolvedTo(typed);
     }
     return {
       refused: `Not added: ${typed} isn't in Vishnu's own message or one of his confirmed contacts. An address from a photo, an email or a lookup is never invited; ask him to type it.`,
@@ -1703,9 +1724,12 @@ export async function resolveCommandAttendee(
     .filter(([email, person]) => picked.has(email) || (tokens.length > 0 && personMatches(email, person, tokens)))
     .map(([email, person]) => ({ email, name: person.name }));
   if (matches.length === 1) {
-    return { email: matches[0]!.email };
+    return resolvedTo(matches[0]!.email);
   }
   if (matches.length > 1) {
+    askOwner({ kind: "choice", author: "code", operation: "add_calendar_attendee",
+      text: `More than one contact matched "${query}", so nobody was added. Which one?`,
+      choices: matches.map((match) => ({ label: formatMailbox(match), ref: `mailbox:${match.email.toLowerCase()}` })) });
     return { refused: `Not added: "${query}" matches ${matches.map(formatMailbox).join(", ")}. Ask Vishnu which one.` };
   }
   return {

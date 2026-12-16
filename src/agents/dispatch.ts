@@ -6,7 +6,7 @@ import { checkExecution } from "../execution_budget.js";
 import { currentCorrelation, trace } from "../execution_trace.js";
 import { withExecutionScope, type ExecutionRef } from "../provenance.js";
 import type { ToolCall } from "../llm.js";
-import { legacyToolStatus, runToolCall, toolSucceeded, type SettledOutcome, type StatedCall, type ToolStatus } from "../receipt.js";
+import { legacyToolStatus, runStatedBody, toolSucceeded, type SettledOutcome, type StatedCall, type ToolStatus } from "../receipt.js";
 import {
   allocateEmailExecutionId,
   clearLinkedRecoverableFailure,
@@ -23,7 +23,7 @@ import {
   type EmailRecovery, type EmailRecoveryUpdate, type UntargetedRefusal,
 } from "../email_recovery.js";
 import {
-  currentEmailTurn, EmailOperationError, newEmailTurn, observeEmailTool, RECORDS_VIEW_LIMIT, TURN_WRITE_BLOCKED, withEmailTurn,
+  currentEmailTurn, EmailOperationError, newEmailTurn, noteConfirmation, noteEmailNotice, observeEmailTool, RECORDS_VIEW_LIMIT, TURN_WRITE_BLOCKED, withEmailTurn,
   type EmailExecutionTarget, type EmailOutcome, type EmailToolObservation, type EmailTurnOutcomes,
   type OwnerQuestion, type OwnerView, type RecordsView,
 } from "../email_outcomes.js";
@@ -197,7 +197,7 @@ export interface TurnContext {
   /** The model answering this step is a fallback. An identical call is not run again. */
   suppressRepeat: boolean;
   /** One entry per call, in order: what ran and who ran it. */
-  trace: Array<{ tool: string; owner: string; ok: boolean; reused?: boolean; cached?: boolean; ms: number }>;
+  trace: Array<{ tool: string; owner: string; ok: boolean; uncertain?: boolean; reused?: boolean; cached?: boolean; ms: number }>;
   /** Calls refused because the turn's grant doesn't allow them. */
   refused: number;
   /** Calls answered from the shared result cache. */
@@ -429,7 +429,7 @@ export async function dispatchTool(
   }
   if (ctx.emailTurn.uncertain && ownership.effect !== "read") {
     // The earlier write is the uncertain one. This call attempted nothing.
-    return deny("An email write earlier in this turn is unconfirmed, so this one was not attempted. Use read-only tools to check what happened.",
+    return deny("An earlier write in this turn is unconfirmed, so this one was not attempted. Use read-only tools to check what happened.",
       "write_blocked", TURN_WRITE_BLOCKED);
   }
 
@@ -533,6 +533,8 @@ async function runCall(
   const tracksRecovery = hasEmailRecovery(call.name);
   const observation: EmailToolObservation = { writes: [], recoveryTool: tracksRecovery ? call.name : undefined };
   let stubbed = false;
+  /** What the tool itself stated it settled (receipt.ts), for the recovery step below. */
+  let statedBySelf: ToolStatus | undefined;
   // A test stand-in that throws is simulating a crash, not a tool error: it is
   // recorded like any failure and then thrown on, as it always was.
   let crash: { error: unknown } | undefined;
@@ -558,20 +560,43 @@ async function runCall(
       executionId: operationId, operation: call.name, resource: null, source: "tool",
       origin: turnConfirmation ? `telegram:${turnConfirmation.chatId}:${turnConfirmation.messageId}` : ctx.correlationId ?? currentCorrelation() ?? null,
     };
-    const ran = intercepted !== undefined ? { value: intercepted } : await runToolCall(() =>
+    const body = intercepted !== undefined ? undefined : await runStatedBody(async () =>
       withExecutionScope(execution, () => withEmailTurn(ctx.emailTurn, () =>
         observeEmailTool(observation, () => {
           if (!repeatable && ctx.emailTurn.uncertain) {
-            throw new EmailOperationError("An email write earlier in this turn is unconfirmed, so this one was not attempted. Use read-only tools to check what happened.",
+            throw new EmailOperationError("An earlier write in this turn is unconfirmed, so this one was not attempted. Use read-only tools to check what happened.",
               "write_blocked", {}, TURN_WRITE_BLOCKED);
           }
           return tool.handler(input, handlerTurn);
         }),
       )),
     );
-    const { value: content, status, confirmation, confirmationResources, withdrawn } = ran;
-    const stated = "stated" in ran ? ran.stated : undefined;
-    const settled = "settled" in ran ? ran.settled : undefined;
+    const said: Partial<StatedCall> = body?.stated ?? {};
+    const { status, confirmation, confirmationResources, withdrawn, stated, settled } = said;
+    let content: string;
+    if (body && "error" in body) {
+      // What the call committed, or left in doubt, outlives what fails after it. An email
+      // failure keeps its own path (the journal and recovery), with the line still shown.
+      const emailFailed = Boolean(observation.failure) || body.error instanceof EmailOperationError;
+      if (emailFailed || !(confirmation || stated === "uncertain")) {
+        if (confirmation) withEmailTurn(ctx.emailTurn, () => noteConfirmation(ctx.emailTurn, confirmation, execution));
+        throw body.error;
+      }
+      const errorType = body.error instanceof Error ? body.error.name : "UnknownError";
+      console.error(`agent dispatch: capability=${call.name} failed after stating its outcome (${errorType}).`);
+      content = confirmation
+        ? `${confirmation}\nThat is saved. A later step then failed, such as sending a message or card. Do not repeat the change.`
+        : "The outcome is unconfirmed and a later step failed too. Do not repeat it; say only what is recorded.";
+      if (confirmation) {
+        // The failed step is reported on its own: it is not a failure of the change.
+        withEmailTurn(ctx.emailTurn, () =>
+          noteEmailNotice("A change was saved, but a step after it failed, such as sending a message or card."));
+      }
+    } else {
+      content = body ? body.value : intercepted!;
+    }
+    // Only a settlement with its own line can stand in for a recovery notice.
+    if (settled?.some(item => item.line)) statedBySelf = stated;
     // The status comes from what the tool stated where it happened (registry.ResultContract):
     // never from a normal return. An email provider write is read from its journal; a
     // failure it observed outranks anything else it stated.
@@ -634,9 +659,13 @@ async function runCall(
   if (tracksRecovery && !stubbed) {
     const target = executionTargetFromInput(call.name, input, observation.target);
     rememberEmailExecution(ctx.emailTurn, operationId, target);
-    // Legacy negative diagnostics can still supply recovery guidance, but
-    // presentation text cannot reclassify an acknowledged effect.
-    const recovery = ok && observation.writes.length && !observation.failure
+    // Legacy negative diagnostics can still supply recovery guidance, but presentation
+    // text cannot reclassify what is already on record: an acknowledged effect, or a
+    // pending card or setting, a no-op or a refusal the tool stated itself (its own line
+    // says it). A failure the call observed or threw is still classified.
+    const settledByTool = !outcome.isError && !observation.failure && statedBySelf !== undefined &&
+      (statedBySelf === "awaiting_approval" || statedBySelf === "no_op" || statedBySelf === "refused");
+    const recovery = settledByTool || (ok && observation.writes.length && !observation.failure)
       ? undefined
       : emailRecoveryFor(call.name, input, turn, outcome.content, observation.failure, outcome.isError, target.resolved);
     // A later step can throw after the producer already recorded Gmail's
@@ -714,7 +743,7 @@ async function runCall(
       console.error(`agent dispatch: cache write failed (${errorType}).`);
     }
   }
-  ctx.trace.push({ tool: call.name, owner: ownership.owner, ok, ms });
+  ctx.trace.push({ tool: call.name, owner: ownership.owner, ok, ...(outcome.status === "uncertain" ? { uncertain: true } : {}), ms });
   noteWorkflowToolRun(ctx, { tool: call.name, ok, ...outcome });
   if (taskId) {
     try {

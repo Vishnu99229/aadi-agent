@@ -233,6 +233,22 @@ export function holdChoices(journal: EmailTurnOutcomes, question: OwnerQuestion)
   }
 }
 
+/** Holds addresses offered to him where the question itself is a card or the tool's own
+ *  words, so no record choice carries them. */
+export function holdOfferedAddresses(emails: readonly string[]): void {
+  const journal = currentEmailTurn();
+  if (!journal) return;
+  holdChoices(journal, { kind: "choice", author: "code", operation: "book_meeting", text: "Which address?",
+    choices: emails.map((email) => ({ label: email, ref: `mailbox:${email.toLowerCase()}` })) });
+}
+
+/** holdForOwnerChoice for a recipient address. One he typed in his own words is his pick. */
+export function holdAddressForOwnerChoice(email: string, ownerText: string | undefined): string | undefined {
+  const address = email.toLowerCase();
+  if (parseAddressList(ownerText ?? "").some((item) => item.email.toLowerCase() === address)) return undefined;
+  return holdForOwnerChoice(`mailbox:${address}`, address);
+}
+
 /**
  * The resource guard, called by a tool after it resolved its target and before it changes
  * anything: when that record is one he is choosing between, the operation is held and
@@ -913,13 +929,14 @@ export function emailProviderWriteInProgress(): boolean {
   return providerWrites.getStore() === true;
 }
 
-/** What he reads when a write is blocked because an earlier one this turn is unconfirmed. */
-export const TURN_WRITE_BLOCKED = "Not attempted: an email change earlier in this message is unconfirmed, so nothing else was changed. Check Gmail first.";
+/** What he reads when a write is blocked because an earlier one this turn (email, calendar
+ *  or other) is unconfirmed. */
+export const TURN_WRITE_BLOCKED = "Not attempted: an earlier change in this message is unconfirmed, so nothing else was changed. Check that one first.";
 
 export function requireWritableEmailTurn(): void {
   if (currentEmailTurn()?.uncertain) {
     // This call attempted nothing: the earlier write is the uncertain one.
-    throw new EmailOperationError("An email write earlier in this turn is unconfirmed, so this one was not attempted. Use read-only tools to check its status.",
+    throw new EmailOperationError("An earlier write in this turn is unconfirmed, so this one was not attempted. Use read-only tools to check its status.",
       "write_blocked", {}, TURN_WRITE_BLOCKED);
   }
 }
@@ -949,13 +966,15 @@ export async function trackEmailProviderWrite<T>(operation: () => Promise<T>): P
 
 /** Acknowledge draft writes only after both the provider and SQLite accept them.
  * The partial unique index closes the restart window before a provider response.
- * No body, address or provider payload is copied to the evidence table. */
+ * No body, address or provider payload is copied to the evidence table. A short label
+ * (recipient addresses, subject) is held beside it only until the write settles. */
 export async function writeGmailDraft<T extends { data: { id?: string | null } }>(
   operation: () => Promise<T>,
   input: {
     rejected: string;
     unconfirmed: string;
     evidence: EmailOperationError["evidence"] & { account: string; recipient: string };
+    subject?: string | null;
   },
 ): Promise<T & { data: { id: string } }> {
   requireWritableEmailTurn();
@@ -988,6 +1007,14 @@ export async function writeGmailDraft<T extends { data: { id?: string | null } }
     noteEmailFailure(error);
     throw error;
   }
+  try {
+    const addresses = parseAddressList(recipient).map(item => item.email.toLowerCase()).join(", ");
+    db.prepare("INSERT INTO draft_write_labels (evidence_id, recipient, subject) VALUES (?, ?, ?)")
+      .run(id, addresses || null, input.subject?.replace(/\s+/g, " ").trim().slice(0, 80) || null);
+  } catch {
+    // The label only helps him recognise the write later. Nothing has been sent yet.
+    console.error("draft write: label not recorded.");
+  }
   activeDraftClaims.add(id);
   try {
     const result = await emailProviderWrite(operation, input);
@@ -996,12 +1023,14 @@ export async function writeGmailDraft<T extends { data: { id?: string | null } }
     const saved = db.prepare(`UPDATE draft_write_evidence SET status='completed', draft_id=?, observed_at=CURRENT_TIMESTAMP
       WHERE id=? AND status='pending'`).run(savedId, id);
     if (saved.changes !== 1) throw unknown(input.unconfirmed);
+    db.prepare("DELETE FROM draft_write_labels WHERE evidence_id = ?").run(id);
     return { ...result, data: { ...result.data, id: savedId } };
   } catch (cause) {
     const rejected = cause instanceof EmailOperationError && cause.reason === "provider_rejected";
     try {
       db.prepare("UPDATE draft_write_evidence SET status=?, observed_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'")
         .run(rejected ? "failed" : "uncertain", id);
+      if (rejected) db.prepare("DELETE FROM draft_write_labels WHERE evidence_id = ?").run(id);
     } catch {
       // The original pending claim remains blocking even when settlement fails.
     }

@@ -62,6 +62,7 @@ import { plainTextBody, stripSignature } from "./google/mail.js";
 import { collectAttachmentParts } from "./gmail_attachments.js";
 import { evaluateCommandSendGate } from "./security/command_send.js";
 import { assertTestSeam } from "./test_seam.js";
+import { createOnce, NO_RETRY } from "./calendar_writes.js";
 import { messageTime } from "./chat_history.js";
 import {
   definitelyRejectedWrite, emailOutcomeTime, writeGmailDraft, EmailOperationError,
@@ -1239,7 +1240,7 @@ export async function sendCreatedDraftNow(params: {
 
 type EventOutcome =
   | { ok: true; htmlLink: string | undefined }
-  | { ok: false; reason: "insert_failed" | "status_update_failed" | "missing_fields" };
+  | { ok: false; reason: "rejected" | "unconfirmed" | "unresolved" | "status_update_failed" | "missing_fields" };
 
 async function performEventInsert(action: PendingAction): Promise<EventOutcome> {
   if (
@@ -1250,30 +1251,43 @@ async function performEventInsert(action: PendingAction): Promise<EventOutcome> 
     return { ok: false, reason: "missing_fields" };
   }
   let htmlLink: string | undefined;
+  const attendees = parseEventAttendees(action.event_attendees).map(
+    (email) => ({ email }),
+  );
+  let calendar: ReturnType<typeof google.calendar>;
   try {
     const auth = await getGoogleClientFor(action.google_account);
-    const calendar = google.calendar({ version: "v3", auth });
-    const attendees = parseEventAttendees(action.event_attendees).map(
-      (email) => ({ email }),
-    );
-    const created = await calendar.events.insert({
+    calendar = google.calendar({ version: "v3", auth });
+  } catch (error) {
+    const errorType = error instanceof Error ? error.name : "UnknownError";
+    console.log(`Approval action ${action.id}: event insert not sent (${errorType})`);
+    return { ok: false, reason: "rejected" };
+  }
+  const title = action.event_title;
+  const start = action.event_start;
+  const end = action.event_end;
+  const result = await createOnce({
+    account: action.google_account,
+    start,
+    attendees: attendees.map((item) => item.email),
+    title,
+  }, () => calendar.events.insert({
       calendarId: "primary",
       requestBody: {
-        summary: action.event_title,
+        summary: title,
         description: action.event_description ?? undefined,
-        start: { dateTime: action.event_start, timeZone: "Asia/Kolkata" },
-        end: { dateTime: action.event_end, timeZone: "Asia/Kolkata" },
+        start: { dateTime: start, timeZone: "Asia/Kolkata" },
+        end: { dateTime: end, timeZone: "Asia/Kolkata" },
         attendees: attendees.length ? attendees : undefined,
       },
       sendUpdates: attendees.length ? "all" : "none",
-    });
-    htmlLink = created.data.htmlLink ?? undefined;
-  } catch (error) {
-    const errorType = error instanceof Error ? error.name : "UnknownError";
-    console.log(
-      `Approval action ${action.id}: event insert failed (${errorType})`,
-    );
-    return { ok: false, reason: "insert_failed" };
+    }, NO_RETRY));
+  if (result.kind === "created") {
+    htmlLink = result.value.data.htmlLink ?? undefined;
+  } else if (result.kind === "exists") {
+    htmlLink = result.htmlLink;
+  } else {
+    return { ok: false, reason: result.kind };
   }
   if (!transitionPendingAction(action.id, "pending", "created")) {
     console.log(
@@ -1294,12 +1308,14 @@ async function createEvent(ctx: Context, action: PendingAction): Promise<void> {
   });
   const outcome = await performEventInsert(action);
   if (!outcome.ok) {
-    const message =
-      outcome.reason === "insert_failed"
-        ? "Could not create the event. The approval is still pending; try again."
-        : outcome.reason === "status_update_failed"
-          ? "The event was created, but its approval status could not be updated."
-          : "Event data is incomplete; cannot create.";
+    const message = {
+      // Callback alerts are limited to 200 characters.
+      rejected: "Google Calendar didn't accept it, so nothing was created. The approval is still pending.",
+      unconfirmed: "Google Calendar didn't confirm it. It may or may not exist: check your calendar. I won't send it again while that's unresolved.",
+      unresolved: "An earlier attempt is unconfirmed and I don't see the event, so I haven't sent it again. Check your calendar; if it's missing, add it there.",
+      status_update_failed: "The event was created, but its approval status could not be updated.",
+      missing_fields: "Event data is incomplete; cannot create.",
+    }[outcome.reason];
     await ctx.answerCallbackQuery({ text: message, show_alert: true });
     return;
   }
@@ -1522,6 +1538,7 @@ export async function editAndSendPendingDraft(
           rejected: "Gmail rejected the recipient edit. The email wasn't sent.",
           unconfirmed: "Gmail didn't confirm the recipient edit. Read the current draft before any further action.",
           evidence: { draftId, account: action.google_account, recipient: to },
+          subject: action.subject,
         });
         recordEmailOutcome(`draft:update:${action.google_account}:${draftId}:${randomUUID()}`,
           `Updated the draft to ${outcomeRecipient(to)}${action.subject ? ` on '${oneLine(action.subject)}'` : ""}.`,

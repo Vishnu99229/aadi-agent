@@ -113,7 +113,8 @@ export function listSalesFactsFromTool(turn: Pick<ToolTurn, "confirmation">): st
   if (!merged) {
     return "There are no sales facts yet.";
   }
-  return `Show Vishnu this list as it is. Lines marked [added #N] are ones he added by chat and can remove; the rest come from docs/sales_facts.md.\n\n${merged}`;
+  // His own view renders this verbatim: a note about the list, never an instruction.
+  return `Lines marked [added #N] were added by chat and can be removed; the rest come from docs/sales_facts.md.\n\n${merged}`;
 }
 
 export function removeSalesFactFromTool(input: unknown, turn: Pick<ToolTurn, "confirmation">): string {

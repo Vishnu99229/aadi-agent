@@ -353,6 +353,7 @@ export async function createNewEmailDraft(params: {
     rejected: "Gmail rejected the new draft. No draft was created.",
     unconfirmed: "Gmail didn't confirm creation of the draft. Check Gmail before creating another.",
     evidence,
+    subject: params.subject,
   });
 
   recordEmailOutcome(`draft:create:${params.account.id}:${result.data.id}`,
@@ -435,6 +436,7 @@ export async function createThreadReplyDraft(params: {
     rejected: "Gmail rejected the reply draft. No draft was created.",
     unconfirmed: "Gmail didn't confirm creation of the reply draft. Read the thread before creating another.",
     evidence,
+    subject: params.subject,
   });
 
   recordEmailOutcome(`draft:create:${params.account.id}:${result.data.id}`,

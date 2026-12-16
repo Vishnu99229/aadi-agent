@@ -22,6 +22,10 @@ import { holdForVoiceNote, postCard, type VoiceCard } from "./voice_cards.js";
  * 'released' when he says nothing was saved. Every check and every decision is recorded
  * (draft_write_checks, draft_write_reconciliations). No row is expired, replayed or
  * released by code. A row this process is still attempting is never offered.
+ *
+ * A candidate is only ever "possible": timing and target fit, nothing proves it. A draft
+ * the evidence rules out is not offered, a cut-short search says so, and only the newest
+ * check of a write can settle it.
  */
 
 interface UnresolvedWrite {
@@ -39,16 +43,26 @@ interface GmailEvidence {
   checked_at: string;
   attempted_at: string;
   operation: "created" | "updated";
-  /** Drafts whose thread or recipients match the write's target (created). */
+  /** Drafts that fit the write's target and were saved after the attempt (created). */
   matches?: Array<{ draft_id: string; saved_at: string | null; after_attempt: boolean }>;
-  /** How many of the latest drafts were compared (created). */
+  /** How many drafts were compared (created). */
   scanned?: number;
+  /** Same target but saved before the attempt or under another subject: not offered. */
+  ruledOut?: number;
+  /** Not every draft was read, so finding nothing proves less. */
+  incomplete?: boolean;
   /** The draft the update was for (updated). */
   draft?: { draft_id: string; exists: boolean; saved_at: string | null; after_attempt: boolean };
 }
 
 const MAX_CARDS = 5;
-const SCANNED_DRAFTS = 25;
+const SHOWN_CANDIDATES = 3;
+const PAGE_DRAFTS = 25;
+const PAGES_PER_WRITE = 2;
+/** Draft reads for one check, across every card, and when it stops reading. */
+const READS_PER_CHECK = 40;
+const READ_WINDOW_MS = 30_000;
+const GMAIL_READ = { timeout: 8_000, retry: false } as const;
 /** Clock slack between this machine and Gmail when comparing times. */
 const SKEW_MS = 60_000;
 
@@ -99,8 +113,32 @@ function draftTargets(message: gmail_v1.Schema$Message | undefined): string[] {
   return keys;
 }
 
+interface WriteLabel { recipient: string | null; subject: string | null }
+
+/** Shown on the card and not stored with the evidence. */
+interface DraftDisplay { to: string; subject: string }
+
+interface ReadBudget { reads: number; until: number }
+
+function writeLabel(id: string): WriteLabel {
+  return db.prepare("SELECT recipient, subject FROM draft_write_labels WHERE evidence_id = ?").get(id) as WriteLabel | undefined
+    ?? { recipient: null, subject: null };
+}
+
+/** A header as he would read it; "" when it can't be decoded here. */
+function readable(value: string): string {
+  const decoded = value.replace(/=\?utf-8\?b\?([^?]*)\?=\s*/gi, (_, data: string) => Buffer.from(data, "base64").toString("utf8"));
+  return decoded.includes("=?") ? "" : decoded.replace(/\s+/g, " ").trim().slice(0, 80);
+}
+
+function displayOf(message: gmail_v1.Schema$Message | undefined): DraftDisplay {
+  return { to: readable(header(message, "to")), subject: readable(header(message, "subject")) };
+}
+
 /** Reads Gmail for one write. Throws when Gmail can't be read: no evidence, no card. */
-async function gmailEvidence(row: UnresolvedWrite): Promise<GmailEvidence> {
+async function gmailEvidence(row: UnresolvedWrite, label: WriteLabel, budget: ReadBudget):
+  Promise<{ evidence: GmailEvidence; shown: Map<string, DraftDisplay> }> {
+  const shown = new Map<string, DraftDisplay>();
   const account = await getGoogleAccount(row.account as GoogleAccountId);
   const gmail = gmailClient(account);
   const attempted = sqliteTime(row.observed_at);
@@ -108,25 +146,50 @@ async function gmailEvidence(row: UnresolvedWrite): Promise<GmailEvidence> {
   const base = { checked_at: new Date().toISOString(), attempted_at: new Date(attempted).toISOString(), operation: row.operation };
   if (row.operation === "updated" && row.draft_id) {
     try {
-      const draft = await gmail.users.drafts.get({ userId: "me", id: row.draft_id, format: "metadata" });
+      budget.reads -= 1;
+      const draft = await gmail.users.drafts.get({ userId: "me", id: row.draft_id, format: "metadata" }, GMAIL_READ);
       const saved = gmailTime(draft.data.message?.internalDate);
-      return { ...base, draft: { draft_id: row.draft_id, exists: true, saved_at: saved, after_attempt: after(saved) } };
+      shown.set(row.draft_id, displayOf(draft.data.message));
+      return { evidence: { ...base, draft: { draft_id: row.draft_id, exists: true, saved_at: saved, after_attempt: after(saved) } }, shown };
     } catch (error) {
       const status = Number((error as { code?: unknown; response?: { status?: unknown } })?.response?.status ?? (error as { code?: unknown })?.code);
-      if (status === 404) return { ...base, draft: { draft_id: row.draft_id, exists: false, saved_at: null, after_attempt: false } };
+      if (status === 404) return { evidence: { ...base, draft: { draft_id: row.draft_id, exists: false, saved_at: null, after_attempt: false } }, shown };
       throw error;
     }
   }
-  const listed = await gmail.users.drafts.list({ userId: "me", maxResults: SCANNED_DRAFTS });
+  // Searching by recipient reaches past the latest page; the target hash still decides.
+  const q = label.recipient ? label.recipient.split(", ").map(address => `to:${address}`).join(" ") : undefined;
   const matches: NonNullable<GmailEvidence["matches"]> = [];
-  for (const item of listed.data.drafts ?? []) {
-    if (!item.id) continue;
-    const draft = await gmail.users.drafts.get({ userId: "me", id: item.id, format: "metadata" });
-    if (!draftTargets(draft.data.message).includes(row.target_hash)) continue;
-    const saved = gmailTime(draft.data.message?.internalDate);
-    matches.push({ draft_id: item.id, saved_at: saved, after_attempt: after(saved) });
+  let scanned = 0;
+  let ruledOut = 0;
+  let incomplete = false;
+  let pageToken: string | undefined;
+  for (let page = 0; page < PAGES_PER_WRITE; page += 1) {
+    const listed = await gmail.users.drafts.list({ userId: "me", maxResults: PAGE_DRAFTS, q, pageToken }, GMAIL_READ);
+    for (const item of listed.data.drafts ?? []) {
+      if (!item.id) continue;
+      if (budget.reads <= 0 || Date.now() > budget.until) {
+        incomplete = true;
+        break;
+      }
+      budget.reads -= 1;
+      const draft = await gmail.users.drafts.get({ userId: "me", id: item.id, format: "metadata" }, GMAIL_READ);
+      scanned += 1;
+      if (!draftTargets(draft.data.message).includes(row.target_hash)) continue;
+      const saved = gmailTime(draft.data.message?.internalDate);
+      const display = displayOf(draft.data.message);
+      const otherSubject = Boolean(label.subject && display.subject) && label.subject!.toLowerCase() !== display.subject.toLowerCase();
+      if (!after(saved) || otherSubject) {
+        ruledOut += 1;
+        continue;
+      }
+      shown.set(item.id, display);
+      matches.push({ draft_id: item.id, saved_at: saved, after_attempt: true });
+    }
+    pageToken = listed.data.nextPageToken ?? undefined;
+    if (incomplete || !pageToken) break;
   }
-  return { ...base, matches, scanned: listed.data.drafts?.length ?? 0 };
+  return { evidence: { ...base, matches, scanned, ruledOut, incomplete: incomplete || Boolean(pageToken) }, shown };
 }
 
 function ist(iso: string | null | undefined): string {
@@ -138,31 +201,42 @@ function day(iso: string): string {
 }
 
 /** The card: what was attempted, what Gmail shows, and his choices. Code's words only. */
-function cardFor(checkId: number, row: UnresolvedWrite, evidence: GmailEvidence): { text: string; keyboard: InlineKeyboard } {
+function cardFor(checkId: number, row: UnresolvedWrite, evidence: GmailEvidence, label: WriteLabel, shown: Map<string, DraftDisplay>):
+  { text: string; keyboard: InlineKeyboard } {
   const what = row.operation === "created" ? "draft creation" : "draft update";
+  const live = row.draft_id ? shown.get(row.draft_id) : undefined;
+  const to = label.recipient ?? live?.to;
+  const subject = label.subject ?? live?.subject;
   const lines = [
     `Unresolved ${what} · ${row.account} mailbox · attempted ${day(evidence.attempted_at)} at ${ist(evidence.attempted_at)}`,
+    to || subject ? `To: ${to || "not recorded"} · Subject: ${subject || "not recorded"}` : "Its recipient and subject weren't recorded.",
+    ...(row.draft_id ? [`Draft id: ${row.draft_id}`] : []),
     `What Gmail shows (checked ${ist(evidence.checked_at)}):`,
   ];
   const keyboard = new InlineKeyboard();
   if (evidence.draft) {
     const { exists, saved_at, after_attempt } = evidence.draft;
-    lines.push(exists
-      ? `- The draft exists. Gmail last saved it at ${ist(saved_at)}, ${after_attempt ? "after" : "before"} the attempt.`
-      : "- The draft no longer exists in Gmail.");
-    if (exists) keyboard.text("The update went through", `dwr:${checkId}:s:0`).row();
+    lines.push(!exists
+      ? "- The draft no longer exists in Gmail, so I can't tell whether the update landed."
+      : after_attempt
+        ? `- The draft was last saved at ${ist(saved_at)}, after the attempt. That fits, but doesn't prove this update saved it.`
+        : `- The draft was last saved at ${ist(saved_at)}, before the attempt, so the update doesn't appear to have landed.`);
+    if (exists && after_attempt) keyboard.text("Treat the update as saved", `dwr:${checkId}:s:0`).row();
   } else {
     const matches = evidence.matches ?? [];
-    if (matches.length === 0) {
-      lines.push(`- No draft to this ${row.operation === "created" ? "thread or recipient" : "target"} among your ${evidence.scanned ?? 0} latest drafts.`);
-    }
-    matches.slice(0, 3).forEach((match, index) => {
-      lines.push(`- Draft ${index + 1}: saved at ${ist(match.saved_at)}, ${match.after_attempt ? "after" : "before"} the attempt.`);
-      keyboard.text(`Draft ${index + 1} is the one`, `dwr:${checkId}:s:${index}`).row();
+    matches.slice(0, SHOWN_CANDIDATES).forEach((match, index) => {
+      const display = shown.get(match.draft_id);
+      lines.push(`- Possible draft ${index + 1}: to ${display?.to || "unknown"}, "${display?.subject || "no readable subject"}", saved ${ist(match.saved_at)} (${match.draft_id}).`);
+      keyboard.text(`Use possible draft ${index + 1}`, `dwr:${checkId}:s:${index}`).row();
     });
+    if (matches.length > 0) lines.push("A possible match shares the recipient or thread and was saved after the attempt. That is not proof.");
+    else lines.push(`- I found no matching draft in the ${evidence.scanned ?? 0} I read. That isn't proof that nothing was saved.`);
+    if (matches.length > SHOWN_CANDIDATES) lines.push(`- ${matches.length - SHOWN_CANDIDATES} more possible drafts aren't shown. Check Gmail.`);
+    if (evidence.ruledOut) lines.push(`- Not offered: ${evidence.ruledOut} with the same target, saved before the attempt or under another subject.`);
+    if (evidence.incomplete) lines.push("- The search was cut short: there are drafts I didn't read.");
   }
-  keyboard.text(row.operation === "created" ? "Nothing was saved" : "The update didn't land", `dwr:${checkId}:r`);
-  lines.push("", "Nothing changes until you tap. Settling it lets me write to this draft or recipient again.");
+  keyboard.text(row.operation === "created" ? "I checked: nothing was saved" : "I checked: the update didn't land", `dwr:${checkId}:r`);
+  lines.push("", "Nothing changes until you tap. Check Gmail if unsure: clearing this lets me write again, which can duplicate a draft that was saved.");
   return { text: lines.join("\n"), keyboard };
 }
 
@@ -185,10 +259,16 @@ export async function checkUnresolvedDraftWrites(
   const chatId = turn.confirmation.chatId;
   let posted = 0;
   let unread = 0;
+  let reached = 0;
+  const budget: ReadBudget = { reads: READS_PER_CHECK, until: Date.now() + READ_WINDOW_MS };
   for (const row of rows.slice(0, MAX_CARDS)) {
+    if (budget.reads <= 0 || Date.now() > budget.until) break;
+    reached += 1;
+    const label = writeLabel(row.id);
     let evidence: GmailEvidence;
+    let shown: Map<string, DraftDisplay>;
     try {
-      evidence = await gmailEvidence(row);
+      ({ evidence, shown } = await gmailEvidence(row, label, budget));
     } catch (error) {
       const errorType = error instanceof Error ? error.name : "UnknownError";
       console.error(`draft reconciliation: Gmail read failed (${errorType}) for ${row.id}.`);
@@ -197,7 +277,7 @@ export async function checkUnresolvedDraftWrites(
     }
     const checkId = Number(db.prepare(`INSERT INTO draft_write_checks (evidence_id, evidence_json) VALUES (?, ?)`)
       .run(row.id, JSON.stringify(evidence)).lastInsertRowid);
-    const { text, keyboard } = cardFor(checkId, row, evidence);
+    const { text, keyboard } = cardFor(checkId, row, evidence, label, shown);
     const card: VoiceCard = {
       text, caption: text, keyboard, wholeText: true,
       onPosted: (messageId) => {
@@ -214,9 +294,11 @@ export async function checkUnresolvedDraftWrites(
     } catch (error) {
       const errorType = error instanceof Error ? error.name : "UnknownError";
       console.error(`draft reconciliation: card failed (${errorType}) for ${row.id}.`);
+      // A check he never saw must not retire the card he can still see.
+      db.prepare("DELETE FROM draft_write_checks WHERE id = ?").run(checkId);
     }
   }
-  const more = rows.length > MAX_CARDS ? ` ${rows.length - MAX_CARDS} more remain; ask again after settling these.` : "";
+  const more = rows.length > reached ? ` ${rows.length - reached} more remain; ask again after settling these.` : "";
   if (posted === 0) {
     return failedAction(`No card posted: Gmail couldn't be read or the card failed for every unresolved write (${unread} unread). Nothing was settled.`,
       "I couldn't check Gmail for the unresolved draft writes just now, so nothing was settled. Try again shortly.");
@@ -230,7 +312,8 @@ export async function checkUnresolvedDraftWrites(
 /**
  * His tap on a reconciliation card (dwr:<check>:s:<match> or dwr:<check>:r). Owner-only by
  * the bot's middleware. Settles the row from the evidence that card showed, once, only if
- * it is still unresolved and not being attempted, and records the decision.
+ * no newer check replaced it and the write is still unresolved and not being attempted,
+ * and records the decision.
  */
 export async function handleDraftReconciliationCallback(ctx: Context): Promise<void> {
   await ctx.answerCallbackQuery().catch(() => undefined);
@@ -244,10 +327,15 @@ export async function handleDraftReconciliationCallback(ctx: Context): Promise<v
   } else {
     const evidence = JSON.parse(check.evidence_json) as GmailEvidence;
     const release = match[3] === "r";
-    const picked = release ? undefined : evidence.draft?.exists ? evidence.draft.draft_id : evidence.matches?.[Number(match[2])]?.draft_id;
+    // Only a candidate saved after the attempt can be what the attempt produced.
+    const candidate = evidence.draft ? (evidence.draft.exists ? evidence.draft : undefined) : evidence.matches?.[Number(match[2])];
+    const picked = release || !candidate?.after_attempt ? undefined : candidate.draft_id;
     text = db.transaction((): string => {
       const row = db.prepare("SELECT status FROM draft_write_evidence WHERE id = ?").get(check.evidence_id) as { status: string } | undefined;
       if (!row || (row.status !== "pending" && row.status !== "uncertain")) return "Already settled earlier. Nothing changed.";
+      if (db.prepare("SELECT 1 FROM draft_write_checks WHERE evidence_id = ? AND id > ? LIMIT 1").get(check.evidence_id, check.id)) {
+        return "A newer check replaced that card. Use the latest one, or ask me to check again.";
+      }
       if (draftClaimInProgress(check.evidence_id)) return "That write is being attempted right now. Nothing changed.";
       if (!release && !picked) return "That choice no longer matches what Gmail showed. Nothing changed.";
       const decision = release ? "released" : "completed";
@@ -259,10 +347,11 @@ export async function handleDraftReconciliationCallback(ctx: Context): Promise<v
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(check.evidence_id, row.status, decision, picked ?? null, check.evidence_json,
           ctx.chat?.id ?? check.card_chat_id, messageId ?? check.card_message_id, ctx.from!.id);
+      db.prepare("DELETE FROM draft_write_labels WHERE evidence_id = ?").run(check.evidence_id);
       console.log(`draft reconciliation: ${check.evidence_id} ${row.status} -> ${decision} by owner`);
       return release
-        ? "Settled: recorded that nothing was saved. I can write to this draft or recipient again."
-        : "Settled: recorded the draft as saved. I can write to this draft or recipient again.";
+        ? "Settled on your check: recorded that nothing was saved. I can write to this draft or recipient again."
+        : "Settled on your choice: recorded that draft as the result. I can write to this draft or recipient again.";
     }).immediate();
   }
   await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => undefined);

@@ -13,7 +13,8 @@ import {
 } from "./security/send_approval.js";
 import { routeMiss, type PreRouteResult } from "./pre_route.js";
 import { assertTestSeam } from "./test_seam.js";
-import { confirmAction, declined, failedAction, noChange, toolOutcome } from "./receipt.js";
+import { confirmAction, declined, failedAction, noChange, toolOutcome, unconfirmedAction } from "./receipt.js";
+import { beforeSending, calendarWriteFailure, NO_RETRY, rejectionReason } from "./calendar_writes.js";
 import { askOwner, holdForOwnerChoice } from "./email_outcomes.js";
 
 const TIME_ZONE = "Asia/Kolkata";
@@ -676,7 +677,15 @@ export async function changeMeetingAttendees(input: MeetingAttendeeChange): Prom
     const without = next.filter((item) => item.resource || item.email !== matched[0]!.email);
     next = without.some((item) => item.email === person.email) ? without : [...without, { ...person, resource: false }];
   }
-  const updated = await tryUpdateEventAttendees({
+  return tryUpdateEventAttendees({
+    // The meeting in focus takes the new guests only once Google has accepted them.
+    applied: () => focusBookedMeeting(input.chatId, {
+      eventId: booked.eventId,
+      accountId: booked.accountId,
+      title: booked.title,
+      startIso: booked.startIso,
+      attendees: next.filter((person) => !person.resource),
+    }, now),
     event: {
       accountId: booked.accountId,
       eventId: booked.eventId,
@@ -689,16 +698,6 @@ export async function changeMeetingAttendees(input: MeetingAttendeeChange): Prom
     notify: input.notify,
     confirmation: input.confirmation,
   });
-  if (updated.kind === "handled") {
-    focusBookedMeeting(input.chatId, {
-      eventId: booked.eventId,
-      accountId: booked.accountId,
-      title: booked.title,
-      startIso: booked.startIso,
-      attendees: next.filter((person) => !person.resource),
-    }, now);
-  }
-  return updated;
 }
 
 async function currentAttendees(
@@ -746,6 +745,8 @@ interface AttendeeUpdate {
   previousEmails?: readonly string[];
   notify?: NotifyChoice;
   confirmation: { chatId: number; messageId: number } | undefined;
+  /** Runs once the change is on the event. */
+  applied?: () => void;
 }
 
 export async function updateEventAttendees(input: AttendeeUpdate): Promise<string> {
@@ -769,21 +770,37 @@ async function tryUpdateEventAttendees(input: AttendeeUpdate): Promise<PreRouteR
   const removed = before.filter((email) => !expected.includes(email)).length;
   if (added === 0 && removed === 0) {
     const text = `Updated ${input.event.title}. Attendees: ${expected.join(", ")}. The guest list was already that.`;
+    input.applied?.();
     return { kind: "handled", text: noChange(text, `No change: ${input.event.title} already has exactly those guests.`) };
   }
   const policy = chooseSendUpdates(input.notify ?? "default", added, removed);
+  const resource = `calendar_event:${input.event.accountId}:${input.event.eventId}`;
+  const updated = `Updated ${input.event.title}. Attendees: ${expected.join(", ")}.`;
   try {
     if (testHooks.patch) {
       await testHooks.patch({ event: input.event, attendees: next, sendUpdates: policy.mode });
     } else {
-      const calendar = await calendarFor(input.event.accountId);
+      const calendar = await beforeSending(() => calendarFor(input.event.accountId));
       await calendar.events.patch({
         calendarId: "primary",
         eventId: input.event.eventId,
         sendUpdates: policy.mode,
         requestBody: { attendees: next },
-      });
+      }, NO_RETRY);
     }
+  } catch (error) {
+    const failure = calendarWriteFailure(error);
+    const errorType = error instanceof Error ? error.name : "UnknownError";
+    console.log(`calendar attendee update ${failure.kind} (${errorType})`);
+    if (failure.kind === "unconfirmed") {
+      const line = `Outcome unknown: Google Calendar didn't confirm the guest change to ${input.event.title}. Check the guest list before asking again.`;
+      return { kind: "handled", text: unconfirmedAction(`Not confirmed: ${line} Do not say it did or didn't change.`, line, resource) };
+    }
+    const text = `Not changed: ${rejectionReason(failure)}. Nothing was changed on ${input.event.title}.`;
+    return { kind: "handled", text: failedAction(text, text, resource) };
+  }
+  // Google accepted the change. The read-back only checks it, and can't undo that.
+  try {
     const echoed = testHooks.getAttendees
       ? await testHooks.getAttendees(input.event)
       : (await (await calendarFor(input.event.accountId)).events.get({
@@ -794,15 +811,20 @@ async function tryUpdateEventAttendees(input: AttendeeUpdate): Promise<PreRouteR
     const missing = expected.filter((email) => !got.has(email));
     const stillThere = before.filter((email) => !expected.includes(email) && got.has(email));
     if (missing.length > 0 || stillThere.length > 0) {
-      return routeMiss(`Not changed: Google Calendar did not confirm the attendee list for ${input.event.title}.`, { scope: "read_only" });
+      const line = `Outcome unclear: Google Calendar accepted the guest change to ${input.event.title}, but the event doesn't show the expected list. Check it.`;
+      return { kind: "handled", text: unconfirmedAction(`Not confirmed: ${line}`, line, resource) };
     }
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
-    console.log(`calendar attendee update failed (${errorType})`);
-    return routeMiss(`Not changed: Google Calendar refused the update to ${input.event.title}.`, { scope: "read_only" });
+    console.log(`calendar attendee read-back failed (${errorType})`);
+    const unchecked = `${updated} I couldn't re-read the event to double-check.`;
+    confirmAction(unchecked, resource);
+    input.applied?.();
+    return { kind: "handled", text: `${unchecked} ${policy.note}` };
   }
-  confirmAction(`Updated ${input.event.title}. Attendees: ${expected.join(", ")}.`);
-  return { kind: "handled", text: `Updated ${input.event.title}. Attendees: ${expected.join(", ")}. ${policy.note}` };
+  confirmAction(updated, resource);
+  input.applied?.();
+  return { kind: "handled", text: `${updated} ${policy.note}` };
 }
 
 function istYmd(value: Date): string {
@@ -921,17 +943,29 @@ async function deleteEvent(event: OwnerCalendarEvent): Promise<void> {
     await testHooks.delete(event);
     return;
   }
-  const accounts = await loadGoogleAccounts();
-  const account = accounts.find((item) => item.id === event.accountId);
-  if (!account) {
-    throw new Error(`No ${event.accountId} Google account is connected.`);
-  }
-  const calendar = google.calendar({ version: "v3", auth: account.client });
+  const calendar = await beforeSending(() => connectedCalendar(event.accountId));
   await calendar.events.delete({
     calendarId: "primary",
     eventId: event.eventId,
     sendUpdates: event.attendeeCount > 0 ? "all" : "none",
-  });
+  }, NO_RETRY);
+}
+
+async function connectedCalendar(accountId: GoogleAccountId) {
+  const accounts = await loadGoogleAccounts();
+  const account = accounts.find((item) => item.id === accountId);
+  if (!account) {
+    throw new Error(`No ${accountId} Google account is connected.`);
+  }
+  return google.calendar({ version: "v3", auth: account.client });
+}
+
+/** A 403 for the account's scope, by Google's own reason: the write never happened. */
+function missingWriteScope(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  const failure = calendarWriteFailure(error);
+  if (failure.kind === "rejected" && failure.status === 403) return /insufficient/i.test(message);
+  return /insufficientPermissions/.test(message);
 }
 
 export async function deleteOwnerCalendarEvent(input: {
@@ -979,14 +1013,24 @@ export async function deleteOwnerCalendarEvent(input: {
   try {
     await deleteEvent(event);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const forbidden = /403|insufficient|insufficientPermissions/i.test(message);
-    if (forbidden && event.accountId === "personal") {
+    if (missingWriteScope(error) && event.accountId === "personal") {
       return declined("Not deleted: the personal calendar is read-only. Delete it in Google Calendar, or add calendar.events to personal (needs re-auth).", "Not deleted: the personal calendar is read-only. Delete it in Google Calendar, or add calendar.events to personal (needs re-auth).");
     }
+    const failure = calendarWriteFailure(error);
     const errorType = error instanceof Error ? error.name : "UnknownError";
-    console.log(`delete_calendar_event: delete failed (${errorType})`);
-    return failedAction("Not deleted: Google Calendar refused the delete. Nothing was changed.", "Not deleted: Google Calendar refused the delete. Nothing was changed.");
+    console.log(`delete_calendar_event: delete ${failure.kind} (${errorType})`);
+    const where = `${event.title} on ${formatEventDate(event.start)}`;
+    const resource = `calendar_event:${event.accountId}:${event.eventId}`;
+    if (failure.kind === "gone") {
+      const text = `Not deleted now: ${where} is no longer on the calendar.`;
+      return noChange(text, text, resource);
+    }
+    if (failure.kind === "unconfirmed") {
+      const line = `Outcome unknown: Google Calendar didn't confirm deleting ${where}. It may or may not be deleted; check your calendar.`;
+      return unconfirmedAction(`Not confirmed: ${line} Do not say it was or wasn't deleted.`, line, resource);
+    }
+    const text = `Not deleted: ${rejectionReason(failure)}. Nothing was changed.`;
+    return failedAction(text, text, resource);
   }
   const deleted = `Deleted event: ${event.title} on ${formatEventDate(event.start)}.`;
   confirmAction(deleted);
@@ -1092,13 +1136,13 @@ async function applyAttendeePatch(
     }
     return;
   }
-  const calendar = await workCalendar();
+  const calendar = await beforeSending(() => workCalendar());
   const patched = await calendar.events.patch({
     calendarId: "primary",
     eventId: event.eventId,
     sendUpdates: "all",
     requestBody: { attendees },
-  });
+  }, NO_RETRY);
   const currentAttendees = patched.data.attendees || [];
   if (!hasAttendeeEmail(currentAttendees, email)) {
     throw new Error(PATCH_APPLY_ERROR);
@@ -1117,7 +1161,11 @@ async function patchAttendeesWithRetry(
   try {
     await applyAttendeePatch(event, attendees, email);
   } catch (error) {
-    if (!recentlyCreated) {
+    // Sent again only when the answer shows it did not apply: a repeat of one that
+    // may have applied could invite twice.
+    const notApplied = (error instanceof Error && error.message === PATCH_APPLY_ERROR) ||
+      calendarWriteFailure(error).kind !== "unconfirmed";
+    if (!recentlyCreated || !notApplied) {
       throw error;
     }
     console.log(`add_calendar_attendee: retrying patch eventId=${event.eventId}`);
@@ -1197,9 +1245,18 @@ export async function addOwnerCalendarAttendee(input: {
       createdWithin(loaded.created, RECENT_EVENT_MS),
     );
   } catch (error) {
+    const failure = calendarWriteFailure(error);
     const errorType = error instanceof Error ? error.name : "UnknownError";
-    console.log(`add_calendar_attendee: patch failed (${errorType})`);
-    return failedAdd(email, event.title, error);
+    console.log(`add_calendar_attendee: patch ${failure.kind} (${errorType})`);
+    // Google answered with the event and the guest isn't on it.
+    if (error instanceof Error && error.message === PATCH_APPLY_ERROR) return failedAdd(email, event.title, error);
+    const resource = `calendar_event:${event.accountId}:${event.eventId}`;
+    if (failure.kind === "unconfirmed") {
+      const line = `Outcome unknown: Google Calendar didn't confirm adding ${email} to ${event.title}. Check the guest list before asking again.`;
+      return unconfirmedAction(`Not confirmed: ${line} Do not say they were or weren't added.`, line, resource);
+    }
+    const text = `Not added: ${rejectionReason(failure)}. Nothing was changed.`;
+    return failedAction(text, text, resource);
   }
   console.log(`add_calendar_attendee: patched eventId=${event.eventId}`);
   confirmAction(`Added ${email} to ${event.title}.`);
@@ -1211,12 +1268,7 @@ async function moveEvent(event: OwnerCalendarEvent, startIso: string, endIso: st
     await testHooks.move(event, startIso, endIso);
     return;
   }
-  const accounts = await loadGoogleAccounts();
-  const account = accounts.find((item) => item.id === event.accountId);
-  if (!account) {
-    throw new Error(`No ${event.accountId} Google account is connected.`);
-  }
-  const calendar = google.calendar({ version: "v3", auth: account.client });
+  const calendar = await beforeSending(() => connectedCalendar(event.accountId));
   await calendar.events.patch({
     calendarId: "primary",
     eventId: event.eventId,
@@ -1225,7 +1277,7 @@ async function moveEvent(event: OwnerCalendarEvent, startIso: string, endIso: st
       start: { dateTime: startIso, timeZone: TIME_ZONE },
       end: { dateTime: endIso, timeZone: TIME_ZONE },
     },
-  });
+  }, NO_RETRY);
 }
 
 /** Moves one matched event, keeping its length unless he gave an end. */
@@ -1286,16 +1338,27 @@ export async function moveOwnerCalendarEvent(input: {
   if (!Number.isFinite(newEnd.getTime()) || newEnd.getTime() <= newStart.getTime()) {
     return declined("Not moved: I couldn't work out when it should end. Ask Vishnu for the end time.");
   }
+  const resource = `calendar_event:${event.accountId}:${event.eventId}`;
+  // Already there (an earlier attempt that did apply, or nothing to do): guests aren't told again.
+  if (new Date(event.start).getTime() === newStart.getTime() && new Date(event.end ?? "").getTime() === newEnd.getTime()) {
+    const text = `Not moved: ${event.title} is already at that time.`;
+    return noChange(text, text, resource);
+  }
   try {
     await moveEvent(event, newStart.toISOString(), newEnd.toISOString());
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (/403|insufficient/i.test(message) && event.accountId === "personal") {
+    if (missingWriteScope(error) && event.accountId === "personal") {
       return declined("Not moved: the personal calendar is read-only. Move it in Google Calendar, or add calendar.events to personal (needs re-auth).", "Not moved: the personal calendar is read-only. Move it in Google Calendar, or add calendar.events to personal (needs re-auth).");
     }
+    const failure = calendarWriteFailure(error);
     const errorType = error instanceof Error ? error.name : "UnknownError";
-    console.log(`move_event: patch failed (${errorType})`);
-    return failedAction("Not moved: Google Calendar refused it. Nothing was changed.", "Not moved: Google Calendar refused it. Nothing was changed.");
+    console.log(`move_event: patch ${failure.kind} (${errorType})`);
+    if (failure.kind === "unconfirmed") {
+      const line = `Outcome unknown: Google Calendar didn't confirm moving ${event.title}. It may or may not have moved; check your calendar.`;
+      return unconfirmedAction(`Not confirmed: ${line} Do not say it did or didn't move.`, line, resource);
+    }
+    const text = `Not moved: ${rejectionReason(failure)}. Nothing was changed.`;
+    return failedAction(text, text, resource);
   }
   const clock = new Intl.DateTimeFormat("en-GB", {
     timeZone: TIME_ZONE,

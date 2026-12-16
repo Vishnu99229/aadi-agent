@@ -1859,6 +1859,13 @@ db.exec(`
     decided_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   );
   CREATE INDEX IF NOT EXISTS idx_draft_reconciliations_evidence ON draft_write_reconciliations(evidence_id);
+  -- What he needs to recognise an unresolved draft write: recipient addresses and a short
+  -- subject. Deleted as soon as the write settles; never a body.
+  CREATE TABLE IF NOT EXISTS draft_write_labels (
+    evidence_id TEXT PRIMARY KEY,
+    recipient TEXT,
+    subject TEXT
+  );
   CREATE TABLE IF NOT EXISTS draft_write_checks (
     id INTEGER PRIMARY KEY,
     evidence_id TEXT NOT NULL,
@@ -7157,6 +7164,12 @@ export function markCommandSendUnconfirmed(key: string): void {
   db.prepare(
     "UPDATE command_sends SET status = 'unconfirmed' WHERE idem_key = ? AND status IN ('sending', 'awaiting_approval')",
   ).run(key);
+}
+
+/** Removes a claim whose outcome was settled from the provider's own record (an
+ *  unconfirmed calendar create found on the calendar). */
+export function dropCommandSend(key: string): void {
+  db.prepare("DELETE FROM command_sends WHERE idem_key = ?").run(key);
 }
 
 /** Gmail (or Calendar) refused it and nothing exists, so the same command may try

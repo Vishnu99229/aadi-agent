@@ -64,5 +64,6 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
         ? values.duration_minutes
         : undefined,
     confirmation: turn.confirmation,
+    ownerText: turn.userText,
   });
 }
