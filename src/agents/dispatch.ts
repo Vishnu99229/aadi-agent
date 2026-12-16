@@ -1,4 +1,4 @@
-import { validArguments } from "../turn_decision.js";
+import { callRole, validArguments } from "../turn_decision.js";
 import type { JsonSchema } from "./types.js";
 import { beginDiscard, checkpointDiscard, discardTurnOrigin, noteDiscardException } from "../discard_evidence.js";
 import { repliedToSentEmail } from "../sent_email_reference.js";
@@ -97,6 +97,9 @@ export interface ToolOutcome {
   ownerQuestions?: readonly OwnerQuestion[];
   /** A verified read the caller marked owner-facing (showOwnerView). Never a receipt. */
   ownerViews?: readonly DraftReadView[];
+  /** The call was a terminal report he asked to see (turn_decision.callRole), not a
+   *  lookup. Delegated reporting reads this; it carries no evidence of an effect. */
+  report?: true;
 }
 
 type ToolInterceptor = (call: ToolCall, turn: ToolTurn) => string | undefined;
@@ -562,6 +565,7 @@ async function runCall(
     if (choices.length) (ctx.awaitingChoice ??= new Map()).set(call.name, choices);
   }
   if (observation.views?.length && toolSucceeded(outcome.status)) outcome.ownerViews = observation.views;
+  if (callRole(call.name, turn.displayRead === true) === "report") outcome.report = true;
   if (observation.failure?.reason === "write_unconfirmed") outcome.status = "uncertain";
   if (outcome.status === "uncertain") ctx.emailTurn.uncertain = true;
   const ok = toolSucceeded(outcome.status);

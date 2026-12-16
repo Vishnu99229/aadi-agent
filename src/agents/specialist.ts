@@ -11,7 +11,7 @@ import { validateSchema } from "./schema.js";
 import { capsForTask, goalLimits, goalMeter } from "./goal_policy.js";
 import { recordGoalRun, taskDependents } from "./store.js";
 import { validOwnerQuestion } from "../email_outcomes.js";
-import { terminalOperation } from "../turn_decision.js";
+import { callRole } from "../turn_decision.js";
 import { getAgentModelSetting, isReasoningTier, resolveAgentModel } from "../models/agent_models.js";
 import { getModel } from "../models/registry.js";
 import { recordAgentRun } from "../metrics.js";
@@ -800,9 +800,9 @@ export class LocalSpecialist implements AgentHandle {
       input: request.input,
       execution: "client",
     };
-    // A read capability that is itself a report (read_draft) and that no later step of
-    // the job consumes was asked for to be seen. One a dependent step uses stays internal.
-    const shown = tool.effect === "read" && terminalOperation(tool.name) && !!env.grant?.confirmation &&
+    // The shared rule (callRole): a report capability (read_draft) that no later step of
+    // the job consumes was asked for to be seen. One a dependent step uses is a lookup.
+    const shown = !!env.grant?.confirmation && callRole(tool.name, true) === "report" &&
       taskDependents(request.taskId).length === 0;
     const outcome = await dispatchTool(call, this.toolTurn(env, [tool.name], shown), this.turnContext(request, env, true));
     if (outcome.isError) {

@@ -1,4 +1,4 @@
-import { isAction, terminalOperation } from "../turn_decision.js";
+import { bindsPresentation, callRole, isAction } from "../turn_decision.js";
 import { recordEmailRecovery } from "../email_recovery.js";
 import { toolSucceeded } from "../receipt.js";
 import { trace } from "../execution_trace.js";
@@ -256,7 +256,9 @@ function operationalStep(task: Pick<TaskSummary, "agentId" | "capability" | "sta
 }
 
 function operationalWorkflow(summary: { tasks: readonly Parameters<typeof operationalStep>[0][]; toolsRun?: readonly WorkflowToolRun[] }): boolean {
-  return !!summary.toolsRun?.some(run => isAction(run.tool) || terminalOperation(run.tool)) ||
+  // The shared rule (callRole): a mutation or a report he asked to see binds the
+  // presentation. A lookup that served the agent's own analysis does not.
+  return !!summary.toolsRun?.some(run => bindsPresentation(callRole(run.tool, run.report === true))) ||
     summary.tasks.some(operationalStep);
 }
 

@@ -21,7 +21,7 @@ const questions = {
 // and no second model call. Only terminal non-tool messages have a JSON wire format.
 export const DECISION_FORMAT = [
   "Select intent on every step. execute = native action calls. query = query_state for email status or other registered reports. Use native lookups for context.",
-  "Email mutations, read_draft, show_panel and query_state finish the turn. Use more_steps:true for dependent work, e.g. reading before editing. Code reports outcomes.",
+  "Email mutations, read_draft, show_panel and query_state finish the turn, and code shows the record or outcome. Use more_steps:true when you read to reason, advise or edit: then you answer, or act, yourself. Code reports outcomes.",
   'Without calls return ONLY {"intent":"conversation","text":"natural answer"} or {"intent":"clarify","field":"..."} (field: ' + Object.keys(questions).join(",") + ").",
 ].join(" ");
 
@@ -39,6 +39,27 @@ export function isAction(name: string): boolean {
 
 export function terminalOperation(name: string): boolean {
   return name === "read_draft" || name === "show_panel" || name === "query_state" || (toolOwnership(name)?.owner === "email" && isAction(name));
+}
+
+/**
+ * What one call commits the turn's presentation to. The decoder, the agent loop's
+ * receipts and delegated workflow reporting all apply this one rule.
+ * - mutation: a registered action. The runtime reports its execution, including
+ *   failed, refused, partial and uncertain outcomes.
+ * - report: a terminal state query (no more_steps). The runtime renders its record.
+ * - lookup: context for the model's own answer, such as a read before advice or an
+ *   edit. Presentation stays open. A lookup never reopens a turn that is already bound.
+ */
+export type CallRole = "mutation" | "report" | "lookup";
+
+export function callRole(name: string, terminal: boolean): CallRole {
+  if (isAction(name)) return "mutation";
+  return terminal && terminalOperation(name) ? "report" : "lookup";
+}
+
+/** Whether a call's role hands the turn's presentation to the runtime. */
+export function bindsPresentation(role: CallRole): boolean {
+  return role !== "lookup";
 }
 
 export function decisionTools(tools: LlmTool[]): LlmTool[] {
@@ -82,10 +103,13 @@ export function decodeDecision(response: CompleteResult, offered: readonly LlmTo
       const { more_steps, ...input } = call.input as Record<string, unknown>;
       return { ...call, input };
     });
-    // Context reads such as opening a document do not themselves request a
-    // state report. They can precede a later action, query or natural answer.
-    if (calls.some(call => isAction(call.name))) return { intent: "execute", calls: requests, terminal: terminal && !more };
-    if (terminal) return { intent: "query", calls: requests, terminal: !more };
+    // Context reads, including a report tool called with more_steps (a read to
+    // reason, advise or edit), do not request a state report. They can precede a
+    // later action, query or natural answer.
+    const final = terminal && !more;
+    const roles = calls.map(call => callRole(call.name, final));
+    if (roles.includes("mutation")) return { intent: "execute", calls: requests, terminal: final };
+    if (roles.includes("report")) return { intent: "query", calls: requests, terminal: true };
     return { intent: "conversation", calls: requests, terminal: false };
   }
   if (response.stopReason !== "end_turn" || calls.length) return;

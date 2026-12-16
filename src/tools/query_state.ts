@@ -167,8 +167,11 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   const text = [query.account ? `Mailbox · ${query.account}` : "", ...snapshot.lines].filter(Boolean).join("\n");
   // Only this renderer can contribute the state report. A dispatcher error,
   // the model's terminal text and prior assistant messages cannot supply rows.
-  noteEmailNotice(text);
-  const report = currentEmailTurn()?.report;
-  if (report && snapshot.partial) report.partialRead = true;
+  // A lookup (more_steps) is context for the model's own answer: not rendered.
+  if (turn.displayRead) {
+    noteEmailNotice(text);
+    const report = currentEmailTurn()?.report;
+    if (report && snapshot.partial) report.partialRead = true;
+  }
   return toolOutcome(snapshot.failed || snapshot.partial ? "failed" : "ok", text);
 }

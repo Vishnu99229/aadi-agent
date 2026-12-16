@@ -9,7 +9,7 @@ import { readFile } from "node:fs/promises";
 import { JOB, noModelMessage } from "./model_settings.js";
 import { contactQuestionAsked, contactQuestionMark } from "./contact_questions.js";
 import { DRAFT_CARD_ONLY } from "./draft_confirm.js";
-import { DECISION_FORMAT, decisionTools, decodeDecision, terminalOperation, isAction } from "./turn_decision.js";
+import { DECISION_FORMAT, bindsPresentation, callRole, decisionTools, decodeDecision, isAction } from "./turn_decision.js";
 import {
   CONVERSATION_SUMMARY_KEY,
   CONVERSATION_SUMMARY_UNTIL_KEY,
@@ -1072,6 +1072,7 @@ async function runAgentLoop(
           recovery: run.emailRecovery,
           recordIds: run.emailOutcomes?.map((item) => item.id),
           asksOwner: !!run.ownerQuestions?.length,
+          report: run.report === true,
         });
       }
     },
@@ -1183,6 +1184,8 @@ async function runAgentLoop(
       recordIds?: readonly string[];
       /** The call stopped to ask him (a choice or a missing value) and changed nothing. */
       asksOwner?: boolean;
+      /** The call was a terminal report he asked to see (callRole), not a lookup. */
+      report?: boolean;
     } = {},
   ): void {
     const effect = toolOwnership(receipt.name)?.effect;
@@ -1213,7 +1216,10 @@ async function runAgentLoop(
       }
     }
     if (!isSilentTool(receipt.name) && receipt.name !== "answer_contact_question") turnTools.push(tool);
-    if (ownership && (isAction(receipt.name) || terminalOperation(receipt.name))) {
+    // The shared rule (turn_decision.callRole): a mutation or a terminal report binds the
+    // turn's presentation; a lookup for the model's own answer leaves it open. Nothing
+    // here ever clears the latch.
+    if (ownership && bindsPresentation(callRole(receipt.name, extra.report === true))) {
       ownership.locked = true;
       if (receipt.status === "awaiting_approval" && !extra.recordIds?.length && !extra.recovery?.scheduleId) {
         ownership.pendingApproval = true;
@@ -1391,9 +1397,9 @@ async function runAgentLoop(
         ctx: options.ctx,
         // These calls came from the model's own response, not from code.
         modelCalled: true,
-        // A terminal read is one he asked to see, in his turn or a delegated loop; a read
-        // with more_steps (to reason or edit) stays internal. Presentation follows the owner.
-        displayRead: decision.intent === "query" && decision.terminal,
+        // A query decision is a terminal report (callRole), in his turn or a delegated
+        // loop. A read with more_steps (to reason, advise or edit) is a lookup and stays internal.
+        displayRead: decision.intent === "query",
       };
       const toolResults: AgentToolResult[] = [];
       if (decision.intent === "execute") {
@@ -1429,6 +1435,7 @@ async function runAgentLoop(
           recovery: result.emailRecovery,
           recordIds: result.recordIds,
           asksOwner: !!result.ownerQuestions?.length,
+          report: decision.intent === "query",
         });
         // His own turn: what the call asks him, and the read he asked to see, from records.
         if (ownership) {
