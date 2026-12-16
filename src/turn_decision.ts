@@ -78,12 +78,26 @@ export function bindsPresentation(role: CallRole): boolean {
 /** Presentation flags, never business arguments: stripped before dispatch and dedupe. */
 const PRESENTATION_FLAGS = ["more_steps", "show"] as const;
 
+/**
+ * The optional prerequisite on every action (plan decision 3): the dispatcher refuses the
+ * call unless each named execution completed or needed no change. A dependency not named
+ * here is not protected, and calls in one batch cannot name each other.
+ */
+export const AFTER_ARGUMENT = {
+  type: "array",
+  items: { type: "string" },
+  description: "Execution ids (each action's result gives its own) of earlier actions in this request that must have completed for this one to run. If any did not, this is not run and nothing changes. Calls in the same batch cannot name each other; a dependency you do not name here is not checked.",
+} as const;
+
 export function decisionTools(tools: LlmTool[]): LlmTool[] {
   return tools.map(tool => {
     const flag = terminalOperation(tool.name) ? "more_steps" : presentsRecords(tool.name) ? "show" : undefined;
-    return flag ? {
-      ...tool, inputSchema: { ...tool.inputSchema, properties: { ...tool.inputSchema.properties, [flag]: { type: "boolean" } } },
-    } : tool;
+    const properties = {
+      ...tool.inputSchema.properties,
+      ...(flag ? { [flag]: { type: "boolean" } } : {}),
+      ...(tool.type === "function" && isAction(tool.name) ? { after: AFTER_ARGUMENT } : {}),
+    };
+    return flag || (tool.type === "function" && isAction(tool.name)) ? { ...tool, inputSchema: { ...tool.inputSchema, properties } } : tool;
   });
 }
 

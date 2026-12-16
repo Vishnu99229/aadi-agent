@@ -2,10 +2,11 @@ import type { Api } from "grammy";
 import { readFile } from "node:fs/promises";
 import type { MetaTool } from "../agent.js";
 import type { LlmTool, ToolCall } from "../llm.js";
-import { completedLines, runStatedBody, satisfied } from "../receipt.js";
+import { completedLines, runStatedBody, satisfied, type StatedCall } from "../receipt.js";
 import { tools as toolRegistry, type ToolTurn } from "../tools/index.js";
 import { authorize } from "./auth.js";
-import { dispatchTool, newTurnContext, recordCapabilityRun, type TurnContext } from "./dispatch.js";
+import { dispatchTool, newTurnContext, recordCapabilityRun, thrownState, type ExecutionRecord, type TurnContext } from "./dispatch.js";
+import { storedRecords } from "./evidence.js";
 import type { AgentHandle, ExecutionEnv, ReconcileVerdict } from "./handle.js";
 import { normalizeOptionalNulls, validateSchema } from "./schema.js";
 import { capsForTask, goalLimits, goalMeter } from "./goal_policy.js";
@@ -51,8 +52,13 @@ export interface CapabilityReturn {
 export interface CapabilityContext extends ExecutionEnv {
   request: DelegationRequest;
   agent: LocalSpecialist;
-  /** Runs one of this agent's own tools, under the task's grant. */
-  runTool(name: string, input: Record<string, unknown>): Promise<string>;
+  /**
+   * Runs one of this agent's own tools, under the task's grant, and returns its record: the
+   * call's status is its outcomes', never its text's. A read that did not complete throws,
+   * so data a capability needs fails closed; a write's record is returned whatever its
+   * status, and is part of the step's own status (engine.stepStatus).
+   */
+  runTool(name: string, input: Record<string, unknown>): Promise<ExecutionRecord>;
 }
 
 export interface LocalCapability {
@@ -469,8 +475,17 @@ function toolDefinition(name: string): Extract<LlmTool, { type: "function" }> | 
   return toolRegistry[name]?.definition;
 }
 
+/**
+ * Whether a step that threw may have changed something, from its evidence: a record of its
+ * own that is uncertain or only partly went through. Never from the capability's declared
+ * effect.
+ */
+function stepInDoubt(taskId: string): boolean {
+  return storedRecords(taskId).some(record => record.status === "uncertain" || record.status === "partial");
+}
+
 /** Turns "anything thrown" into a task result, keeping retryable failures apart. */
-function failureResult(request: DelegationRequest, error: unknown, effect: CapabilityEffect): AgentTaskResult {
+function failureResult(request: DelegationRequest, error: unknown): AgentTaskResult {
   if (error instanceof InputRequiredSignal) {
     return {
       taskId: request.taskId,
@@ -514,10 +529,15 @@ function failureResult(request: DelegationRequest, error: unknown, effect: Capab
       code: transient ? "transient" : "failed",
       message: message.slice(0, 300),
       retryable: transient,
-      // Something that changes the world and then threw may have half-happened.
-      uncertain: effect === "external" || effect === "draft",
+      // Only its records can say it may have half-happened.
+      uncertain: stepInDoubt(request.taskId),
     },
   };
+}
+
+/** A body that threw after stating a change, or after sending a provider write. */
+function bodyInDoubt(stated: StatedCall, error: unknown): boolean {
+  return !!completedLines(stated.outcomes) || thrownState(error, stated) === "uncertain";
 }
 
 /** Network trouble, rate limits and server errors: worth another try. */
@@ -687,14 +707,15 @@ export class LocalSpecialist implements AgentHandle {
       runTool: async (name, input) => {
         const call: ToolCall = { id: `${request.taskId}:${name}`, name, input, execution: "client" };
         const outcome = await dispatchTool(call, this.toolTurn(env, [name]), turnContext);
-        if (outcome.isError) {
+        if (outcome.effect === "read" && !satisfied(outcome.status)) {
           throw new AgentTaskError({
             code: "failed",
             message: outcome.content.slice(0, 300),
             retryable: false,
+            uncertain: stepInDoubt(request.taskId),
           });
         }
-        return outcome.content;
+        return outcome;
       },
     };
   }
@@ -711,9 +732,17 @@ export class LocalSpecialist implements AgentHandle {
     const name = `${this.definition.id}.${request.capability}`;
     recordCapabilityRun(turnContext, name, effect, ran.stated, "value" in ran ? ran.value.text ?? "" : String(ran.error instanceof Error ? ran.error.message : ran.error));
     if ("error" in ran) {
-      // A committed change stated before the failure means the step partly ran.
-      if (completedLines(ran.stated.outcomes) && ran.error instanceof AgentTaskError && !ran.error.detail.uncertain && ran.error.detail.code !== "step_limit") {
-        throw new AgentTaskError({ ...ran.error.detail, retryable: false, uncertain: true });
+      // What the step may have changed, from its evidence: a change it stated before the
+      // failure, a provider write it sent (thrownState), or a record of a tool it ran.
+      if (bodyInDoubt(ran.stated, ran.error) || stepInDoubt(request.taskId)) {
+        if (ran.error instanceof AgentTaskError) {
+          if (!ran.error.detail.uncertain && ran.error.detail.code !== "step_limit") {
+            throw new AgentTaskError({ ...ran.error.detail, retryable: false, uncertain: true });
+          }
+        } else if (!(ran.error instanceof InputRequiredSignal || ran.error instanceof AuthRequiredSignal)) {
+          const message = ran.error instanceof Error ? ran.error.message : String(ran.error);
+          throw new AgentTaskError({ code: "failed", message: message.slice(0, 300), retryable: false, uncertain: true });
+        }
       }
       throw ran.error;
     }
@@ -798,7 +827,7 @@ export class LocalSpecialist implements AgentHandle {
         nextAction: produced.nextAction,
       };
     } catch (error) {
-      result = failureResult(request, error, effect);
+      result = failureResult(request, error);
     }
     this.running.set(request.taskId, {
       state: result.state,
@@ -838,7 +867,8 @@ export class LocalSpecialist implements AgentHandle {
         code: "failed",
         message: outcome.content.slice(0, 300),
         retryable: false,
-        uncertain: tool.effect === "external",
+        // From the call's own record, never from the tool's declared effect (D26).
+        uncertain: outcome.status === "uncertain" || outcome.status === "partial",
       });
     }
     return {

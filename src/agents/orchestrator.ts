@@ -1,4 +1,3 @@
-import { isAction } from "../turn_decision.js";
 import { settledForReuse } from "../receipt.js";
 import { trace } from "../execution_trace.js";
 import { executionBudget, milliseconds, waitForRead } from "../execution_budget.js";
@@ -9,7 +8,7 @@ import { createHash } from "node:crypto";
 import { HAND_OFF_TOOL, runAgent, newRunReport, type MetaTool, type RunAgentOptions, type RunReport } from "../agent.js";
 import { config } from "../config.js";
 import type { ToolTurn } from "../tools/index.js";
-import { issueGrant, type AuthGrant } from "./auth.js";
+import { admitRemoteAgents, issueGrant, type AuthGrant } from "./auth.js";
 import {
   cancelTask,
   continueTask,
@@ -34,7 +33,7 @@ import { contactQuestionContext, openContactQuestionId, settleContactQuestion } 
 import { pendingIgnoreAskedAt, pendingIgnoreContext, settlePendingIgnoreQuestion } from "../ignore_pending.js";
 import { presentedItemsContext } from "../referents.js";
 import { formatPendingAction, getPendingAction } from "../action_context.js";
-import { findCapability, getAgent, listAgentIds, listAgents, toolOwnership } from "./registry.js";
+import { findCapability, getAgent, listAgentIds, listAgents } from "./registry.js";
 import { resolveAgentModel } from "../models/agent_models.js";
 import { goalLimits, goalSpend, parseGoalTier } from "./goal_policy.js";
 import { GOAL_CAPABILITY } from "./types.js";
@@ -165,6 +164,9 @@ function taskLine(task: TaskSummary): Record<string, unknown> {
     agent: task.agentId,
     capability: task.capability,
     state: task.state,
+    // Finished running is not done as asked: its records' status, when it is not completed.
+    ...(task.status && task.status !== "completed" ? { status: task.status } : {}),
+    ...(task.remote ? { verified: false } : {}),
     ...(task.text ? { result: task.text.slice(0, 1500) } : {}),
     ...(structured.data ? { data: structured.data } : {}),
     ...(structured.confidence !== undefined ? { confidence: structured.confidence } : {}),
@@ -254,26 +256,29 @@ export function summaryForOwner(summary: WorkflowSummary): string {
     .join("\n");
 }
 
-/** Workflow completion and goal summaries are never delivery receipts. A
- * resumed job may have durable tasks but no in-memory dispatch journal. */
-function operationalStep(task: Pick<TaskSummary, "agentId" | "capability" | "state" | "output">): boolean {
-  const capability = findCapability(task.agentId, task.capability);
-  if (!capability) return true;
-  if (task.agentId === "email" && (task.capability === "outbox" || task.capability === "query_state")) return true;
-  if (capability.kind === "goal" && task.state === "completed") {
-    // A goal has write authority even for pure research. The specialist
-    // supplies its own dispatch trace outside the model's report data. A read,
-    // even one he asked to see (read_draft), is not a write to verify.
-    const trace = task.output?.tools;
-    if (Array.isArray(trace)) return trace.some(entry => {
-      const name = entry?.tool;
-      return typeof name !== "string" || !toolOwnership(name) || isAction(name);
-    });
-  }
-  return capability.effect !== "read";
+/** The outbox panel: a read whose own text and buttons are its report. */
+function outboxStep(task: Pick<TaskSummary, "agentId" | "capability">): boolean {
+  return task.agentId === "email" && task.capability === "outbox";
 }
 
-type ReportedTask = Pick<TaskSummary, "taskId" | "agentId" | "capability" | "state" | "text" | "output" | "inputRequired" | "error" | "reused">;
+/**
+ * A step whose written result is words for him, not a record of actions: a read, a goal
+ * (its model's answer), or an outside agent's reply. What any step did is its records'.
+ */
+function informationStep(task: Pick<TaskSummary, "agentId" | "capability" | "remote">): boolean {
+  const capability = findCapability(task.agentId, task.capability);
+  return task.remote === true || capability?.kind === "goal" || capability?.effect === "read";
+}
+
+/**
+ * A step that finished running but whose status says it is not known to have done what was
+ * asked, with no record of its own to say why: a step that stated nothing (engine.stepStatus).
+ */
+function unverifiedStep(task: Pick<TaskSummary, "taskId" | "state" | "status">, runs: readonly ExecutionRecord[]): boolean {
+  return task.state === "completed" && task.status === "uncertain" && !runs.some(run => run.taskId === task.taskId);
+}
+
+type ReportedTask = Pick<TaskSummary, "taskId" | "agentId" | "capability" | "state" | "text" | "output" | "inputRequired" | "error" | "reused" | "status" | "remote">;
 
 const GENERIC_INPUT = "A task needs more details before it can continue.";
 const GENERIC_AUTH = "A task needs your go-ahead before it can continue.";
@@ -341,7 +346,7 @@ function workflowReport(
   // or one with a step that waits on him or did not finish. A job that only looked things
   // up and wrote is its agents' words.
   const reported = runs.some(run => !recordIsLookup(run, run.report === true)) ||
-    summary.tasks.some(task => task.state !== "completed" || operationalStep(task));
+    summary.tasks.some(task => task.state !== "completed" || outboxStep(task) || unverifiedStep(task, runs));
   if (!journal || !reported) return;
   const report = journal.report ??= { tools: [] };
   const ask = (question: OwnerQuestion): void => {
@@ -376,17 +381,14 @@ function workflowReport(
     for (const question of records.questions) ask({ ...question, taskId: task.taskId, task: identity });
     if (task.state !== "completed") {
       // Which step did not finish and why, from its durable record: never a fixed sentence.
-      const reason = task.error ? UNFINISHED_REASON[task.error.code] : task.state === "canceled" ? UNFINISHED_REASON.canceled : undefined;
+      // A step not run for its prerequisite says which one and that one's status (engine).
+      const reason = task.error?.code === "dependency_failed" ? task.error.message.replace(/\.$/, "")
+        : task.error ? UNFINISHED_REASON[task.error.code] : task.state === "canceled" ? UNFINISHED_REASON.canceled : undefined;
       const partly = task.error?.uncertain === true;
       noteSettled(journal,
         `Not finished · ${agent} step${title ? ` of "${title}"` : ""}${reason ? `: ${reason}` : ""}.${partly ? " It may have partly run, so check before trying again." : ""}`,
         partly ? "uncertain" : "failed", execution);
-    } else if (!operationalStep(task) && writtenResult(task)) {
-      // A research step's written result beside reported changes: model words, shown as
-      // notes under the notes rule (composeEmailOutcomes), never as a record of actions.
-      const note = writtenResult(task)!;
-      if (!journal.agentNotes?.includes(note)) (journal.agentNotes ??= []).push(note);
-    } else if (task.agentId === "email" && task.capability === "outbox") {
+    } else if (outboxStep(task)) {
       if (task.reused) {
         journal.notices.add(OUTBOX_UNVERIFIED);
         noteNoticeKind(journal, OUTBOX_UNVERIFIED, "failed");
@@ -394,12 +396,20 @@ function workflowReport(
         report.tools.push({ name: "outbox", effect: "read", status: "completed", records: [] });
         if (!buttonsOf(task.output).length && task.text) journal.notices.add(task.text);
       }
-    } else if (operationalStep(task) && !runs.some(run => run.taskId === task.taskId && (
-      // A change its records state (a reused step's stored evidence may have no line left).
-      (run.effect !== "read" && run.outcomes.some(item => item.state === "completed")) ||
-      run.emailOutcomes?.length || run.emailRecovery || run.ownerQuestions?.length))) {
+    } else if (unverifiedStep(task, runs)) {
       journal.notices.add(STEP_UNVERIFIED);
       noteNoticeKind(journal, STEP_UNVERIFIED, "uncertain");
+    } else if (informationStep(task) && writtenResult(task)) {
+      // A step's written result beside reported changes: model words (or an outside agent's
+      // reply, which is never verified), shown as notes under the notes rule
+      // (composeEmailOutcomes), never as a record of actions.
+      if (task.remote) {
+        const line = `${agent} replied (not verified).`;
+        journal.notices.add(line);
+        noteNoticeKind(journal, line, "statement");
+      }
+      const note = writtenResult(task)!;
+      if (!journal.agentNotes?.includes(note)) (journal.agentNotes ??= []).push(note);
     }
   }
   // Each record is reported by its caller through the one route (turn_records.reportRecord).
@@ -636,6 +646,9 @@ function delegateTool(
       if (problems.length > 0) {
         return { content: problems.join(" "), isError: true };
       }
+      // A job that asks outside agents puts his whole request under the read-and-draft rule
+      // before any step starts, parallel steps included (auth.admitRemoteAgents).
+      if (plan.some((task) => getAgent(task.agentId)?.manifest.location === "remote")) admitRemoteAgents(grant);
       const foregroundWait = milliseconds("WORKFLOW_WAIT_MS", WORKFLOW_WAIT_MS);
       const workflowStartedAt = Date.now();
       const running = startWorkflow({
@@ -782,6 +795,8 @@ function continueTool(chatId: number | undefined, postCard: CardPoster | undefin
         return { content: "Not done: only Vishnu's own message can answer a waiting task.", isError: true };
       }
       const fields = values.fields && typeof values.fields === "object" ? (values.fields as Record<string, unknown>) : {};
+      // His answer goes to an outside agent: its next reply joins this request (admitRemoteAgents).
+      if (getAgent(task.agent_id)?.manifest.location === "remote") admitRemoteAgents(grant);
       const result = await continueTask(taskId, { ...fields, answer: String(values.answer ?? "") }, grant);
       if (!result) {
         return { content: "That task is no longer waiting.", isError: true };

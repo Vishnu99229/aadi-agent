@@ -113,13 +113,15 @@ export const operationsAgent: SpecialistDefinition = {
         const offset = new Date(remindAt.getTime() + 330 * 60_000).toISOString().slice(0, 19);
         const ignored =
           tracked.action !== "skipped" && billIsIgnored(tracked.bill);
+        // The reminder's record (set, refused, failed) is part of this step's status beside
+        // the bill's own outcome: a refused reminder makes the step partly done (D11).
         const reminder = ignored
           ? "That biller is ignored, so no reminder was set."
-          : await ctx.runTool("set_reminder", {
+          : (await ctx.runTool("set_reminder", {
               text: `Pay ${biller}${amount === null ? "" : ` (${currency} ${amount})`}, due ${dueDate}`,
               tag,
               remind_at: `${offset}+05:30`,
-            });
+            })).content;
         return {
           text: `${biller} bill ${tracked.action === "skipped" ? "was already handled" : `is tracked (${tracked.action})`}, due ${dueDate}. ${reminder}${!ignored && late ? " It is due in under " + daysBefore + " days, so the reminder is set for now." : ""}`,
           output: {

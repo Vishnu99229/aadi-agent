@@ -326,7 +326,11 @@ function toolResultForModel(result: AgentToolResult): LlmMessage {
   const shown = shownToOwner && shownToOwner.length > 0
     ? `\n\nRecorded outcomes: ${JSON.stringify(shownToOwner)}.`
     : "";
-  return { ...raw, content: content + delegatedRecoveries + shown };
+  // An action's own id, which a later action that must wait for it names in `after`.
+  const id = record && record.effect !== "read" && record.executionId && !emailRecovery && !retryLink
+    ? `\n\nExecution id: ${JSON.stringify(record.executionId)}.`
+    : "";
+  return { ...raw, content: content + delegatedRecoveries + shown + id };
 }
 
 /**

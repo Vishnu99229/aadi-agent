@@ -41,8 +41,9 @@ export function parseListedEvents(raw: string): ListedEvent[] {
 }
 
 async function eventsBetween(ctx: CapabilityContext, from: Date, to: Date): Promise<ListedEvent[]> {
-  const raw = await ctx.runTool("list_events", { start_date: istDate(from), end_date: istDate(to) });
-  return parseListedEvents(raw);
+  // A read that did not complete throws (ctx.runTool), so the conflict check fails closed.
+  const { content } = await ctx.runTool("list_events", { start_date: istDate(from), end_date: istDate(to) });
+  return parseListedEvents(content);
 }
 
 /**
@@ -212,7 +213,9 @@ export const calendarAgent: SpecialistDefinition = {
           }
         }
         // Both tools resolve the attendee themselves and refuse a turn that isn't Vishnu's.
-        const result = config.sendOnCommandEnabled
+        // The booking's record (booked, waiting on his tap, refused, unconfirmed) is part of
+        // this step's status; its text is the tool's, for the job.
+        const booking = config.sendOnCommandEnabled
           ? await ctx.runTool("book_meeting", {
               attendees,
               start_time: chosen,
@@ -224,7 +227,7 @@ export const calendarAgent: SpecialistDefinition = {
               start_time: chosen,
               ...(typeof input.title === "string" ? { title: input.title } : {}),
             });
-        return { text: result, output: { start_time: chosen, attendees } };
+        return { text: booking.content, output: { start_time: chosen, attendees, status: booking.status } };
       },
     },
   ],

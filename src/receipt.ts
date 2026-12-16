@@ -86,6 +86,17 @@ export function didNotFinish(status: ExecutionStatus): boolean {
   return status === "declined" || status === "failed" || status === "uncertain" || status === "partial";
 }
 
+/** A status in his words, for a line that says something was not run because of it. */
+export const STATUS_WORDS: Readonly<Record<ExecutionStatus, string>> = {
+  completed: "completed",
+  unchanged: "needed no change",
+  pending_approval: "is waiting for your approval",
+  partial: "only partly went through",
+  declined: "stopped before it changed anything",
+  failed: "didn't go through",
+  uncertain: "may or may not have gone through",
+};
+
 /** It did not happen, so a later identical or validly linked call may resolve it. */
 export function resolvable(status: ExecutionStatus): boolean {
   return status === "declined" || status === "failed";

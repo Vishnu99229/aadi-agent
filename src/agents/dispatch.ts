@@ -8,7 +8,7 @@ import { currentCorrelation, trace } from "../execution_trace.js";
 import { withExecutionScope, type ExecutionRef } from "../provenance.js";
 import type { ToolCall } from "../llm.js";
 import {
-  completedLines, legacyToolStatus, outcomeStatus, runStatedBody, satisfied, settledForReuse,
+  completedLines, legacyToolStatus, outcomeStatus, runStatedBody, satisfied, settledForReuse, STATUS_WORDS,
   type ExecutionStatus, type Outcome, type OutcomeState, type StatedCall,
 } from "../receipt.js";
 import {
@@ -400,7 +400,7 @@ function hasErrorCode(error: unknown): boolean {
  * - a provider, storage or runtime error, or a deadline, before any write: failed;
  * - our own code stopping before anything was sent (a plain Error): declined.
  */
-function thrownState(error: unknown, stated: StatedCall): OutcomeState {
+export function thrownState(error: unknown, stated: StatedCall): OutcomeState {
   if (error instanceof EmailOperationError) return EMAIL_FAILURE_STATE[error.reason];
   if (stated.attempted) return definitelyRejectedWrite(error) ? "failed" : "uncertain";
   if (stated.outcomes.length > 0) return "failed";
@@ -522,12 +522,39 @@ export function closeTurnContext(ctx: TurnContext): void {
   }
 }
 
+/**
+ * The prerequisites an action named (turn_decision.AFTER_ARGUMENT), and the call without
+ * them: a dispatcher control, never seen by the tool or part of its dedupe key.
+ */
+function splitAfter(call: ToolCall): { call: ToolCall; after: string[] } {
+  if (!isRecord(call.input) || !("after" in call.input)) return { call, after: [] };
+  const { after, ...input } = call.input;
+  const ids = Array.isArray(after) ? after.filter((id): id is string => typeof id === "string" && id.trim() !== "").map(id => id.trim()) : [];
+  return { call: { ...call, input }, after: [...new Set(ids)] };
+}
+
+/**
+ * Why an action must not run because of an execution it named in `after`, or undefined:
+ * only an execution of this loop that completed or needed no change satisfies it, or one
+ * that a later linked call resolved. An id it cannot find is not satisfied.
+ */
+function unmetPrerequisite(ctx: TurnContext, after: readonly string[]): { id: string; words: string } | undefined {
+  for (const id of after) {
+    const prior = ctx.executions?.get(id);
+    if (!prior) return { id, words: "is not an execution of this request" };
+    if (satisfied(prior.status) || prior.resolvedBy !== undefined) continue;
+    return { id, words: STATUS_WORDS[prior.status] };
+  }
+  return undefined;
+}
+
 export async function dispatchTool(
-  call: ToolCall,
+  requested: ToolCall,
   turn: ToolTurn,
   ctx: TurnContext,
 ): Promise<ExecutionRecord> {
   checkExecution();
+  const { call, after } = splitAfter(requested);
   // `fresh` / `retry_of` are dispatcher-only; the tool never sees them.
   const fresh = isRecord(call.input) && call.input.fresh === true;
   const retryOf = retryOfFromInput(call.input);
@@ -589,7 +616,7 @@ export async function dispatchTool(
     console.log(
       `agent dispatch: refused agent=${ownership.owner} capability=${call.name} source=${ctx.grant?.source ?? "none"}`,
     );
-    return deny(`Not done: ${decision.reason}`, "not_authorized");
+    return deny(`Not done: ${decision.reason}`, "not_authorized", decision.ownerText);
   }
   if (["send_email", "draft_new_email", "draft_mom", "draft_reply", "confirm_send_pending_draft"].includes(call.name) && repliedToSentEmail(ctx.grant?.confirmation ?? turn.confirmation)) {
     return deny("That email has already been sent. Ask for a fresh instruction before composing another email.", "not_authorized");
@@ -598,6 +625,12 @@ export async function dispatchTool(
     // The earlier write is the uncertain one. This call attempted nothing.
     return deny("An earlier write in this turn is unconfirmed, so this one was not attempted. Use read-only tools to check what happened.",
       "write_blocked", TURN_WRITE_BLOCKED);
+  }
+  // A prerequisite the model declared: checked here, before anything runs or is reused.
+  const unmet = ownership.effect !== "read" ? unmetPrerequisite(ctx, after) : undefined;
+  if (unmet) {
+    return deny(`Not done: this was to run only after execution ${JSON.stringify(unmet.id)}, which ${unmet.words}. Nothing was changed.`,
+      "write_blocked", `Not done: this was to wait for an earlier step, which ${unmet.words}.`);
   }
 
   const repeatable = ownership.effect === "read";

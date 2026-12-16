@@ -80,7 +80,7 @@ export const knowledgeAgent: SpecialistDefinition = {
             from: "user",
           });
         }
-        const text = await ctx.runTool("read_document", { id, question: "amount due and due date" });
+        const { content: text } = await ctx.runTool("read_document", { id, question: "amount due and due date" });
         const fields = await extractFields<{
           biller: string | null;
           amount: number | null;

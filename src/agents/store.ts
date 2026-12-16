@@ -675,7 +675,7 @@ export function refreshWorkflowState(workflowId: string): TaskState {
 export interface TaskOutcome {
   state: TaskState;
   statusMessage?: string;
-  result?: Pick<AgentTaskResult, "text" | "output" | "nextAction" | "inputRequired">;
+  result?: Pick<AgentTaskResult, "text" | "output" | "nextAction" | "inputRequired" | "status" | "remote">;
   error?: TaskError;
   artifacts?: Artifact[];
   usage?: { llmCalls: number; costUsd: number };

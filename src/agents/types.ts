@@ -6,6 +6,7 @@
  */
 
 import type { ExecutionRecord } from "./dispatch.js";
+import type { ExecutionStatus } from "../receipt.js";
 
 export const LOCAL_AGENT_IDS = [
   "email",
@@ -210,6 +211,14 @@ export interface AgentTaskResult {
   usage?: TaskUsage;
   /** The records the run that settled this task produced (engine.driveWorkflow). */
   records?: readonly ExecutionRecord[];
+  /**
+   * A completed step's status: combine() over its own records (engine.stepStatus). Its task
+   * state only says it finished running; this says whether it did what was asked, and only
+   * completed or unchanged satisfies a step that depends on it.
+   */
+  status?: ExecutionStatus;
+  /** An outside agent's reply: information, never verified execution (auth.ts). */
+  remote?: true;
 }
 
 export interface AgentTaskStatus {
