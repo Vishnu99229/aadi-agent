@@ -49,7 +49,7 @@ import type { ToolTurn } from "./tools/index.js";
 import { askOwner, holdForOwnerChoice, noteEmailNotice, oneLine, recordEmailOutcome, scheduleLineKind, scheduleResultLine, type OwnerChoice } from "./email_outcomes.js";
 import { receiptText, textWithReceipt, wholeSpan, type ComposedText, type ExecutionRef } from "./provenance.js";
 import { editPresented, present } from "./receipt_delivery.js";
-import { confirmAction, toolOutcome } from "./receipt.js";
+import { confirmAction, declined, failedAction, noChange } from "./receipt.js";
 import { applyToSchedule, getPendingAction, savePendingAction, scheduledEmailCopy, scheduleSyncNotice } from "./action_context.js";
 import { addressIn } from "./command_logic.js";
 
@@ -458,7 +458,7 @@ export function cancelScheduledSendFromTool(
     if (rows.length === 0) noteEmailNotice("No scheduled emails were open to cancel.");
     else askOwner({ kind: "no_match", author: "code", operation: "cancel_scheduled_send", choices: scheduleChoices(rows),
       text: "No scheduled email matched, so nothing was cancelled. Open scheduled emails:" });
-    return toolOutcome("no_op", rows.length === 0
+    return declined(rows.length === 0
       ? "Nothing cancelled: there are no scheduled emails."
       : `Nothing cancelled: no scheduled email matches "${target}". Scheduled:\n${listOpen(rows)}`);
   }
@@ -466,7 +466,7 @@ export function cancelScheduledSendFromTool(
     // Nothing is cancelled until he picks one: the choices are the matching rows.
     askOwner({ kind: "choice", author: "code", operation: "cancel_scheduled_send", choices: scheduleChoices(matched),
       text: "More than one scheduled email matched, so nothing was cancelled. Which one should I cancel?" });
-    return toolOutcome("refused", `Nothing cancelled yet: "${target}" matches more than one. Ask Vishnu which:\n${listOpen(matched)}`);
+    return declined(`Nothing cancelled yet: "${target}" matches more than one. Ask Vishnu which:\n${listOpen(matched)}`);
   }
   const cancelled: ScheduledSendRecord[] = [];
   const missed = inProgress.map(scheduleResultLine);
@@ -474,7 +474,7 @@ export function cancelScheduledSendFromTool(
   // task's question) is never cancelled for him. Each one held says so in its own line.
   const heldRows = matched.filter((row) => holdForOwnerChoice(`scheduled_send:${row.id}`, oneLine(row.item_text)) !== undefined);
   if (heldRows.length === matched.length && heldRows.length > 0 && !inProgress.length) {
-    return toolOutcome("refused", `Nothing cancelled: ${heldRows.length === 1 ? "it is" : "they are"} among the matches Vishnu is choosing between. Do not pick one.`);
+    return declined(`Nothing cancelled: ${heldRows.length === 1 ? "it is" : "they are"} among the matches Vishnu is choosing between. Do not pick one.`);
   }
   for (const row of matched.filter((item) => !heldRows.includes(item))) {
     // Retain the change if cleanup or a later cancellation fails.
@@ -486,15 +486,18 @@ export function cancelScheduledSendFromTool(
       missed.push(scheduleResultLine(getScheduledSend(row.id)));
     }
   }
+  // Each request is its own outcome: a cancelled one is on record (its journal line above),
+  // and one that could not be cancelled failed, so some of each comes out as partial.
+  for (const line of missed) failedAction(line);
   if (cancelled.length > 0) {
     const partial = missed.length ? `Other requests I couldn't cancel:\n${missed.join("\n")}` : "";
     if (partial) noteEmailNotice(partial, "partial");
-    return toolOutcome("ok", [`Cancelled:\n${list(cancelled)}`, partial].filter(Boolean).join("\n"));
+    return [`Cancelled:\n${list(cancelled)}`, partial].filter(Boolean).join("\n");
   }
   if (matched.length === 1 && !inProgress.length) return tooLateToCancel(matched[0]!);
   const line = `Nothing cancelled.\n${missed.join("\n")}`;
   noteEmailNotice(line);
-  return toolOutcome("no_op", line);
+  return line;
 }
 
 /**
@@ -520,7 +523,7 @@ export async function editScheduledSendFromTool(
     console.log(`edit_scheduled_email: thread names unavailable (${error instanceof Error ? error.name : "UnknownError"})`);
   }
   const second = editScheduledSend(input, turn, names);
-  return typeof second === "string" ? second : toolOutcome("failed", "Nothing changed: the scheduled email could not be checked. Try again.");
+  return typeof second === "string" ? second : failedAction("Nothing changed: the scheduled email could not be checked. Try again.");
 }
 
 interface ScheduledEditInput {
@@ -547,10 +550,10 @@ function editScheduledSend(
   const subject = input.subject?.trim() || undefined;
   let body = input.body?.trim() ? input.body : undefined;
   if (!subject && !body && !input.to?.length && !input.cc) {
-    return toolOutcome("refused", "Nothing changed: give subject, body, to or cc.");
+    return declined("Nothing changed: give subject, body, to or cc.");
   }
   if (input.greeting !== undefined && !body) {
-    return toolOutcome("refused", "Nothing changed: pass greeting together with body (the body without its greeting).");
+    return declined("Nothing changed: pass greeting together with body (the body without its greeting).");
   }
   const rows = listOpenScheduledSends();
   const list = (items: readonly ScheduledSendRecord[]) => items.map((row) => `- ${openLine(row)}`).join("\n");
@@ -560,30 +563,30 @@ function editScheduledSend(
   if (matched.length === 0) {
     const claimed = listSendingScheduledSends().filter((row) => (words.length > 0 ? matchesTarget(row, words) : row.id === linked));
     if (claimed.length > 0) {
-      return toolOutcome("failed", `Too late: that scheduled email is already being sent with the previous version, so I didn't change anything. (${claimed[0]!.item_text})`);
+      return failedAction(`Too late: that scheduled email is already being sent with the previous version, so I didn't change anything. (${claimed[0]!.item_text})`);
     }
     if (rows.length > 0) {
       askOwner({ kind: "no_match", author: "code", operation: "edit_scheduled_email", choices: scheduleChoices(rows),
         text: "No scheduled email matched, so nothing changed. Open scheduled emails:" });
     }
-    return toolOutcome("no_op", rows.length === 0
+    return declined(rows.length === 0
       ? "Nothing changed: there are no scheduled emails."
       : `Nothing changed: no scheduled email ${words.length > 0 ? `matches "${input.target}"` : "is open in this chat"}. Scheduled:\n${list(rows)}`);
   }
   if (matched.length > 1) {
     askOwner({ kind: "choice", author: "code", operation: "edit_scheduled_email", choices: scheduleChoices(matched),
       text: "More than one scheduled email matched, so nothing changed. Which one do you mean?" });
-    return toolOutcome("refused", `Nothing changed yet: "${input.target}" matches more than one. Ask Vishnu which:\n${list(matched)}`);
+    return declined(`Nothing changed yet: "${input.target}" matches more than one. Ask Vishnu which:\n${list(matched)}`);
   }
   const row = matched[0]!;
   const held = holdForOwnerChoice(`scheduled_send:${row.id}`, oneLine(row.item_text));
   if (held) return held;
   const request = requestOf(row) as CommandRequest & { draftId?: string };
   if (request.draftId) {
-    return toolOutcome("refused", `Nothing changed: this scheduled email is Gmail draft ${request.draftId}. Change it with update_draft on that draft, and the scheduled copy follows.`);
+    return declined(`Nothing changed: this scheduled email is Gmail draft ${request.draftId}. Change it with update_draft on that draft, and the scheduled copy follows.`);
   }
   if (body && scheduledEmailCopy(row.id)?.complete === false) {
-    return toolOutcome("refused", "Nothing changed: this scheduled email is too long to rewrite whole here without losing part of it. Its subject and recipients can still change; its body can't be changed in chat.");
+    return declined("Nothing changed: this scheduled email is too long to rewrite whole here without losing part of it. Its subject and recipients can still change; its body can't be changed in chat.");
   }
   // Provenance, not wording: a recipient is an address he typed in this message, exactly.
   const own = new Set([...(turn.userText ?? "").matchAll(TYPED_ADDRESS)].map((match) => match[0].toLowerCase()));
@@ -601,9 +604,9 @@ function editScheduledSend(
   };
   const to = people(input.to);
   const cc = people(input.cc);
-  if (typeof to === "string") return toolOutcome("refused", to);
-  if (typeof cc === "string") return toolOutcome("refused", cc);
-  if (to && to.length === 0) return toolOutcome("refused", "Nothing changed: a scheduled email needs at least one recipient.");
+  if (typeof to === "string") return declined(to);
+  if (typeof cc === "string") return declined(cc);
+  if (to && to.length === 0) return declined("Nothing changed: a scheduled email needs at least one recipient.");
   // A finished copy goes out as written, so its greeting is checked here, when what it
   // depends on changes: the recipients, or the greeting itself.
   const saved = request as CommandRequest & { finalBody?: unknown };
@@ -635,7 +638,7 @@ function editScheduledSend(
         keptNames: recipientsChanged ? [] : greetingNames(previous),
         ...(input.requestedGreeting?.trim() ? { requestedGreeting: input.requestedGreeting.trim() } : {}),
       }, "refuse");
-      if (!composed.ok) return toolOutcome("refused", composed.refusal);
+      if (!composed.ok) return declined(composed.refusal);
       if (body !== undefined) body = composed.body;
     }
   }
@@ -647,7 +650,8 @@ function editScheduledSend(
     ...(input.recipientNames && input.recipientNames.length > 0 ? { recipientNameClaims: input.recipientNames } : {}),
   });
   if (sync.kind !== "synced") {
-    return toolOutcome(sync.kind === "none" ? "no_op" : "failed", scheduleSyncNotice(sync) || "Nothing changed: that scheduled email has already gone out or ended.");
+    const text = scheduleSyncNotice(sync) || "Nothing changed: that scheduled email has already gone out or ended.";
+    return sync.kind === "none" ? declined(text) : failedAction(text);
   }
   // Keep this chat's open email in step, so the next follow-up reads the current version.
   const pending = getPendingAction(chatId);
@@ -667,7 +671,7 @@ function editScheduledSend(
   const leaves = subject !== undefined && typeof thread.threadId === "string" && typeof thread.threadSubject === "string" && !sameConversation(subject, thread.threadSubject);
   const updated = `Updated the scheduled email (${changed}). ${getScheduledSend(row.id)?.status === "held" ? "It still waits for your Confirm and won't go out before you tap it" : "It still goes out at the scheduled time"}; nothing was sent now.${leaves ? " It will go out as a new conversation, not as a reply in the original thread." : ""} (${getScheduledSend(row.id)?.item_text ?? row.item_text})`;
   confirmAction(updated);
-  return toolOutcome("ok", updated);
+  return updated;
 }
 
 /** Why a cancel changed nothing, from the row's status now: it lost the race to delivery. */
@@ -678,7 +682,8 @@ function tooLateToCancel(row: ScheduledSendRecord): string {
   // The dispatcher already reports a failed cancellation. Add only the
   // record's state in that case.
   noteEmailNotice(failed ? scheduleResultLine(current) : line);
-  return toolOutcome(failed ? "failed" : "no_op", line);
+  // Already cancelled is the asked state; gone out (or going) is a cancel that failed.
+  return failed ? failedAction(line) : current?.status === "cancelled" ? noChange(line) : declined(line);
 }
 
 export function scheduledSendsPanel(): { text: string; keyboard?: InlineKeyboard } {

@@ -6,7 +6,10 @@ import { checkExecution } from "../execution_budget.js";
 import { currentCorrelation, trace } from "../execution_trace.js";
 import { withExecutionScope, type ExecutionRef } from "../provenance.js";
 import type { ToolCall } from "../llm.js";
-import { legacyToolStatus, runStatedBody, toolSucceeded, type SettledOutcome, type StatedCall, type ToolStatus } from "../receipt.js";
+import {
+  completedLines, legacyToolStatus, outcomeStatus, runStatedBody, satisfied, settledForReuse,
+  type ExecutionStatus, type Outcome, type OutcomeState, type StatedCall,
+} from "../receipt.js";
 import {
   allocateEmailExecutionId,
   clearLinkedRecoverableFailure,
@@ -62,32 +65,35 @@ export const WORKER_ID = `${process.pid}-${Math.random().toString(36).slice(2, 1
 const INLINE_LEASE_MS = 10 * 60 * 1000;
 const PREVIEW_CHARS = 200;
 
-export interface ToolOutcome {
-  content: string;
-  /** How the call ended, as the tool or this dispatcher recorded it (F05). Authoritative
-   *  for de-duplication, caching, receipts and outcome lines; never read from content. */
-  status: ToolStatus;
-  /** What Vishnu is shown for a change this call completed, recorded by the tool from its
-   *  own write (confirmAction). Only on an ok status: never for a card awaiting his tap. */
-  confirmation?: string;
-  /** Confirmations of earlier calls this turn that this call undid (withdrawConfirmation). Only on an ok status. */
-  withdrawn?: string[];
-  /** The records the confirmation is about, when the tool named them. Provenance only. */
-  confirmationResources?: string[];
-  isError?: boolean;
+/**
+ * One execution, as the dispatcher records it: the canonical result contract (receipt.ts).
+ * Its status is combine() over its outcomes, stated by the code that knew them; `content`
+ * is for the model only and is never read for a status.
+ */
+export interface ExecutionRecord {
   /**
-   * Turn-wide execution identity of this call (not the provider tool-call id): every
-   * dispatched call that ran or was refused here has one. Email recoveries are keyed by it.
+   * Turn-wide execution identity (not the provider tool-call id): every dispatched call
+   * that ran or was refused here has one. Email recoveries are keyed by it.
    */
   executionId?: string;
+  /** The tool, or agent.capability, that ran. */
+  operation: string;
+  /** How it ended: combine() over the outcomes, never set from text. */
+  status: ExecutionStatus;
+  /** What it did and did not do, each with its code-written line where it has one. */
+  outcomes: Outcome[];
+  /** Completed outcomes of earlier calls this turn that this call undid (withdrawConfirmation). */
+  withdrawn?: string[];
+  content: string;
+  isError?: boolean;
   /**
-   * Earlier executions of this turn that this completed call resolved: the same operation
-   * on the same target, established by the dispatcher (an identical re-run, or a validated
+   * Earlier executions of this turn that this call resolved: the same operation on the
+   * same target, established by the dispatcher (an identical re-run, or a validated
    * retry_of link). For an email write the link may also name an earlier call of the same
    * tool refused on its arguments before it reached any target, which this call corrects on
    * a later step with every identifier the refused call carried agreeing
-   * (email_recovery.correctsRefusal). Only on an ok status. Never inferred from the tool
-   * name alone, and never without retry_of naming the earlier call.
+   * (email_recovery.correctsRefusal). Only on a satisfied status. Never inferred from the
+   * tool name alone, and never without retry_of naming the earlier call.
    */
   resolves?: string[];
   emailRecovery?: EmailRecovery;
@@ -98,12 +104,14 @@ export interface ToolOutcome {
   ownerQuestions?: readonly OwnerQuestion[];
   /** A verified read the caller marked owner-facing (showOwnerView). Never a receipt. */
   ownerViews?: readonly OwnerView[];
-  /** What the call settled where it happened, other than a completed change (receipt.ts
-   *  noChange, declined, failedAction, awaitingApproval), each with its own line. */
-  settled?: readonly SettledOutcome[];
   /** The call was a terminal report he asked to see (turn_decision.callRole), not a
    *  lookup. Delegated reporting reads this; it carries no evidence of an effect. */
   report?: true;
+}
+
+/** The completed outcomes' lines: what he is shown as done. */
+export function confirmationOf(record: Pick<ExecutionRecord, "outcomes">): string | undefined {
+  return completedLines(record.outcomes);
 }
 
 type ToolInterceptor = (call: ToolCall, turn: ToolTurn) => string | undefined;
@@ -117,7 +125,7 @@ export function setToolInterceptorForTests(interceptor: ToolInterceptor | undefi
 }
 
 /** A tool call made inside a delegated task. */
-export interface WorkflowToolRun extends ToolOutcome {
+export interface WorkflowToolRun extends ExecutionRecord {
   taskId?: string;
   tool: string;
   ok: boolean;
@@ -152,13 +160,13 @@ function noteWorkflowToolRun(ctx: TurnContext, run: WorkflowToolRun): void {
  * Nothing stated, nothing recorded: a capability's return is never read as a write.
  */
 export function noteCapabilityRun(ctx: TurnContext, capability: string, effect: CapabilityEffect, stated: StatedCall, content: string): void {
-  if (!stated.confirmation && !stated.settled?.length) return;
-  const status: ToolStatus = stated.stated ?? "ok";
+  if (!stated.outcomes.length) return;
+  const status = outcomeStatus(stated.outcomes) ?? "uncertain";
   const executionId = allocateExecutionId();
   noteWorkflowToolRun(ctx, {
-    tool: capability, ok: status === "ok", status, content: content.slice(0, 2000), executionId, effect,
-    ...(status === "ok" && stated.confirmation ? { confirmation: stated.confirmation, confirmationResources: stated.confirmationResources } : {}),
-    ...(stated.settled?.length ? { settled: stated.settled } : {}),
+    tool: capability, operation: capability, ok: satisfied(status), status, outcomes: stated.outcomes,
+    ...(stated.withdrawn?.length ? { withdrawn: stated.withdrawn } : {}),
+    content: content.slice(0, 2000), executionId, effect,
   });
 }
 
@@ -191,9 +199,9 @@ export interface TurnContext {
   /** The call is already a recorded task of its own, so don't record it again. */
   skipRecord?: boolean;
   /** Results of writes already done this turn, so a repeated call can't do it twice. */
-  doneWrites: Map<string, { content: string; status: ToolStatus }>;
-  /** Every successful call this turn, so a provider fallback can be handed the same result. */
-  doneCalls: Map<string, { content: string; status: ToolStatus; executionId?: string }>;
+  doneWrites: Map<string, { content: string; status: ExecutionStatus }>;
+  /** Every settled call this turn, so a provider fallback can be handed the same result. */
+  doneCalls: Map<string, { content: string; status: ExecutionStatus; outcomes: Outcome[]; executionId?: string }>;
   /** The model answering this step is a fallback. An identical call is not run again. */
   suppressRepeat: boolean;
   /** One entry per call, in order: what ran and who ran it. */
@@ -203,8 +211,8 @@ export interface TurnContext {
   /** Calls answered from the shared result cache. */
   cacheHits: number;
   /** Calls running right now, so an identical write started alongside waits for it. */
-  inflight: Map<string, Promise<ToolOutcome>>;
-  emailFailures: Map<string, ToolOutcome>;
+  inflight: Map<string, Promise<ExecutionRecord>>;
+  emailFailures: Map<string, ExecutionRecord>;
   emailTurn: EmailTurnOutcomes;
   /** Each call this context dispatched, by execution id: what a later call may resolve. */
   executions?: Map<string, ToolExecution>;
@@ -279,14 +287,60 @@ function stableKey(name: string, input: unknown): string {
 }
 
 /**
- * The status of a write tool that declared it states its result and returned without
- * stating any: never success. The text's historical "Not …" convention may still say it
- * refused; otherwise the change is unverified (the composer reports it as such).
+ * What nothing stated means (combine rule 1). A read completed. A tool that declared it
+ * states its result and stated nothing is uncertain: never success, and visible. An email
+ * write with no journal entry, failure or statement changed nothing it could show (its
+ * remaining text returns are converted in plan step 6). A silent tool has no line either way.
  */
-function statedNothing(tool: string, content: string): ToolStatus {
-  const legacy = legacyToolStatus(content);
-  console.warn(`agent dispatch: ${tool} returned without stating its result (legacy=${legacy}); reported unverified.`);
-  return legacy;
+function statedNothing(tool: string, contract: ReturnType<typeof contractOf>, content: string): OutcomeState {
+  if (contract === "read") return "completed";
+  if (contract === "stated") {
+    console.warn(`agent dispatch: ${tool} returned without stating its result; reported uncertain.`);
+    return "uncertain";
+  }
+  if (contract === "email_journal") return "declined";
+  return legacyToolStatus(content);
+}
+
+function contractOf(ownership: NonNullable<ReturnType<typeof toolOwnership>>): "read" | "stated" | "email_journal" | "silent" {
+  return ownership.effect === "read" ? "read" : ownership.result ?? "stated";
+}
+
+/** What an email failure the call observed or threw establishes. */
+const EMAIL_FAILURE_STATE: Readonly<Record<EmailOperationError["reason"], OutcomeState>> = {
+  write_unconfirmed: "uncertain",
+  approval_required: "pending_approval",
+  provider_rejected: "failed",
+  provider_read_failed: "failed",
+  card_not_shown: "failed",
+  input_needed: "declined",
+  choice_required: "declined",
+  not_authorized: "declined",
+  refused: "declined",
+  excluded: "declined",
+  already_handled: "declined",
+  draft_closed: "declined",
+  draft_missing: "declined",
+  message_missing: "declined",
+  write_blocked: "declined",
+  body_not_read: "declined",
+};
+
+/**
+ * The outcomes an email call's journal establishes: each Gmail write it made is completed;
+ * a card it posted waits on his tap (a follow-on gate when its poster declared one), unless
+ * a failure it observed already says what the card is for (an approval it needs, a choice).
+ */
+function journalOutcomes(observation: EmailToolObservation): Outcome[] {
+  const outcomes: Outcome[] = observation.writes.filter(write => !write.card).map(write => ({ state: "completed" as const, resource: write.id }));
+  const failure = observation.failure?.reason;
+  if (failure) outcomes.push({ state: EMAIL_FAILURE_STATE[failure] });
+  else {
+    for (const card of observation.writes.filter(write => write.card)) {
+      outcomes.push({ state: "pending_approval", resource: card.id, ...(card.gate ? { gate: true as const } : {}) });
+    }
+  }
+  return outcomes;
 }
 
 /** The owner's records a presenting read returned, for a record section. Raw payloads never. */
@@ -311,11 +365,11 @@ function presentedRead(
   name: string,
   ownership: NonNullable<ReturnType<typeof toolOwnership>>,
   turn: ToolTurn,
-  outcome: Pick<ToolOutcome, "content" | "status" | "ownerViews">,
+  outcome: Pick<ExecutionRecord, "content" | "status" | "ownerViews">,
   executionId: string | null,
-): Pick<ToolOutcome, "report" | "ownerViews"> {
+): Pick<ExecutionRecord, "report" | "ownerViews"> {
   if (callRole(name, turn.displayRead === true) !== "report") return {};
-  if (!ownership.presents || outcome.status !== "ok" || outcome.ownerViews?.length) return { report: true };
+  if (!ownership.presents || outcome.status !== "completed" || outcome.ownerViews?.length) return { report: true };
   const view = recordsView(name, ownership.presents, outcome.content, { executionId, operation: name, resource: null, source: "tool", origin: null });
   return view ? { report: true, ownerViews: [view] } : { report: true };
 }
@@ -382,7 +436,7 @@ export async function dispatchTool(
   call: ToolCall,
   turn: ToolTurn,
   ctx: TurnContext,
-): Promise<ToolOutcome> {
+): Promise<ExecutionRecord> {
   checkExecution();
   // `fresh` / `retry_of` are dispatcher-only; the tool never sees them.
   const fresh = isRecord(call.input) && call.input.fresh === true;
@@ -401,7 +455,7 @@ export async function dispatchTool(
   const captureDiscard = <T>(id: string, work: () => T): T => call.name === "discard_pending_draft"
     ? beginDiscard("tool", id, discardTurnOrigin(ctx.emailTurn, turn.confirmation ?? ctx.grant?.confirmation, ctx.correlationId), work, ctx.emailTurn)
     : work();
-  const deny = (content: string, reason: "not_authorized" | "write_blocked", ownerText?: string): ToolOutcome => {
+  const deny = (content: string, reason: "not_authorized" | "write_blocked", ownerText?: string): ExecutionRecord => {
     const operationId = beginExecution();
     if (call.name === "discard_pending_draft") captureDiscard(operationId, () => checkpointDiscard({ status: "refused" }));
     const recovery = emailRecoveryFor(call.name, input, turn, content, new EmailOperationError(content, reason, {}, ownerText));
@@ -409,10 +463,10 @@ export async function dispatchTool(
     if (emailRecoveryUpdate) {
       recordEmailRecovery(ctx.emailTurn, emailRecoveryUpdate);
     }
-    const outcome: ToolOutcome = {
-      content, status: "refused", isError: true, emailRecovery: recovery, executionId: operationId, emailRecoveryUpdate,
+    const outcome: ExecutionRecord = {
+      operation: call.name, content, status: "declined", isError: true, emailRecovery: recovery, executionId: operationId, emailRecoveryUpdate,
       // A tool with no email recovery still gets its own line: blocked, nothing attempted.
-      ...(!recovery && ownerText ? { settled: [{ status: "refused" as const, line: ownerText }] } : {}),
+      outcomes: [{ state: "declined", ...(!recovery && ownerText ? { line: ownerText } : {}) }],
     };
     // On record, so the same operation allowed later (another agent's tool, after a hand-off) resolves it.
     recordExecution(ctx, toolExecution(operationId, call.name, key, input, outcome.status));
@@ -425,7 +479,7 @@ export async function dispatchTool(
   const tool = toolRegistry[call.name];
   const ownership = toolOwnership(call.name);
   if (!tool || !ownership) {
-    return { content: `Unknown tool: ${call.name}`, status: "refused", isError: true };
+    return { operation: call.name, content: `Unknown tool: ${call.name}`, status: "declined", outcomes: [{ state: "declined" }], isError: true };
   }
   if (ownership.owner === "email" && !validArguments(call.input, tool.definition.inputSchema as JsonSchema)) {
     return deny("Invalid email operation parameters.", "not_authorized");
@@ -465,7 +519,10 @@ export async function dispatchTool(
     );
     // A reused read he asked to see still shows its records, attributed to the read that
     // ran, in the foreground and in delegated workflow reporting.
-    const reused: ToolOutcome = { content: prior.content, status: prior.status, ...presentedRead(call.name, ownership, turn, prior, prior.executionId ?? null) };
+    const reused: ExecutionRecord = {
+      operation: call.name, content: prior.content, status: prior.status, outcomes: prior.outcomes,
+      ...presentedRead(call.name, ownership, turn, prior, prior.executionId ?? null),
+    };
     if (repeatable && reused.report) noteWorkflowToolRun(ctx, { tool: call.name, ok: true, ...reused });
     return reused;
   }
@@ -475,13 +532,13 @@ export async function dispatchTool(
   const running = ctx.inflight.get(key);
   if (running && (!repeatable || ctx.suppressRepeat)) {
     const first = await running;
-    ctx.trace.push({ tool: call.name, owner: ownership.owner, ok: toolSucceeded(first.status), reused: true, ms: 0 });
+    ctx.trace.push({ tool: call.name, owner: ownership.owner, ok: satisfied(first.status), reused: true, ms: 0 });
     console.log(`agent dispatch: duplicate joined agent=${ownership.owner} capability=${call.name}`);
     // The first call reports its own effects and views; a joined read he asked to see
     // shows the same records (deduplicated by content), never a second effect.
-    const joined: ToolOutcome = { ...first, emailOutcomes: undefined, ownerQuestions: undefined, ownerViews: undefined, report: undefined,
+    const joined: ExecutionRecord = { ...first, emailOutcomes: undefined, ownerQuestions: undefined, ownerViews: undefined, report: undefined,
       ...(repeatable ? presentedRead(call.name, ownership, turn, { content: first.content, status: first.status }, first.executionId ?? null) : {}) };
-    if (repeatable && joined.report) noteWorkflowToolRun(ctx, { tool: call.name, ok: toolSucceeded(joined.status), ...joined });
+    if (repeatable && joined.report) noteWorkflowToolRun(ctx, { tool: call.name, ok: satisfied(joined.status), ...joined });
     return joined;
   }
   const operationId = beginExecution();
@@ -505,7 +562,7 @@ async function runCall(
   ownership: NonNullable<ReturnType<typeof toolOwnership>>,
   turn: ToolTurn,
   ctx: TurnContext,
-): Promise<ToolOutcome> {
+): Promise<ExecutionRecord> {
   const tool = toolRegistry[call.name]!;
   // The shared cache, behind every check above: only a caller allowed this tool
   // under its own grant ever sees a cached result for it. Whether he wants the current
@@ -517,13 +574,13 @@ async function runCall(
   } else if (cacheable) {
     const hit = cacheGet(call.name, input, ctx.actor);
     if (hit) {
-      // Only a successful read is ever cached.
-      ctx.doneCalls.set(key, { content: hit.result, status: "ok", executionId: operationId });
+      // Only a completed read is ever cached.
+      ctx.doneCalls.set(key, { content: hit.result, status: "completed", outcomes: [], executionId: operationId });
       ctx.cacheHits += 1;
       ctx.trace.push({ tool: call.name, owner: ownership.owner, ok: true, cached: true, ms: 0 });
       // A cached read he asked to see is rendered exactly as a fresh one, here and in
       // delegated workflow reporting.
-      const cached: ToolOutcome = { content: hit.result, status: "ok" };
+      const cached: ExecutionRecord = { operation: call.name, content: hit.result, status: "completed", outcomes: [] };
       Object.assign(cached, presentedRead(call.name, ownership, turn, cached, operationId));
       noteWorkflowToolRun(ctx, { tool: call.name, ok: true, ...cached });
       console.log(`agent dispatch: cache hit actor=${ctx.actor} capability=${call.name} key=${hit.cacheKey}`);
@@ -561,15 +618,18 @@ async function runCall(
   const slot = await acquire("tools");
   trace("tool.start");
   const startedAt = Date.now();
-  let outcome: ToolOutcome;
+  let outcome: ExecutionRecord;
   const tracksRecovery = hasEmailRecovery(call.name);
   const observation: EmailToolObservation = { writes: [], recoveryTool: tracksRecovery ? call.name : undefined };
   let stubbed = false;
-  /** What the tool itself stated it settled (receipt.ts), for the recovery step below. */
-  let statedBySelf: ToolStatus | undefined;
+  /** What the tool itself stated with a line of its own, for the recovery step below. */
+  let statedBySelf: ExecutionStatus | undefined;
+  /** What the call stated before it ended, returned or threw. */
+  let stated: StatedCall = { outcomes: [] };
   // A test stand-in that throws is simulating a crash, not a tool error: it is
   // recorded like any failure and then thrown on, as it always was.
   let crash: { error: unknown } | undefined;
+  const contract = contractOf(ownership);
   try {
     // The test seam stands in for the handler only: every check above still ran.
     let intercepted: string | undefined;
@@ -583,8 +643,6 @@ async function runCall(
       crash = { error };
       throw error;
     }
-    // The status the tool recorded (toolOutcome) is the call's status. A plain-text result
-    // from a tool that records none falls back to the historical convention.
     // Effects recorded while the handler runs carry this call's execution identity
     // (provenance.ts). Presentation only: nothing here changes what the tool does.
     const turnConfirmation = turn.confirmation ?? ctx.grant?.confirmation;
@@ -603,14 +661,15 @@ async function runCall(
         }),
       )),
     );
-    const said: Partial<StatedCall> = body?.stated ?? {};
-    const { status, confirmation, confirmationResources, withdrawn, stated, settled } = said;
+    stated = body?.stated ?? stated;
+    const confirmation = completedLines(stated.outcomes);
     let content: string;
     if (body && "error" in body) {
       // What the call committed, or left in doubt, outlives what fails after it. An email
       // failure keeps its own path (the journal and recovery), with the line still shown.
       const emailFailed = Boolean(observation.failure) || body.error instanceof EmailOperationError;
-      if (emailFailed || !(confirmation || stated === "uncertain")) {
+      const inDoubt = stated.outcomes.some(item => item.state === "uncertain");
+      if (emailFailed || !(confirmation || inDoubt)) {
         if (confirmation) withEmailTurn(ctx.emailTurn, () => noteConfirmation(ctx.emailTurn, confirmation, execution));
         throw body.error;
       }
@@ -627,33 +686,16 @@ async function runCall(
     } else {
       content = body ? body.value : intercepted!;
     }
-    // Only a settlement with its own line can stand in for a recovery notice.
-    if (settled?.some(item => item.line)) statedBySelf = stated;
-    // The status comes from what the tool stated where it happened (registry.ResultContract):
-    // never from a normal return. An email provider write is read from its journal; a
-    // failure it observed outranks anything else it stated.
-    const failure = observation.failure?.reason;
-    const observed: ToolStatus = failure === "write_unconfirmed" ? "uncertain"
-      : failure === "approval_required" ? "awaiting_approval"
-      : failure === "provider_rejected" || failure === "provider_read_failed" || failure === "card_not_shown" ? "failed"
-      : failure ? "refused"
-      : confirmation || observation.writes.some(write => !write.card) ? "ok"
-      : observation.writes.length ? "awaiting_approval" : stated ?? "refused";
-    const contract = repeatable ? undefined : ownership.result;
-    outcome = {
-      content,
-      status: status ?? (contract === "email_journal" ? observed
-        : contract === "stated" ? stated ?? statedNothing(call.name, content)
-        : stated ?? legacyToolStatus(content)),
-    };
-    if (settled?.length) outcome.settled = settled;
-    if (confirmation && outcome.status === "ok") {
-      outcome.confirmation = confirmation;
-      if (confirmationResources?.length) outcome.confirmationResources = confirmationResources;
-    }
-    if (withdrawn?.length && outcome.status === "ok") {
-      outcome.withdrawn = withdrawn;
-    }
+    // Only an outcome with its own line can stand in for a recovery notice.
+    if (stated.outcomes.some(item => item.line)) statedBySelf = outcomeStatus(stated.outcomes);
+    // The status is combine() over what the call stated where it happened and, for an email
+    // write, what its journal recorded: never read from a normal return.
+    const outcomes = [...stated.outcomes, ...(contract === "email_journal" ? journalOutcomes(observation) : [])];
+    // Nothing stated (combine rule 1) is itself recorded, so the status is always combine()
+    // over the record's own outcomes.
+    if (outcomeStatus(outcomes) === undefined) outcomes.push({ state: statedNothing(call.name, contract, content) });
+    outcome = { operation: call.name, content, outcomes, status: outcomeStatus(outcomes)! };
+    if (stated.withdrawn?.length && satisfied(outcome.status)) outcome.withdrawn = stated.withdrawn;
     if (!outcome.isError) {
       notePresentedFromTool(call.name, outcome.content, turn.confirmation?.chatId ?? ctx.chatId);
     }
@@ -661,7 +703,9 @@ async function runCall(
     if (call.name === "discard_pending_draft") noteDiscardException();
     const message = error instanceof Error ? error.message : String(error);
     if (error instanceof EmailOperationError && !observation.failure) observation.failure = error;
-    outcome = { content: `Tool failed: ${message}`, status: "failed", isError: true };
+    // What the call stated before it threw stays on record beside the failure.
+    const outcomes: Outcome[] = [...stated.outcomes, { state: "failed" }];
+    outcome = { operation: call.name, content: `Tool failed: ${message}`, outcomes, status: outcomeStatus(outcomes)!, isError: true };
   } finally {
     trace("tool.settle");
     slot.release();
@@ -670,15 +714,18 @@ async function runCall(
   // A question or a view rides with the call that produced it; presentation decides. The
   // candidates a choice offers are held on the journal from the moment they were offered
   // (email_outcomes.holdForOwnerChoice): a later call on one of them is held, not run.
-  if (observation.questions?.length && !toolSucceeded(outcome.status)) outcome.ownerQuestions = observation.questions;
-  if (observation.views?.length && toolSucceeded(outcome.status)) outcome.ownerViews = observation.views;
+  if (observation.questions?.length && !satisfied(outcome.status)) outcome.ownerQuestions = observation.questions;
+  if (observation.views?.length && settledForReuse(outcome.status)) outcome.ownerViews = observation.views;
   // A read of his own records he asked to see beside changes: the records as the tool
   // formatted them, bounded, attributed to the read. Never a receipt.
   Object.assign(outcome, presentedRead(call.name, ownership, turn, outcome, operationId));
-  if (observation.failure?.reason === "write_unconfirmed") outcome.status = "uncertain";
-  // A write tool that stated nothing: a completed change it did not confirm is unverified.
+  if (observation.failure?.reason === "write_unconfirmed" && outcome.status !== "uncertain") {
+    outcome.outcomes = [...outcome.outcomes, { state: "uncertain" }];
+    outcome.status = "uncertain";
+  }
   if (outcome.status === "uncertain") ctx.emailTurn.uncertain = true;
-  const ok = toolSucceeded(outcome.status);
+  /** Settled so that an identical call is answered with this record, never run again. */
+  const ok = settledForReuse(outcome.status);
   /** The earlier email execution this call's validated retry_of resolved: the same target,
    *  or an untargeted refusal it corrects (email_recovery). */
   let emailResolved: string | undefined;
@@ -690,7 +737,7 @@ async function runCall(
     // pending card or setting, a no-op or a refusal the tool stated itself (its own line
     // says it). A failure the call observed or threw is still classified.
     const settledByTool = !outcome.isError && !observation.failure && statedBySelf !== undefined &&
-      (statedBySelf === "awaiting_approval" || statedBySelf === "no_op" || statedBySelf === "refused");
+      (statedBySelf === "pending_approval" || statedBySelf === "unchanged" || statedBySelf === "declined");
     const recovery = settledByTool || (ok && observation.writes.length && !observation.failure)
       ? undefined
       : emailRecoveryFor(call.name, input, turn, outcome.content, observation.failure, outcome.isError, target.resolved);
@@ -753,7 +800,7 @@ async function runCall(
   }
   const ms = Date.now() - startedAt;
   if (ok) {
-    ctx.doneCalls.set(key, { content: outcome.content, status: outcome.status, executionId: operationId });
+    ctx.doneCalls.set(key, { content: outcome.content, status: outcome.status, outcomes: outcome.outcomes, executionId: operationId });
     if (!repeatable) {
       ctx.doneWrites.set(key, { content: outcome.content, status: outcome.status });
       // Something changed: this agent's cached reads may no longer be true.
@@ -761,7 +808,7 @@ async function runCall(
     }
   }
   // A read that asked Vishnu "which one?" opened a question; its answer isn't a reusable result.
-  if (ok && cacheable && !contactQuestionAsked(askChat, askMark)) {
+  if (outcome.status === "completed" && cacheable && !contactQuestionAsked(askChat, askMark)) {
     try {
       cachePut(call.name, input, outcome.content, ctx.actor);
     } catch (error) {
@@ -773,7 +820,7 @@ async function runCall(
   noteWorkflowToolRun(ctx, { tool: call.name, ok, ...outcome });
   if (taskId) {
     try {
-      const failed = outcome.isError || (ownership.owner === "email" && !ok && outcome.status !== "no_op");
+      const failed = outcome.isError || (ownership.owner === "email" && !ok);
       endInlineTask(taskId, {
         state: failed ? "failed" : "completed",
         preview: outcome.content.slice(0, PREVIEW_CHARS),

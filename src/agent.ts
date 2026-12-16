@@ -46,7 +46,7 @@ import { specialistFor } from "./agents/index.js";
 import { toolOwnership } from "./agents/registry.js";
 import { AgentTaskError, type CapabilityEffect } from "./agents/types.js";
 import type { ReactionSession } from "./contextual_react.js";
-import { toolSucceeded, type SettledOutcome, type ToolReceipt, type ToolStatus } from "./receipt.js";
+import { completedLines, completedResources, resolvable, satisfied, type ExecutionStatus, type Outcome } from "./receipt.js";
 import { isRawPayload } from "./raw_text_guard.js";
 import { clearResolvedRecoveries, emailRecoveryForModel, hasEmailRecovery, recordEmailRecovery, type EmailRecovery } from "./email_recovery.js";
 import {
@@ -56,7 +56,7 @@ import {
 } from "./email_outcomes.js";
 import { currentCorrelation } from "./execution_trace.js";
 import { authoredSpan, normalizeSpans, spansLength, wholeSpan, type ExecutionRef, type ReplySpan, type SpanKind } from "./provenance.js";
-import { didNotFinish, failureLine, isSilentTool, markRetried, stillUnfinished, type TurnTool, type TurnToolStatus } from "./turn_outcomes.js";
+import { failureLine, isSilentTool, markRetried, stillUnfinished, type TurnTool } from "./turn_outcomes.js";
 import { acceptsRetryLink, retryRecordArgument } from "./tool_executions.js";
 import { FORMAT_PROBLEM_TEXT } from "./raw_text_guard.js";
 import type { WorkflowToolRun } from "./agents/dispatch.js";
@@ -308,20 +308,16 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   recordIds?: string[];
   /** What code already showed Vishnu for this call's writes (its card, its outcome line). */
   shownToOwner?: string[];
-  /** The tool's own confirmation of a change it completed (confirmAction), shown from the journal. */
-  confirmation?: string;
-  /** The records that confirmation is about (provenance only; never sent to the model). */
-  confirmationResources?: string[];
-  /** Earlier confirmations this call undid (withdrawConfirmation). */
+  /** Earlier completed outcomes this call undid (withdrawConfirmation). */
   withdrawn?: string[];
-  /** How the call ended, from the dispatcher's records (F05). Absent for a meta tool. */
-  status?: ToolStatus;
+  /** How the call ended: combine() over its outcomes (receipt.ts). Absent for a meta tool. */
+  status?: ExecutionStatus;
+  /** What the call did and did not do, as it stated them. Never sent to the model. */
+  outcomes?: readonly Outcome[];
   /** What the owner must answer before the call can go on, from its records. */
   ownerQuestions?: readonly OwnerQuestion[];
   /** A verified read he asked to see. */
   ownerViews?: readonly OwnerView[];
-  /** What the call settled where it happened, other than a completed change. Never sent to the model. */
-  settled?: readonly SettledOutcome[];
 };
 
 /**
@@ -329,7 +325,7 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
  * always comes from the journal, independent of this model context.
  */
 function toolResultForModel(result: AgentToolResult): LlmMessage {
-  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ownerQuestions: _questions, ownerViews: _views, settled: _settled, ...raw } = result;
+  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, retryLink, shownToOwner, status: _status, outcomes: _outcomes, withdrawn: _withdrawn, ownerQuestions: _questions, ownerViews: _views, ...raw } = result;
   const content = emailRecovery
     ? raw.content.replace(/\bTry again\./gi, "").trim() + emailRecoveryForModel(emailRecovery, executionId)
     : raw.content + (retryLink && executionId ? retryLinkForModel(executionId, retryLink) : "");
@@ -349,9 +345,6 @@ function toolResultForModel(result: AgentToolResult): LlmMessage {
 function retryLinkForModel(executionId: string, recordArgument: string): string {
   return `\n\nThis attempt is recorded as execution ${JSON.stringify(executionId)}. If you make this same change again on the same ${recordArgument} with corrected arguments, pass retry_of=${JSON.stringify(executionId)}. Its failure is cleared only if that call completes on the same ${recordArgument}; otherwise it stays shown.`;
 }
-
-/** Statuses of a call that did not happen, which a later linked call may resolve. */
-const LINKABLE_FAILURE: ReadonlySet<ToolStatus> = new Set<ToolStatus>(["failed", "refused", "expired", "cancelled"]);
 
 /** Every tool call goes to the agent that owns the tool, through the dispatcher. */
 async function runTool(
@@ -398,8 +391,9 @@ async function runTool(
   }
   const outcome = await dispatchTool(call, turn, state.turnContext);
   // His confirmation is code's to show: the model is told it is already on screen.
-  const shown = [...ownerVisibleOutcomes(outcome.emailOutcomes ?? []), ...(outcome.confirmation ? [outcome.confirmation] : [])];
-  const retryLink = outcome.executionId && !outcome.emailRecovery && LINKABLE_FAILURE.has(outcome.status) && acceptsRetryLink(call.name)
+  const confirmation = completedLines(outcome.outcomes);
+  const shown = [...ownerVisibleOutcomes(outcome.emailOutcomes ?? []), ...(confirmation ? [confirmation] : [])];
+  const retryLink = outcome.executionId && !outcome.emailRecovery && resolvable(outcome.status) && acceptsRetryLink(call.name)
     ? retryRecordArgument(call.name)
     : undefined;
   return {
@@ -407,50 +401,18 @@ async function runTool(
     toolCallId: call.id,
     content: outcome.content,
     status: outcome.status,
+    outcomes: outcome.outcomes,
     ...(outcome.executionId ? { executionId: outcome.executionId } : {}),
     ...(outcome.resolves?.length ? { resolves: outcome.resolves } : {}),
     ...(retryLink ? { retryLink } : {}),
     ...(outcome.emailRecovery ? { emailRecovery: outcome.emailRecovery } : {}),
     ...(outcome.emailOutcomes?.length ? { recordIds: outcome.emailOutcomes.map((item) => item.id) } : {}),
     ...(shown.length > 0 ? { shownToOwner: shown } : {}),
-    ...(outcome.confirmation ? { confirmation: outcome.confirmation } : {}),
-    ...(outcome.confirmationResources?.length ? { confirmationResources: outcome.confirmationResources } : {}),
     ...(outcome.withdrawn?.length ? { withdrawn: outcome.withdrawn } : {}),
     ...(outcome.ownerQuestions?.length ? { ownerQuestions: outcome.ownerQuestions } : {}),
     ...(outcome.ownerViews?.length ? { ownerViews: outcome.ownerViews } : {}),
-    ...(outcome.settled?.length ? { settled: outcome.settled } : {}),
     ...(outcome.isError ? { isError: true } : {}),
   };
-}
-
-/** A tool's outcome for the turn's code-written lines, from the call's own records. */
-function toolStatus(status: ToolStatus, recovery: EmailRecovery | undefined): TurnToolStatus {
-  const reason = recovery?.reason;
-  if (reason === "write_unconfirmed") {
-    return "uncertain";
-  }
-  // Approval is a separate pending step, never a failed draft creation.
-  if (reason === "approval_required") return "ok";
-  if (toolSucceeded(status) && !recovery) {
-    return "ok";
-  }
-  // Nothing needed doing or nothing matched: nothing changed, and nothing failed.
-  if (status === "no_op" && !recovery) {
-    return "no_op";
-  }
-  if (
-    reason === "provider_read_failed" || reason === "provider_rejected" || reason === "card_not_shown" ||
-    reason === "draft_missing" || reason === "message_missing" || reason === "draft_closed"
-  ) {
-    return "failed";
-  }
-  if (reason) {
-    return "refused";
-  }
-  if (status === "uncertain") {
-    return "uncertain";
-  }
-  return status === "failed" || status === "expired" ? "failed" : "refused";
 }
 
 /** Under a reply cut short by a step limit: that it is partial, in his words, not the loop's. */
@@ -1081,17 +1043,15 @@ async function runAgentLoop(
         // in the delegated journal) is cleared here too, so it is not shown as unfinished.
         if (run.resolves?.length && hasEmailRecovery(run.tool)) clearResolvedRecoveries(turnContext.emailTurn, run.resolves);
         toolsUsed.add(run.tool);
-        noteToolReceipt({ name: run.tool, success: toolSucceeded(run.status), status: run.status, content: run.content }, {
+        noteToolReceipt({
+          name: run.tool, status: run.status, outcomes: run.outcomes, content: run.content,
           executionId: run.executionId,
           resolves: run.resolves,
-          confirmation: run.confirmation,
-          confirmationResources: run.confirmationResources,
           withdrawn: run.withdrawn,
           recovery: run.emailRecovery,
           recordIds: run.emailOutcomes?.map((item) => item.id),
           asksOwner: !!run.ownerQuestions?.length,
           report: run.report === true,
-          settled: run.settled,
           effect: run.effect,
         });
         // The records a delegated call offered him are held for this turn too: a later
@@ -1193,53 +1153,51 @@ async function runAgentLoop(
   // model says so; composeEmailOutcomes reports it otherwise, however the turn ends.
   if (ownership) ownership.coverage ??= "unknown";
   const turnTools: TurnTool[] = ownership?.tools ?? [];
-  function noteToolReceipt(
-    receipt: ToolReceipt,
-    extra: {
-      /** The dispatcher's execution id for the call. */
-      executionId?: string;
-      /** Earlier executions this completed call resolved, as the dispatcher established them. */
-      resolves?: readonly string[];
-      /** The tool's own confirmation of a completed change (confirmAction). */
-      confirmation?: string;
-      /** The records that confirmation is about, when the tool named them. */
-      confirmationResources?: readonly string[];
-      /** Earlier confirmations this call undid (withdrawConfirmation). */
-      withdrawn?: readonly string[];
-      recovery?: EmailRecovery;
-      recordIds?: readonly string[];
-      /** The call stopped to ask him (a choice or a missing value) and changed nothing. */
-      asksOwner?: boolean;
-      /** The call was a terminal report he asked to see (callRole), not a lookup. */
-      report?: boolean;
-      /** What the call settled where it happened, other than a completed change. */
-      settled?: readonly SettledOutcome[];
-      /** A capability's own run (not a tool): its declared effect (dispatch.noteCapabilityRun). */
-      effect?: CapabilityEffect;
-    } = {},
-  ): void {
-    const effect = toolOwnership(receipt.name)?.effect ?? extra.effect;
+  function noteToolReceipt(call: {
+    name: string;
+    /** combine() over the call's outcomes. */
+    status: ExecutionStatus;
+    /** What the call stated: completed changes, and each outcome other than one. */
+    outcomes: readonly Outcome[];
+    content?: string;
+    /** The dispatcher's execution id for the call. */
+    executionId?: string;
+    /** Earlier executions this call resolved, as the dispatcher established them. */
+    resolves?: readonly string[];
+    /** Earlier completed outcomes this call undid (withdrawConfirmation). */
+    withdrawn?: readonly string[];
+    recovery?: EmailRecovery;
+    recordIds?: readonly string[];
+    /** The call stopped to ask him (a choice or a missing value) and changed nothing. */
+    asksOwner?: boolean;
+    /** The call was a terminal report he asked to see (callRole), not a lookup. */
+    report?: boolean;
+    /** A capability's own run (not a tool): its declared effect (dispatch.noteCapabilityRun). */
+    effect?: CapabilityEffect;
+  }): void {
+    const effect = toolOwnership(call.name)?.effect ?? call.effect;
+    const { status } = call;
     // A call that stopped to ask him, or that is held because its target is among the
-    // records he is choosing between, is neither a failure nor a change: the question is shown.
-    const waits = extra.asksOwner || (!!extra.settled?.length && extra.settled.every(item => item.waitsOnChoice));
-    const status = waits && !toolSucceeded(receipt.status) && receipt.status !== "uncertain"
-      ? "no_op" : toolStatus(receipt.status, extra.recovery);
+    // records he is choosing between, changed nothing and failed nothing: the question is shown.
+    const stated = call.outcomes.filter(item => !item.gate);
+    const waits = (call.asksOwner || (stated.length > 0 && stated.every(item => item.waitsOnChoice))) && status === "declined";
     const tool: TurnTool = {
-      name: receipt.name,
-      effect: effect ?? (metaTools.has(receipt.name) ? "task" : "unknown"),
+      name: call.name,
+      effect: effect ?? (metaTools.has(call.name) ? "task" : "unknown"),
       status,
-      records: [...(extra.recordIds ?? [])],
-      ...(extra.executionId ? { executionId: extra.executionId } : {}),
+      records: [...(call.recordIds ?? [])],
+      ...(call.executionId ? { executionId: call.executionId } : {}),
+      ...(waits ? { waitsOnOwner: true as const } : {}),
     };
-    // A completed call withdraws the line only for the earlier calls the dispatcher found it
-    // resolved: the same operation on the same target (an identical re-run, or a validated
-    // retry_of link, which for an email write may name one refused on its arguments before
-    // it reached any target). Another call of the same tool that it did not link keeps its
-    // line, and so does an uncertain one. A line still stands while another unfinished call
-    // shares it.
+    // A call that left its record as asked withdraws the line only for the earlier calls the
+    // dispatcher found it resolved: the same operation on the same target (an identical
+    // re-run, or a validated retry_of link, which for an email write may name one refused on
+    // its arguments before it reached any target). Another call of the same tool that it did
+    // not link keeps its line, and so does an uncertain one. A line still stands while
+    // another unfinished call shares it.
     // Email writes' lines are recoveries, which the dispatcher already cleared.
-    if (status === "ok") {
-      for (const earlier of markRetried(turnTools, { name: receipt.name, executionId: extra.executionId, resolves: extra.resolves })) {
+    if (satisfied(status)) {
+      for (const earlier of markRetried(turnTools, { name: call.name, executionId: call.executionId, resolves: call.resolves })) {
         const line = failureLine(earlier);
         if (line && !hasEmailRecovery(earlier.name) && !turnTools.some((other) => other !== earlier && stillUnfinished(other) && failureLine(other) === line)) {
           turnContext.emailTurn.notices.delete(line);
@@ -1247,60 +1205,61 @@ async function runAgentLoop(
         console.log(`agent loop: ${earlier.name} failure resolved by a linked call`);
       }
     }
-    if (!isSilentTool(receipt.name) && receipt.name !== "answer_contact_question") turnTools.push(tool);
+    if (!isSilentTool(call.name) && call.name !== "answer_contact_question") turnTools.push(tool);
+    const confirmation = completedLines(call.outcomes);
     // The shared rule (turn_decision.callRole): a mutation or a terminal report binds the
     // turn's presentation; a lookup for the model's own answer leaves it open. Nothing
     // here ever clears the latch.
     // A capability's own write is a mutation too, though no tool by its name is registered.
-    if (ownership && (bindsPresentation(callRole(receipt.name, extra.report === true)) || (extra.effect !== undefined && extra.effect !== "read"))) {
+    if (ownership && (bindsPresentation(callRole(call.name, call.report === true)) || (call.effect !== undefined && call.effect !== "read"))) {
       ownership.locked = true;
-      if (receipt.status === "awaiting_approval" && !extra.recordIds?.length && !extra.recovery?.scheduleId) {
+      if (status === "pending_approval" && !call.recordIds?.length && !call.recovery?.scheduleId) {
         ownership.pendingApproval = true;
       }
-      if (isAction(receipt.name) && status === "ok" && !extra.recordIds?.length &&
-          !extra.confirmation && receipt.status !== "awaiting_approval" && extra.executionId) {
+      if (isAction(call.name) && status === "completed" && !call.recordIds?.length && !confirmation && call.executionId) {
         ownership.unverified = true;
       }
     }
-    // What the tool settled where it happened, each in its own code-written line, with what
-    // it states: a held or pending step, a no-op, a refusal or a failure. Never a receipt.
-    const execution: ExecutionRef | undefined = extra.executionId
-      ? { executionId: extra.executionId, operation: receipt.name, source: "tool", origin: replyOrigin(options), resource: null }
+    // What the tool stated other than a completed change, each in its own code-written line:
+    // a held or pending step, a no-op, a refusal or a failure. Never a receipt.
+    const execution: ExecutionRef | undefined = call.executionId
+      ? { executionId: call.executionId, operation: call.name, source: "tool", origin: replyOrigin(options), resource: null }
       : undefined;
     let specific = false;
-    for (const item of extra.settled ?? []) {
-      if (!item.line || isSilentTool(receipt.name)) continue;
-      const kind: SpanKind = item.status === "awaiting_approval" || item.waitsOnChoice ? "pending"
-        : item.status === "no_op" ? "statement" : item.status === "uncertain" ? "uncertain" : "failed";
+    for (const item of call.outcomes) {
+      if (item.state === "completed" || !item.line || isSilentTool(call.name)) continue;
+      const kind: SpanKind = item.state === "pending_approval" || item.waitsOnChoice ? "pending"
+        : item.state === "unchanged" ? "statement" : item.state === "uncertain" ? "uncertain" : "failed";
       noteSettled(turnContext.emailTurn, item.line, kind, execution && {
-        ...execution, ...(item.resource ? { resource: item.resource } : {}), state: item.waitsOnChoice ? "input_required" : item.status,
+        ...execution, ...(item.resource ? { resource: item.resource } : {}), state: item.waitsOnChoice ? "input_required" : item.state,
       });
       if (kind === "failed" || kind === "uncertain" || item.waitsOnChoice) specific = true;
     }
-    if (effect && effect !== "read" && didNotFinish(tool) && !extra.recovery && !specific) {
+    if (effect && effect !== "read" && stillUnfinished(tool) && !waits && !call.recovery && !specific) {
       // A write that did not finish gets its line from the records, in plain words; the
       // tool's own text (an exception, a tool name) stays in the log. Email write failures
       // live in recoveries (keyed by execution), never also in the unkeyed notices set.
       const line = failureLine(tool);
-      console.log(`agent loop: ${receipt.name} did not finish status=${status}: ${(receipt.content ?? "").replace(/\s+/g, " ").slice(0, 200)}`);
+      console.log(`agent loop: ${call.name} did not finish status=${status}: ${(call.content ?? "").replace(/\s+/g, " ").slice(0, 200)}`);
       if (line) {
         turnContext.emailTurn.notices.add(line);
-        noteNoticeKind(turnContext.emailTurn, line, status === "uncertain" ? "uncertain" : "failed");
+        noteNoticeKind(turnContext.emailTurn, line, status === "uncertain" ? "uncertain" : status === "partial" ? "partial" : "failed");
       }
     }
-    if (effect && effect !== "read" && receipt.success && !extra.recovery) {
-      turnContext.emailTurn.changed.add(receipt.name);
+    if (effect && effect !== "read" && (status === "completed" || status === "partial") && !call.recovery) {
+      turnContext.emailTurn.changed.add(call.name);
     }
     // A completed change, as its own record puts it: shown once, above the reply.
-    if (extra.confirmation && status === "ok" && !isSilentTool(receipt.name)) {
-      noteConfirmation(turnContext.emailTurn, extra.confirmation, extra.executionId ? {
-        executionId: extra.executionId, operation: receipt.name, source: "tool", origin: replyOrigin(options),
-        resource: extra.confirmationResources?.length ? extra.confirmationResources.join(" ") : null,
+    if (confirmation && !isSilentTool(call.name)) {
+      const resources = completedResources(call.outcomes);
+      noteConfirmation(turnContext.emailTurn, confirmation, call.executionId ? {
+        executionId: call.executionId, operation: call.name, source: "tool", origin: replyOrigin(options),
+        resource: resources.length ? resources.join(" ") : null,
       } : undefined);
     }
     // A change a later call undid (a save merged into an update) is no longer confirmed.
-    if (status === "ok") {
-      for (const line of extra.withdrawn ?? []) {
+    if (satisfied(status)) {
+      for (const line of call.withdrawn ?? []) {
         dropConfirmation(turnContext.emailTurn, line);
       }
     }
@@ -1311,7 +1270,7 @@ async function runAgentLoop(
 
   // Loop health controls reactions and metrics only. Never use it to confirm a write.
   const turnSucceeded = (): boolean => !ownership?.incomplete && !ownership?.unverified && !journal.uncertain && !journal.unanswered?.size &&
-    turnTools.every(tool => isSilentTool(tool.name) || !stillUnfinished(tool));
+    turnTools.every(tool => isSilentTool(tool.name) || tool.waitsOnOwner || !stillUnfinished(tool));
   const controlledReply = (notice?: string, incomplete = false): string => {
     if (!ownership) return saveReply(notice ?? "", saveAssistantMessage);
     ownership.locked = true;
@@ -1504,19 +1463,17 @@ async function runAgentLoop(
         const call = clientToolCalls[i]!;
         const result = toolResults[i]!;
         // Meta calls can fail, but their text can never confer completion.
-        const status = result.status ?? (result.isError ? "failed" : "ok");
-        const success = toolSucceeded(status);
-        noteToolReceipt({ name: call.name, success, status, content: result.content }, {
+        const status: ExecutionStatus = result.status ?? (result.isError ? "failed" : "completed");
+        const success = satisfied(status);
+        noteToolReceipt({
+          name: call.name, status, outcomes: result.outcomes ?? [], content: result.content,
           executionId: result.executionId,
           resolves: result.resolves,
-          confirmation: result.confirmation,
-          confirmationResources: result.confirmationResources,
           withdrawn: result.withdrawn,
           recovery: result.emailRecovery,
           recordIds: result.recordIds,
           asksOwner: !!result.ownerQuestions?.length,
           report: decision.shown.has(call.id),
-          settled: result.settled,
         });
         // His own turn: what the call asks him, and the read he asked to see, from records.
         if (ownership) {

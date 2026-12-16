@@ -888,7 +888,7 @@ export async function forgetMemoriesFromTool(input: {
     .filter((memory): memory is MemoryRecord => memory !== undefined);
   const missing = ids.filter((id) => !found.some((memory) => memory.id === id));
   if (found.length === 0) {
-    return noChange(`Not deleted: no memory has ${ids.length === 1 ? "that id" : "those ids"} (${ids.map((id) => `#${id}`).join(", ")}). Nothing was changed.`,
+    return declined(`Not deleted: no memory has ${ids.length === 1 ? "that id" : "those ids"} (${ids.map((id) => `#${id}`).join(", ")}). Nothing was changed.`,
       "Nothing forgotten: that memory isn't on record.");
   }
   const shown = shownForgetIds(input.chatId);

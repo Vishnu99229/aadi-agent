@@ -1,4 +1,5 @@
 import { config } from "../config.js";
+import { declined } from "../receipt.js";
 import type { LlmTool } from "../llm.js";
 import { moveOwnerCalendarEvent } from "../owner_calendar.js";
 import type { ToolTurn } from "./index.js";
@@ -25,7 +26,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   if (!config.sendOnCommandEnabled) {
-    return "Not moved: this is switched off.";
+    return declined("Not moved: this is switched off.");
   }
   const values = (input ?? {}) as Record<string, unknown>;
   const text = (key: string) => (typeof values[key] === "string" ? (values[key] as string) : undefined);

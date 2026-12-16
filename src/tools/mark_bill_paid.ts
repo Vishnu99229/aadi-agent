@@ -1,5 +1,5 @@
 import type { LlmTool } from "../llm.js";
-import { confirmAction, noChange } from "../receipt.js";
+import { confirmAction, failedAction, noChange } from "../receipt.js";
 import { holdForOwnerChoice } from "../email_outcomes.js";
 import { getBill, transitionBillStatus } from "../db.js";
 
@@ -35,7 +35,7 @@ export function handler(input: unknown): string {
   const held = holdForOwnerChoice(`bill:${bill.id}`, bill.biller);
   if (held) return held;
   if (!transitionBillStatus(bill.id, "upcoming", "paid")) {
-    throw new Error(`Bill ${bill.id} could not be marked paid.`);
+    return failedAction(`Bill ${bill.id} could not be marked paid.`, `Not marked paid: ${bill.biller} changed before it could be.`, `bill:${bill.id}`);
   }
   console.log(`Bill ${bill.id}: status -> paid`);
   confirmAction(`Marked paid: ${bill.biller}.`);

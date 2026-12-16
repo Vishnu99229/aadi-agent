@@ -1,6 +1,6 @@
 import { bindsPresentation, callRole, isAction } from "../turn_decision.js";
 import { recordEmailRecovery } from "../email_recovery.js";
-import { toolSucceeded } from "../receipt.js";
+import { completedLines, completedResources, settledForReuse } from "../receipt.js";
 import { trace } from "../execution_trace.js";
 import { executionBudget, milliseconds, waitForRead } from "../execution_budget.js";
 import { runDetachedJob } from "../scheduler.js";
@@ -311,7 +311,7 @@ function taskQuestions(task: ReportedTask, asked: readonly OwnerQuestion[], iden
 function taskRecords(taskId: string, runs: readonly WorkflowToolRun[]) {
   const own = runs.filter(run => run.taskId === taskId);
   const questions = own.flatMap((run, index) =>
-    own.slice(index + 1).some(later => later.tool === run.tool && toolSucceeded(later.status)) ? [] : run.ownerQuestions ?? []);
+    own.slice(index + 1).some(later => later.tool === run.tool && settledForReuse(later.status)) ? [] : run.ownerQuestions ?? []);
   const views = own.flatMap((run, index) =>
     own.slice(index + 1).some(later => isAction(later.tool)) ? [] : run.ownerViews ?? []);
   return { questions, views };
@@ -383,11 +383,11 @@ function workflowReport(
         report.incomplete = true;
         journal.notices.add("I couldn't verify a current outbox snapshot.");
       } else {
-        report.tools.push({ name: "outbox", effect: "read", status: "ok", records: [] });
+        report.tools.push({ name: "outbox", effect: "read", status: "completed", records: [] });
         if (!buttonsOf(task.output).length && task.text) journal.notices.add(task.text);
       }
     } else if (operationalStep(task) &&
-        !runs.some(run => run.taskId === task.taskId && (run.confirmation || run.emailOutcomes?.length || run.emailRecovery || run.ownerQuestions?.length))) {
+        !runs.some(run => run.taskId === task.taskId && (completedLines(run.outcomes) || run.emailOutcomes?.length || run.emailRecovery || run.ownerQuestions?.length))) {
       journal.notices.add("No external change verified for a workflow step.");
       report.unverified = true;
     }
@@ -397,17 +397,20 @@ function workflowReport(
   for (const run of runs) {
     if (run.executionId && resolved.has(run.executionId)) continue;
     // What each call settled where it happened, in its own line (as the foreground shows it).
-    for (const item of run.settled ?? []) {
-      if (!item.line || (shown?.settled?.has(item.line) ?? false)) continue;
+    for (const item of run.outcomes) {
+      if (item.state === "completed" || !item.line || (shown?.settled?.has(item.line) ?? false)) continue;
       noteSettled(journal, item.line,
-        item.status === "awaiting_approval" || item.waitsOnChoice ? "pending" : item.status === "no_op" ? "statement" : "failed",
+        item.state === "pending_approval" || item.waitsOnChoice ? "pending" : item.state === "unchanged" ? "statement"
+          : item.state === "uncertain" ? "uncertain" : "failed",
         run.executionId ? { executionId: run.executionId, operation: run.tool, source: "tool", origin: null, resource: item.resource ?? null } : undefined);
     }
     if (run.emailRecoveryUpdate) recordEmailRecovery(journal, run.emailRecoveryUpdate);
     if (run.status === "uncertain") journal.uncertain = true;
     // A call that stopped to ask him changed nothing and failed nothing: its question is shown.
-    if ((run.status === "failed" || run.status === "refused") && !run.ownerQuestions?.length && !run.settled?.every(item => item.waitsOnChoice)) report.incomplete = true;
-    if (run.status === "awaiting_approval") report.pendingApproval = true;
+    const stated = run.outcomes.filter(item => !item.gate);
+    const waits = !!run.ownerQuestions?.length || (stated.length > 0 && stated.every(item => item.waitsOnChoice));
+    if ((run.status === "failed" || run.status === "declined" || run.status === "partial") && !waits) report.incomplete = true;
+    if (run.status === "pending_approval") report.pendingApproval = true;
   }
 }
 
@@ -669,15 +672,18 @@ function delegateTool(
           // Changes the job completed, in the tools' own words; one already shown in the
           // foreground turn is not shown again.
           for (const run of late.toolsRun ?? []) {
-            if (run.status !== "ok") continue;
-            if (run.confirmation && !foregroundJournal?.confirmations.has(run.confirmation)) {
-              noteConfirmation(lateJournal, run.confirmation, run.executionId ? {
+            const confirmation = completedLines(run.outcomes);
+            if (confirmation && !foregroundJournal?.confirmations.has(confirmation)) {
+              const resources = completedResources(run.outcomes);
+              noteConfirmation(lateJournal, confirmation, run.executionId ? {
                 executionId: run.executionId, operation: run.tool, source: "tool",
                 origin: turn.confirmation ? `telegram:${turn.confirmation.chatId}:${turn.confirmation.messageId}` : null,
-                resource: run.confirmationResources?.length ? run.confirmationResources.join(" ") : null,
+                resource: resources.length ? resources.join(" ") : null,
               } : undefined);
             }
-            for (const line of run.withdrawn ?? []) dropConfirmation(lateJournal, line);
+            if (run.status === "completed" || run.status === "unchanged") {
+              for (const line of run.withdrawn ?? []) dropConfirmation(lateJournal, line);
+            }
           }
           workflowReport(late, true, foregroundJournal);
           await postCards(late, postCard);
@@ -750,13 +756,13 @@ function toolsRunIn(summary: WorkflowSummary): WorkflowToolRun[] {
   const direct = summary.tasks
     .filter((task) => getAgent(task.agentId)?.getCapabilities().find((item) => item.name === task.capability)?.kind === "tool")
     .filter((task) => !inner.some((run) => run.taskId === task.taskId && run.tool === task.capability))
-    .map((task) => ({
-      taskId: task.taskId,
-      tool: task.capability,
-      ok: task.state === "completed",
-      status: task.state === "completed" ? "ok" as const : "failed" as const,
-      content: task.text ?? "",
-    }));
+    .map((task): WorkflowToolRun => {
+      const state = task.state === "completed" ? "completed" as const : "failed" as const;
+      return {
+        taskId: task.taskId, tool: task.capability, operation: task.capability,
+        ok: state === "completed", status: state, outcomes: [{ state }], content: task.text ?? "",
+      };
+    });
   return [...inner, ...direct];
 }
 

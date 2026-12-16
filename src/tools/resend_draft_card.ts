@@ -2,7 +2,7 @@ import { noteEmailNotice } from "../email_outcomes.js";
 import type { LlmTool } from "../llm.js";
 import { resendDraftCard } from "../approvals.js";
 import type { ToolTurn } from "./index.js";
-import { toolOutcome } from "../receipt.js";
+import { awaitingApproval, declined, failedAction, unconfirmedAction } from "../receipt.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -24,7 +24,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   if (!turn.confirmation) {
-    return toolOutcome("refused", "No card posted: only Vishnu's own chat message can request the card.");
+    return declined("No card posted: only Vishnu's own chat message can request the card.");
   }
   const draftId =
     typeof input === "object" &&
@@ -34,12 +34,12 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
       ? (input as { draft_id: string }).draft_id.trim()
       : "";
   if (!draftId) {
-    return toolOutcome("refused", "No card posted: pass draft_id from the pending-draft list in your context.");
+    return declined("No card posted: pass draft_id from the pending-draft list in your context.");
   }
   const result = await resendDraftCard(turn.confirmation, draftId);
   if (result.ok) {
     noteEmailNotice(result.message, "pending");
-    return toolOutcome("awaiting_approval", result.message);
+    return awaitingApproval(result.message);
   }
-  return toolOutcome(result.failure === "uncertain" ? "uncertain" : "failed", result.message);
+  return result.failure === "uncertain" ? unconfirmedAction(result.message) : failedAction(result.message);
 }

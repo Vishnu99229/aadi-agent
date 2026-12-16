@@ -1239,7 +1239,7 @@ export async function startSequenceFromTool(
       const message = "The follow-ups will be offered on a Start card after this email goes out.";
       for (const adjustment of request.adjustments) noteEmailNotice(adjustment);
       return awaitingApproval([message, ...request.adjustments].join(" "),
-        "Follow-ups saved, not started: once this email is sent, a Start card offers them.", `pending_action:${card.id}`);
+        "Follow-ups saved, not started: once this email is sent, a Start card offers them.", { resource: `pending_action:${card.id}` });
     }
   }
   // Nothing was saved: the email they follow hasn't gone out, so they are not set up.

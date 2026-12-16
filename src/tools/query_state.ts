@@ -5,7 +5,7 @@ import { currentEmailTurn, noteEmailNotice, oneLine, scheduleResultLine } from "
 import { accountsForFilter, type GoogleAccountId } from "../google/auth.js";
 import { gmailClient } from "../google/mail.js";
 import type { LlmTool } from "../llm.js";
-import { toolOutcome } from "../receipt.js";
+import { completed, declined, failedAction } from "../receipt.js";
 import type { ToolTurn } from "./index.js";
 
 const views = ["approval_drafts", "gmail_drafts", "pending_approvals", "scheduled_emails", "completed_actions", "sent_emails", "unresolved_writes"] as const;
@@ -143,7 +143,7 @@ function history(query: Query): Snapshot {
 
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   if (!turn.ownTurn || turn.confirmation?.chatId !== config.ownerTelegramId) {
-    return toolOutcome("refused", "Only available in the owner's chat.");
+    return declined("Only available in the owner's chat.");
   }
   const query = input as Query;
   let snapshot: Snapshot;
@@ -159,7 +159,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
       case "unresolved_writes": snapshot = unresolved(query); break;
       case "completed_actions":
       case "sent_emails": snapshot = history(query); break;
-      default: return toolOutcome("refused", "Unknown records view.");
+      default: return declined("Unknown records view.");
     }
   } catch {
     snapshot = { failed: true, lines: ["I couldn't check the requested records."] };
@@ -173,5 +173,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     const report = currentEmailTurn()?.report;
     if (report && snapshot.partial) report.partialRead = true;
   }
-  return toolOutcome(snapshot.failed || snapshot.partial ? "failed" : "ok", text);
+  // A view that could not be read failed; one read only in part is some of each (partial).
+  if (snapshot.partial) completed(text);
+  return snapshot.failed || snapshot.partial ? failedAction(text) : text;
 }

@@ -36,7 +36,7 @@ export function handler(input: unknown): string {
     }
     const existing = getAccount(values.id);
     if (!existing) {
-      return failedAction(JSON.stringify({
+      return declined(JSON.stringify({
         removed: false,
         reason: "not_found",
         found: decodedAccounts().map((account) => formatAccountListLine(account)),
@@ -56,7 +56,7 @@ export function handler(input: unknown): string {
   }
   const matches = findAccountByName(decodedAccounts(), query);
   if (matches.length === 0) {
-    return noChange(JSON.stringify({
+    return declined(JSON.stringify({
       removed: false,
       reason: "not_found",
       query,

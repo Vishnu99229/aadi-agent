@@ -75,7 +75,7 @@ import { prepareSequenceStep } from "./sequence_writer.js";
 import { ownAddressOf, workGmail } from "./sequences.js";
 import { assertTestSeam } from "./test_seam.js";
 import type { ToolTurn } from "./tools/index.js";
-import { confirmAction, toolOutcome } from "./receipt.js";
+import { confirmAction, declined, noChange } from "./receipt.js";
 import { askOwner, holdForOwnerChoice, type OwnerChoice } from "./email_outcomes.js";
 
 const TICK_INTERVAL_MS = 5 * 60 * 1000;
@@ -655,7 +655,7 @@ export async function stopSequenceFromTool(
   allowOwnerChatStopSequence(turn.confirmation);
   const rows = listActiveSalesSequences();
   if (rows.length === 0) {
-    return toolOutcome("no_op", "Nothing stopped: there are no active follow-up sequences.");
+    return declined("Nothing stopped: there are no active follow-up sequences.");
   }
   const match = matchSequencesForStop(rows, target);
   const options = (items: SalesSequenceRecord[]): string =>
@@ -665,20 +665,20 @@ export async function stopSequenceFromTool(
   if (match.kind === "none") {
     askOwner({ kind: "no_match", author: "code", operation: "stop_sequence", choices: choices(rows),
       text: "No active follow-up sequence matched, so nothing was stopped. Active sequences:" });
-    return toolOutcome("no_op", `Nothing stopped: no active sequence matches "${target}". Active sequences:\n${options(rows)}`);
+    return declined(`Nothing stopped: no active sequence matches "${target}". Active sequences:\n${options(rows)}`);
   }
   if (match.kind === "ambiguous") {
     // Nothing is stopped until he picks one: the choices are the matching rows.
     askOwner({ kind: "choice", author: "code", operation: "stop_sequence", choices: choices(match.rows),
       text: "More than one active follow-up sequence matched, so nothing was stopped. Which one should I stop?" });
-    return toolOutcome("refused", `Nothing stopped yet: "${target}" matches more than one sequence. Ask Vishnu which:\n${options(match.rows)}`);
+    return declined(`Nothing stopped yet: "${target}" matches more than one sequence. Ask Vishnu which:\n${options(match.rows)}`);
   }
   const stopped: SalesSequenceRecord[] = [];
   // The resource guard: a sequence he is choosing between is never stopped for him; each
   // one held states so in its own line.
   const free = match.rows.filter((row) => holdForOwnerChoice(`sales_sequence:${row.id}`, listLine(row)) === undefined);
   if (free.length === 0) {
-    return toolOutcome("refused", "Nothing stopped: that sequence is among the matches Vishnu is choosing between. Do not pick one.");
+    return declined("Nothing stopped: that sequence is among the matches Vishnu is choosing between. Do not pick one.");
   }
   for (const row of free) {
     if (await stopSequence(row, "owner_stop")) {
@@ -686,7 +686,7 @@ export async function stopSequenceFromTool(
     }
   }
   if (stopped.length === 0) {
-    return toolOutcome("no_op", "Nothing stopped: that sequence had already ended.");
+    return noChange("Nothing stopped: that sequence had already ended.");
   }
   const line = `Stopped ${stopped.length === 1 ? "this sequence" : `these ${stopped.length} sequences`}. No more automatic emails will go to:\n${options(stopped)}`;
   confirmAction(line);
@@ -790,11 +790,11 @@ export function setSequenceTimezoneFromTool(
   if (!zone) {
     askOwner({ kind: "input_required", author: "code", operation: "set_sequence_timezone", fields: ["timezone"],
       text: "I don't recognise that time zone, so nothing changed. Which city or zone (such as Pacific, Eastern or IST) is it?" });
-    return toolOutcome("refused", `Nothing changed: I don't know the time zone for "${input.timezone}". Ask Vishnu for a city or a zone such as Pacific, Eastern or IST.`);
+    return declined(`Nothing changed: I don't know the time zone for "${input.timezone}". Ask Vishnu for a city or a zone such as Pacific, Eastern or IST.`);
   }
   const rows = listActiveSalesSequences();
   if (rows.length === 0) {
-    return toolOutcome("no_op", "Nothing changed: there are no active follow-up sequences.");
+    return declined("Nothing changed: there are no active follow-up sequences.");
   }
   const match = matchSequencesForStop(rows, input.target);
   const options = (items: SalesSequenceRecord[]): string =>
@@ -804,12 +804,12 @@ export function setSequenceTimezoneFromTool(
   if (match.kind === "none") {
     askOwner({ kind: "no_match", author: "code", operation: "set_sequence_timezone", choices: choices(rows),
       text: "No active follow-up sequence matched, so no time zone changed. Active sequences:" });
-    return toolOutcome("no_op", `Nothing changed: no active sequence matches "${input.target}". Active sequences:\n${options(rows)}`);
+    return declined(`Nothing changed: no active sequence matches "${input.target}". Active sequences:\n${options(rows)}`);
   }
   if (match.kind !== "one") {
     askOwner({ kind: "choice", author: "code", operation: "set_sequence_timezone", choices: choices(match.rows),
       text: "More than one active follow-up sequence matched, so no time zone changed. Which one do you mean?" });
-    return toolOutcome("refused", `Nothing changed yet: "${input.target}" matches more than one sequence. Ask Vishnu which:\n${options(match.rows)}`);
+    return declined(`Nothing changed yet: "${input.target}" matches more than one sequence. Ask Vishnu which:\n${options(match.rows)}`);
   }
   const row = match.rows[0]!;
   const held = holdForOwnerChoice(`sales_sequence:${row.id}`, zoneLine(row));

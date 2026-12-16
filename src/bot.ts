@@ -1,4 +1,4 @@
-import { confirmAction, noChange } from "./receipt.js";
+import { confirmAction, declined } from "./receipt.js";
 import { deliverDiscardTranscript } from "./discard_evidence.js";
 import { transport, DeliveryUncertain, pollTransportMs } from "./telegram_transport.js";
 import { postRecordedNotice } from "./telegram_notice.js";
@@ -777,7 +777,7 @@ registerOwnerSurface({
   sendBackup: async (ctx) => {
     const result = await whileTyping(ctx, () => sendDatabaseBackup(ctx.api, "on-demand"));
     if (result === "skipped") {
-      return noChange("No backup sent: BACKUP_PASSWORD is not set.", "No backup sent: no backup password is set.");
+      return declined("No backup sent: BACKUP_PASSWORD is not set.", "No backup sent: no backup password is set.");
     }
     confirmAction("Encrypted backup sent to the chat.");
     return "Encrypted backup sent to the chat.";

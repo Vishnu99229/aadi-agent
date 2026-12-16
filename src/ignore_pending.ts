@@ -109,12 +109,12 @@ export function chooseFromPendingIgnore(
 ): string {
   const pending = pendingIgnoreQuestion(chatId, now);
   if (!pending) {
-    return "There is no open question about what to ignore. Nothing changed. Use query, or presented_items.";
+    return declined("There is no open question about what to ignore. Nothing changed. Use query, or presented_items.");
   }
   const size = pending.candidates.length;
   const valid = (value: number) => Number.isInteger(value) && value >= 1 && value <= size;
   if (![...numbers, ...excludedNumbers].every(valid) || numbers.some((value) => excludedNumbers.includes(value))) {
-    return `Nothing changed: the numbers must be from 1 to ${size} on the list you showed, and none both chosen and left out.`;
+    return declined(`Nothing changed: the numbers must be from 1 to ${size} on the list you showed, and none both chosen and left out.`);
   }
   const withExpiry = (candidate: IgnoreCandidate): IgnoreCandidate => expiresAt
     ? { ...candidate, input: { ...candidate.input, duration: "temporary", expiresAt } }

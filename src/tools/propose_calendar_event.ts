@@ -139,7 +139,7 @@ export async function handler(input: unknown): Promise<string> {
   return awaitingApproval(
     `Event ${title} is waiting for Vishnu's Create Event tap (approval #${actionId}).${suffix}`,
     `Not created yet: "${title}" waits for your Create Event tap on the card${bumped ? ", at the nearest clear time" : ""}.`,
-    `pending_action:${actionId}`,
+    { resource: `pending_action:${actionId}` },
   );
 }
 

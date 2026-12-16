@@ -17,9 +17,9 @@ import {
  * How a tool that can change anything states its result. Required for every such tool, so
  * a new one cannot fall through to a result inferred from its text:
  * - stated: the tool states each outcome where it happens, with the shared helpers
- *   (receipt.ts confirmAction, noChange, declined, failedAction, awaitingApproval and
- *   toolOutcome; email_outcomes.ts askOwner). Returning normally without a statement is
- *   unverified, never success.
+ *   (receipt.ts confirmAction, completed, noChange, declined, failedAction,
+ *   unconfirmedAction, awaitingApproval; email_outcomes.ts askOwner). Returning normally
+ *   without a statement is uncertain, never success.
  * - email_journal: an email provider write; the email journal records its writes, cards and
  *   recoveries (email_outcomes.ts), and it may state outcomes like a stated tool.
  * - silent: not an action he is reported (a reaction, a recorded answer to a question).

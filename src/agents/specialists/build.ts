@@ -63,7 +63,7 @@ export const buildAgent: SpecialistDefinition = {
           ],
         ];
         return {
-          text: awaitingApproval(confirmBuildText(task), `Nothing runs yet: build #${build.id} waits for your Start tap on the card.`, `build:${build.id}`),
+          text: awaitingApproval(confirmBuildText(task), `Nothing runs yet: build #${build.id} waits for your Start tap on the card.`, { resource: `build:${build.id}` }),
           output: { ready: true, build_id: build.id, status: build.status, buttons },
           nextAction: "Await Vishnu's Start tap.",
         };

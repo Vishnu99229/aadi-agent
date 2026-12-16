@@ -95,7 +95,7 @@ export function handler(input: unknown, turn?: ToolTurn): string {
   } else if (typeof values.name === "string" && values.name.trim()) {
     const matches = findAccountByName(decodedAccounts(), values.name.trim());
     if (matches.length === 0) {
-      return noChange(JSON.stringify({ updated: false, reason: "not_found" }), `Nothing updated: no account matches "${values.name.trim()}".`);
+      return declined(JSON.stringify({ updated: false, reason: "not_found" }), `Nothing updated: no account matches "${values.name.trim()}".`);
     }
     if (matches.length > 1) {
       askOwner({
@@ -116,7 +116,7 @@ export function handler(input: unknown, turn?: ToolTurn): string {
   }
   const target = getAccount(id);
   if (!target) {
-    return failedAction(JSON.stringify({ updated: false, reason: "not_found" }), "Not updated: that account isn't on record.");
+    return declined(JSON.stringify({ updated: false, reason: "not_found" }), "Not updated: that account isn't on record.");
   }
   const held = holdForOwnerChoice(`account:${id}`, target.name);
   if (held) return held;
@@ -186,8 +186,11 @@ export function handler(input: unknown, turn?: ToolTurn): string {
     relationship,
     viaPartnerId,
   });
+  if (!updated) {
+    return declined(JSON.stringify({ updated: false, reason: "not_found" }), "Not updated: that account isn't on record.");
+  }
   console.log(`Account ${id}: updated`);
-  if (updated) confirmAction(`Account updated: ${updated.name}.`);
+  confirmAction(`Account updated: ${updated.name}.`);
   return JSON.stringify({
     id: updated?.id,
     name: updated?.name,

@@ -35,7 +35,7 @@ import {
   type ReminderRecurrence,
   type TaskRecord,
 } from "./db.js";
-import { confirmAction, noChange, toolOutcome } from "./receipt.js";
+import { confirmAction, declined, noChange } from "./receipt.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 
@@ -1415,7 +1415,7 @@ function ignoreConfirmation(result: IgnoreApplyResult, label: string, until: str
 
 export function confirmationForResume(rules: IgnoreRuleRecord[]): string {
   if (rules.length === 0) {
-    return noChange("Nothing matching that is currently ignored.", "Nothing matching that is currently ignored, so nothing was resumed.");
+    return declined("Nothing matching that is currently ignored.", "Nothing matching that is currently ignored, so nothing was resumed.");
   }
   const line = resumeConfirmation(rules);
   confirmAction(line);

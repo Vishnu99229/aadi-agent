@@ -125,7 +125,7 @@ export function removeSalesFactFromTool(input: unknown, turn: Pick<ToolTurn, "co
     rows.map((row) => `- #${row.id}${row.section ? ` (${row.section})` : ""}: ${row.fact}`).join("\n");
   if (added.length === 0) {
     const text = "Nothing removed: there are no added sales facts. Facts in docs/sales_facts.md can only be changed by editing that file.";
-    return noChange(text, text);
+    return declined(text, text);
   }
   const id = /^#?(\d+)$/.exec(target)?.[1];
   const wanted = squash(target);
@@ -138,7 +138,7 @@ export function removeSalesFactFromTool(input: unknown, turn: Pick<ToolTurn, "co
     askOwner({ kind: "no_match", author: "code", operation: "remove_sales_fact",
       text: "No added sales fact matched, so nothing was removed. Added facts:",
       choices: added.slice(0, 15).map((row) => ({ label: `#${row.id}: ${row.fact}`, ref: `sales_fact:${row.id}` })) });
-    return noChange(`Nothing removed: no added fact matches "${target}". Facts in docs/sales_facts.md can only be changed by editing that file. Added facts:\n${listing(added)}`);
+    return declined(`Nothing removed: no added fact matches "${target}". Facts in docs/sales_facts.md can only be changed by editing that file. Added facts:\n${listing(added)}`);
   }
   if (matches.length > 1) {
     askOwner({ kind: "choice", author: "code", operation: "remove_sales_fact",

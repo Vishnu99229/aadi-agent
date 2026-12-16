@@ -1,10 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { db, type DiscardReplyPart, type PendingAction, type StoredMessage } from "./db.js";
 import type { EmailTurnOutcomes } from "./email_outcomes.js";
-import type { ToolStatus } from "./receipt.js";
 import { allocateExecutionId } from "./tool_executions.js";
 
-type Status = Extract<ToolStatus, "ok" | "refused" | "failed" | "uncertain"> | "partial";
+/** The draft_discard_evidence.status column (its CHECK constraint): the stored evidence's own words. */
+type Status = "ok" | "refused" | "failed" | "uncertain" | "partial";
 interface Attempt {
   id: string;
   source: "tool" | "callback";

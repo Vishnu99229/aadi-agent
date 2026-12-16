@@ -2479,7 +2479,7 @@ export async function postMeetingSlotsCard(
   try {
     await sendMeetingCard(api, inbound.id, card, "other");
     return awaitingApproval(`Posted a card with ${duration}-minute slots for ${email}. Nothing is emailed until he taps. Stop here.`,
-      `Nothing emailed yet: the card with ${duration}-minute slots for ${email} waits for your tap.`, `meeting_inbound:${inbound.id}`);
+      `Nothing emailed yet: the card with ${duration}-minute slots for ${email} waits for your tap.`, { resource: `meeting_inbound:${inbound.id}` });
   } catch {
     return unconfirmedAction("Meeting-card creation was not confirmed. Check its state without posting another.",
       "Outcome unknown: the meeting card may not have posted. Nothing was emailed.", `meeting_inbound:${inbound.id}`);

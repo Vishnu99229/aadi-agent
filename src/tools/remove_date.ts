@@ -50,7 +50,7 @@ export function handler(input: unknown): string {
     }
     const record = getImportantDate(values.id);
     if (!record) {
-      return failedAction(JSON.stringify({
+      return declined(JSON.stringify({
         removed: false,
         reason: "not_found",
         found: all.map(formatDate),
@@ -76,7 +76,7 @@ export function handler(input: unknown): string {
       text: all.length ? "No saved date matched, so nothing was removed. Saved dates:" : "No saved date matched, so nothing was removed.",
       choices: all.slice(0, 15).map((record) => ({ label: formatDate(record), ref: `important_date:${record.id}` })),
     });
-    return noChange(JSON.stringify({
+    return declined(JSON.stringify({
       removed: false,
       reason: "not_found",
       query,

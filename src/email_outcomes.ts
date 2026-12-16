@@ -37,6 +37,12 @@ export interface EmailOutcome {
   execution?: ExecutionRef;
   /** A card Telegram accepted that waits for his tap: what it asks for has not happened. */
   card?: true;
+  /**
+   * The card offers a follow-on operation after the one that was asked for completed (a
+   * Send card after a draft is written), as its poster declared. Listed as waiting; not
+   * part of the call's status. A card without it is the asked operation, pending.
+   */
+  gate?: true;
 }
 
 /**
@@ -776,7 +782,7 @@ function statusLine(journal: EmailTurnOutcomes, lines: OutcomeLine[]): OutcomeLi
   const approval = questions.some(question => question.kind === "auth_required");
   const pending = report.pendingApproval || report.deferred || has("pending");
   const failed = report.incomplete || has("failed") || has("partial") ||
-    tools.some(t => stillUnfinished(t) && journal.recoveries.get(t.executionId ?? "")?.reason !== "approval_required");
+    tools.some(t => stillUnfinished(t) && !t.waitsOnOwner && journal.recoveries.get(t.executionId ?? "")?.reason !== "approval_required");
   // Part of his message is not answered here: said under the banner, never "completed" alone.
   const open = journal.unanswered?.size ? " Part of your message is not answered." : "";
   // The banner is code-authored. Only the individual linked lines are receipts.
@@ -790,11 +796,11 @@ function statusLine(journal: EmailTurnOutcomes, lines: OutcomeLine[]): OutcomeLi
   if (pending) return { state: "pending", kind: "pending", text: completed ? "◷ Changes recorded. Further action pending." : "◷ Pending." };
   if (completed) return { state: "completed", kind: "statement", text: `✓ Verified changes below.${open}` };
   if (report.requested) return { state: "requested", kind: "pending", text: "◷ Action requested. No result yet." };
-  if (tools.some(t => t.effect !== "read" && t.effect !== "task" && t.status === "ok")) {
+  if (tools.some(t => t.effect !== "read" && t.effect !== "task" && t.status === "completed")) {
     return { state: "uncertain", kind: "uncertain", text: "⚠ No change verified." };
   }
-  // Every action this turn settled as needing no change (already done, nothing matched).
-  if (tools.some(t => t.effect !== "read" && t.effect !== "task" && t.status === "no_op")) {
+  // Every action this turn settled as needing no change: already as asked.
+  if (tools.some(t => t.effect !== "read" && t.effect !== "task" && t.status === "unchanged")) {
     return { state: "no_action", kind: "statement", text: `ℹ Nothing needed changing.${open}` };
   }
   if (tools.some(t => t.effect === "read") || journal.views?.size) {

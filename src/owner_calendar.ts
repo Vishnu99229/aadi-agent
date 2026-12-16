@@ -13,7 +13,7 @@ import {
 } from "./security/send_approval.js";
 import { routeMiss, type PreRouteResult } from "./pre_route.js";
 import { assertTestSeam } from "./test_seam.js";
-import { confirmAction, declined, failedAction, noChange, toolOutcome, unconfirmedAction } from "./receipt.js";
+import { confirmAction, declined, failedAction, noChange, unconfirmedAction } from "./receipt.js";
 import { beforeSending, calendarWriteFailure, NO_RETRY, rejectionReason } from "./calendar_writes.js";
 import { askOwner, holdAddressForOwnerChoice, holdForOwnerChoice } from "./email_outcomes.js";
 
@@ -1010,7 +1010,7 @@ export async function deleteOwnerCalendarEvent(input: {
   }
 
   if (matches.length === 0) {
-    { const text = `Not deleted: no matching event named "${title}".`; return noChange(text, text); }
+    { const text = `Not deleted: no matching event named "${title}".`; return declined(text, text); }
   }
   if (matches.length > 1) {
     const lines = matches.map((event, index) => formatMatch(event, index));
@@ -1223,7 +1223,7 @@ export async function addOwnerCalendarAttendee(input: {
   }
 
   if (matches.length === 0) {
-    { const text = `Not added: no matching work event named "${title}".`; return noChange(text, text); }
+    { const text = `Not added: no matching work event named "${title}".`; return declined(text, text); }
   }
   if (matches.length > 1) {
     const lines = matches.map((event, index) => formatMatch(event, index));
@@ -1275,7 +1275,7 @@ export async function addOwnerCalendarAttendee(input: {
   }
   console.log(`add_calendar_attendee: patched eventId=${event.eventId}`);
   confirmAction(`Added ${email} to ${event.title}.`);
-  return toolOutcome("ok", `Added ${email} to ${event.title}.`);
+  return `Added ${email} to ${event.title}.`;
 }
 
 async function moveEvent(event: OwnerCalendarEvent, startIso: string, endIso: string): Promise<void> {
@@ -1332,7 +1332,7 @@ export async function moveOwnerCalendarEvent(input: {
     return failedAction("Not moved: I could not search the calendars. Try again.", "Not moved: I could not search the calendars. Try again.");
   }
   if (matches.length === 0) {
-    { const text = `Not moved: no matching event named "${title}".`; return noChange(text, text); }
+    { const text = `Not moved: no matching event named "${title}".`; return declined(text, text); }
   }
   if (matches.length > 1) {
     const lines = matches.map((event, index) => formatMatch(event, index));

@@ -49,5 +49,5 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     prepared.posted
       ? `Nothing runs yet: build #${prepared.buildId} waits for your Start tap on the card.`
       : `Nothing runs yet: build #${prepared.buildId} is prepared, but its card couldn't be posted. It's listed with your jobs.`,
-    `build:${prepared.buildId}`);
+    { resource: `build:${prepared.buildId}` });
 }

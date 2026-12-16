@@ -62,7 +62,7 @@ export function handler(input: unknown, turn: ToolTurn): string {
       throw new Error("Provide id or query for the ignored item to resume, or all.");
     }
     if (findActiveRulesForQuery("").length === 0) {
-      return noChange("Nothing is currently ignored.", "Nothing resumed: nothing is currently ignored.");
+      return declined("Nothing is currently ignored.", "Nothing resumed: nothing is currently ignored.");
     }
     return confirmationForResume(resumeAllIgnoreRules(authRef, instruction));
   }
@@ -82,7 +82,7 @@ export function handler(input: unknown, turn: ToolTurn): string {
     return declined(result.question);
   }
   if (result.kind === "none") {
-    return noChange(result.message, "Nothing resumed: nothing matching that is ignored.");
+    return declined(result.message, "Nothing resumed: nothing matching that is ignored.");
   }
   return confirmationForResume(result.rules);
 }

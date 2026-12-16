@@ -1,5 +1,5 @@
 import type { LlmTool } from "../llm.js";
-import { confirmAction, declined, noChange } from "../receipt.js";
+import { confirmAction, declined, failedAction, noChange } from "../receipt.js";
 import { askOwner, holdForOwnerChoice } from "../email_outcomes.js";
 import { confirmWhen } from "../confirm_text.js";
 import { quoted } from "../confirm_text.js";
@@ -56,7 +56,7 @@ export function handler(input: unknown): string {
   }
   const matches = findByQuery(values.query as string);
   if (matches.length === 0) {
-    return noChange(`No open task found matching "${values.query}". Nothing changed. Use list_tasks to see what's there.`,
+    return declined(`No open task found matching "${values.query}". Nothing changed. Use list_tasks to see what's there.`,
       `Nothing removed: no open task matches ${quoted(String(values.query))}.`);
   }
   if (matches.length > 1) {
@@ -94,7 +94,7 @@ function dismissTask(task: TaskRecord): string {
   if (held) return held;
 
   if (!markTaskDone(task.id)) {
-    throw new Error(`Task ${task.id} could not be dismissed.`);
+    return failedAction(`Task ${task.id} could not be dismissed.`, `Not removed: ${quoted(task.text)} changed before it could be.`, `task:${task.id}`);
   }
 
   console.log(`Task ${task.id}: status -> done (deleted)`);

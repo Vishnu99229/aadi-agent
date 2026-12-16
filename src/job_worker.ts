@@ -1,5 +1,5 @@
 import type { Api } from "grammy";
-import { confirmAction, declined, noChange } from "./receipt.js";
+import { confirmAction, declined, failedAction } from "./receipt.js";
 import { askOwner, holdForOwnerChoice } from "./email_outcomes.js";
 import { JOB } from "./model_settings.js";
 import { config } from "./config.js";
@@ -666,7 +666,7 @@ export async function startBigJob(input: {
     Boolean(document),
   );
   if (plan.steps.length === 0) {
-    return noChange("Not started: the planner returned no steps for this job. Nothing changed.", "Not started: no steps could be planned for that job, so nothing changed.");
+    return failedAction("Not started: the planner returned no steps for this job. Nothing changed.", "Not started: no steps could be planned for that job, so nothing changed.");
   }
   const job = persistPlannedJob(input.ownerText, plan, { chatId: input.chatId });
   const text = formatPlanMessage(plan);
@@ -718,7 +718,7 @@ export function changeBigJob(action: "cancel" | "continue", jobId?: number): str
   }
   if (job.status !== "paused" && job.status !== "running") {
     const text = `${job.title} is ${job.status}.`;
-    return noChange(text, `Not continued: ${text}`, `job:${job.job_id}`);
+    return declined(text, `Not continued: ${text}`, { resource: `job:${job.job_id}` });
   }
   updateJob(job.job_id, {
     status: "running",

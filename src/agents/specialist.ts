@@ -2,7 +2,7 @@ import type { Api } from "grammy";
 import { readFile } from "node:fs/promises";
 import type { MetaTool } from "../agent.js";
 import type { LlmTool, ToolCall } from "../llm.js";
-import { runStatedBody, toolSucceeded } from "../receipt.js";
+import { completedLines, runStatedBody, satisfied } from "../receipt.js";
 import { tools as toolRegistry, type ToolTurn } from "../tools/index.js";
 import { authorize } from "./auth.js";
 import { dispatchTool, newTurnContext, noteCapabilityRun, type TurnContext } from "./dispatch.js";
@@ -713,7 +713,7 @@ export class LocalSpecialist implements AgentHandle {
     noteCapabilityRun(turnContext, name, effect, ran.stated, "value" in ran ? ran.value.text ?? "" : String(ran.error instanceof Error ? ran.error.message : ran.error));
     if ("error" in ran) {
       // A committed change stated before the failure means the step partly ran.
-      if (ran.stated.confirmation && ran.error instanceof AgentTaskError && !ran.error.detail.uncertain && ran.error.detail.code !== "step_limit") {
+      if (completedLines(ran.stated.outcomes) && ran.error instanceof AgentTaskError && !ran.error.detail.uncertain && ran.error.detail.code !== "step_limit") {
         throw new AgentTaskError({ ...ran.error.detail, retryable: false, uncertain: true });
       }
       throw ran.error;
@@ -844,7 +844,7 @@ export class LocalSpecialist implements AgentHandle {
     }
     return {
       text: outcome.content,
-      output: { ok: toolSucceeded(outcome.status) },
+      output: { ok: satisfied(outcome.status), status: outcome.status },
     };
   }
 

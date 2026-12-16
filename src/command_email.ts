@@ -87,7 +87,7 @@ import {
 import { holdForVoiceNote } from "./voice_cards.js";
 import { sameConversation } from "./subject_logic.js";
 import type { ToolTurn } from "./tools/index.js";
-import { declined, toolOutcome } from "./receipt.js";
+import { awaitingApproval, declined } from "./receipt.js";
 import {
   emailCardAcknowledgement, emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure,
   noteEmailTarget, outcomeRecipient, recordEmailOutcome, requireWritableEmailTurn, scheduleResultLine, trackEmailProviderWrite,
@@ -1018,7 +1018,7 @@ async function scheduleRequest(
       noteEmailFailure(new EmailOperationError(text, "approval_required", { account: request.account, scheduleId: existing.id }));
       console.log(`Scheduled send ${existing.id}: repeat of a held command; Confirm card posted again`);
       return {
-        text: toolOutcome("awaiting_approval", text),
+        text: awaitingApproval(text),
         hint: "Nothing is scheduled until he taps Confirm. Answer in one short line.",
         shown: true,
         repeat: true,
@@ -1028,7 +1028,7 @@ async function scheduleRequest(
     if (existing) {
       const text = `No new schedule created. ${scheduleResultLine(existing)}`;
       noteEmailFailure(new EmailOperationError(text, "already_handled", { account: request.account, scheduleId: existing.id }));
-      return { text: toolOutcome("refused", text), repeat: true };
+      return { text: declined(text), repeat: true };
     }
     return { text: "Not scheduled again: this command was already handled.", repeat: true };
   }
@@ -1067,7 +1067,7 @@ async function scheduleRequest(
     noteEmailFailure(new EmailOperationError(heldText, "approval_required",
       { account: request.account, scheduleId: row.id, recipient: formatMailboxList(to) }));
     return {
-      text: toolOutcome("awaiting_approval", heldText),
+      text: awaitingApproval(heldText),
       hint: "Nothing is scheduled until he taps Confirm. Answer in one short line.",
       shown: true,
       awaitingConfirm: true,

@@ -1,6 +1,6 @@
 import type { LlmTool } from "../llm.js";
 import type { ToolTurn } from "./index.js";
-import { awaitingApproval, toolOutcome } from "../receipt.js";
+import { awaitingApproval, declined } from "../receipt.js";
 import { ownerChat } from "../owner_chat.js";
 import { ownerSurface, PANELS, type PanelName } from "../owner_panels.js";
 
@@ -40,7 +40,7 @@ export const showPanel = {
     const chat = ownChat(turn);
     const surface = ownerSurface();
     if (!chat || !surface) {
-      return toolOutcome("refused", NOT_HERE);
+      return declined(NOT_HERE);
     }
     await surface.panels[panel](chat);
     return `Shown in the chat: ${panel.replace(/_/g, " ")}. Don't repeat it.`;
@@ -73,7 +73,7 @@ export const changeSetting = {
     const chat = ownChat(turn);
     const surface = ownerSurface();
     if (!chat || !surface) {
-      return toolOutcome("refused", NOT_HERE);
+      return declined(NOT_HERE);
     }
     if (values.setting === "voice_replies") {
       await surface.setVoiceReplies(chat, values.on);
@@ -107,7 +107,7 @@ export const fileMeetingNotes = {
     const chat = ownChat(turn);
     const surface = ownerSurface();
     if (!chat || !surface) {
-      return toolOutcome("refused", NOT_HERE);
+      return declined(NOT_HERE);
     }
     // deliverWrapUp confirms the note at its write (notes.ts).
     await surface.fileMeetingNotes(chat, notes);
@@ -137,7 +137,7 @@ export const runMaintenance = {
     const chat = ownChat(turn);
     const surface = ownerSurface();
     if (!chat || !surface) {
-      return toolOutcome("refused", NOT_HERE);
+      return declined(NOT_HERE);
     }
     if (action === "send_backup") {
       return surface.sendBackup(chat);

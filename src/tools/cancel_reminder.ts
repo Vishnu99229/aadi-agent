@@ -1,5 +1,5 @@
 import type { LlmTool } from "../llm.js";
-import { confirmAction, noChange } from "../receipt.js";
+import { confirmAction, failedAction, noChange } from "../receipt.js";
 import { holdForOwnerChoice } from "../email_outcomes.js";
 import { quoted } from "../confirm_text.js";
 import {
@@ -52,7 +52,7 @@ export function handler(input: unknown): string {
     throw new Error(`Reminder ${reminder.id} has already been sent.`);
   }
   if (!transitionReminderStatus(reminder.id, "pending", "cancelled", "user")) {
-    throw new Error(`Reminder ${reminder.id} could not be cancelled.`);
+    return failedAction(`Reminder ${reminder.id} could not be cancelled.`, `Not cancelled: the reminder ${quoted(reminder.text)} changed before it could be.`, `reminder:${reminder.id}`);
   }
 
   console.log(`Reminder ${reminder.id}: status -> cancelled`);

@@ -189,7 +189,7 @@ export function handler(input: unknown, turn: ToolTurn = { iteration: 1, calledT
 function skipCurrentCycle(query: string): string {
   const matches = searchUpcomingBills(query);
   if (matches.length === 0) {
-    return noChange("No active bills found matching that description.", "Nothing skipped: no active bill matches that.");
+    return declined("No active bills found matching that description.", "Nothing skipped: no active bill matches that.");
   }
   if (matches.length > 1) {
     askOwner({ kind: "choice", author: "code", operation: "ignore_bill", choices: billChoices(matches),

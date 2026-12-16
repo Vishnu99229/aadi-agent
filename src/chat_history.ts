@@ -175,14 +175,22 @@ const TOOL_LOG_HEADER =
 const DRAFT_LOG_HEADER =
   "Draft calls by id, oldest first. Each recreation has a new id. Counts cover only this window. Send, schedule and discard calls are attempts. Use the mailbox records for outcomes. Each schedule request has its own state. A held request needs confirmation and a schedule alone proves no send.";
 
-/** How a call ended, as the dispatcher recorded it (receipt.ts ToolStatus), in plain words. */
+/**
+ * How a call ended, as the dispatcher recorded it (receipt.ts ExecutionStatus), in plain
+ * words. Rows stored before the canonical statuses keep their own words (ok, refused, ...).
+ */
 const CALL_ENDINGS: Readonly<Record<string, string>> = {
+  completed: "done",
+  unchanged: "already as asked, changed nothing",
+  pending_approval: "put to a card for his tap",
+  declined: "stopped, nothing done",
+  partial: "partly done",
+  failed: "failed",
+  uncertain: "outcome unknown",
   ok: "done",
   awaiting_approval: "put to a card for his tap",
   no_op: "changed nothing",
   refused: "refused, nothing done",
-  failed: "failed",
-  uncertain: "outcome unknown",
   cancelled: "cancelled",
   expired: "expired",
 };
@@ -213,7 +221,7 @@ export function toolRowRecord(tool: string, input: unknown, content: string, sta
   const values = input && typeof input === "object" ? (input as Record<string, unknown>) : {};
   const named = typeof values.draft_id === "string" && DRAFT_ID_VALUE.test(values.draft_id.trim()) ? values.draft_id.trim() : "";
   // A refused or failed write made nothing: its draft is the one it was called with, if any.
-  const reported = DRAFT_WRITERS.has(tool) && status !== "refused" && status !== "failed"
+  const reported = DRAFT_WRITERS.has(tool) && status !== "declined" && status !== "failed"
     ? RESULT_DRAFT_ID.exec(content)?.[1] ?? ""
     : "";
   const draftId = DRAFT_TOOLS.has(tool) ? reported || named : "";
@@ -221,7 +229,7 @@ export function toolRowRecord(tool: string, input: unknown, content: string, sta
     ? (values.recreate_discarded_draft as { draft_id?: unknown }).draft_id
     : undefined;
   const from = typeof recreation === "string" && DRAFT_ID_VALUE.test(recreation.trim()) ? recreation.trim() : "";
-  // Every ToolStatus is listed; anything else is recorded as unknown, never as a success.
+  // Every ExecutionStatus is listed; anything else is recorded as unknown, never as a success.
   const ending = status in CALL_ENDINGS ? status : "uncertain";
   return `\n[call record: ${ending}${draftId ? `; draft_id: ${draftId}` : ""}${from ? `; recreated_from: ${from}` : ""}]`;
 }
@@ -315,11 +323,12 @@ const EMAIL_ATTEMPTS = new Set(["send_email", "confirm_send_pending_draft", "can
 
 function endingWords(entry: CallEntry): string {
   if (EMAIL_ATTEMPTS.has(entry.tool)) {
-    if (entry.ending === "awaiting_approval") return "awaiting approval at this step";
-    if (entry.ending === "refused") return "call refused";
+    if (entry.ending === "pending_approval" || entry.ending === "awaiting_approval") return "awaiting approval at this step";
+    if (entry.ending === "declined" || entry.ending === "refused") return "call refused";
     if (entry.ending === "failed") return "call failed; effects unknown";
     if (entry.ending === "uncertain") return "outcome uncertain";
-    if (entry.ending === "no_op") return "no change by this call";
+    if (entry.ending === "partial") return "partly done; see records for outcome";
+    if (entry.ending === "unchanged" || entry.ending === "no_op") return "no change by this call";
     if (entry.ending === "cancelled" || entry.ending === "expired") return `call ${entry.ending}`;
     return "attempt; see records for outcome";
   }
@@ -381,11 +390,15 @@ function tallyKind(entry: CallEntry): TallyKind | undefined {
     case undefined:
     case "uncertain":
       return "outcome not recorded";
+    case "partial":
+      return "outcome not recorded";
     case "failed":
+    case "declined":
     case "refused":
     case "cancelled":
     case "expired":
       return "failed or refused";
+    case "unchanged":
     case "no_op":
       return "changed nothing";
   }

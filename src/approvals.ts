@@ -69,7 +69,7 @@ import {
   currentEmailTurn, noteEmailFailure, noteEmailNotice, noteEmailTarget, oneLine, outcomeRecipient, recordEmailOutcome,
   sentOutcomeLine, trackEmailProviderWrite,
 } from "./email_outcomes.js";
-import { confirmAction, toolOutcome } from "./receipt.js";
+import { completed, confirmAction, declined, failedAction, unconfirmedAction } from "./receipt.js";
 
 const PREVIEW_LIMIT = 3800;
 /** Only a draft that would not fit in one Telegram message is shortened on the card. */
@@ -1890,18 +1890,18 @@ async function markCardDiscarded(action: PendingAction): Promise<void> {
 function discardRefusal(reason: Extract<DiscardOutcome, { ok: false }>["reason"]): string {
   switch (reason) {
     case "in_progress":
-      return toolOutcome("failed", "Too late to discard: that email is already being sent.");
+      return failedAction("Too late to discard: that email is already being sent.");
     case "already_sent":
-      return toolOutcome("failed", "Too late to discard: that email already went out.");
+      return failedAction("Too late to discard: that email already went out.");
     case "no_draft":
-      return toolOutcome("refused", "Not discarded: that card has no Gmail draft.");
+      return declined("Not discarded: that card has no Gmail draft.");
     case "delete_uncertain":
-      return toolOutcome("uncertain", "Deletion unresolved. Check Gmail before taking further action.");
+      return unconfirmedAction("Deletion unresolved. Check Gmail before taking further action.");
     case "delete_failed":
-      return toolOutcome("failed", "Discarding failed. The draft is still pending; please try again.");
+      return failedAction("Discarding failed. The draft is still pending; please try again.");
     case "status_update_failed":
       // The Gmail draft is gone: the discard happened; only its card record lags.
-      return toolOutcome("ok", "The draft was discarded, but its approval status could not be updated.");
+      return completed("The draft was discarded, but its approval status could not be updated.");
   }
 }
 
@@ -1925,7 +1925,7 @@ export async function discardPendingDraftByText(
   identifyDiscard(action);
   if (activeActions.has(action.id)) {
     checkpointDiscard({ status: "refused" });
-    return { ok: false, message: toolOutcome("refused", "That draft is already being processed.") };
+    return { ok: false, message: declined("That draft is already being processed.") };
   }
   activeActions.add(action.id);
   try {
@@ -1944,7 +1944,7 @@ export async function discardPendingDraftByText(
     // Several drafts may go to the same person: the line names which one, by its subject.
     const line = `Discarded the draft to ${recipient}${action.subject?.trim() ? ` on '${oneLine(action.subject)}'` : ""}.`;
     confirmAction(line, `draft:${action.google_account}:${action.draft_id}`);
-    return { ok: true, message: toolOutcome("ok", line) };
+    return { ok: true, message: line };
   } finally {
     activeActions.delete(action.id);
   }

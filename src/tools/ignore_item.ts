@@ -10,7 +10,7 @@ import {
 import { presentedByRef, type ReferentEntity } from "../referents.js";
 import { chooseFromPendingIgnore, savePendingIgnoreQuestion } from "../ignore_pending.js";
 import type { ToolTurn } from "./index.js";
-import { declined, toolOutcome } from "../receipt.js";
+import { declined } from "../receipt.js";
 import { askOwner, holdForOwnerChoice } from "../email_outcomes.js";
 
 const ENTITY_TYPES = [
@@ -109,7 +109,7 @@ export function handler(input: unknown, turn: ToolTurn): string {
   const chosenNumbers = numbers(values.candidate_numbers);
   if (chosenNumbers.length > 0) {
     if (chatId === undefined) {
-      return toolOutcome("refused", "There is no open question in this chat. Nothing changed.");
+      return declined("There is no open question in this chat. Nothing changed.");
     }
     return chooseFromPendingIgnore(chatId, chosenNumbers, numbers(values.excluded_numbers), expiresAt, authRef);
   }
@@ -120,8 +120,7 @@ export function handler(input: unknown, turn: ToolTurn): string {
   if (presented.length > 0) {
     const { found, unknown } = presentedByRef(chatId, presented);
     if (unknown.length > 0 || found.length === 0) {
-      return toolOutcome(
-        "refused",
+      return declined(
         `Nothing changed: ${unknown.join(", ") || "those items"} ${unknown.length === 1 ? "is" : "are"} not on the list he was last shown. Use query instead.`,
       );
     }
@@ -207,7 +206,7 @@ function applyPresentedIgnores(
     lines.push(confirmationForIgnore(result, entity.label));
   }
   if (lines.length === 0) {
-    return toolOutcome("refused", "Which item or source should I ignore? Name the bill, task, reminder or sender.");
+    return declined("Which item or source should I ignore? Name the bill, task, reminder or sender.");
   }
   return lines.join("\n");
 }

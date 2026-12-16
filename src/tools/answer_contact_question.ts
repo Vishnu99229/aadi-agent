@@ -1,7 +1,7 @@
 import type { LlmTool } from "../llm.js";
 import { answerContactQuestion } from "../contact_questions.js";
 import type { ToolTurn } from "./index.js";
-import { toolOutcome } from "../receipt.js";
+import { declined } from "../receipt.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -23,7 +23,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   const chatId = turn.confirmation?.chatId;
   if (chatId === undefined || turn.ownTurn !== true) {
-    return toolOutcome("refused", "Only Vishnu's own message can answer a question about who he meant.");
+    return declined("Only Vishnu's own message can answer a question about who he meant.");
   }
   const values = input as { option?: unknown; email?: unknown; name?: unknown; drop?: unknown };
   const answer = await answerContactQuestion(
@@ -44,5 +44,5 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     // posts it with its buttons (contactQuestionAsked), as for the first time it was asked.
     return answer.text;
   }
-  return toolOutcome("no_op", "Nothing to answer.");
+  return declined("Nothing to answer.");
 }
