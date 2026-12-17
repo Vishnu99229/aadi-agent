@@ -22,7 +22,7 @@ export const buildAgent: SpecialistDefinition = {
     { name: "list_recent_builds", effect: "read", retry: "safe" },
     { name: "get_build_checks", effect: "read", retry: "safe" },
     { name: "get_repo_state", effect: "read", retry: "safe" },
-    { name: "prepare_build", effect: "draft", retry: "never" },
+    { name: "prepare_build", effect: "draft", retry: "never", result: "stated" },
   ],
   sharedTools: ["get_current_time", "list_ignored", "ignore_item", "resume_item"],
   capabilities: [
@@ -44,12 +44,14 @@ export const buildAgent: SpecialistDefinition = {
         const { config } = await import("../../config.js");
         const { isBuildConfigured, confirmBuildText } = await import("../../build_logic.js");
         const { notSetupMessage } = await import("../../builds.js");
+        // This capability writes the build row itself: each outcome is stated here.
+        const { awaitingApproval, declined } = await import("../../receipt.js");
         if (!isBuildConfigured(config.cursorApiKey, config.githubToken)) {
-          return { text: notSetupMessage(), output: { ready: false } };
+          return { text: declined(notSetupMessage(), "Not done: builds aren't set up."), output: { ready: false } };
         }
         const task = String(input.task).trim();
         if (!task) {
-          return { text: "Tell me what you want changed in the code.", output: { ready: false } };
+          return { text: declined("Tell me what you want changed in the code.", "Not done: say what to change in the code."), output: { ready: false } };
         }
         const { createBuild } = await import("../../db.js");
         const build = createBuild(task);
@@ -61,7 +63,7 @@ export const buildAgent: SpecialistDefinition = {
           ],
         ];
         return {
-          text: confirmBuildText(task),
+          text: awaitingApproval(confirmBuildText(task), `Nothing runs yet: build #${build.id} waits for your Start tap on the card.`, { resource: `build:${build.id}` }),
           output: { ready: true, build_id: build.id, status: build.status, buttons },
           nextAction: "Await Vishnu's Start tap.",
         };

@@ -1,5 +1,6 @@
 import type { LlmTool } from "../llm.js";
-import { confirmAction, toolOutcome } from "../receipt.js";
+import { confirmAction, declined, failedAction, noChange } from "../receipt.js";
+import { askOwner, holdForOwnerChoice } from "../email_outcomes.js";
 import { dateLabel } from "../confirm_text.js";
 import {
   getImportantDate,
@@ -49,12 +50,14 @@ export function handler(input: unknown): string {
     }
     const record = getImportantDate(values.id);
     if (!record) {
-      return toolOutcome("failed", JSON.stringify({
+      return declined(JSON.stringify({
         removed: false,
         reason: "not_found",
         found: all.map(formatDate),
-      }));
+      }), "Not removed: that date isn't on record.");
     }
+    const held = holdForOwnerChoice(`important_date:${record.id}`, dateLabel(record));
+    if (held) return held;
     removeImportantDate(values.id);
     console.log(`Important date ${values.id}: removed`);
     confirmAction(`Removed: ${dateLabel(record)}.`);
@@ -68,12 +71,17 @@ export function handler(input: unknown): string {
 
   const matches = all.filter((record) => matchesDateQuery(record, query));
   if (matches.length === 0) {
-    return JSON.stringify({
+    askOwner({
+      kind: "no_match", author: "code", operation: "remove_date",
+      text: all.length ? "No saved date matched, so nothing was removed. Saved dates:" : "No saved date matched, so nothing was removed.",
+      choices: all.slice(0, 15).map((record) => ({ label: formatDate(record), ref: `important_date:${record.id}` })),
+    });
+    return declined(JSON.stringify({
       removed: false,
       reason: "not_found",
       query,
       found: all.map(formatDate),
-    });
+    }));
   }
   const first = matches[0]!;
   const sameEvent = matches.every(
@@ -83,12 +91,22 @@ export function handler(input: unknown): string {
       record.month_day === first.month_day,
   );
   if (matches.length > 1 && !sameEvent) {
-    return JSON.stringify({
+    askOwner({
+      kind: "choice", author: "code", operation: "remove_date",
+      text: "More than one saved date matched, so nothing was removed. Which one do you mean?",
+      choices: matches.map((record) => ({ label: formatDate(record), ref: `important_date:${record.id}` })),
+    });
+    return declined(JSON.stringify({
       removed: false,
       reason: "ambiguous",
       query,
       found: matches.map(formatDate),
-    });
+      hint: "Vishnu is shown these to choose from; do not pick one.",
+    }));
+  }
+  for (const record of matches) {
+    const held = holdForOwnerChoice(`important_date:${record.id}`, dateLabel(record));
+    if (held) return held;
   }
   const ids = matches.map((record) => record.id);
   for (const id of ids) {

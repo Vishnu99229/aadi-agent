@@ -36,7 +36,7 @@ export function handler(input: unknown): string {
   }).format(new Date());
   const dates = importantDatesForBrief(today, days);
   if (dates.length === 0) {
-    return `No important dates in the next ${days} days. Use list_dates to see every saved date.`;
+    return `No important dates in the next ${days} days.`;
   }
   return dates
     .map(

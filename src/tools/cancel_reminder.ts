@@ -1,5 +1,7 @@
 import type { LlmTool } from "../llm.js";
-import { confirmAction } from "../receipt.js";
+import { confirmAction, declined, failedAction, noChange } from "../receipt.js";
+import { reminderRowStatus } from "../row_status.js";
+import { holdForOwnerChoice } from "../email_outcomes.js";
 import { quoted } from "../confirm_text.js";
 import {
   getReminder,
@@ -38,18 +40,22 @@ export function handler(input: unknown): string {
     throw new Error(`Reminder ${values.id} was not found.`);
   }
   if (reminder.status === "cancelled") {
-    return JSON.stringify({
+    return noChange(JSON.stringify({
       id: reminder.id,
       tag: reminder.tag,
       status: "cancelled",
       already_cancelled: true,
-    });
+    }), `Already cancelled: ${quoted(reminder.text)}.`, `reminder:${reminder.id}`);
   }
+  const held = holdForOwnerChoice(`reminder:${reminder.id}`, quoted(reminder.text));
+  if (held) return held;
   if (reminder.status !== "pending") {
-    throw new Error(`Reminder ${reminder.id} has already been sent.`);
+    // Its row says why there is nothing to cancel (row_status.ts).
+    const status = reminderRowStatus(reminder, quoted(reminder.text));
+    return declined(`Reminder ${reminder.id} has already been sent.`, `Not cancelled. ${status.line}.`, { resource: `reminder:${reminder.id}` });
   }
   if (!transitionReminderStatus(reminder.id, "pending", "cancelled", "user")) {
-    throw new Error(`Reminder ${reminder.id} could not be cancelled.`);
+    return failedAction(`Reminder ${reminder.id} could not be cancelled.`, `Not cancelled: the reminder ${quoted(reminder.text)} changed before it could be.`, `reminder:${reminder.id}`);
   }
 
   console.log(`Reminder ${reminder.id}: status -> cancelled`);

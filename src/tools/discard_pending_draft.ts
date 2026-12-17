@@ -1,4 +1,5 @@
 import { checkpointDiscard } from "../discard_evidence.js";
+import { refuseEmail } from "../email_outcomes.js";
 import type { LlmTool } from "../llm.js";
 import { discardPendingDraftByText } from "../approvals.js";
 import { forgetShownDraftContent } from "../db.js";
@@ -30,13 +31,13 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   if (!turn.confirmation) {
     checkpointDiscard({ status: "refused" });
-    return "Not discarded: only Vishnu's own chat message can discard a draft.";
+    return refuseEmail("Not discarded: only Vishnu's own chat message can discard a draft.", "not_authorized");
   }
   const values = typeof input === "object" && input !== null ? (input as Record<string, unknown>) : {};
   const draftId = typeof values.draft_id === "string" ? values.draft_id.trim() : "";
   if (!draftId) {
     checkpointDiscard({ status: "refused" });
-    return "Not discarded: pass draft_id from the pending-draft list in your context.";
+    return refuseEmail("Not discarded: pass draft_id from the pending-draft list in your context.", "input_needed");
   }
   const result = await discardPendingDraftByText(turn.confirmation, draftId);
   if (result.ok && values.forget_content === true) {

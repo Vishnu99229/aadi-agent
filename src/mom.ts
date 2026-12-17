@@ -113,17 +113,22 @@ function trackedAccountLine(haystack: string): string | undefined {
   return `Tracked account: ${matches.map((item) => item.name).join(", ")}`;
 }
 
+/** A MoM stopped before any Gmail write: nothing was drafted. */
+export class MomNotDrafted extends Error {
+  override name = "MomNotDrafted";
+}
+
 export async function draftMomForNote(
   noteId: number,
   query?: string,
 ): Promise<string> {
   const note = getNote(noteId);
   if (!note) {
-    throw new Error("That note was not found.");
+    throw new MomNotDrafted("That note was not found.");
   }
   const meeting = resolveMeetingForNote(note, query);
   if (!meeting || !hasMomRecipients(meeting.attendees)) {
-    throw new Error(
+    throw new MomNotDrafted(
       "I couldn't find calendar attendees for that call, so I can't draft a MoM email.",
     );
   }
@@ -140,7 +145,7 @@ export async function draftMomForNote(
     nextSteps: sections.openQuestions,
   });
   if (draft.to.length === 0) {
-    throw new Error(
+    throw new MomNotDrafted(
       "That meeting has no attendee email addresses besides yours.",
     );
   }
@@ -176,7 +181,7 @@ export async function draftMomForNote(
     body: draft.body,
     googleAccount: "work",
     extraLines: extra,
-  });
+  }, { followOn: true });
 
   return JSON.stringify({
     draft_id: created.draftId,

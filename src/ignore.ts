@@ -35,7 +35,7 @@ import {
   type ReminderRecurrence,
   type TaskRecord,
 } from "./db.js";
-import { confirmAction, toolOutcome } from "./receipt.js";
+import { confirmAction, declined, noChange } from "./receipt.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 
@@ -893,7 +893,7 @@ export function resumeIgnoreByQuery(
   all = false,
 ):
   | { kind: "resumed"; rules: IgnoreRuleRecord[] }
-  | { kind: "clarify"; question: string }
+  | { kind: "clarify"; question: string; rules?: IgnoreRuleRecord[] }
   | { kind: "none"; message: string } {
   const matches = findActiveRulesForQuery(query);
   if (matches.length === 0) {
@@ -907,6 +907,7 @@ export function resumeIgnoreByQuery(
         matches
           .map((rule) => `- ${formatIgnoreRule(rule)} (id ${rule.id})`)
           .join("\n"),
+      rules: matches,
     };
   }
   const resumed: IgnoreRuleRecord[] = [];
@@ -1379,6 +1380,11 @@ function matchingAccounts(key: string) {
   );
 }
 
+/** The record an ignore would create or match, for his choice and the resource guard. */
+export function ignoreTargetRef(input: Pick<IgnoreApplyInput, "entityType" | "matchScope" | "matchKey"> & { entityId?: string | number | null }): string {
+  return `ignore_target:${input.entityType}|${input.matchScope}|${input.matchKey}|${input.entityId ?? ""}`;
+}
+
 export function confirmationForIgnore(
   result: IgnoreApplyResult,
   label: string,
@@ -1388,7 +1394,8 @@ export function confirmationForIgnore(
       ? ` until ${result.rule.expires_at.slice(0, 10)}`
       : " until you ask me to resume";
   if (result.duplicate) {
-    return `Already ignoring ${label}${until}.`;
+    const text = `Already ignoring ${label}${until}.`;
+    return noChange(text, text);
   }
   const line = ignoreConfirmation(result, label, until);
   // A new rule is a completed change: its line is his confirmation (confirmAction).
@@ -1408,7 +1415,7 @@ function ignoreConfirmation(result: IgnoreApplyResult, label: string, until: str
 
 export function confirmationForResume(rules: IgnoreRuleRecord[]): string {
   if (rules.length === 0) {
-    return toolOutcome("no_op", "Nothing matching that is currently ignored.");
+    return declined("Nothing matching that is currently ignored.", "Nothing matching that is currently ignored, so nothing was resumed.");
   }
   const line = resumeConfirmation(rules);
   confirmAction(line);

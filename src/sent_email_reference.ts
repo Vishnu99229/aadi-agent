@@ -6,7 +6,7 @@ import { namedInOwnWords } from "./command_logic.js";
 import { config } from "./config.js";
 import { commandSendForTelegramMessage } from "./db.js";
 import { repliedDraftForTurn, repliedMessageForTurn } from "./email_references.js";
-import { EmailOperationError, noteEmailFailure } from "./email_outcomes.js";
+import { EmailOperationError, noteEmailFailure, refuseEmail } from "./email_outcomes.js";
 import { checkExecution, waitForRead } from "./execution_budget.js";
 import { resolvePersonFromFacts } from "./recipient_facts.js";
 import type { ToolTurn } from "./tools/index.js";
@@ -37,7 +37,7 @@ export function repliedToSentEmail(turn: OwnerMessage | undefined): boolean {
 }
 
 export function sentEmailBoundary(turn: { confirmation?: OwnerMessage }): string | undefined {
-  if (repliedToSentEmail(turn.confirmation)) return `Not done: ${alreadySent}`;
+  if (repliedToSentEmail(turn.confirmation)) return refuseEmail(`Not done: ${alreadySent}`, "already_handled");
 }
 
 /** Why new_email_intent evidence does not hold up as his current words for these recipients. */
@@ -123,17 +123,17 @@ export async function newEmailBoundary(
     case undefined:
       return;
     case "unsupported":
-      return denied;
+      return refuseEmail(denied, overlaps ? "already_handled" : "refused");
     case "not_in_excerpt":
       // Still refused: a mention that is not in his excerpt is not evidence from him. The
       // reason stays an explicit terminal refusal, whatever the wording of the hint.
-      return overlaps ? denied : noteEmailFailure(new EmailOperationError(
+      return overlaps ? refuseEmail(denied, "already_handled") : noteEmailFailure(new EmailOperationError(
         `${denied} "${problem.mention}" is not in the excerpt of his current words, so it is not evidence from him. To recreate a discarded draft, pass recreate_discarded_draft instead of new_email_intent.`,
         "refused", {},
       ));
     case "ambiguous":
-      return `${prefix} "${problem.mention}" matches more than one contact. Ask which address to use before continuing.`;
+      return refuseEmail(`${prefix} "${problem.mention}" matches more than one contact. Ask which address to use before continuing.`, "choice_required");
     case "mismatch":
-      return `${prefix} The recipient does not match the current owner's instruction. Ask which address to use.`;
+      return refuseEmail(`${prefix} The recipient does not match the current owner's instruction. Ask which address to use.`, "refused");
   }
 }

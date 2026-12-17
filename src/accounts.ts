@@ -1,3 +1,4 @@
+import { reportTap } from "./outcome_records.js";
 import { InlineKeyboard, type Context } from "grammy";
 import {
   createPendingAccountUpdate,
@@ -299,15 +300,16 @@ export async function handleAccountUpdateCallback(
   pendingId: number,
 ): Promise<void> {
   await ctx.answerCallbackQuery();
+  const resource = `account_update:${pendingId}`;
+  const operation = apply ? "account_update" : "account_update_skip";
   const pending = getPendingAccountUpdate(pendingId);
   if (!pending) {
-    await ctx.reply("That account update is no longer available.");
+    await reportTap(ctx, operation, { state: "declined", line: "That account update is no longer available, so nothing changed.", resource });
     return;
   }
   deletePendingAccountUpdate(pendingId);
-  await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
   if (!apply) {
-    await ctx.reply("No change.");
+    await reportTap(ctx, operation, { state: "completed", line: "No change: the suggestion is dismissed.", resource });
     return;
   }
   const updated = updateAccount(pending.account_id, {
@@ -316,13 +318,15 @@ export async function handleAccountUpdateCallback(
     waitingOn: pending.suggested_waiting_on,
   });
   if (!updated) {
-    await ctx.reply("That account is gone.");
+    await reportTap(ctx, operation, { state: "declined", line: "That account is gone, so nothing changed.", resource });
     return;
   }
   console.log(`Account ${updated.id}: stage/next_step updated from wrap-up confirm`);
-  await ctx.reply(
-    `Updated ${updated.name}: ${updated.stage || "no stage"} / ${updated.next_step || "no next step"} (waiting on ${updated.waiting_on}).`,
-  );
+  await reportTap(ctx, operation, {
+    state: "completed",
+    line: `Updated ${updated.name}: ${updated.stage || "no stage"} / ${updated.next_step || "no next step"} (waiting on ${updated.waiting_on}).`,
+    resource: `account:${updated.id}`,
+  });
 }
 
 export function rowToDecoded(row: AccountRow): AccountRecord {

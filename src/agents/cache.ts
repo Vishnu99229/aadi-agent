@@ -42,6 +42,10 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_metric_cache_created ON metric_cache (created_at);
 `);
+// The execution that read a cached result, so a hit is attributed to it (dispatch.ts).
+if (!(db.prepare(`PRAGMA table_info(agent_cache)`).all() as Array<{ name: string }>).some((column) => column.name === "source_execution")) {
+  db.exec(`ALTER TABLE agent_cache ADD COLUMN source_execution TEXT`);
+}
 
 const MAX_RESULT_CHARS = 60_000;
 
@@ -56,6 +60,8 @@ export interface CacheEntry {
   sourceRefs: string[];
   createdBy: string;
   hits: number;
+  /** The execution that read it, when it was recorded. */
+  sourceExecution?: string;
 }
 
 function sortValue(value: unknown): unknown {
@@ -132,6 +138,7 @@ export function cacheGet(tool: string, input: unknown, agent?: string, now = Dat
         source_refs_json: string;
         created_by: string;
         hits: number;
+        source_execution: string | null;
       }
     | undefined;
   if (!row || Date.parse(row.expires_at) <= now) {
@@ -151,13 +158,14 @@ export function cacheGet(tool: string, input: unknown, agent?: string, now = Dat
     sourceRefs: JSON.parse(row.source_refs_json) as string[],
     createdBy: row.created_by,
     hits: row.hits + 1,
+    ...(row.source_execution ? { sourceExecution: row.source_execution } : {}),
   };
 }
 
 let putsSinceSweep = 0;
 
-/** Keeps a successful read result. Returns its key. */
-export function cachePut(tool: string, input: unknown, result: string, agent: string, now = Date.now()): string | undefined {
+/** Keeps a successful read result, with the execution that read it. Returns its key. */
+export function cachePut(tool: string, input: unknown, result: string, agent: string, sourceExecution?: string, now = Date.now()): string | undefined {
   if (!isCacheable(tool, input) || result.length > MAX_RESULT_CHARS) {
     return undefined;
   }
@@ -169,11 +177,12 @@ export function cachePut(tool: string, input: unknown, result: string, agent: st
   const key = cacheKey(tool, input);
   const urls = [...result.matchAll(/https?:\/\/[^\s)"'\]]+/g)].map((match) => match[0]).slice(0, 8);
   db.prepare(
-    `INSERT INTO agent_cache (cache_key, tool, args_json, result, created_at, expires_at, freshness, source_refs_json, created_by, hits)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+    `INSERT INTO agent_cache (cache_key, tool, args_json, result, created_at, expires_at, freshness, source_refs_json, created_by, hits, source_execution)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
      ON CONFLICT(cache_key) DO UPDATE SET
        result = excluded.result, args_json = excluded.args_json, created_at = excluded.created_at,
-       expires_at = excluded.expires_at, source_refs_json = excluded.source_refs_json, created_by = excluded.created_by, hits = 0`,
+       expires_at = excluded.expires_at, source_refs_json = excluded.source_refs_json, created_by = excluded.created_by, hits = 0,
+       source_execution = excluded.source_execution`,
   ).run(
     key,
     tool,
@@ -184,6 +193,7 @@ export function cachePut(tool: string, input: unknown, result: string, agent: st
     CACHE_POLICIES[tool]!.freshness,
     JSON.stringify([...urls, ...extractRefs(result)]),
     agent,
+    sourceExecution ?? null,
   );
   return key;
 }

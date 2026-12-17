@@ -1,10 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { db, type DiscardReplyPart, type PendingAction, type StoredMessage } from "./db.js";
 import type { EmailTurnOutcomes } from "./email_outcomes.js";
-import type { ToolStatus } from "./receipt.js";
 import { allocateExecutionId } from "./tool_executions.js";
 
-type Status = Extract<ToolStatus, "ok" | "refused" | "failed" | "uncertain"> | "partial";
+/** The draft_discard_evidence.status column (its CHECK constraint): the stored evidence's own words. */
+type Status = "ok" | "refused" | "failed" | "uncertain" | "partial";
 interface Attempt {
   id: string;
   source: "tool" | "callback";
@@ -61,6 +61,21 @@ export function checkpointDiscard(fields: Partial<Pick<Attempt, "status" | "gmai
   } catch {
     console.error("Discard evidence checkpoint could not be saved.");
   }
+}
+
+/** A failed audit write cannot allow an untracked delete. Verify the
+ * checkpoint before crossing the provider boundary, including after restart. */
+export function discardCheckpointSaved(state: Attempt["gmail"]): boolean {
+  const attempt = active.getStore();
+  if (!attempt?.draft || !attempt.account) return false;
+  return !!db.prepare(`SELECT 1 FROM draft_discard_evidence
+    WHERE execution_id=? AND draft_id=? AND account=? AND gmail_delete=?`)
+    .get(attempt.id, attempt.draft, attempt.account, state);
+}
+
+export function earlierDiscardUnsettled(draft: string, account: string): boolean {
+  return !!db.prepare(`SELECT 1 FROM draft_discard_evidence WHERE draft_id=? AND account=?
+    AND gmail_delete IN ('uncertain','confirmed') LIMIT 1`).get(draft, account);
 }
 
 /** An exception before a Gmail request is a known failure. After the request,

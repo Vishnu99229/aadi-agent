@@ -1,3 +1,4 @@
+import { recordTap, reportTap, tapExecution } from "./outcome_records.js";
 import { InlineKeyboard, type Api, type Context } from "grammy";
 import { everyMs, type IntervalJob } from "./scheduler.js";
 import { config } from "./config.js";
@@ -139,15 +140,18 @@ export async function handleAttachmentAlertCallback(
     });
     return;
   }
+  const resource = `attachment_alert:${alertId}`;
   if (alert.status !== "pending") {
+    recordTap(tapExecution(ctx, `attachment_${operation}`, resource, "unchanged"), { state: "unchanged", line: `Already ${alert.status}.` });
     await ctx.answerCallbackQuery(`Already ${alert.status}.`);
     return;
   }
 
   if (operation === "ignore") {
-    transitionAttachmentAlert(alertId, "pending", "ignored");
-    await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
-    await ctx.answerCallbackQuery("Ignored");
+    await ctx.answerCallbackQuery();
+    await reportTap(ctx, "attachment_ignore", transitionAttachmentAlert(alertId, "pending", "ignored")
+      ? { state: "completed", line: `Ignored: ${alert.file_name}.`, resource }
+      : { state: "unchanged", line: "Another tap already handled this attachment, so nothing changed.", resource });
     return;
   }
 
@@ -184,10 +188,10 @@ export async function handleAttachmentAlertCallback(
       tag: "work",
       hint: alert.subject,
     });
-    transitionAttachmentAlert(alertId, "pending", "reviewed");
-    await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(
-      () => undefined,
-    );
+    const reviewed = transitionAttachmentAlert(alertId, "pending", "reviewed");
+    await reportTap(ctx, "attachment_review", reviewed
+      ? { state: "completed", line: `Reviewed: ${alert.file_name}. Saved as document #${result.documentId}.`, resource }
+      : { state: "completed", line: `Saved ${alert.file_name} as document #${result.documentId}. Another tap had already closed this alert.`, resource });
     const characters = Array.from(result.reply);
     const limit = 4000;
     for (let offset = 0; offset < characters.length; offset += limit) {
@@ -199,7 +203,7 @@ export async function handleAttachmentAlertCallback(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error(`Attachment alert ${alertId}: review failed (${message})`);
-    await ctx.reply(message);
+    await reportTap(ctx, "attachment_review", { state: "failed", line: `Not reviewed: ${message}`, resource }, { keepButtons: true });
   }
 }
 

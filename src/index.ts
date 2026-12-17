@@ -55,6 +55,7 @@ setAfterDraftSend(onMeetingDraftSent);
 // process stopped: Gmail (or Calendar) may or may not have the email, event or draft. It
 // becomes 'unconfirmed' and he is told; nothing is ever sent or made again. Claims with
 // cards are brought in line with them (an older release may have moved them).
+const calendarCutOffs = new Set<string>();
 for (const claim of reconcileCommandClaims("startup")) {
   console.log(`Command send: claim ${claim.key.slice(0, 8)} -> ${claim.status} reason=startup`);
   // Only a call the stop cut off: anything else was reported when its attempt ended.
@@ -68,8 +69,15 @@ for (const claim of reconcileCommandClaims("startup")) {
     : claim.to
       ? `Aadi stopped while sending an email to ${claim.to} from your ${account} mailbox. ` +
         "I can't confirm it went out, and I won't resend it. Check your Sent mail."
-      : `Aadi stopped while creating an event in your ${account} calendar. ` +
-        "I can't confirm it was created, and I won't try again. Check your calendar.";
+      : claim.key.startsWith("calendar-invite:")
+        ? "Aadi stopped while sending a meeting invite. I can't confirm it went out, and I won't send it or its confirmation email. Check the event in your calendar."
+        : `Aadi stopped while creating an event in your ${account} calendar. ` +
+          "I can't confirm it was created, and I won't try again. Check your calendar.";
+  // One creation can hold two claims (the message's and the event's): said once.
+  if (!claim.to && claim.cutOff !== "draft") {
+    if (calendarCutOffs.has(notice)) continue;
+    calendarCutOffs.add(notice);
+  }
   void bot.api.sendMessage(config.ownerTelegramId, notice).catch((error: unknown) => {
     console.error(`Command send: interrupted-send notice failed (${error instanceof Error ? error.name : "UnknownError"})`);
   });

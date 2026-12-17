@@ -1,3 +1,4 @@
+import { projectHistory } from "../db.js";
 import type { LlmTool } from "../llm.js";
 import { config } from "../config.js";
 import { redactAllSecrets } from "../chat_history.js";
@@ -176,7 +177,7 @@ async function historySource(query: string, words: readonly string[], ownQuestio
   }
   const keywordHits: Hit[] = ranked.partial
     ? []
-    : ranked.items.map((row) => ({ title: "chat", date: row.created_at, snippet: around(row.content, words) }));
+    : projectHistory(ranked.items).map((row) => ({ title: row.role === "assistant" ? "earlier assistant speech" : "chat", date: row.created_at, snippet: around(row.content, words) }));
   const semanticHits: Hit[] = semantic
     .filter((hit) => !keywordHits.some((existing) => existing.snippet?.includes(hit.snippet.slice(0, 40))))
     .map((hit) => ({ title: "chat", date: hit.createdAt, who: hit.role === "user" ? "you" : "Aadi", snippet: clip(hit.snippet, SNIPPET_CHARS) }));

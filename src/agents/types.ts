@@ -5,7 +5,8 @@
  * AgentTaskResult.
  */
 
-import type { WorkflowToolRun } from "./dispatch.js";
+import type { ExecutionRecord } from "./dispatch.js";
+import type { ExecutionStatus } from "../receipt.js";
 
 export const LOCAL_AGENT_IDS = [
   "email",
@@ -140,6 +141,8 @@ export interface TaskError {
     | "interrupted"
     | "remote_error"
     | "canceled"
+    /** A delegated goal used every step it was allowed before finishing. */
+    | "step_limit"
     | "failed";
   message: string;
   /** Safe to try again as-is. */
@@ -180,6 +183,15 @@ export interface InputRequest {
   fields?: string[];
   /** Who can answer: Vishnu, or another agent by id. */
   from?: "user" | AgentId;
+  /**
+   * Who wrote the question. code: a capability, from its records. runtime: the fixed
+   * question for a clarify field. model: a goal loop's request_input, validated but
+   * still the model's words. Unset on tasks recorded earlier: read from the capability
+   * (a capability that uses a model is treated as model-written).
+   */
+  author?: "code" | "runtime" | "model";
+  /** Validated references to what the question is about (parseRef). */
+  refs?: string[];
 }
 
 /** What an agent sends back. */
@@ -197,8 +209,16 @@ export interface AgentTaskResult {
   inputRequired?: InputRequest;
   error?: TaskError;
   usage?: TaskUsage;
-  /** Local tool receipts from the live workflow, scoped to the current turn. */
-  toolsRun?: readonly WorkflowToolRun[];
+  /** The records the run that settled this task produced (engine.driveWorkflow). */
+  records?: readonly ExecutionRecord[];
+  /**
+   * A completed step's status: combine() over its own records (engine.stepStatus). Its task
+   * state only says it finished running; this says whether it did what was asked, and only
+   * completed or unchanged satisfies a step that depends on it.
+   */
+  status?: ExecutionStatus;
+  /** An outside agent's reply: information, never verified execution (auth.ts). */
+  remote?: true;
 }
 
 export interface AgentTaskStatus {

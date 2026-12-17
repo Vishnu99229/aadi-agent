@@ -1,6 +1,8 @@
 import { google } from "googleapis";
 import type { LlmTool } from "../llm.js";
 import { queueEventApproval } from "../approvals.js";
+import { awaitingApproval, declined } from "../receipt.js";
+import { askOwner } from "../email_outcomes.js";
 import type { GoogleAccountId } from "../db.js";
 import { getGoogleAccount } from "../google/auth.js";
 import {
@@ -113,7 +115,9 @@ export async function handler(input: unknown): Promise<string> {
   });
 
   if (!resolved.ok) {
-    return resolved.message;
+    askOwner({ kind: "input_required", author: "code", operation: "propose_calendar_event", fields: ["time"],
+      text: `Nothing proposed yet. ${resolved.message}` });
+    return declined(resolved.message);
   }
 
   const finalStartIso = resolved.startIso;
@@ -132,7 +136,11 @@ export async function handler(input: unknown): Promise<string> {
   const suffix = bumped
     ? ` CSP solver bumped the slot to ${finalStartIso} - ${finalEndIso} to clear a conflict.`
     : "";
-  return `Event ${title} is waiting for Vishnu's Create Event tap (approval #${actionId}).${suffix}`;
+  return awaitingApproval(
+    `Event ${title} is waiting for Vishnu's Create Event tap (approval #${actionId}).${suffix}`,
+    `Not created yet: "${title}" waits for your Create Event tap on the card${bumped ? ", at the nearest clear time" : ""}.`,
+    { resource: `pending_action:${actionId}` },
+  );
 }
 
 async function freebusyFor(

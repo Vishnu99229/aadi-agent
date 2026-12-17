@@ -4,12 +4,14 @@ import {
   confirmationForIgnore,
   ownerMayChangeIgnore,
   resolveIgnoreTarget,
+  ignoreTargetRef,
   type IgnoreTarget,
 } from "../ignore.js";
 import { presentedByRef, type ReferentEntity } from "../referents.js";
 import { chooseFromPendingIgnore, savePendingIgnoreQuestion } from "../ignore_pending.js";
 import type { ToolTurn } from "./index.js";
-import { toolOutcome } from "../receipt.js";
+import { declined } from "../receipt.js";
+import { askOwner, holdForOwnerChoice } from "../email_outcomes.js";
 
 const ENTITY_TYPES = [
   "bill",
@@ -87,7 +89,7 @@ function expiryOf(value: unknown, now = Date.now()): string | null {
 
 export function handler(input: unknown, turn: ToolTurn): string {
   if (!ownerMayChangeIgnore(turn)) {
-    return "Ignore preferences can only be changed from Vishnu's own chat or voice message.";
+    return declined("Ignore preferences can only be changed from Vishnu's own chat or voice message.", "Not changed: ignore settings change only from your own message.");
   }
   const values = input as {
     query?: unknown;
@@ -107,7 +109,7 @@ export function handler(input: unknown, turn: ToolTurn): string {
   const chosenNumbers = numbers(values.candidate_numbers);
   if (chosenNumbers.length > 0) {
     if (chatId === undefined) {
-      return toolOutcome("refused", "There is no open question in this chat. Nothing changed.");
+      return declined("There is no open question in this chat. Nothing changed.");
     }
     return chooseFromPendingIgnore(chatId, chosenNumbers, numbers(values.excluded_numbers), expiresAt, authRef);
   }
@@ -118,8 +120,7 @@ export function handler(input: unknown, turn: ToolTurn): string {
   if (presented.length > 0) {
     const { found, unknown } = presentedByRef(chatId, presented);
     if (unknown.length > 0 || found.length === 0) {
-      return toolOutcome(
-        "refused",
+      return declined(
         `Nothing changed: ${unknown.join(", ") || "those items"} ${unknown.length === 1 ? "is" : "are"} not on the list he was last shown. Use query instead.`,
       );
     }
@@ -142,11 +143,18 @@ export function handler(input: unknown, turn: ToolTurn): string {
     if (resolved.candidates && chatId !== undefined) {
       savePendingIgnoreQuestion(chatId, instruction, resolved.candidates);
     }
-    return resolved.question;
+    // His to answer, from the records (or code's fixed question): nothing is ignored yet.
+    askOwner(resolved.candidates
+      ? { kind: "choice", author: "code", operation: "ignore_item", text: "More than one item matched, so nothing was ignored. Which one?",
+          choices: resolved.candidates.map((candidate) => ({ label: candidate.label, ref: ignoreTargetRef(candidate.input) })) }
+      : { kind: "input_required", author: "code", operation: "ignore_item", text: `Nothing ignored yet. ${resolved.question}` });
+    return declined(resolved.question);
   }
   if (resolved.kind === "none") {
-    return resolved.message;
+    return declined(resolved.message, resolved.message);
   }
+  const held = holdForOwnerChoice(ignoreTargetRef(resolved.input), resolved.label);
+  if (held) return held;
   const result = applyIgnore({ ...resolved.input, instruction, authRef });
   console.log(
     `Ignore rule ${result.rule.id}: ${result.duplicate ? "duplicate" : "created"} ` +
@@ -198,7 +206,7 @@ function applyPresentedIgnores(
     lines.push(confirmationForIgnore(result, entity.label));
   }
   if (lines.length === 0) {
-    return toolOutcome("refused", "Which item or source should I ignore? Name the bill, task, reminder or sender.");
+    return declined("Which item or source should I ignore? Name the bill, task, reminder or sender.");
   }
   return lines.join("\n");
 }

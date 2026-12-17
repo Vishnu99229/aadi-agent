@@ -5,23 +5,51 @@
  * in plain words, what did not finish. Tool names stay in the logs.
  */
 
+import { didNotFinish, resolvable, satisfied, type ExecutionStatus } from "./receipt.js";
+
 /**
- * ok: done (or a card is waiting on his tap). no_op: nothing needed doing or nothing
- * matched, so nothing changed and nothing failed. failed / refused: it did not happen.
- * uncertain: it may or may not have happened outside.
+ * A turn's report: the calls reported into it, from their records, and what the turn itself
+ * establishes. Only the runtime sets these fields; nothing here decides what is shown; the
+ * composer derives that from the records (email_outcomes.composeEmailOutcomes).
  */
-export type TurnToolStatus = "ok" | "no_op" | "failed" | "refused" | "uncertain";
+export interface TurnReport {
+  tools: TurnTool[];
+  /** An action batch is running: if the turn is cut short now, a write may have happened. */
+  requested?: boolean;
+  /**
+   * The turn stopped before the model finished his request (a timeout, an error, a format
+   * problem, a step limit), in code's words: reported as an outcome that did not finish.
+   */
+  unfinished?: string;
+  /**
+   * Nothing he asked for needs words the report cannot carry: the model's final answer said
+   * what code shows covers his whole message, or he was asked a question before anything
+   * ran. Unset, a turn whose model words are not shown says so (UNANSWERED_NOTICE).
+   */
+  covered?: true;
+}
+
+export type ExecutionState = "pending" | "completed" | "failed" |
+  "partially_completed" | "uncertain" | "read_only" | "no_action" |
+  /** Waiting for his answer (a choice or a paused task's question), or his go-ahead. */
+  "input_required" | "auth_required";
 
 /** One tool this turn, from its dispatch record. */
 export interface TurnTool {
   name: string;
   /** From the tool registry: read, draft, write, external; task for a hand-off; unknown otherwise. */
   effect: string;
-  status: TurnToolStatus;
+  /** combine() over the call's outcomes (receipt.ts). */
+  status: ExecutionStatus;
   /** Record ids the call's write left behind (email-journal outcomes). */
   records: string[];
   /** The dispatcher's execution id for the call, when it ran through the dispatcher. */
   executionId?: string;
+  /**
+   * A read he did not ask to see (turn_decision.callRole "lookup"): context for the model.
+   * In a turn with other calls it is listed but left out of the turn's status.
+   */
+  lookup?: true;
   /**
    * The execution id of a later call that resolved this failed or refused one: the
    * dispatcher established that it completed the same operation on the same target (an
@@ -30,6 +58,12 @@ export interface TurnTool {
    * by tool name alone, and never on an uncertain call: it may have happened outside.
    */
   resolvedBy?: string;
+  /**
+   * It stopped to ask him (a choice, a missing value) or is held because its target is
+   * among the records he is choosing between: declined, but nothing failed; the question
+   * is shown instead of a failure line.
+   */
+  waitsOnOwner?: true;
 }
 
 /**
@@ -47,20 +81,46 @@ export function mayWrite(tool: Pick<TurnTool, "effect">): boolean {
   return tool.effect !== "read" && tool.effect !== "task";
 }
 
-/** Whether the call did not finish as asked. A no-op is not a failure. */
-export function didNotFinish(tool: Pick<TurnTool, "status">): boolean {
-  return tool.status === "failed" || tool.status === "refused" || tool.status === "uncertain";
+/** Did not finish as asked, and no later call of the turn resolved it (see TurnTool.resolvedBy). */
+export function stillUnfinished(tool: Pick<TurnTool, "status" | "resolvedBy">): boolean {
+  return didNotFinish(tool.status) && tool.resolvedBy === undefined;
 }
 
-/** Did not finish, and no later call of the turn resolved it (see TurnTool.resolvedBy). */
-export function stillUnfinished(tool: Pick<TurnTool, "status" | "resolvedBy">): boolean {
-  return didNotFinish(tool) && tool.resolvedBy === undefined;
+/** What a record carries for resolution: its identity and the dispatcher's `resolves` link. */
+interface LinkedRecord {
+  executionId?: string;
+  /** For a record rebuilt from stored evidence, or answered from another call: the
+   *  execution it stands for. */
+  reusedFrom?: string;
+  operation: string;
+  status: ExecutionStatus;
+  resolves?: readonly string[];
+}
+
+/**
+ * The records, in order, that a later record explicitly resolved: an earlier failed or
+ * declined execution of the same operation whose identity a later satisfied record names
+ * in `resolves` (the dispatcher's validated link: an identical re-run or a validated
+ * retry_of). The record-list counterpart of markRetried. Never by the operation's name
+ * alone; an uncertain or partial record, or one no later record names, is never resolved.
+ */
+export function resolvedRecords<T extends LinkedRecord>(records: readonly T[]): Set<T> {
+  const resolved = new Set<T>();
+  records.forEach((later, index) => {
+    if (!satisfied(later.status) || !later.resolves?.length) return;
+    for (const earlier of records.slice(0, index)) {
+      const identity = earlier.executionId ?? earlier.reusedFrom;
+      if (identity === undefined || !later.resolves.includes(identity)) continue;
+      if (earlier.operation === later.operation && resolvable(earlier.status)) resolved.add(earlier);
+    }
+  });
+  return resolved;
 }
 
 /**
  * A call just completed, and the dispatcher resolved these earlier executions with it
  * (`resolves`: an identical re-run or a validated retry_of link, see tool_executions).
- * Marks exactly those earlier calls, of the same tool, that failed or were refused, and
+ * Marks exactly those earlier calls, of the same tool, that failed or were declined, and
  * returns them so their lines can be withdrawn. A call of the same tool that the
  * dispatcher did not link stays unfinished, and so does an uncertain one.
  */
@@ -73,7 +133,7 @@ export function markRetried(
   for (const tool of tools) {
     if (tool.executionId === undefined || !completed.resolves.includes(tool.executionId)) continue;
     if (tool.name !== completed.name || tool.resolvedBy !== undefined) continue;
-    if (tool.status !== "failed" && tool.status !== "refused") continue;
+    if (!resolvable(tool.status)) continue;
     tool.resolvedBy = completed.executionId;
     marked.push(tool);
   }
@@ -142,7 +202,7 @@ const ACTION_WORDS: Readonly<Record<string, string>> = {
  * The failure itself is never hidden; only a dispatcher link withdraws it (markRetried).
  */
 export function failureLine(tool: Pick<TurnTool, "name" | "effect" | "status">): string | undefined {
-  if (isSilentTool(tool.name) || !didNotFinish(tool)) {
+  if (isSilentTool(tool.name) || !didNotFinish(tool.status)) {
     return undefined;
   }
   if (!mayWrite(tool)) {
@@ -154,23 +214,13 @@ export function failureLine(tool: Pick<TurnTool, "name" | "effect" | "status">):
       ? `I can't confirm an attempt to ${action} went through, so please check before trying again.`
       : "I can't confirm a change I tried went through, so please check before trying again.";
   }
-  if (tool.status === "refused") {
-    // A rule stopped it or it needs his answer first (code can't tell which without reading
-    // words): that attempt changed nothing, said so it fits a refusal and a question alike.
+  if (tool.status === "declined") {
+    // A rule stopped it, nothing matched or it needs his answer first: that attempt changed
+    // nothing, said so it fits a refusal and a question alike.
     return action ? `An attempt to ${action} stopped before it changed anything.` : "A change I tried stopped before it changed anything.";
   }
-  return action ? `An attempt to ${action} didn't go through.` : "A change I tried didn't go through.";
-}
-
-/** A line for each tool that did not finish (and was not resolved), each said once. */
-export function failureLines(tools: readonly TurnTool[]): string[] {
-  const lines: string[] = [];
-  for (const tool of tools) {
-    if (tool.resolvedBy !== undefined) continue;
-    const line = failureLine(tool);
-    if (line && !lines.includes(line)) {
-      lines.push(line);
-    }
+  if (tool.status === "partial") {
+    return action ? `An attempt to ${action} only partly went through.` : "A change I tried only partly went through.";
   }
-  return lines;
+  return action ? `An attempt to ${action} didn't go through.` : "A change I tried didn't go through.";
 }

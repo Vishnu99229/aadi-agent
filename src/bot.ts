@@ -1,3 +1,6 @@
+import { recordTap, reportTap, tapExecution } from "./outcome_records.js";
+import { confirmAction, declined } from "./receipt.js";
+import { evidenceDelivered } from "./agents/evidence.js";
 import { deliverDiscardTranscript } from "./discard_evidence.js";
 import { transport, DeliveryUncertain, pollTransportMs } from "./telegram_transport.js";
 import { postRecordedNotice } from "./telegram_notice.js";
@@ -35,7 +38,7 @@ import { noteRepliedPeople } from "./recipient_facts.js";
 import { draftReadMiss, linkedDraftWriteInProgress } from "./context_draft.js";
 import { routeMiss, type PreRouteResult } from "./pre_route.js";
 import {
-  composeEmailOutcomes, currentEmailTurn, EmailOperationError, newEmailTurn, noteEmailNotice, outcomeShownByCard,
+  composeEmailOutcomes, currentEmailTurn, EmailOperationError, newEmailTurn, noteEmailNotice, outcomeShownByCard, TURN_UNFINISHED,
   turnMayHaveChanged, withEmailTurn, type ComposedEmailReply, type EmailOutcome,
 } from "./email_outcomes.js";
 import { normalizeSpans, receiptText, sliceSpans, wholeSpan, withPresentation, type ReplySpan } from "./provenance.js";
@@ -52,6 +55,7 @@ import {
   handleSequenceStopCallback,
   sequencesPanel,
 } from "./sequence_runner.js";
+import { handleDraftReconciliationCallback } from "./draft_reconciliation.js";
 import {
   createReactionSession,
   startContextualReaction,
@@ -277,7 +281,7 @@ async function sendPlainText(ctx: Context, text: string, presentation?: Presenta
 /** A composed reply for delivery: the report's spans as composed, the body as the
  *  agent returned it (its authorship was recorded where it was saved). */
 function presentReply(composed: ComposedEmailReply): Presentation {
-  return present({ text: composed.text, spans: normalizeSpans([...composed.prefix, ...wholeSpan(composed.body, "unattributed")]) });
+  return present({ text: composed.text, statusLength: composed.status?.length, spans: normalizeSpans([...composed.prefix, ...wholeSpan(composed.body, "unattributed")]) });
 }
 
 /** A late outcome line, as recorded: a receipt unless it is a card waiting for his tap. */
@@ -365,6 +369,11 @@ async function completeChatReply(
       journal.uncertain = true;
       journal.notices.add("An email write was still in progress. Check Gmail or Telegram before any further action.");
     }
+    if (journal.report && settled.status !== "ok") {
+      // The turn did not get through his request: reported as an outcome that did not finish.
+      journal.report.unfinished ??= TURN_UNFINISHED;
+      if (journal.report.requested) journal.uncertain = true;
+    }
     const prose = settled.status === "ok" ? settled.reply : "";
     const composed = composeEmailOutcomes(journal, prose);
     const reply = composed.text;
@@ -376,10 +385,13 @@ async function completeChatReply(
       if (outcomeShownByCard(outcome)) return;
       void postRecordedNotice(() => sendPlainText(ctx, outcome.line, presentLateOutcome(outcome))).catch(() => undefined);
     };
+    // The report reached him: its records' stored lines are no longer kept (evidence.ts).
+    const delivered = (): void => evidenceDelivered(journal.records ?? []);
     if (settled.status !== "ok" && reply) {
       gate.open = false;
       closeTurn(gate, settled.status === "failed" ? "failed" : settled.status === "timeout" ? "timeout" : "empty", startedAt);
       await sendPlainText(ctx, reply, presented);
+      delivered();
       return;
     }
     if (settled.status === "timeout") {
@@ -403,6 +415,8 @@ async function completeChatReply(
       return;
     }
     if (isDraftCardOnly(reply)) {
+      // The cards carry this turn's report.
+      delivered();
       closeTurn(gate, "ok", startedAt);
       return;
     }
@@ -417,7 +431,7 @@ async function completeChatReply(
           sourceText: options.voiceSourceText ?? userText,
           // The caption carries the receipts; the spoken words are unchanged.
           receipt: presented.entities.length > 0 ? {
-            head: present({ text: composed.report, spans: sliceSpans(composed.prefix, 0, composed.report.length) }),
+            head: present({ text: composed.report, statusLength: composed.status?.length, spans: sliceSpans(composed.prefix, 0, composed.report.length) }),
             body: composed.body,
           } : undefined,
           cards: journal.uncertain ? cards.filter(card => !card.emailCard) : cards,
@@ -446,10 +460,14 @@ async function completeChatReply(
         await replyWithButtons(ctx, reply, rows, presented);
       } else {
         const raw = isRawPayload(reply);
-        if (ctx.chat && queueReply(ctx.chat.id, raw ? FORMAT_PROBLEM_TEXT : reply, gate.id, startedAt, raw ? undefined : presented)) return;
+        if (ctx.chat && queueReply(ctx.chat.id, raw ? FORMAT_PROBLEM_TEXT : reply, gate.id, startedAt, raw ? undefined : presented)) {
+          delivered();
+          return;
+        }
         await sendPlainText(ctx, reply, presented);
       }
     }
+    delivered();
     closeTurn(gate, "ok", startedAt);
   } catch (error) {
     closeTurn(gate, "failed", startedAt);
@@ -622,6 +640,8 @@ async function sendOpenTasks(ctx: Context): Promise<void> {
 
 async function setReplyKeyboard(ctx: Context, on: boolean): Promise<void> {
   setSetting(KEYBOARD_SETTING, on ? "on" : "off");
+  // Confirmed at the write: a reply that fails after it doesn't undo the setting.
+  confirmAction(on ? "Quick-action keyboard turned on." : "Quick-action keyboard turned off.", "setting:keyboard");
   if (on) {
     setSetting(KEYBOARD_LAYOUT_SETTING, KEYBOARD_LAYOUT);
     await ctx.reply("Keyboard on.", { reply_markup: replyKeyboard() });
@@ -671,6 +691,7 @@ async function sendSettingsPanel(ctx: Context): Promise<void> {
 
 async function setVoiceReplies(ctx: Context, on: boolean): Promise<void> {
   setVoiceRepliesEnabled(on);
+  confirmAction(on ? "Voice replies turned on." : "Voice replies turned off.", "setting:voice_replies");
   await ctx.reply(
     on ? "Voice replies on. I'll speak after your voice notes." : "Voice replies off. Text only after voice notes.",
   );
@@ -767,7 +788,11 @@ registerOwnerSurface({
   },
   sendBackup: async (ctx) => {
     const result = await whileTyping(ctx, () => sendDatabaseBackup(ctx.api, "on-demand"));
-    return result === "skipped" ? "No backup sent: BACKUP_PASSWORD is not set." : "Encrypted backup sent to the chat.";
+    if (result === "skipped") {
+      return declined("No backup sent: BACKUP_PASSWORD is not set.", "No backup sent: no backup password is set.");
+    }
+    confirmAction("Encrypted backup sent to the chat.");
+    return "Encrypted backup sent to the chat.";
   },
   askClearHistory: async (ctx) => {
     await ctx.reply("Clear the saved conversation history? Memories, tasks and records stay.", {
@@ -779,13 +804,12 @@ registerOwnerSurface({
 /** Only his tap clears the conversation history. */
 bot.callbackQuery(/^history:(clear|keep)$/, async (ctx) => {
   await ctx.answerCallbackQuery().catch(() => undefined);
-  await ctx.editMessageReplyMarkup().catch(() => undefined);
   if (ctx.match[1] === "clear") {
     clearMessages();
-    await ctx.reply("Conversation history cleared.");
+    await reportTap(ctx, "clear_history", { state: "completed", line: "Conversation history cleared.", resource: "history" });
     return;
   }
-  await ctx.reply("Kept. Nothing was cleared.");
+  await reportTap(ctx, "clear_history", { state: "unchanged", line: "Kept. Nothing was cleared.", resource: "history" });
 });
 
 // No slash commands: everything Aadi can do is asked for in his own words, and Aadi
@@ -795,6 +819,8 @@ bot.callbackQuery(/^history:(clear|keep)$/, async (ctx) => {
 /** Only his tap changes an agent's model. */
 bot.callbackQuery(/^rec:(a|r):(\d+)$/, async (ctx) => {
   const decision = decideRecommendation(Number(ctx.match[2]), ctx.match[1] === "a");
+  recordTap(tapExecution(ctx, ctx.match[1] === "a" ? "accept_model_recommendation" : "reject_model_recommendation", `recommendation:${ctx.match[2]}`,
+    decision.ok ? "completed" : "declined"), { state: decision.ok ? "completed" : "declined", line: decision.message });
   await ctx.answerCallbackQuery(decision.ok ? "Saved" : decision.message.slice(0, 200)).catch(() => undefined);
   await ctx.reply(decision.message);
 });
@@ -812,9 +838,13 @@ bot.callbackQuery(/^settings:(agents|model|models|voice|keyboard|ignored)$/, asy
     return;
   }
   if (action === "voice") {
-    await setVoiceReplies(ctx, !voiceRepliesEnabled());
+    const on = !voiceRepliesEnabled();
+    await setVoiceReplies(ctx, on);
+    recordTap(tapExecution(ctx, "set_voice_replies", "setting:voice_replies", "completed"), { state: "completed", line: on ? "Voice replies turned on." : "Voice replies turned off." });
   } else {
-    await setReplyKeyboard(ctx, !replyKeyboardOn());
+    const on = !replyKeyboardOn();
+    await setReplyKeyboard(ctx, on);
+    recordTap(tapExecution(ctx, "set_reply_keyboard", "setting:keyboard", "completed"), { state: "completed", line: on ? "Quick-action keyboard turned on." : "Quick-action keyboard turned off." });
   }
   try {
     await ctx.editMessageText(settingsCaption(), { reply_markup: settingsKeyboard() });
@@ -1015,6 +1045,11 @@ bot.callbackQuery(/^cmdsend:(?:hold|cancelsched|confirmsched):/, async (ctx) => 
 
 bot.callbackQuery(/^cmdsend:/, async (ctx) => {
   await handleCommandSendCallback(ctx);
+});
+
+// His settlement of an unresolved draft write, from the card that showed Gmail's evidence.
+bot.callbackQuery(/^dwr:/, async (ctx) => {
+  await handleDraftReconciliationCallback(ctx);
 });
 
 bot.callbackQuery(/^seq:stop:/, async (ctx) => {

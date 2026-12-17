@@ -1,6 +1,6 @@
 import type { LlmTool } from "../llm.js";
 import type { ToolTurn } from "./index.js";
-import { toolOutcome } from "../receipt.js";
+import { awaitingApproval, declined } from "../receipt.js";
 import { ownerChat } from "../owner_chat.js";
 import { ownerSurface, PANELS, type PanelName } from "../owner_panels.js";
 
@@ -40,7 +40,7 @@ export const showPanel = {
     const chat = ownChat(turn);
     const surface = ownerSurface();
     if (!chat || !surface) {
-      return toolOutcome("refused", NOT_HERE);
+      return declined(NOT_HERE);
     }
     await surface.panels[panel](chat);
     return `Shown in the chat: ${panel.replace(/_/g, " ")}. Don't repeat it.`;
@@ -73,14 +73,15 @@ export const changeSetting = {
     const chat = ownChat(turn);
     const surface = ownerSurface();
     if (!chat || !surface) {
-      return toolOutcome("refused", NOT_HERE);
+      return declined(NOT_HERE);
     }
     if (values.setting === "voice_replies") {
       await surface.setVoiceReplies(chat, values.on);
     } else {
       await surface.setReplyKeyboard(chat, values.on);
     }
-    return `${values.setting.replace("_", " ")} turned ${values.on ? "on" : "off"}; he has been told. Don't repeat it.`;
+    // The setting's own write confirmed it (bot.ts), so a failed notice can't mark it failed.
+    return `${values.setting.replace("_", " ")} turned ${values.on ? "on" : "off"}. Code confirms it to him.`;
   },
 };
 
@@ -106,8 +107,9 @@ export const fileMeetingNotes = {
     const chat = ownChat(turn);
     const surface = ownerSurface();
     if (!chat || !surface) {
-      return toolOutcome("refused", NOT_HERE);
+      return declined(NOT_HERE);
     }
+    // deliverWrapUp confirms the note at its write (notes.ts).
     await surface.fileMeetingNotes(chat, notes);
     return "Meeting notes filed; the wrap-up and its buttons are in the chat. Don't repeat it.";
   },
@@ -135,12 +137,13 @@ export const runMaintenance = {
     const chat = ownChat(turn);
     const surface = ownerSurface();
     if (!chat || !surface) {
-      return toolOutcome("refused", NOT_HERE);
+      return declined(NOT_HERE);
     }
     if (action === "send_backup") {
       return surface.sendBackup(chat);
     }
     await surface.askClearHistory(chat);
-    return "A confirm card is in the chat. Nothing is cleared until he taps Clear. Stop here.";
+    return awaitingApproval("A confirm card is in the chat. Nothing is cleared until he taps Clear. Stop here.",
+      "Nothing cleared yet: tap Clear on the card to clear the conversation history.");
   },
 };

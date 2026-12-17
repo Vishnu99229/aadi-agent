@@ -160,6 +160,8 @@ export async function buildMorningBrief(): Promise<string> {
     saveAssistantMessage: false,
     task: "brief",
     modelRole: JOB.morningBrief,
+    // Plain text from his records, outside the chat decision contract; reads only.
+    generator: true,
   });
 
   // The brief's own run saves nothing, so who wrote which part is not recorded here.

@@ -7,7 +7,7 @@ import { assertTestSeam } from "./test_seam.js";
 import { isNameFromAddress, parseAddressList } from "./address_list.js";
 import { appRoot, defaultDbPath } from "./paths.js";
 import { markStartup } from "./startup_timing.js";
-import { PROVENANCE_VERSION, spansLength, wholeSpan, type ExecutionRef, type ReplySpan } from "./provenance.js";
+import { PROVENANCE_VERSION, restoreSpans, isReceiptSpan, spansLength, wholeSpan, type ExecutionRef, type ReplySpan } from "./provenance.js";
 
 export type MessageRole = "user" | "assistant" | "tool";
 
@@ -1799,8 +1799,84 @@ db.exec(`
   );
 `);
 
-// Stage 1 execution provenance. Additive capture only: written for new assistant rows,
-// never backfilled, and never read into model context. Older releases ignore both tables.
+// An approval is neither required nor sufficient evidence of a Gmail draft write.
+// A pending row surviving a crash is an unresolved claim, never permission to retry.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS draft_write_evidence (
+    id TEXT PRIMARY KEY,
+    execution_id TEXT,
+    account TEXT NOT NULL,
+    operation TEXT NOT NULL CHECK (operation IN ('created','updated')),
+    target_hash TEXT NOT NULL,
+    draft_id TEXT,
+    status TEXT NOT NULL CHECK (status IN ('pending','completed','failed','uncertain','released')),
+    observed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK (status <> 'completed' OR length(trim(coalesce(draft_id, ''))) > 0)
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_open_draft_write ON draft_write_evidence(account, operation, target_hash)
+    WHERE status IN ('pending','uncertain');
+`);
+
+// 'released': Vishnu settled an unresolved draft write himself after seeing the Gmail
+// evidence, and no write was found or he chose to release the block. It is never set by
+// code alone (no expiry, no replay). A table made before this status existed is rebuilt
+// with every row kept (SQLite can't ALTER a CHECK).
+db.transaction(() => {
+  const schema = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'draft_write_evidence'").get() as { sql: string } | undefined;
+  if (!schema || schema.sql.includes("'released'")) return;
+  const rebuilt = schema.sql
+    .replace(/^CREATE TABLE\s+(?:IF NOT EXISTS\s+)?["`]?draft_write_evidence["`]?/i, "CREATE TABLE draft_write_evidence_replacement")
+    .replace("'uncertain')", "'uncertain','released')");
+  // An unexpected stored shape is left as it is, loudly: settling a write then fails
+  // closed (the constraint refuses 'released'), and nothing else changes.
+  if (!rebuilt.startsWith("CREATE TABLE draft_write_evidence_replacement") || !rebuilt.includes("'released'")) {
+    console.error("draft_write_evidence: status migration skipped (unexpected schema).");
+    return;
+  }
+  db.exec(`
+    ${rebuilt};
+    INSERT INTO draft_write_evidence_replacement SELECT * FROM draft_write_evidence;
+    DROP TABLE draft_write_evidence;
+    ALTER TABLE draft_write_evidence_replacement RENAME TO draft_write_evidence;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_open_draft_write ON draft_write_evidence(account, operation, target_hash)
+      WHERE status IN ('pending','uncertain');
+  `);
+}).immediate();
+
+// The audit trail of every reconciliation Vishnu made: append-only. The evidence is what
+// he was shown (draft ids, times and counts from Gmail), never a body or an address.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS draft_write_reconciliations (
+    id INTEGER PRIMARY KEY,
+    evidence_id TEXT NOT NULL,
+    previous_status TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK (decision IN ('completed','released')),
+    draft_id TEXT,
+    evidence_json TEXT NOT NULL,
+    card_chat_id INTEGER,
+    card_message_id INTEGER,
+    decided_by INTEGER NOT NULL,
+    decided_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE INDEX IF NOT EXISTS idx_draft_reconciliations_evidence ON draft_write_reconciliations(evidence_id);
+  -- What he needs to recognise an unresolved draft write: recipient addresses and a short
+  -- subject. Deleted as soon as the write settles; never a body.
+  CREATE TABLE IF NOT EXISTS draft_write_labels (
+    evidence_id TEXT PRIMARY KEY,
+    recipient TEXT,
+    subject TEXT
+  );
+  CREATE TABLE IF NOT EXISTS draft_write_checks (
+    id INTEGER PRIMARY KEY,
+    evidence_id TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    card_chat_id INTEGER,
+    card_message_id INTEGER,
+    checked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+`);
+
+// Stage 1 provenance. No backfill. Missing attribution is unverified conversation.
 db.exec(`
   CREATE TABLE IF NOT EXISTS reply_provenance (
     message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
@@ -1828,7 +1904,38 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_receipt_presentations_message
     ON receipt_presentations(chat_id, telegram_message_id);
+  CREATE TABLE IF NOT EXISTS outcome_records (
+    id INTEGER PRIMARY KEY,
+    source TEXT NOT NULL CHECK (source IN ('callback', 'worker')),
+    operation TEXT NOT NULL,
+    status TEXT NOT NULL,
+    resource TEXT,
+    card TEXT,
+    origin_id TEXT,
+    line TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE INDEX IF NOT EXISTS idx_outcome_records_card ON outcome_records(card);
 `);
+
+/**
+ * The outcome of a tap or a background sender, as its code stated it (outcome_records.ts):
+ * what ran, its status, the record it changed and, for a tap, the card it resolves. Audit
+ * only: losing it loses nothing he needs, and it is never read to decide anything. Rows go
+ * after 14 days.
+ */
+export function recordSideOutcome(input: {
+  source: "callback" | "worker"; operation: string; status: string; resource: string | null;
+  card: string | null; originId: string | null; line: string;
+}): void {
+  try {
+    db.prepare(`INSERT INTO outcome_records (source, operation, status, resource, card, origin_id, line) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(input.source, input.operation, input.status, input.resource, input.card, input.originId, input.line.slice(0, 300));
+    db.prepare(`DELETE FROM outcome_records WHERE created_at < datetime('now', '-14 days')`).run();
+  } catch {
+    console.error("An outcome could not be recorded.");
+  }
+}
 
 const insertMessage = db.prepare(
   "INSERT INTO messages (role, content, tool_name) VALUES (?, ?, ?)",
@@ -2005,10 +2112,12 @@ export function shownDraftHeader(draftId: string): string {
 export function latestShownDraftCard(draftId: string): { text: string } | "forgotten" | undefined {
   const header = shownDraftHeader(draftId);
   const row = db.prepare(
-    `SELECT content FROM messages
-     WHERE role = 'assistant' AND (substr(content, 1, ?) = ? OR content = ?)
-     ORDER BY id DESC LIMIT 1`,
-  ).get(`${header} ·`.length, `${header} ·`, `${header}: content forgotten at Vishnu's request]`) as { content: string } | undefined;
+    `SELECT m.content FROM messages m JOIN reply_provenance p ON p.message_id=m.id
+     WHERE m.role='assistant' AND p.source='shown_to_owner' AND p.version=?
+       AND EXISTS (SELECT 1 FROM pending_actions WHERE draft_id=? AND type='send_draft' AND telegram_message_id IS NOT NULL)
+       AND (substr(m.content, 1, ?) = ? OR m.content = ?)
+     ORDER BY m.id DESC LIMIT 1`,
+  ).get(PROVENANCE_VERSION, draftId, `${header} ·`.length, `${header} ·`, `${header}: content forgotten at Vishnu's request]`) as { content: string } | undefined;
   if (!row) return undefined;
   return row.content.startsWith(`${header} ·`) ? { text: row.content } : "forgotten";
 }
@@ -2054,6 +2163,46 @@ export function forgetShownDraftContent(draftId: string): { rows: number; summar
   }).immediate();
 }
 
+/** Model-facing projection only. Never mutate the transcript or treat its
+ * words as state. Validate offsets against the full, unclipped stored row.
+ * The receipt label means historical presentation, not current resource state. */
+export function projectHistory<T extends { id: number; role: string; content: string }>(rows: T[]): T[] {
+  const ids = rows.filter(row => row.role === "assistant").map(row => row.id);
+  if (!ids.length) return rows;
+  const found = db.prepare(`SELECT message_id, content_length, content_offset, spans_json
+    FROM reply_provenance WHERE version = ? AND message_id IN (SELECT value FROM json_each(?))`)
+    .all(PROVENANCE_VERSION, JSON.stringify(ids)) as Array<{
+      message_id: number; content_length: number; content_offset: number; spans_json: string;
+    }>;
+  const sources = new Map(found.map(p => [p.message_id, p]));
+  return rows.map(row => {
+    if (row.role !== "assistant") return row;
+    const source = sources.get(row.id);
+    const fallback = { ...row, content: "[unverified history] " + row.content };
+    if (!source || source.content_offset < 0 || source.content_length + source.content_offset !== row.content.length) return fallback;
+    let offset = source.content_offset;
+    let spans: ReplySpan[] | undefined;
+    try {
+      spans = restoreSpans(JSON.parse(source.spans_json), row.content.slice(offset));
+    } catch { return fallback; }
+    if (!spans) return fallback;
+    const parts = [row.content.slice(0, offset)];
+    let previous = "";
+    for (const span of spans) {
+      const text = row.content.slice(offset, offset + span.length);
+      offset += span.length;
+      const label = isReceiptSpan(span) ? "past receipt" : span.origin === "model" ? "assistant speech" :
+        span.origin === "code" ? "past display" : "unverified history";
+      if (text.trim() && label !== previous) {
+        parts.push(`[${label}] `);
+        previous = label;
+      }
+      parts.push(text);
+    }
+    return { ...row, content: parts.join("") };
+  });
+}
+
 export function getRecentMessages(limit = 10): StoredMessage[] {
   const safeLimit = Math.max(0, Math.floor(limit));
   const rows = db
@@ -2081,6 +2230,7 @@ export function getActiveRecentMessages(limit = 10): StoredMessage[] {
 }
 
 export interface MessageHit {
+  role: MessageRole;
   id: number;
   content: string;
   created_at: string;
@@ -2123,7 +2273,7 @@ export function searchRelevantMessages(tokens: readonly string[], limit = 24): M
     try {
       return db
         .prepare(
-          `SELECT m.id, m.content, m.created_at
+          `SELECT m.id, m.role, m.content, m.created_at
            FROM messages m
            JOIN messages_fts f ON f.rowid = m.id
            WHERE messages_fts MATCH ? AND m.role != 'tool'
@@ -2138,7 +2288,7 @@ export function searchRelevantMessages(tokens: readonly string[], limit = 24): M
   }
   const rows = db
     .prepare(
-      `SELECT id, content, created_at
+      `SELECT id, role, content, created_at
        FROM messages
        WHERE role != 'tool'
        ORDER BY id DESC
@@ -2524,7 +2674,7 @@ export function registerPendingDraft(input: {
 export function settleDraftDelivery(input: {
   account: GoogleAccountId; to: string; actionId?: number; draftId?: string;
   origin?: { chatId: number; messageId: number };
-  commandKey?: string | null; sentMessageId?: string;
+  commandKey?: string | null; sentMessageId: string; immediate?: boolean;
   sentThreadId?: string;
   schedule?: { id: number; taskId: number };
 }): void {
@@ -2536,12 +2686,30 @@ export function settleDraftDelivery(input: {
     const delivered = action && (transitionPendingAction(action.id, "pending", "sent", delivery) ||
       // A card superseded under the old one-draft-per-recipient rule may still be delivering.
       transitionPendingAction(action.id, "superseded", "sent", delivery));
+    // A conditional update can affect zero rows without throwing. Roll back
+    // the claim release unless this exact provider ID has a durable home.
+    if (!input.sentMessageId.trim() || input.sentMessageId === "unknown") throw new Error("Missing Gmail send identity");
+    if (input.actionId !== undefined && (!delivered || action?.google_account !== input.account)) {
+      throw new Error("Draft delivery did not settle against its approval");
+    }
+    if (input.immediate && input.draftId) {
+      // The no-card path shares the settlement transaction with claim release.
+      recordImmediateDraftSend({
+        key: `draftnow:${input.account}:${input.draftId}`, account: input.account, to: input.to,
+        threadId: input.sentThreadId ?? null, sentMessageId: input.sentMessageId,
+      });
+    }
     const deliveredDraft = input.draftId ?? action?.draft_id;
     if (deliveredDraft) clearUnconfirmedDraftDelivery(deliveredDraft, input.account);
-    if (input.commandKey) recordCommandSendSent(input.commandKey, input.sentMessageId ?? "unknown");
+    if (input.commandKey) recordCommandSendSent(input.commandKey, input.sentMessageId);
     const command = input.commandKey ? db.prepare(
-      "SELECT status, thread_id, sent_at FROM command_sends WHERE idem_key = ? AND account = ?",
-    ).get(input.commandKey, input.account) as { status: string; thread_id: string | null; sent_at: string | null } | undefined : undefined;
+      "SELECT status, thread_id, sent_at, sent_message_id FROM command_sends WHERE idem_key = ? AND account = ?",
+    ).get(input.commandKey, input.account) as {
+      status: string; thread_id: string | null; sent_at: string | null; sent_message_id: string | null;
+    } | undefined : undefined;
+    if (input.commandKey && (command?.status !== "sent" || command.sent_message_id !== input.sentMessageId)) {
+      throw new Error("Command delivery did not settle against its claim");
+    }
     const origin = /^msg:(-?\d+):(\d+)(?::|$)/.exec(input.commandKey ?? "");
     if (!delivered && (input.draftId || (origin && command?.status === "sent"))) {
       closeEmailContext({
@@ -2551,7 +2719,10 @@ export function settleDraftDelivery(input: {
       }, input.origin ?? (origin ? { chatId: Number(origin[1]), messageId: Number(origin[2]) } : undefined));
     }
     if (input.schedule) {
-      recordScheduledSendSent(input.schedule.id, input.sentMessageId ?? null);
+      recordScheduledSendSent(input.schedule.id, input.sentMessageId);
+      if (getScheduledSend(input.schedule.id)?.sent_message_id !== input.sentMessageId) {
+        throw new Error("Scheduled delivery did not settle against its claim");
+      }
       markTaskDone(input.schedule.taskId);
     }
   }).immediate();
@@ -6966,6 +7137,10 @@ export function recordImmediateDraftSend(input: {
     `INSERT OR IGNORE INTO command_sends (idem_key, status, account, thread_id, to_header, sent_message_id, sent_at)
      VALUES (?, 'sent', ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
   ).run(input.key, input.account, input.threadId, input.to, input.sentMessageId);
+  const saved = getCommandSendByKey(input.key);
+  if (saved?.status !== "sent" || saved.sent_message_id !== input.sentMessageId) {
+    throw new Error("Immediate delivery record missing");
+  }
 }
 
 export function getCommandSendByKey(
@@ -7020,6 +7195,12 @@ export function markCommandSendUnconfirmed(key: string): void {
   db.prepare(
     "UPDATE command_sends SET status = 'unconfirmed' WHERE idem_key = ? AND status IN ('sending', 'awaiting_approval')",
   ).run(key);
+}
+
+/** Removes a claim whose outcome was settled from the provider's own record (an
+ *  unconfirmed calendar create found on the calendar). */
+export function dropCommandSend(key: string): void {
+  db.prepare("DELETE FROM command_sends WHERE idem_key = ?").run(key);
 }
 
 /** Gmail (or Calendar) refused it and nothing exists, so the same command may try
@@ -7857,14 +8038,14 @@ export function claimDraftDelivery(
 }
 
 /** Drops queued deliveries for this draft. An attempt already underway is left alone. */
-export function cancelOpenDraftSchedules(draftId: string, account: string, onCancelled?: () => void): number {
+export function cancelOpenDraftSchedules(draftId: string, account: string, onCancelled?: (row: ScheduledSendRecord) => void): number {
   let cancelled = 0;
   for (const row of draftDeliveryRows(draftId, account)) {
     if (row.status !== "scheduled" && row.status !== "held") {
       continue;
     }
     if (transitionScheduledSend(row.id, ["scheduled", "held"], "cancelled")) {
-      onCancelled?.();
+      onCancelled?.(row);
       markTaskDone(row.task_id);
       cancelled += 1;
     }

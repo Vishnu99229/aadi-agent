@@ -1,3 +1,4 @@
+import { projectHistory } from "./db.js";
 import { discardFactsForReplies } from "./discard_evidence.js";
 import { createHash } from "node:crypto";
 import { config } from "./config.js";
@@ -149,11 +150,13 @@ export async function scoreHistory(query: string, limit: number): Promise<Histor
       score: cosine(queryVector, blobToFloats(row.vector)),
       role: row.role,
       createdAt: row.created_at,
-      snippet: redactForEmbed(row.content),
+      content: row.content,
+      id: row.message_id,
     }))
-    .filter((hit) => hit.snippet.length > 0)
     .sort((a, b) => b.score - a.score);
-  return ranked.slice(0, Math.max(0, limit));
+  return projectHistory(ranked.slice(0, Math.max(0, limit)))
+    .map(({ content, id, ...hit }) => ({ ...hit, snippet: redactForEmbed(content) }))
+    .filter(hit => hit.snippet.length > 0);
 }
 
 export async function searchHistory(query: string, limit: number): Promise<string> {

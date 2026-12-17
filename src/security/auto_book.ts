@@ -410,7 +410,7 @@ export async function sendSchedulingEmail(
       threadId: params.threadId,
       raw: Buffer.from(raw, "utf8").toString("base64url"),
     },
-  });
+  }, { retry: false });
   const messageId = sent.data.id;
   if (!messageId) {
     throw new AutoBookRefusedError("send_missing_id");

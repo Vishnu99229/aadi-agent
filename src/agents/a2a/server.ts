@@ -72,6 +72,32 @@ export interface ExposedSkill {
 }
 
 /** "agent.capability" for every capability another agent may call, plus the system skills. */
+/**
+ * The state a peer is told for a finished task (D24). A step that finished running is
+ * completed for the peer only when its status, combine() over its own records
+ * (engine.stepStatus), is completed or unchanged. Anything else is said as it is: refused,
+ * failed, waiting for the owner, or not known to have gone through. Never completed by default.
+ */
+function inboundState(result: AgentTaskResult): { state: AgentTaskResult["state"]; text?: string } {
+  if (result.state !== "completed") return { state: result.state };
+  const status = result.status ?? "uncertain";
+  switch (status) {
+    case "completed":
+    case "unchanged":
+      return { state: "completed" };
+    case "declined":
+      return { state: "rejected", text: "It stopped before changing anything." };
+    case "failed":
+      return { state: "failed", text: "It did not go through." };
+    case "pending_approval":
+      return { state: "auth-required", text: "It waits for the owner's approval. Nothing has happened yet." };
+    case "partial":
+      return { state: "failed", text: "Only part of it went through." };
+    case "uncertain":
+      return { state: "failed", text: "It may or may not have gone through, so it is not reported as completed." };
+  }
+}
+
 export function exposedSkills(): ExposedSkill[] {
   const fromAgents = localSpecialists().flatMap((agent) =>
     agent.remoteCapabilities().map((capability) => ({
@@ -367,7 +393,8 @@ class AadiExecutor implements AgentExecutor {
           (message) => recorder.status(WireState.TASK_STATE_WORKING, message),
           controller.signal,
         );
-        result = { taskId, contextId, state: "completed", text: produced.text, output: produced.data };
+        // The connection test computes its answer and changes nothing: it has no records.
+        result = { taskId, contextId, state: "completed", status: "completed", text: produced.text, output: produced.data };
       } else {
         const skill = exposedSkills().find((item) => item.id === skillId && !item.system);
         if (!skill) {
@@ -406,22 +433,24 @@ class AadiExecutor implements AgentExecutor {
       this.running.delete(taskId);
     }
 
-    if (result.state === "completed") {
+    // What the peer is told comes from what the task's own records establish (D24).
+    const told = inboundState(result);
+    if (told.state === "completed") {
       const artifacts = resultArtifacts(result);
       artifacts.forEach((artifact, index) => recorder.artifact(artifact, index === artifacts.length - 1));
     }
     const text =
-      result.state === "completed" ? "" : result.inputRequired?.question ?? result.error?.message ?? result.text ?? "";
-    recorder.status(toWireState(result.state), text || undefined, true);
+      told.state === "completed" ? "" : told.text ?? result.inputRequired?.question ?? result.error?.message ?? result.text ?? "";
+    recorder.status(toWireState(told.state), text || undefined, true);
     logTaskEnd({
       direction: "inbound",
       peerId: owner,
       taskId,
-      state: result.state,
-      success: result.state === "completed",
+      state: told.state,
+      success: told.state === "completed",
       error: result.error?.code,
     });
-    console.log(`a2a server: peer=${owner} task=${taskId} skill=${skillId || "-"} transport=${transport} state=${result.state}`);
+    console.log(`a2a server: peer=${owner} task=${taskId} skill=${skillId || "-"} transport=${transport} state=${told.state}${result.status ? ` status=${result.status}` : ""}`);
   }
 
   async cancelTask(taskId: string, eventBus: ExecutionEventBus): Promise<void> {

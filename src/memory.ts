@@ -1,5 +1,6 @@
+import { recordTap, reportTap, tapExecution, type TapOutcome } from "./outcome_records.js";
 import { deliveryApi } from "./telegram_transport.js";
-import { confirmAction } from "./receipt.js";
+import { awaitingApproval, confirmAction, declined, failedAction, noChange } from "./receipt.js";
 import { quoted } from "./confirm_text.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import { getRoleModel, JOB } from "./model_settings.js";
@@ -12,7 +13,7 @@ import {
   deleteAllMemories,
   deleteMemory,
   deletePendingMemoryConfirm,
-  getActiveRecentMessages,
+  getActiveRecentMessages, projectHistory,
   getMemory,
   getPendingMemoryConfirm,
   listMemories,
@@ -76,6 +77,9 @@ export const SENSITIVE_REFUSAL =
   "Not saved: it holds a code, password, account or card number, and I don't keep those.";
 
 /** What a memory write tool answers on any turn that isn't his own message. */
+/** His confirmation of a save: never the saved text, its tag or its id. */
+export const SAVED_LINE = "Saved to memory.";
+
 export const OWN_MESSAGE_ONLY =
   "Not changed: memories are saved, changed or forgotten only from Vishnu's own typed or voice message.";
 
@@ -292,6 +296,11 @@ function noteSavedThisTurn(confirmation: { chatId: number; messageId: number }, 
   savedThisTurn.set(key, entry);
 }
 
+/** Whether save_memory still has a save of its own standing in this turn. */
+export function savesStandThisTurn(confirmation: { chatId: number; messageId: number }): boolean {
+  return (savedThisTurn.get(turnKey(confirmation))?.ids.size ?? 0) > 0;
+}
+
 /** Removes a memory save_memory created in this same turn. False for any other id. */
 export function dropSavedThisTurn(
   confirmation: { chatId: number; messageId: number },
@@ -319,9 +328,9 @@ const CAPTURE_CONTEXT_CHARS = 400;
 /** The active conversation as the autosave model reads it: the last few of his messages
  *  and Aadi's replies after the history boundary, tool output left out, oldest first. */
 function captureContext(): StoredMessage[] {
-  return getActiveRecentMessages(CAPTURE_CONTEXT_MESSAGES * 2)
+  return projectHistory(getActiveRecentMessages(CAPTURE_CONTEXT_MESSAGES * 2)
     .filter((message) => message.role !== "tool" && !message.tool_name)
-    .slice(-CAPTURE_CONTEXT_MESSAGES);
+    .slice(-CAPTURE_CONTEXT_MESSAGES));
 }
 
 function captureContextLines(recent: readonly StoredMessage[]): CaptureContextLine[] {
@@ -606,8 +615,13 @@ export async function handleMemoryConfirmCallback(
   accept: boolean,
   pendingId: number,
 ): Promise<void> {
+  // Memory writes stay silent (answered on the button); each outcome is still recorded.
+  const resource = `memory_offer:${pendingId}`;
+  const note = (state: TapOutcome["state"], line: string) =>
+    recordTap(tapExecution(ctx, accept ? "memory_save" : "memory_skip", resource, state), { state, line });
   const pending = getPendingMemoryConfirm(pendingId);
   if (!pending) {
+    note("declined", "That prompt expired.");
     await ctx.answerCallbackQuery("That prompt expired.");
     return;
   }
@@ -616,10 +630,12 @@ export async function handleMemoryConfirmCallback(
     () => undefined,
   );
   if (!accept) {
+    note("completed", "Skipped.");
     await ctx.answerCallbackQuery("Skipped");
     return;
   }
   if (isSensitiveMemoryText(pending.content)) {
+    note("declined", SENSITIVE_REFUSAL);
     await ctx.answerCallbackQuery();
     await ctx.reply(SENSITIVE_REFUSAL);
     return;
@@ -635,6 +651,7 @@ export async function handleMemoryConfirmCallback(
   // The card he said Yes to named the memory it updates, if any; nothing else is merged.
   const saved = persistFact(fact, "confirmed", pending.update_of_id ?? undefined);
   if (saved.outcome !== "duplicate") noteDeliberateMemoryWrite(saved.memory.id);
+  note(saved.outcome === "duplicate" ? "unchanged" : "completed", saved.outcome === "duplicate" ? "Already saved." : `Saved memory #${saved.memory.id}.`);
   // Memory writes are silent: his tap is answered on the button itself, with no message.
   await ctx.answerCallbackQuery(saved.outcome === "duplicate" ? "Already saved" : "Saved");
 }
@@ -646,6 +663,8 @@ export async function handleMemoryForgetCallback(
   const existed = deleteMemory(memoryId);
   if (existed) noteDeliberateForget([memoryId]);
   dropFromShownForget(ctx.chat?.id, [memoryId]);
+  recordTap(tapExecution(ctx, "memory_forget", `memory:${memoryId}`, existed ? "completed" : "unchanged"),
+    { state: existed ? "completed" : "unchanged", line: existed ? `Forgotten #${memoryId}.` : "Already gone." });
   await ctx.answerCallbackQuery(existed ? "Forgotten" : "Already gone");
   if (existed) {
     await ctx.reply(`Forgotten #${memoryId}.`);
@@ -657,6 +676,7 @@ export async function handleForgetAllCallback(
   confirm: boolean,
 ): Promise<void> {
   if (!confirm) {
+    recordTap(tapExecution(ctx, "memory_forget_all", "memories", "unchanged"), { state: "unchanged", line: "Kept. Nothing was forgotten." });
     await ctx.answerCallbackQuery("Kept");
     await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(
       () => undefined,
@@ -665,6 +685,8 @@ export async function handleForgetAllCallback(
   }
   const count = deleteAllMemories();
   if (count > 0) noteDeliberateForget([]);
+  recordTap(tapExecution(ctx, "memory_forget_all", "memories", count > 0 ? "completed" : "unchanged"),
+    { state: count > 0 ? "completed" : "unchanged", line: count === 0 ? "No memories to forget." : `Forgotten ${count} memories.` });
   await ctx.answerCallbackQuery("Forgotten");
   await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(
     () => undefined,
@@ -680,13 +702,14 @@ export async function handleMemoryReminderCallback(
 ): Promise<void> {
   const memory = getMemory(memoryId);
   await ctx.answerCallbackQuery();
+  const resource = `memory:${memoryId}`;
   if (!memory?.event_date) {
-    await ctx.reply("That memory has no date to remind you of.");
+    await reportTap(ctx, "memory_remind", { state: "declined", line: "That memory has no date to remind you of, so no reminder was set.", resource });
     return;
   }
   const remindAt = reminderAtNine(memory.event_date);
   if (new Date(remindAt).getTime() <= Date.now()) {
-    await ctx.reply("That date is already in the past.");
+    await reportTap(ctx, "memory_remind", { state: "declined", line: "That date is already in the past, so no reminder was set.", resource });
     return;
   }
   const reminder = createReminder(
@@ -696,9 +719,9 @@ export async function handleMemoryReminderCallback(
     "none",
   );
   console.log(`Reminder ${reminder.id}: status -> pending (from memory ${memory.id})`);
-  await ctx.reply(
-    `Reminder set for ${memory.event_date} 9:00am (${memory.tag}).`,
-  );
+  await reportTap(ctx, "memory_remind", {
+    state: "completed", line: `Reminder set for ${memory.event_date} 9:00am (${memory.tag}).`, resource: `reminder:${reminder.id}`,
+  });
 }
 
 export async function handleMemoryAccountCallback(
@@ -706,9 +729,10 @@ export async function handleMemoryAccountCallback(
   memoryId: number,
 ): Promise<void> {
   await ctx.answerCallbackQuery();
+  const resource = `memory:${memoryId}`;
   const memory = getMemory(memoryId);
   if (!memory) {
-    await ctx.reply("That memory is gone.");
+    await reportTap(ctx, "memory_account", { state: "declined", line: "That memory is gone, so no account change was suggested.", resource });
     return;
   }
   const matches = findAccountsInText(
@@ -717,7 +741,7 @@ export async function handleMemoryAccountCallback(
   ) as AccountRecord[];
   const account = matches[0];
   if (!account) {
-    await ctx.reply("No tracked account matched that memory.");
+    await reportTap(ctx, "memory_account", { state: "unchanged", line: "No tracked account matched that memory, so nothing changed.", resource });
     return;
   }
   const suggestion = suggestedUpdateFromWrapUp(account, {
@@ -728,7 +752,7 @@ export async function handleMemoryAccountCallback(
     action_items: [],
   });
   if (!suggestion) {
-    await ctx.reply(`No account change suggested for ${account.name}.`);
+    await reportTap(ctx, "memory_account", { state: "unchanged", line: `No account change suggested for ${account.name}.`, resource });
     return;
   }
   const pending = createPendingAccountUpdate({
@@ -737,6 +761,8 @@ export async function handleMemoryAccountCallback(
     suggestedNextStep: suggestion.next_step,
     suggestedWaitingOn: suggestion.waiting_on,
   });
+  recordTap(tapExecution(ctx, "memory_account", `account_update:${pending.id}`, "pending_approval"),
+    { state: "pending_approval", line: `Update ${account.name}? Waiting for your answer.` });
   await ctx.reply(`Update ${account.name}?`, {
     reply_markup: new InlineKeyboard()
       .text(
@@ -880,7 +906,8 @@ export async function forgetMemoriesFromTool(input: {
     .filter((memory): memory is MemoryRecord => memory !== undefined);
   const missing = ids.filter((id) => !found.some((memory) => memory.id === id));
   if (found.length === 0) {
-    return `Not deleted: no memory has ${ids.length === 1 ? "that id" : "those ids"} (${ids.map((id) => `#${id}`).join(", ")}). Nothing was changed.`;
+    return declined(`Not deleted: no memory has ${ids.length === 1 ? "that id" : "those ids"} (${ids.map((id) => `#${id}`).join(", ")}). Nothing was changed.`,
+      "Nothing forgotten: that memory isn't on record.");
   }
   const shown = shownForgetIds(input.chatId);
   const fromCard = shown !== undefined && found.every((memory) => shown.has(memory.id));
@@ -889,7 +916,7 @@ export async function forgetMemoriesFromTool(input: {
     if (removed.length > 0) noteDeliberateForget(removed);
     dropFromShownForget(input.chatId, removed);
     if (removed.length === 0) {
-      return "Not deleted: those memories were already gone. Nothing was changed.";
+      return noChange("Not deleted: those memories were already gone. Nothing was changed.", "Nothing forgotten: those memories were already gone.");
     }
     confirmAction(`Forgotten: ${found.filter((memory) => removed.includes(memory.id)).map((memory) => quoted(memory.content)).join(" and ")}.`);
     return JSON.stringify({
@@ -902,20 +929,20 @@ export async function forgetMemoriesFromTool(input: {
   // In card order, so his answer in words ("the second one") can be resolved next turn.
   const listed = (memories: readonly MemoryRecord[]) => memories.map((memory) => ({ id: memory.id, memory: memory.content }));
   if (shownCards.shown.length === 0) {
-    return JSON.stringify({
+    return failedAction(JSON.stringify({
       forgotten: [],
       not_shown: listed(shownCards.notShown),
       hint: `Nothing was deleted. The card could not be posted, so there are no Forget buttons: give him this list and ask which.\n${found.map(forgetLine).join("\n")}`,
-    });
+    }), "Nothing forgotten: the card with Forget buttons couldn't be posted.");
   }
-  return JSON.stringify({
+  return awaitingApproval(JSON.stringify({
     forgotten: [],
     shown_for_choice: listed(shownCards.shown),
     ...(shownCards.notShown.length > 0 ? { not_shown: listed(shownCards.notShown) } : {}),
     hint: `Nothing was deleted. Vishnu ${shownCards.held ? "will see" : "was shown"} these memories with a Forget button each. Ask which in one short line and don't repeat the list.${
       shownCards.notShown.length > 0 ? " The ones in not_shown have no button: tell him those in words." : ""
     }`,
-  });
+  }), `Nothing forgotten yet: ${shownCards.shown.length === 1 ? "the memory has" : `${shownCards.shown.length} memories have`} a Forget button for you to tap.`);
 }
 
 /** "Forget everything": the confirm card only. Nothing is deleted until he taps Delete all. */
@@ -926,11 +953,11 @@ export async function offerForgetEverything(chatId: number): Promise<string> {
     new InlineKeyboard().text("Delete all", "mem:wipe:yes").text("Keep them", "mem:wipe:no"),
   );
   return posted
-    ? JSON.stringify({
+    ? awaitingApproval(JSON.stringify({
         forgotten: [],
         hint: "Nothing was deleted. Vishnu was asked to confirm with Delete all or Keep them. Say so in one short line.",
-      })
-    : "Not shown: the confirm card could not be posted. Nothing was deleted.";
+      }), "Nothing deleted yet: tap Delete all or Keep them on the card.")
+    : failedAction("Not shown: the confirm card could not be posted. Nothing was deleted.", "Nothing deleted: the confirm card couldn't be posted.");
 }
 
 /**
@@ -950,15 +977,15 @@ export async function saveMemoryFromTool(input: {
 }): Promise<string> {
   const content = input.content.trim();
   if (isSensitiveMemoryText(content)) {
-    return SENSITIVE_REFUSAL;
+    return declined(SENSITIVE_REFUSAL, SENSITIVE_REFUSAL);
   }
   const same = identicalMemory(content);
   if (same) {
-    return JSON.stringify({
+    return noChange(JSON.stringify({
       already_saved: same.id,
       memory: same.content,
-      hint: "Nothing new was saved: it was already kept. Nothing was shown to him. Say in a few natural words that you already have it.",
-    });
+      hint: "Nothing new was saved: it was already kept. Code tells him so.",
+    }), "Already in your memory.", `memory:${same.id}`);
   }
   // Found before the save, so the new memory is never its own candidate.
   const { memories: similar, checked } = await memoryCandidates(content);
@@ -971,9 +998,11 @@ export async function saveMemoryFromTool(input: {
   });
   noteSavedThisTurn(input.confirmation, memory.id);
   noteDeliberateMemoryWrite(memory.id);
-  // Memory writes are silent: no confirmation line or card is shown to him (no
-  // confirmAction). He asked for this one, so the model acknowledges it in its own words.
-  const quiet = "Saved quietly: nothing was shown to him. He asked you to keep it, so a few natural words are enough (\"Got it.\"); don't quote the saved text, its tag or its id.";
+  // The save is on record: a short code line confirms it, without quoting what was saved,
+  // its tag or its id (memory stays out of his chat). A later update that merges it
+  // withdraws this line (update_memory with replaces_saved_id).
+  confirmAction(SAVED_LINE, `memory:${memory.id}`);
+  const quiet = "Saved. Code confirms it to him in one short line; don't quote the saved text, its tag or its id.";
   if (similar.length > 0) {
     return JSON.stringify({
       id: memory.id,

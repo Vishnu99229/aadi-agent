@@ -1,3 +1,5 @@
+import { recordTap, recordWorker, tapExecution } from "./outcome_records.js";
+import { sequenceRowStatus } from "./row_status.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import { externalWritesOpen } from "./lifecycle.js";
 import { google, type gmail_v1 } from "googleapis";
@@ -75,7 +77,8 @@ import { prepareSequenceStep } from "./sequence_writer.js";
 import { ownAddressOf, workGmail } from "./sequences.js";
 import { assertTestSeam } from "./test_seam.js";
 import type { ToolTurn } from "./tools/index.js";
-import { confirmAction, toolOutcome } from "./receipt.js";
+import { confirmAction, noChange, type OutcomeState } from "./receipt.js";
+import { askOwner, definitelyRejectedWrite, holdForOwnerChoice, refuseEmail, type OwnerChoice } from "./email_outcomes.js";
 
 const TICK_INTERVAL_MS = 5 * 60 * 1000;
 const TICK_TIMEOUT_MS = 10 * 60 * 1000;
@@ -588,8 +591,11 @@ export async function runSequenceTick(
         now,
       });
       result.sent += 1;
+      stepRecord(row.id, stepNo, "completed", `Follow-up ${stepNo} sent: ${listLine(row)}`);
       break;
     } catch (error) {
+      // Each outcome of the attempt, by its evidence, in the same terms as a tap.
+      stepRecord(row.id, stepNo, stepState(error), error instanceof Error ? error.name : "UnknownError");
       if (error instanceof SequenceSendRefusedError) {
         console.log(`Sequence ${row.id}: send refused reason=${error.reason}`);
         if (error.hold) {
@@ -636,6 +642,19 @@ export async function runSequenceTick(
   return result;
 }
 
+/** What one failed follow-up attempt established: refused or postponed before Gmail,
+ *  refused by Gmail, or not known (unconfirmed, or anything unproven). */
+function stepState(error: unknown): OutcomeState {
+  if (error instanceof SequenceSendRefusedError || error instanceof SequenceSendPostponedError) return "declined";
+  if (error instanceof SequenceSendRejectedError) return "failed";
+  if (error instanceof SequenceSendUnconfirmedError) return "uncertain";
+  return definitelyRejectedWrite(error) ? "failed" : "uncertain";
+}
+
+function stepRecord(id: number, stepNo: number, state: OutcomeState, line: string): void {
+  recordWorker("send_sequence_step", { state, line, resource: `sales_sequence_step:${id}:${stepNo}` });
+}
+
 /** How many follow-ups this sequence has in all: 4 for a Start tap, his own number
  *  (plus any he sent himself) for a command. */
 function totalSteps(row: SalesSequenceRecord): number {
@@ -654,25 +673,40 @@ export async function stopSequenceFromTool(
   allowOwnerChatStopSequence(turn.confirmation);
   const rows = listActiveSalesSequences();
   if (rows.length === 0) {
-    return toolOutcome("no_op", "Nothing stopped: there are no active follow-up sequences.");
+    return refuseEmail("Nothing stopped: there are no active follow-up sequences.", "refused");
   }
   const match = matchSequencesForStop(rows, target);
   const options = (items: SalesSequenceRecord[]): string =>
     items.map((row) => `- ${listLine(row)} (${progress(row)})`).join("\n");
+  const choices = (items: SalesSequenceRecord[]): OwnerChoice[] =>
+    items.map((row) => ({ label: `${listLine(row)} (${progress(row)})`, ref: `sales_sequence:${row.id}` }));
   if (match.kind === "none") {
-    return toolOutcome("no_op", `Nothing stopped: no active sequence matches "${target}". Active sequences:\n${options(rows)}`);
+    askOwner({ kind: "no_match", author: "code", operation: "stop_sequence", choices: choices(rows),
+      text: "No active follow-up sequence matched, so nothing was stopped. Active sequences:" });
+    return refuseEmail(`Nothing stopped: no active sequence matches "${target}". Active sequences:\n${options(rows)}`, "refused");
   }
   if (match.kind === "ambiguous") {
-    return toolOutcome("refused", `Nothing stopped yet: "${target}" matches more than one sequence. Ask Vishnu which:\n${options(match.rows)}`);
+    // Nothing is stopped until he picks one: the choices are the matching rows.
+    askOwner({ kind: "choice", author: "code", operation: "stop_sequence", choices: choices(match.rows),
+      text: "More than one active follow-up sequence matched, so nothing was stopped. Which one should I stop?" });
+    return refuseEmail(`Nothing stopped yet: "${target}" matches more than one sequence. Ask Vishnu which:\n${options(match.rows)}`, "choice_required");
   }
   const stopped: SalesSequenceRecord[] = [];
-  for (const row of match.rows) {
+  // The resource guard: a sequence he is choosing between is never stopped for him; each
+  // one held states so in its own line.
+  const free = match.rows.filter((row) => holdForOwnerChoice(`sales_sequence:${row.id}`, listLine(row)) === undefined);
+  if (free.length === 0) {
+    return refuseEmail("Nothing stopped: that sequence is among the matches Vishnu is choosing between. Do not pick one.", "refused");
+  }
+  for (const row of free) {
     if (await stopSequence(row, "owner_stop")) {
       stopped.push(row);
     }
   }
   if (stopped.length === 0) {
-    return toolOutcome("no_op", "Nothing stopped: that sequence had already ended.");
+    // What each row says now (row_status.ts): already ended, so nothing needed stopping.
+    const lines = free.map((row) => sequenceRowStatus(getSalesSequence(row.id), listLine(row)).line);
+    return noChange(`Nothing stopped: that sequence had already ended.\n${lines.join("\n")}`, lines.join("\n"));
   }
   const line = `Stopped ${stopped.length === 1 ? "this sequence" : `these ${stopped.length} sequences`}. No more automatic emails will go to:\n${options(stopped)}`;
   confirmAction(line);
@@ -753,11 +787,14 @@ export async function handleSequenceStopCallback(ctx: Context): Promise<void> {
   const row = match ? getSalesSequence(Number(match[1])) : undefined;
   const stopped = row?.status === "active" ? await stopSequence(row, "owner_stop") : false;
   const panel = sequencesPanel();
+  // Not stopped by this tap: what its row says now (row_status.ts).
   const heading = row
     ? stopped
       ? `Stopped: ${listLine(row)} (${progress(row)}).`
-      : `Already ended: ${listLine(row)}.`
+      : `Nothing changed. ${sequenceRowStatus(getSalesSequence(row.id), listLine(row)).line}`
     : "That sequence no longer exists.";
+  recordTap(tapExecution(ctx, "sequence_stop", match ? `sales_sequence:${match[1]}` : null, stopped ? "completed" : "declined"),
+    { state: stopped ? "completed" : "declined", line: heading });
   const text = `${heading}\n\n${panel.text}`;
   const extra = panel.keyboard ? { reply_markup: panel.keyboard } : { reply_markup: undefined };
   await ctx.editMessageText(text, extra).catch(async () => {
@@ -774,22 +811,32 @@ export function setSequenceTimezoneFromTool(
   allowOwnerChatSequenceTimezone(turn.confirmation);
   const zone = zoneFromWords(input.timezone);
   if (!zone) {
-    return toolOutcome("refused", `Nothing changed: I don't know the time zone for "${input.timezone}". Ask Vishnu for a city or a zone such as Pacific, Eastern or IST.`);
+    askOwner({ kind: "input_required", author: "code", operation: "set_sequence_timezone", fields: ["timezone"],
+      text: "I don't recognise that time zone, so nothing changed. Which city or zone (such as Pacific, Eastern or IST) is it?" });
+    return refuseEmail(`Nothing changed: I don't know the time zone for "${input.timezone}". Ask Vishnu for a city or a zone such as Pacific, Eastern or IST.`, "input_needed");
   }
   const rows = listActiveSalesSequences();
   if (rows.length === 0) {
-    return toolOutcome("no_op", "Nothing changed: there are no active follow-up sequences.");
+    return refuseEmail("Nothing changed: there are no active follow-up sequences.", "refused");
   }
   const match = matchSequencesForStop(rows, input.target);
   const options = (items: SalesSequenceRecord[]): string =>
     items.map((row) => `- ${zoneLine(row)}`).join("\n");
+  const choices = (items: SalesSequenceRecord[]): OwnerChoice[] =>
+    items.map((row) => ({ label: zoneLine(row), ref: `sales_sequence:${row.id}` }));
   if (match.kind === "none") {
-    return toolOutcome("no_op", `Nothing changed: no active sequence matches "${input.target}". Active sequences:\n${options(rows)}`);
+    askOwner({ kind: "no_match", author: "code", operation: "set_sequence_timezone", choices: choices(rows),
+      text: "No active follow-up sequence matched, so no time zone changed. Active sequences:" });
+    return refuseEmail(`Nothing changed: no active sequence matches "${input.target}". Active sequences:\n${options(rows)}`, "refused");
   }
   if (match.kind !== "one") {
-    return toolOutcome("refused", `Nothing changed yet: "${input.target}" matches more than one sequence. Ask Vishnu which:\n${options(match.rows)}`);
+    askOwner({ kind: "choice", author: "code", operation: "set_sequence_timezone", choices: choices(match.rows),
+      text: "More than one active follow-up sequence matched, so no time zone changed. Which one do you mean?" });
+    return refuseEmail(`Nothing changed yet: "${input.target}" matches more than one sequence. Ask Vishnu which:\n${options(match.rows)}`, "choice_required");
   }
   const row = match.rows[0]!;
+  const held = holdForOwnerChoice(`sales_sequence:${row.id}`, zoneLine(row));
+  if (held) return held;
   setSalesSequenceTimezone(row.id, zone, "owner");
   console.log(`Sequence ${row.id}: timezone set by owner`);
   const line = `Set: ${zoneLine({ ...row, prospect_timezone: zone, prospect_timezone_source: "owner" })}. Follow-ups now go out Mon-Fri 9am-5pm their time.`;

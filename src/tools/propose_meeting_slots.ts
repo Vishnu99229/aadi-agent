@@ -1,6 +1,6 @@
 import type { LlmTool } from "../llm.js";
 import type { ToolTurn } from "./index.js";
-import { toolOutcome } from "../receipt.js";
+import { declined } from "../receipt.js";
 import { ownerChat } from "../owner_chat.js";
 import { postMeetingSlotsCard } from "../meeting_book.js";
 import { addressIn } from "../command_logic.js";
@@ -25,12 +25,12 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   const values = input as { email?: unknown; duration_minutes?: unknown; window?: unknown };
   const chat = ownerChat();
   if (turn.ownTurn !== true || !chat) {
-    return toolOutcome("refused", "Not posted: only from Vishnu's own chat turn.");
+    return declined("Not posted: only from Vishnu's own chat turn.");
   }
   const email = typeof values.email === "string" ? addressIn(values.email) : undefined;
   // Provenance: an exact address he typed in this message, never one found elsewhere.
   if (!email || !(turn.userText ?? "").toLowerCase().includes(email)) {
-    return toolOutcome("refused", "Not posted: the address must be one Vishnu typed in this message. For a name, use book_meeting.");
+    return declined("Not posted: the address must be one Vishnu typed in this message. For a name, use book_meeting.");
   }
   return postMeetingSlotsCard(chat.api, {
     email,

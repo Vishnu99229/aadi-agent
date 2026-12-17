@@ -18,7 +18,9 @@ import {
 import { isSelfEmail } from "./mom_logic.js";
 import { allowOwnerChatCreateEvent } from "./security/send_approval.js";
 import { assertTestSeam } from "./test_seam.js";
-import { confirmAction } from "./receipt.js";
+import { confirmAction, declined, failedAction, noChange, unconfirmedAction } from "./receipt.js";
+import { askOwner, holdAddressForOwnerChoice } from "./email_outcomes.js";
+import { createOnce, sendOnce, rejectionReason, UNRESOLVED_CREATE_TEXT } from "./calendar_writes.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 const WORK_SEARCH = "-in:chats";
@@ -30,6 +32,8 @@ export interface OwnerMeetingInput {
   endTime?: string;
   durationMinutes?: number;
   confirmation: { chatId: number; messageId: number } | undefined;
+  /** His own words for this turn: an address typed there is his choice. */
+  ownerText?: string;
 }
 
 export interface OwnerMeetingInsert {
@@ -224,11 +228,16 @@ function offerSlots(now: Date, busy: BusyInterval[], durationMinutes: number): s
     slotsToOffer: config.meetingSlotsToOffer,
     timezone: config.meetingTimezone,
   });
+  // Asking for a time is his to answer: the slots come from the calendars, as data.
   if (slots.length === 0) {
-    return "No free 30-minute slots on either calendar in the next week. Give me a time.";
+    askOwner({ kind: "input_required", author: "code", operation: "meeting_time", fields: ["time"],
+      text: "Nothing booked yet: there are no free slots on either calendar in the next week. What time should it be?" });
+    return declined("No free 30-minute slots on either calendar in the next week. Give me a time.");
   }
   const lines = slots.map((slot) => formatSlotIst(slot));
-  return `I have not created anything. Free slots: ${lines.join("; ")}. Which one?`;
+  askOwner({ kind: "input_required", author: "code", operation: "meeting_time", fields: ["time"],
+    text: "Nothing booked yet: which time? Free on your calendars:", choices: lines.map((label) => ({ label })) });
+  return declined(`I have not created anything. Free slots: ${lines.join("; ")}. Which one?`);
 }
 
 function meetLinkFromEvent(event: calendar_v3.Schema$Event): string | undefined {
@@ -241,35 +250,39 @@ function meetLinkFromEvent(event: calendar_v3.Schema$Event): string | undefined 
   return video?.uri ?? undefined;
 }
 
-async function insertWorkMeeting(
+/** Everything before the request happens here; the returned call only sends it. */
+async function prepareWorkMeeting(
   event: OwnerMeetingInsert,
-): Promise<{ hangoutLink?: string; htmlLink?: string }> {
-  if (testHooks.insert) {
-    return testHooks.insert(event);
+): Promise<() => Promise<{ hangoutLink?: string; htmlLink?: string }>> {
+  const hook = testHooks.insert;
+  if (hook) {
+    return async () => hook(event);
   }
   const account = await getGoogleAccount("work");
   const calendar = google.calendar({ version: "v3", auth: account.client });
-  const created = await calendar.events.insert({
-    calendarId: "primary",
-    conferenceDataVersion: 1,
-    sendUpdates: event.sendUpdates,
-    requestBody: {
-      summary: event.title,
-      start: { dateTime: event.startIso, timeZone: TIME_ZONE },
-      end: { dateTime: event.endIso, timeZone: TIME_ZONE },
-      attendees: [{ email: event.attendeeEmail, displayName: event.attendeeName }],
-      guestsCanSeeOtherGuests: true,
-      conferenceData: {
-        createRequest: {
-          requestId: randomUUID(),
-          conferenceSolutionKey: { type: "hangoutsMeet" },
+  return async () => {
+    const created = await calendar.events.insert({
+      calendarId: "primary",
+      conferenceDataVersion: 1,
+      sendUpdates: event.sendUpdates,
+      requestBody: {
+        summary: event.title,
+        start: { dateTime: event.startIso, timeZone: TIME_ZONE },
+        end: { dateTime: event.endIso, timeZone: TIME_ZONE },
+        attendees: [{ email: event.attendeeEmail, displayName: event.attendeeName }],
+        guestsCanSeeOtherGuests: true,
+        conferenceData: {
+          createRequest: {
+            requestId: randomUUID(),
+            conferenceSolutionKey: { type: "hangoutsMeet" },
+          },
         },
       },
-    },
-  });
-  return {
-    hangoutLink: meetLinkFromEvent(created.data),
-    htmlLink: created.data.htmlLink ?? undefined,
+    }, sendOnce());
+    return {
+      hangoutLink: meetLinkFromEvent(created.data),
+      htmlLink: created.data.htmlLink ?? undefined,
+    };
   };
 }
 
@@ -299,24 +312,31 @@ export async function createOwnerMeeting(
   try {
     allowOwnerChatCreateEvent(input.confirmation);
   } catch {
-    return "Not created: only Vishnu's own chat message can create a meeting.";
+    return declined("Not created: only Vishnu's own chat message can create a meeting.", "Not created: only Vishnu's own chat message can create a meeting.");
   }
 
   const person = input.person.trim();
   if (!person) {
-    return "Not created: I need the person's name or email.";
+    return declined("Not created: I need the person's name or email.");
   }
 
   const lookup = await lookupPerson(person);
   if (lookup.kind === "none") {
-    return `Not created: no work-mail From/To/Cc match for "${person}". Paste their email.`;
+    const text = `Not created: no work-mail From/To/Cc match for "${person}". Paste their email.`;
+    return declined(text, text);
   }
   if (lookup.kind === "several") {
     const options = lookup.mailboxes.map(formatMailboxOption).join(" or ");
-    return `Not created: several matches — ${options}?`;
+    askOwner({ kind: "choice", author: "code", operation: "create_meeting",
+      text: `More than one address matched "${person}", so nothing was created. Which one?`,
+      choices: lookup.mailboxes.map((mailbox) => ({ label: formatMailboxOption(mailbox), ref: `mailbox:${mailbox.email.toLowerCase()}` })) });
+    return declined(`Not created: several matches — ${options}? Vishnu is shown them to choose from; do not pick one.`);
   }
 
   const mailbox = lookup.mailbox;
+  // He may be choosing between addresses right now: one of them is never picked for him.
+  const held = holdAddressForOwnerChoice(mailbox.email, input.ownerText);
+  if (held) return held;
   const duration =
     typeof input.durationMinutes === "number" &&
     Number.isFinite(input.durationMinutes) &&
@@ -337,14 +357,14 @@ export async function createOwnerMeeting(
   }
 
   if (!isValidIso(startIso)) {
-    return "Not created: start_time must be ISO 8601 with a +05:30 offset.";
+    return declined("Not created: start_time must be ISO 8601 with a +05:30 offset.");
   }
   const start = new Date(startIso);
   const end = endIso && isValidIso(endIso)
     ? new Date(endIso)
     : new Date(start.getTime() + duration * 60_000);
   if (!(end.getTime() > start.getTime())) {
-    return "Not created: end_time must be after start_time.";
+    return declined("Not created: end_time must be after start_time.");
   }
 
   const busy = await loadBusy(
@@ -357,7 +377,7 @@ export async function createOwnerMeeting(
       now.getTime() + config.meetingHorizonDays * 24 * 60 * 60 * 1000,
     );
     const weekBusy = await loadBusy(now, horizon);
-    return `Not created: that time clashes with an existing event. ${offerSlots(now, weekBusy, duration)}`;
+    return declined(`Not created: that time clashes with an existing event. ${offerSlots(now, weekBusy, duration)}`, "Not created: that time clashes with something already on your calendar.");
   }
 
   const insert: OwnerMeetingInsert = {
@@ -369,9 +389,30 @@ export async function createOwnerMeeting(
     sendUpdates: "all",
     guestsCanSeeOtherGuests: true,
   };
-  const created = await insertWorkMeeting(insert);
+  const send = await prepareWorkMeeting(insert);
+  const result = await createOnce(
+    { account: "work", start: insert.startIso, attendees: [mailbox.email], title },
+    send,
+  );
   const when = formatWhen(start.toISOString(), end.toISOString());
   const attendee = formatMailboxOption(mailbox);
+  if (result.kind === "exists") {
+    const text = `Already on your calendar: ${title}, ${when}. An earlier attempt did create it, so I didn't make another.`;
+    return noChange(text, text);
+  }
+  if (result.kind === "unresolved") {
+    const text = `Not created: ${UNRESOLVED_CREATE_TEXT}`;
+    return declined(text, text);
+  }
+  if (result.kind === "rejected") {
+    const text = `Not created: ${rejectionReason(result)}. Nothing was created.`;
+    return failedAction(text, text);
+  }
+  if (result.kind === "unconfirmed") {
+    const line = `Outcome unknown: Google Calendar didn't confirm creating ${title} (${when}). It may or may not exist; check your calendar before asking again.`;
+    return unconfirmedAction(`Not confirmed: ${line} Do not say it was or wasn't created, and do not try again.`, line);
+  }
+  const created = result.value;
   const lines = [
     `Created: ${title}`,
     `When: ${when}`,
@@ -464,60 +505,53 @@ export async function freeSlotsText(durationMinutes: number | undefined, now: Da
   return offerSlots(now, await loadBusy(now, horizon), duration);
 }
 
-async function insertCommandEvent(
+/** Everything before the request happens here; the returned call only sends it. */
+async function prepareCommandEvent(
   event: CommandEventInsert,
-): Promise<{ id?: string; hangoutLink?: string; htmlLink?: string }> {
-  if (testHooks.insertCommand) {
-    return testHooks.insertCommand(event);
+): Promise<() => Promise<{ id?: string; hangoutLink?: string; htmlLink?: string }>> {
+  const hook = testHooks.insertCommand;
+  if (hook) {
+    return async () => hook(event);
   }
   const account = await getGoogleAccount(event.account === "personal" ? "personal" : "work");
   const calendar = google.calendar({ version: "v3", auth: account.client });
   const invites = event.attendees.length > 0;
-  const created = await calendar.events.insert({
-    calendarId: "primary",
-    sendUpdates: invites ? "all" : "none",
-    ...(invites ? { conferenceDataVersion: 1 } : {}),
-    requestBody: {
-      summary: event.title,
-      start: event.startDate
-        ? { date: event.startDate }
-        : { dateTime: event.startIso, timeZone: TIME_ZONE },
-      end: event.endDate
-        ? { date: event.endDate }
-        : { dateTime: event.endIso, timeZone: TIME_ZONE },
-      ...(invites
-        ? {
-            attendees: event.attendees.map((item) => ({
-              email: item.email,
-              displayName: item.name || undefined,
-            })),
-            guestsCanSeeOtherGuests: true,
-            conferenceData: {
-              createRequest: {
-                requestId: randomUUID(),
-                conferenceSolutionKey: { type: "hangoutsMeet" },
+  return async () => {
+    const created = await calendar.events.insert({
+      calendarId: "primary",
+      sendUpdates: invites ? "all" : "none",
+      ...(invites ? { conferenceDataVersion: 1 } : {}),
+      requestBody: {
+        summary: event.title,
+        start: event.startDate
+          ? { date: event.startDate }
+          : { dateTime: event.startIso, timeZone: TIME_ZONE },
+        end: event.endDate
+          ? { date: event.endDate }
+          : { dateTime: event.endIso, timeZone: TIME_ZONE },
+        ...(invites
+          ? {
+              attendees: event.attendees.map((item) => ({
+                email: item.email,
+                displayName: item.name || undefined,
+              })),
+              guestsCanSeeOtherGuests: true,
+              conferenceData: {
+                createRequest: {
+                  requestId: randomUUID(),
+                  conferenceSolutionKey: { type: "hangoutsMeet" },
+                },
               },
-            },
-          }
-        : {}),
-    },
-  });
-  return {
-    id: created.data.id ?? undefined,
-    hangoutLink: meetLinkFromEvent(created.data),
-    htmlLink: created.data.htmlLink ?? undefined,
+            }
+          : {}),
+      },
+    }, sendOnce());
+    return {
+      id: created.data.id ?? undefined,
+      hangoutLink: meetLinkFromEvent(created.data),
+      htmlLink: created.data.htmlLink ?? undefined,
+    };
   };
-}
-
-function httpStatus(error: unknown): number | undefined {
-  const record = error as { status?: unknown; code?: unknown; response?: { status?: unknown } };
-  for (const value of [record?.response?.status, record?.status, record?.code]) {
-    const status = Number(value);
-    if (Number.isInteger(status) && status >= 100 && status < 600) {
-      return status;
-    }
-  }
-  return undefined;
 }
 
 /** Said alongside the event, because a clash doesn't stop it. A failed lookup just
@@ -548,12 +582,12 @@ export async function createCommandEvent(input: {
   resolved: ReadonlySet<string>;
 }): Promise<
   | { ok: true; eventId?: string; hangoutLink?: string; clash: string[] }
-  | { ok: false; text: string }
+  | CommandFailure
 > {
   try {
     allowOwnerChatCreateEvent(input.confirmation);
   } catch {
-    return { ok: false, text: "only Vishnu's own message can do that." };
+    return { ok: false, text: "only Vishnu's own message can do that.", outcome: "refused" };
   }
   const gate = evaluateCommandEventGate({
     enabled: config.sendOnCommandEnabled,
@@ -561,32 +595,70 @@ export async function createCommandEvent(input: {
     resolved: input.resolved,
   });
   if (!gate.ok) {
-    return { ok: false, text: `a delivery check refused it (${gate.reason}).` };
+    return { ok: false, text: `a delivery check refused it (${gate.reason}).`, outcome: "refused" };
   }
   if (!claimCommandSend({ key: input.key, account: input.event.account === "personal" ? "personal" : "work", threadId: null })) {
-    return { ok: false, text: "this command was already handled." };
+    return { ok: false, text: "this command was already handled.", outcome: "no_op" };
   }
   const clash = await clashNote(input.event.startIso, input.event.endIso);
-  let created: { id?: string; hangoutLink?: string };
+  let send: Awaited<ReturnType<typeof prepareCommandEvent>>;
   try {
-    created = await insertCommandEvent(input.event);
+    send = await prepareCommandEvent(input.event);
   } catch (error) {
-    const status = httpStatus(error);
-    if (status !== undefined && status >= 400 && status < 500 && status !== 408) {
-      releaseCommandSend(input.key);
-      console.error(`Command event: provider=calendar status=rejected code=${status}`);
-      return { ok: false, text: `Google Calendar refused it (${status}).` };
-    }
+    // Nothing was sent: the same command may try again.
+    releaseCommandSend(input.key);
+    console.error(`Command event: provider=calendar status=not_sent (${error instanceof Error ? error.name : "UnknownError"})`);
+    return { ok: false, text: "I couldn't reach that calendar account, so nothing was created.", outcome: "failed" };
+  }
+  const result = await createOnce({
+    account: input.event.account === "personal" ? "personal" : "work",
+    start: input.event.startIso ?? input.event.startDate ?? "",
+    attendees: input.event.attendees.map((item) => item.email),
+    title: input.event.title,
+  }, send);
+  if (result.kind === "unconfirmed") {
     markCommandSendUnconfirmed(input.key);
-    console.error("Command event: provider=calendar status=unconfirmed");
     return {
       ok: false,
-      text: "Google Calendar didn't answer, so it may or may not exist. I won't try again. Check your calendar.",
+      text: "Google Calendar didn't confirm it, so it may or may not exist. I won't try again. Check your calendar.",
+      outcome: "uncertain",
     };
   }
+  if (result.kind !== "created") {
+    // This command attempted nothing that took effect.
+    releaseCommandSend(input.key);
+    if (result.kind === "exists") {
+      return {
+        ok: false, outcome: "no_op", whole: true,
+        text: "It's already on your calendar: an earlier attempt did create it, so I didn't make another.",
+      };
+    }
+    if (result.kind === "unresolved") return { ok: false, text: UNRESOLVED_CREATE_TEXT, outcome: "refused" };
+    return { ok: false, text: `${rejectionReason(result)}. Nothing was created.`, outcome: "failed" };
+  }
+  const created = result.value;
   recordCommandSendSent(input.key, created.id ?? "unknown");
   console.log("Command event: provider=calendar status=created");
   return { ok: true, eventId: created.id, hangoutLink: created.hangoutLink, clash };
+}
+
+/** A calendar command that didn't complete. `whole`: the text needs no "Not booked:" lead. */
+interface CommandFailure {
+  ok: false;
+  text: string;
+  outcome: "refused" | "no_op" | "failed" | "uncertain";
+  whole?: true;
+}
+
+/** A calendar command that didn't complete, stated as what its record shows. */
+function statedCommandFailure(lead: string, result: CommandFailure): string {
+  if (result.outcome === "uncertain") {
+    return unconfirmedAction(`Not confirmed: ${result.text}`, `Outcome unknown: ${result.text}`);
+  }
+  const text = result.whole ? result.text : `${lead}: ${result.text}`;
+  if (result.outcome === "no_op") return noChange(text, text);
+  if (result.outcome === "failed") return failedAction(text, text);
+  return declined(text, text);
 }
 
 /** Calendar only: nobody is invited or emailed. */
@@ -601,14 +673,14 @@ export async function createOwnerCalendarEvent(input: {
 }): Promise<string> {
   const title = input.title.trim();
   if (!title) {
-    return "Not created: I need a title.";
+    return declined("Not created: I need a title.");
   }
   let event: CommandEventInsert;
   let when: string;
   const date = input.date?.trim() ?? "";
   if (date) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-      return "Not created: date must be YYYY-MM-DD.";
+      return declined("Not created: date must be YYYY-MM-DD.");
     }
     const next = new Date(`${date}T00:00:00Z`);
     next.setUTCDate(next.getUTCDate() + 1);
@@ -616,11 +688,11 @@ export async function createOwnerCalendarEvent(input: {
     when = `${date}, all day`;
   } else {
     if (!input.startTime?.trim()) {
-      return "Not created: I need a time. Ask Vishnu when.";
+      return declined("Not created: I need a time. Ask Vishnu when.");
     }
     const times = parseCommandTimes({ ...input, now: input.now });
     if ("problem" in times) {
-      return `Not created: ${times.problem}`;
+      return declined(`Not created: ${times.problem}`);
     }
     event = { title, startIso: times.startIso, endIso: times.endIso, attendees: [] };
     when = formatWhen(times.startIso, times.endIso);
@@ -633,7 +705,7 @@ export async function createOwnerCalendarEvent(input: {
     resolved: new Set(),
   });
   if (!result.ok) {
-    return `Not created: ${result.text}`;
+    return statedCommandFailure("Not created", result);
   }
   const created = [`Created: ${title}`, `When: ${when}`, "Nobody was invited."];
   confirmAction(created.join("\n"));
@@ -651,9 +723,9 @@ export async function bookResolvedMeeting(input: {
   attendees: ParsedMailbox[];
   account?: "work" | "personal";
   now: Date;
-}): Promise<{ text: string; booked: boolean; eventId?: string }> {
+}): Promise<{ text: string; booked: boolean; eventId?: string; open?: true }> {
   if (new Date(input.startIso).getTime() < input.now.getTime() - PAST_GRACE_MS) {
-    return { text: "Not booked: that time has already passed.", booked: false };
+    return { text: declined("Not booked: that time has already passed.", "Not booked: that time has already passed."), booked: false, open: true };
   }
   const title =
     input.title?.trim() ||
@@ -671,7 +743,8 @@ export async function bookResolvedMeeting(input: {
     resolved: new Set(input.attendees.map((item) => item.email.toLowerCase())),
   });
   if (!result.ok) {
-    return { text: `Not booked: ${result.text}`, booked: false };
+    // Not booked and not in doubt: the request stays open for another try.
+    return { text: statedCommandFailure("Not booked", result), booked: false, ...(result.outcome === "uncertain" ? {} : { open: true as const }) };
   }
   const booked = [
     `Booked: ${title}`,

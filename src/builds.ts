@@ -1,3 +1,6 @@
+import { recordTap, tapExecution } from "./outcome_records.js";
+import { definitelyRejectedWrite } from "./email_outcomes.js";
+import type { OutcomeState } from "./receipt.js";
 import { deliveryApi } from "./telegram_transport.js";
 import { assertTestSeam } from "./test_seam.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
@@ -621,8 +624,11 @@ export async function handleBuildCallback(ctx: Context): Promise<void> {
   }
   const action = match[1];
   const id = Number(match[2]);
+  const note = (state: OutcomeState, line: string) =>
+    recordTap(tapExecution(ctx, `build_${action}`, `build:${id}`, state), { state, line });
   const build = getBuild(id);
   if (!build) {
+    note("declined", "That build is gone.");
     await ctx.answerCallbackQuery({ text: "That build is gone.", show_alert: true });
     return;
   }
@@ -631,9 +637,11 @@ export async function handleBuildCallback(ctx: Context): Promise<void> {
     await ctx.answerCallbackQuery("Checking");
     try {
       await processOneBuild(getBuild(id) ?? build);
+      note("unchanged", "Checked.");
     } catch (error) {
       const errorType = error instanceof Error ? error.name : "UnknownError";
       console.error(`Build ${id}: check now failed (${errorType})`);
+      note("failed", "The check failed.");
     }
     return;
   }
@@ -641,6 +649,7 @@ export async function handleBuildCallback(ctx: Context): Promise<void> {
   if (action === "no") {
     updateBuild(id, { status: "discarded" });
     console.log(`Build ${id}: status -> discarded`);
+    note("completed", "Cancelled.");
     await ctx.answerCallbackQuery("Cancelled");
     await editOrReply(ctx, "Cancelled.");
     return;
@@ -648,10 +657,12 @@ export async function handleBuildCallback(ctx: Context): Promise<void> {
 
   if (action === "go") {
     if (build.status !== "pending_confirm") {
+      note("unchanged", "Already started.");
       await ctx.answerCallbackQuery("Already started.");
       return;
     }
     if (!buildsReady()) {
+      note("declined", notSetupMessage());
       await ctx.answerCallbackQuery({ text: notSetupMessage(), show_alert: true });
       return;
     }
@@ -670,10 +681,13 @@ export async function handleBuildCallback(ctx: Context): Promise<void> {
       console.log(
         `Build ${id}: status -> running agent=${created.agent.id} run=${runId}`,
       );
+      note("completed", url ? `Started ${url}` : "Started");
       await editOrReply(ctx, url ? `Started ${url}` : "Started");
     } catch (error) {
       const info = cursorErrorInfo(error);
       const text = failedStartText(build.task, info);
+      // By evidence: a refusal the provider answered, or an agent that may have started.
+      note(definitelyRejectedWrite(error) ? "failed" : "uncertain", text);
       updateBuild(id, {
         status: "pending_confirm",
         error: formatCouldNotStart(info),
@@ -692,6 +706,7 @@ export async function handleBuildCallback(ctx: Context): Promise<void> {
     awaitingFollowup.set(config.ownerTelegramId, id);
     updateBuild(id, { status: "awaiting_followup" });
     console.log(`Build ${id}: status -> awaiting_followup`);
+    note("completed", "Waiting for your changes.");
     await ctx.answerCallbackQuery("Send your changes.");
     await editOrReply(ctx, "What should the agent change?");
     return;
@@ -699,6 +714,8 @@ export async function handleBuildCallback(ctx: Context): Promise<void> {
 
   if (action === "discard") {
     await ctx.answerCallbackQuery("Discarding");
+    // The PR's close is stated by its own evidence: never "closed" when it threw.
+    let closing: OutcomeState = build.pr_number ? "completed" : "unchanged";
     try {
       if (build.pr_number) {
         await closePull(build.pr_number);
@@ -709,16 +726,26 @@ export async function handleBuildCallback(ctx: Context): Promise<void> {
     } catch (error) {
       const errorType = error instanceof Error ? error.name : "UnknownError";
       console.error(`Build ${id}: discard failed (${errorType})`);
+      closing = definitelyRejectedWrite(error) ? "failed" : "uncertain";
     }
     updateBuild(id, { status: "discarded" });
     console.log(`Build ${id}: status -> discarded`);
     awaitingFollowup.delete(config.ownerTelegramId);
-    await editOrReply(ctx, "Discarded. The PR is closed.");
+    const line = closing === "completed"
+      ? "Discarded. The PR is closed."
+      : closing === "unchanged"
+        ? "Discarded."
+        : closing === "failed"
+          ? "Discarded here, but GitHub refused to close the PR or stop the agent. Close it on GitHub."
+          : "Discarded here, but I couldn't confirm the PR was closed or the agent stopped. Check GitHub.";
+    note(closing === "unchanged" ? "completed" : closing, line);
+    await editOrReply(ctx, line);
     return;
   }
 
   if (action === "undo") {
     if (build.status !== "deployed" && build.status !== "rolled_back") {
+      note("declined", "Nothing to undo yet.");
       await ctx.answerCallbackQuery({
         text: "Nothing to undo yet.",
         show_alert: true,
@@ -726,6 +753,7 @@ export async function handleBuildCallback(ctx: Context): Promise<void> {
       return;
     }
     if (!build.pr_number) {
+      note("declined", "No pull request to revert.");
       await ctx.answerCallbackQuery({
         text: "No pull request to revert.",
         show_alert: true,
@@ -735,6 +763,7 @@ export async function handleBuildCallback(ctx: Context): Promise<void> {
     await ctx.answerCallbackQuery("Undoing");
     const reverted = await revertMergedPull(build.pr_number);
     if (!reverted.ok) {
+      note("failed", "Could not revert GitHub main.");
       await editOrReply(
         ctx,
         "Could not revert GitHub main. On the Mac: git pull first, then revert the merge commit.",
@@ -743,6 +772,7 @@ export async function handleBuildCallback(ctx: Context): Promise<void> {
     }
     updateBuild(id, { error: "undo: reverted on GitHub, not deployed" });
     console.log(`Build ${id}: reverted on GitHub; deploy is from the Mac`);
+    note("completed", "Reverted on GitHub; not deployed.");
     await editOrReply(
       ctx,
       "Reverted on GitHub. Builds no longer deploy to the phone: on the Mac, git fetch origin and run npm run deploy -- <the revert commit's sha>.",
@@ -752,6 +782,7 @@ export async function handleBuildCallback(ctx: Context): Promise<void> {
 
   if (action === "deploy") {
     if (!build.pr_number) {
+      note("declined", "No pull request to deploy.");
       await ctx.answerCallbackQuery({
         text: "No pull request to deploy.",
         show_alert: true,
@@ -776,9 +807,12 @@ export async function handleBuildCallback(ctx: Context): Promise<void> {
         ? `${squashMergeFailureText(error)} Resolve the conflict on GitHub.`
         : squashMergeFailureText(error);
       updateBuild(id, { error: text });
+      // A conflict is GitHub's refusal to merge; anything else unproven is in doubt.
+      note(isPullConflict(error) || definitelyRejectedWrite(error) ? "failed" : "uncertain", text);
       await editOrReply(ctx, text, reviewKeyboard(id));
       return;
     }
+    note("completed", "Merged; deploy is from the Mac.");
     const latest = getBuild(id);
     const step = latest ? buildDeployStep(latest) : undefined;
     await editOrReply(

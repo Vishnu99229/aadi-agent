@@ -19,20 +19,20 @@ export const operationsAgent: SpecialistDefinition = {
   version: "1.0.0",
   promptFile: "operations.md",
   tools: [
-    { name: "list_tasks", effect: "read", retry: "safe" },
-    { name: "list_reminders", effect: "read", retry: "safe" },
-    { name: "list_dates", effect: "read", retry: "safe" },
-    { name: "list_upcoming_dates", effect: "read", retry: "safe" },
+    { name: "list_tasks", effect: "read", retry: "safe", presents: "your tasks" },
+    { name: "list_reminders", effect: "read", retry: "safe", presents: "your reminders" },
+    { name: "list_dates", effect: "read", retry: "safe", presents: "your important dates" },
+    { name: "list_upcoming_dates", effect: "read", retry: "safe", presents: "upcoming important dates" },
     { name: "list_bills", effect: "read", retry: "safe" },
-    { name: "add_task", effect: "write", retry: "never" },
-    { name: "complete_task", effect: "write", retry: "never" },
-    { name: "delete_task", effect: "write", retry: "never" },
-    { name: "set_reminder", effect: "write", retry: "never" },
-    { name: "cancel_reminder", effect: "write", retry: "never" },
-    { name: "add_date", effect: "write", retry: "never" },
-    { name: "remove_date", effect: "write", retry: "never" },
-    { name: "mark_bill_paid", effect: "write", retry: "never" },
-    { name: "ignore_bill", effect: "write", retry: "never" },
+    { name: "add_task", effect: "write", retry: "never", result: "stated" },
+    { name: "complete_task", effect: "write", retry: "never", result: "stated" },
+    { name: "delete_task", effect: "write", retry: "never", result: "stated" },
+    { name: "set_reminder", effect: "write", retry: "never", result: "stated" },
+    { name: "cancel_reminder", effect: "write", retry: "never", result: "stated" },
+    { name: "add_date", effect: "write", retry: "never", result: "stated" },
+    { name: "remove_date", effect: "write", retry: "never", result: "stated" },
+    { name: "mark_bill_paid", effect: "write", retry: "never", result: "stated" },
+    { name: "ignore_bill", effect: "write", retry: "never", result: "stated" },
   ],
   sharedTools: [
     "get_current_time",
@@ -94,6 +94,16 @@ export const operationsAgent: SpecialistDefinition = {
           threadId: `agent:${ctx.request.taskId}`,
           snippet: "",
         });
+        // The bill write is this capability's own (not a tool call): stated here, where it
+        // committed, so the report shows it even if the reminder step after it fails.
+        const { confirmAction, noChange } = await import("../../receipt.js");
+        if (tracked.action === "skipped") {
+          noChange(`${biller} bill was already handled.`, `Nothing tracked: the ${biller} bill due ${dueDate} was already handled.`);
+        } else if (tracked.action === "kept") {
+          noChange(`${biller} bill is already tracked.`, `Already tracked: the ${biller} bill due ${dueDate}.`, `bill:${tracked.bill.id}`);
+        } else {
+          confirmAction(`Bill tracked: ${biller}${amount === null ? "" : ` (${currency} ${amount})`}, due ${dueDate}.`, `bill:${tracked.bill.id}`);
+        }
         let remindAt = reminderInstant(dueDate, daysBefore);
         const soonest = new Date(Date.now() + 5 * 60_000);
         const late = remindAt.getTime() < soonest.getTime();
@@ -103,13 +113,15 @@ export const operationsAgent: SpecialistDefinition = {
         const offset = new Date(remindAt.getTime() + 330 * 60_000).toISOString().slice(0, 19);
         const ignored =
           tracked.action !== "skipped" && billIsIgnored(tracked.bill);
+        // The reminder's record (set, refused, failed) is part of this step's status beside
+        // the bill's own outcome: a refused reminder makes the step partly done (D11).
         const reminder = ignored
           ? "That biller is ignored, so no reminder was set."
-          : await ctx.runTool("set_reminder", {
+          : (await ctx.runTool("set_reminder", {
               text: `Pay ${biller}${amount === null ? "" : ` (${currency} ${amount})`}, due ${dueDate}`,
               tag,
               remind_at: `${offset}+05:30`,
-            });
+            })).content;
         return {
           text: `${biller} bill ${tracked.action === "skipped" ? "was already handled" : `is tracked (${tracked.action})`}, due ${dueDate}. ${reminder}${!ignored && late ? " It is due in under " + daysBefore + " days, so the reminder is set for now." : ""}`,
           output: {

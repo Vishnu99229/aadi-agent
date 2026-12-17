@@ -1,3 +1,4 @@
+import { recordTap, tapExecution } from "./outcome_records.js";
 import { InlineKeyboard, type Context } from "grammy";
 import { config } from "./config.js";
 import { embeddingProgress, embeddingProgressLine, requestEmbeddingReindex } from "./embeddings.js";
@@ -271,10 +272,12 @@ export async function handleModelSettingsCallback(ctx: Context): Promise<void> {
     }
     const problem = roleModelProblem(role.id, b, modelId);
     if (problem) {
+      recordTap(tapExecution(ctx, "set_role_model", `role:${role.id}`, "declined"), { state: "declined", line: `Nothing was saved: ${problem}` });
       await show(ctx, roleView(role, `Nothing was saved: ${problem}`), true);
       return;
     }
     saveRole(role, b, modelId);
+    recordTap(tapExecution(ctx, "set_role_model", `role:${role.id}`, "completed"), { state: "completed", line: savedText(role, b, modelId) });
     await show(ctx, roleView(role, savedText(role, b, modelId)), true);
     return;
   }
@@ -285,12 +288,15 @@ export async function handleModelSettingsCallback(ctx: Context): Promise<void> {
   }
   if (action === "x") {
     clearRoleModel(role.id, "telegram");
+    recordTap(tapExecution(ctx, "clear_role_model", `role:${role.id}`, "completed"), { state: "completed", line: `Removed: ${role.label} is empty now.` });
     await show(ctx, roleView(role, `Removed: ${role.label} is empty now (${role.empty}).`), true);
     return;
   }
   const model = getRoleModel(role.id);
   if (action === "e" && model && (b === "default" || b === "low" || b === "medium" || b === "high")) {
     setModelEffort(model.provider, model.modelId, b === "default" ? undefined : (b as ModelEffort));
+    recordTap(tapExecution(ctx, "set_model_effort", `model:${model.provider}:${model.modelId}`, "completed"),
+      { state: "completed", line: `Effort for ${model.modelId}: ${b === "default" ? "provider default" : b}.` });
     await show(ctx, roleView(role, `Effort for ${model.modelId}: ${b === "default" ? "provider default" : b}.`), true);
     return;
   }
