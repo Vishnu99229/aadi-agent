@@ -138,7 +138,7 @@ rememberContactChoice("Jeff", { name: "Jeff Comstock", emails: ["jeff@example.co
 }
 
 {
-  // A name he only typed is not a record of who the address is: the greeting stays neutral.
+  // He calls her Priya and the address is priya@: together they say who she is.
   const sent = await sendEmailFromTool(
     { to: ["priya@example.com"], instruction: "the deck is ready", recipient_names: [{ email: "priya@example.com", name: "Priya" }] },
     {
@@ -147,8 +147,22 @@ rememberContactChoice("Jeff", { name: "Jeff Comstock", emails: ["jeff@example.co
     },
   );
   assert.match(sent, /Sent to/i);
-  assert.doesNotMatch(lastBody, /Hi Priya/);
+  assert.match(lastBody, /^Hi Priya,/);
   assert.doesNotMatch(lastBody, /Hi Nithish/);
+  assert.match(lastPrompt, /RECIPIENT NAME: Priya/);
+}
+
+{
+  // The address alone is not his naming: a name read off it keeps the greeting neutral.
+  const sent = await sendEmailFromTool(
+    { to: ["priya@example.com"], instruction: "the deck is ready", recipient_names: [{ email: "priya@example.com", name: "Priya" }] },
+    {
+      userText: "Tell priya@example.com that the deck is ready",
+      confirmation: { chatId: 1, messageId: 43 }, ownTurn: true,
+    },
+  );
+  assert.match(sent, /Sent to/i);
+  assert.doesNotMatch(lastBody, /Hi Priya/);
   assert.match(lastPrompt, /RECIPIENT NAME: none, use a neutral greeting/);
 }
 

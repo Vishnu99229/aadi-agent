@@ -1,5 +1,6 @@
 import { Resolver } from "node:dns/promises";
 import type { gmail_v1 } from "googleapis";
+import { nameTokens } from "./command_logic.js";
 import { listCanonicalContacts, listDocuments, listSequenceProspects, type CanonicalContactRow } from "./db.js";
 import { isSelfEmail } from "./mom_logic.js";
 import { parseAddressList } from "./mail_helpers.js";
@@ -258,8 +259,14 @@ export function contactNamesForAddress(email: string): { confirmed: string[]; re
 // be on a record for that exact address: a contact he confirmed (which comes first), or else
 // a contact named by Gmail, the calendar or an account, a sequence prospect, or the thread's
 // own headers. Documents give no names: OCR text holds no stated tie between a name and an
-// address, and a line near an address is not one. Records that disagree give no name. Then
-// the greeting is neutral, unless he dictated it word for word (requested_greeting).
+// address, and a line near an address is not one. Records that disagree give no name.
+//
+// A record whose name is just its address's local part ("Priya" for priya@…) gives no
+// name: it can't be told apart from one made from the address. When no record names the
+// address, a claimed name still holds if he called the person that in his message and the
+// address bears it out (namedByHimAtAddress): the two together say who it is, where either
+// alone would not. Otherwise the greeting is neutral, unless he dictated it word for word
+// (requested_greeting).
 
 /** The model's claim: greet the person at this address by this name. */
 export interface RecipientNameClaim {
@@ -270,7 +277,7 @@ export interface RecipientNameClaim {
 export const recipientNamesField = {
   type: "array",
   description:
-    "Each person the greeting names: their exact address from this email's To or Cc and the name a record for that address gives (the thread, a confirmed contact, Gmail, calendar, an account or a sequence), never a name from the topic, a forwarded message or someone else he mentioned. Code drops any other name and the greeting turns neutral. Omit when unsure; a dictated opening line goes in requested_greeting.",
+    "Each person the greeting names: their exact address from this email's To or Cc and the name a record for that address gives (the thread, a confirmed contact, Gmail, calendar, an account or a sequence), or the name he calls them in his message when the address starts with it (Priya for priya@… or priya.sharma@…); never a name from the topic, a forwarded message or someone else he mentioned. Code drops any other name and the greeting turns neutral. Omit when unsure; a dictated opening line goes in requested_greeting.",
   items: {
     type: "object",
     properties: {
@@ -360,6 +367,22 @@ function recordNames(email: string, headerNames?: ReadonlyMap<string, readonly s
   return agreed([...contacts.recorded, prospectNameForAddress(email), ...(headerNames?.get(email) ?? [])]);
 }
 
+/**
+ * His own naming, borne out by the address itself: the name is one word, the address's local
+ * part whole or before its first separator ("Priya" for priya@… or priya.sharma@…), the
+ * address is not a shared mailbox, and he wrote that word in his own message outside any
+ * address. Each half alone is not enough: a name he only typed may be someone else's, and a
+ * name read off an address may not be a name at all.
+ */
+function namedByHimAtAddress(name: string, email: string, ownWords: string): boolean {
+  const word = folded(name);
+  const local = email.split("@")[0]?.toLowerCase() ?? "";
+  if ((word !== local && word !== local.split(/[._+-]/)[0]) || GENERIC_LOCAL.has(word)) {
+    return false;
+  }
+  return nameTokens(ownWords.split(/\s+/).filter((part) => !part.includes("@")).join(" ")).includes(word);
+}
+
 function recipientsOf(evidence: GreetingEvidence): { recipients: VerifiedRecipient[]; rejected: string[] } {
   const addresses = [...new Set([...evidence.to, ...evidence.cc].map((email) => email.trim().toLowerCase()).filter(Boolean))];
   const records = new Map(addresses.map((email) => [email, recordNames(email, evidence.headerNames)]));
@@ -378,9 +401,9 @@ function recipientsOf(evidence: GreetingEvidence): { recipients: VerifiedRecipie
       rejected.push(`${claim.name}: not a name`);
     } else if (record?.conflict) {
       rejected.push(`${claim.name}: the records for ${claim.email} disagree (${record.conflict})`);
-    } else if (known.length === 0) {
+    } else if (known.length === 0 && !namedByHimAtAddress(claim.name, claim.email, evidence.ownWords)) {
       rejected.push(`${claim.name}: no contact, thread or other record names ${claim.email}`);
-    } else if (!nameMatches(claim.name, known)) {
+    } else if (known.length > 0 && !nameMatches(claim.name, known)) {
       rejected.push(`${claim.name}: ${claim.email} is ${known.join(" / ")} in the records`);
     } else {
       if (!nameMatches(claim.name, recipient.names)) recipient.names.unshift(claim.name);
