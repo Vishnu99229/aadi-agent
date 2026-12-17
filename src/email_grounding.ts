@@ -1,6 +1,5 @@
 import { Resolver } from "node:dns/promises";
 import type { gmail_v1 } from "googleapis";
-import { nameTokens } from "./command_logic.js";
 import { listCanonicalContacts, listDocuments, listSequenceProspects, type CanonicalContactRow } from "./db.js";
 import { isSelfEmail } from "./mom_logic.js";
 import { parseAddressList } from "./mail_helpers.js";
@@ -144,13 +143,11 @@ export function neutralGreeting(email: string, ocrText?: string): string {
 
 function usableContactName(name: string | undefined, email: string): string | undefined {
   const clean = name?.trim() ?? "";
-  const local = email.split("@")[0]?.toLowerCase() ?? "";
   if (
     !clean ||
     clean.includes("@") ||
     clean.toLowerCase() === email.toLowerCase() ||
-    GENERIC_LOCAL.has(clean.toLowerCase()) ||
-    clean.toLowerCase() === local
+    GENERIC_LOCAL.has(clean.toLowerCase())
   ) {
     return undefined;
   }
@@ -261,12 +258,11 @@ export function contactNamesForAddress(email: string): { confirmed: string[]; re
 // own headers. Documents give no names: OCR text holds no stated tie between a name and an
 // address, and a line near an address is not one. Records that disagree give no name.
 //
-// A record whose name is just its address's local part ("Priya" for priya@…) gives no
-// name: it can't be told apart from one made from the address. When no record names the
-// address, a claimed name still holds if he called the person that in his message and the
-// address bears it out (namedByHimAtAddress): the two together say who it is, where either
-// alone would not. Otherwise the greeting is neutral, unless he dictated it word for word
-// (requested_greeting).
+// When no record names the address, the model may greet by the first name the address
+// itself shows ("Priya" for priya@…, "Rahul" for rahul.sharma@…): which name that is, is
+// its reading, and code checks only that the name opens the address (addressShowsName) and
+// that it isn't a shared mailbox. Otherwise the greeting is neutral, unless he dictated it
+// word for word (requested_greeting).
 
 /** The model's claim: greet the person at this address by this name. */
 export interface RecipientNameClaim {
@@ -277,7 +273,7 @@ export interface RecipientNameClaim {
 export const recipientNamesField = {
   type: "array",
   description:
-    "Each person the greeting names: their exact address from this email's To or Cc and the name a record for that address gives (the thread, a confirmed contact, Gmail, calendar, an account or a sequence), or the name he calls them in his message when the address starts with it (Priya for priya@… or priya.sharma@…); never a name from the topic, a forwarded message or someone else he mentioned. Code drops any other name and the greeting turns neutral. Omit when unsure; a dictated opening line goes in requested_greeting.",
+    "Each person the greeting names: their exact address from this email's To or Cc and the name a record for that address gives (the thread, a confirmed contact, Gmail, calendar, an account or a sequence), or else the first name the address itself plainly shows (Priya for priya@…, Rahul for rahul.sharma@…; none for sales@ or info@); never a name from the topic, a forwarded message or someone else he mentioned. Code drops any other name and the greeting turns neutral. Omit when unsure; a dictated opening line goes in requested_greeting.",
   items: {
     type: "object",
     properties: {
@@ -331,6 +327,8 @@ interface VerifiedRecipient {
   names: string[];
   /** The name to greet with: a verified claim as given, else a record's first name. */
   greet?: string;
+  /** No record names this address, and none disagree: a name it shows may greet them. */
+  unrecorded: boolean;
 }
 
 function folded(text: string): string {
@@ -368,27 +366,25 @@ function recordNames(email: string, headerNames?: ReadonlyMap<string, readonly s
 }
 
 /**
- * His own naming, borne out by the address itself: the name is one word, the address's local
- * part whole or before its first separator ("Priya" for priya@… or priya.sharma@…), the
- * address is not a shared mailbox, and he wrote that word in his own message outside any
- * address. Each half alone is not enough: a name he only typed may be someone else's, and a
- * name read off an address may not be a name at all.
+ * Whether the address itself shows this name: it opens the address's local part ("Priya"
+ * for priya@…, "Rahul" for rahul.sharma@…) and the address isn't a shared mailbox (sales@,
+ * info@). Which name an address shows is the model's reading; this only keeps a name from
+ * the topic, a memory or someone else off an address it isn't in.
  */
-function namedByHimAtAddress(name: string, email: string, ownWords: string): boolean {
-  const word = folded(name);
+function addressShowsName(name: string, email: string): boolean {
+  const letters = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
   const local = email.split("@")[0]?.toLowerCase() ?? "";
-  if ((word !== local && word !== local.split(/[._+-]/)[0]) || GENERIC_LOCAL.has(word)) {
-    return false;
-  }
-  return nameTokens(ownWords.split(/\s+/).filter((part) => !part.includes("@")).join(" ")).includes(word);
+  const wanted = letters(name);
+  return wanted.length >= 2 && !GENERIC_LOCAL.has(local.split(/[._+-]/)[0] ?? "") && letters(local).startsWith(wanted);
 }
 
 function recipientsOf(evidence: GreetingEvidence): { recipients: VerifiedRecipient[]; rejected: string[] } {
   const addresses = [...new Set([...evidence.to, ...evidence.cc].map((email) => email.trim().toLowerCase()).filter(Boolean))];
   const records = new Map(addresses.map((email) => [email, recordNames(email, evidence.headerNames)]));
   const recipients: VerifiedRecipient[] = addresses.map((email) => {
-    const names = [...records.get(email)!.names];
-    return { email, names, ...(names[0] ? { greet: names[0].split(" ")[0]! } : {}) };
+    const record = records.get(email)!;
+    const names = [...record.names];
+    return { email, names, unrecorded: names.length === 0 && !record.conflict, ...(names[0] ? { greet: names[0].split(" ")[0]! } : {}) };
   });
   const rejected: string[] = [];
   for (const claim of evidence.claims ?? []) {
@@ -401,9 +397,16 @@ function recipientsOf(evidence: GreetingEvidence): { recipients: VerifiedRecipie
       rejected.push(`${claim.name}: not a name`);
     } else if (record?.conflict) {
       rejected.push(`${claim.name}: the records for ${claim.email} disagree (${record.conflict})`);
-    } else if (known.length === 0 && !namedByHimAtAddress(claim.name, claim.email, evidence.ownWords)) {
-      rejected.push(`${claim.name}: no contact, thread or other record names ${claim.email}`);
-    } else if (known.length > 0 && !nameMatches(claim.name, known)) {
+    } else if (known.length === 0) {
+      // No record: the first name the address shows, greeted as the model read it.
+      const first = claim.name.trim().split(/\s+/)[0]!;
+      if (addressShowsName(first, claim.email)) {
+        if (!nameMatches(first, recipient.names)) recipient.names.unshift(first);
+        recipient.greet = first;
+      } else {
+        rejected.push(`${claim.name}: no record names ${claim.email}, and the address doesn't show that name`);
+      }
+    } else if (!nameMatches(claim.name, known)) {
       rejected.push(`${claim.name}: ${claim.email} is ${known.join(" / ")} in the records`);
     } else {
       if (!nameMatches(claim.name, recipient.names)) recipient.names.unshift(claim.name);
@@ -471,6 +474,8 @@ function checkLine(current: string, evidence: GreetingEvidence, structured: bool
     return { ok: true, rejected };
   }
   const names = [...recipients.flatMap((item) => item.names), ...(evidence.keptNames ?? [])];
+  // A recipient no record names may be greeted by the name their own address shows.
+  const shown = (part: string) => recipients.some((item) => item.unrecorded && addressShowsName(part, item.email));
   const companies = recipients.map((item) => folded(companyLabel(item.email, ocrTextForAddress(item.email)))).filter(Boolean);
   const unverified = rest.split(/\s*(?:,|&|\band\b)\s*/i).filter(Boolean).filter((part) => {
     const want = folded(part);
@@ -481,7 +486,7 @@ function checkLine(current: string, evidence: GreetingEvidence, structured: bool
       const team = want.slice(0, -" team".length).trim();
       return !companies.includes(team) && !nameMatches(team, names);
     }
-    return !nameMatches(part, names);
+    return !nameMatches(part, names) && !shown(part);
   });
   if (unverified.length === 0) {
     return { ok: true, rejected };

@@ -118,7 +118,7 @@ for (const email of ["contact@sargvision.com", "jeff@example.com", "priya@exampl
   assert.equal(sends, before + 1);
   assert.match(lastBody, /^Hi Sargvision team,/);
   assert.doesNotMatch(lastBody, /Hi Nithish/);
-  assert.match(lastPrompt, /RECIPIENT NAME: none, use a neutral greeting/);
+  assert.match(lastPrompt, /RECIPIENT NAME: none on record/);
   assert.doesNotMatch(lastPrompt, /Contact name is Nithish/);
 }
 
@@ -153,7 +153,7 @@ rememberContactChoice("Jeff", { name: "Jeff Comstock", emails: ["jeff@example.co
 }
 
 {
-  // The address alone is not his naming: a name read off it keeps the greeting neutral.
+  // No record and no mention from him: the first name the address shows is enough.
   const sent = await sendEmailFromTool(
     { to: ["priya@example.com"], instruction: "the deck is ready", recipient_names: [{ email: "priya@example.com", name: "Priya" }] },
     {
@@ -162,8 +162,8 @@ rememberContactChoice("Jeff", { name: "Jeff Comstock", emails: ["jeff@example.co
     },
   );
   assert.match(sent, /Sent to/i);
-  assert.doesNotMatch(lastBody, /Hi Priya/);
-  assert.match(lastPrompt, /RECIPIENT NAME: none, use a neutral greeting/);
+  assert.match(lastBody, /^Hi Priya,/);
+  assert.match(lastPrompt, /RECIPIENT NAME: Priya/);
 }
 
 {
@@ -181,7 +181,7 @@ rememberContactChoice("Jeff", { name: "Jeff Comstock", emails: ["jeff@example.co
 }
 
 recordKnownRecipient("ravi.kumar@example.com", "test");
-// "Confirmed" with a name made from the address itself: still not a record of the person.
+// "Confirmed" with a name made from the address itself: not a record, but the address shows his first name.
 rememberContactChoice("ravi kumar", { name: "ravi kumar", emails: ["ravi.kumar@example.com"], sources: ["known"] });
 {
   const sent = await sendEmailFromTool(
@@ -192,7 +192,7 @@ rememberContactChoice("ravi kumar", { name: "ravi kumar", emails: ["ravi.kumar@e
     },
   );
   assert.match(sent, /Sent to/i);
-  assert.doesNotMatch(lastBody, /Hi Ravi/i);
+  assert.match(lastBody, /^Hi Ravi,/);
 }
 
 // His confirmed answer to "which Priya?" is a mapping for that address: now she is greeted by name.

@@ -36,6 +36,7 @@ import {
 import { formatMailbox, formatMailboxList } from "./draft_recipients.js";
 import type { ParsedMailbox } from "./mail_helpers.js";
 import { loadFollowupSelfAddresses } from "./mail_helpers.js";
+import { isNameFromAddress } from "./address_list.js";
 import { getGoogleAccount } from "./google/auth.js";
 import { gmailClient } from "./google/mail.js";
 import { everyMs, type IntervalJob } from "./scheduler.js";
@@ -598,8 +599,9 @@ function editScheduledSend(
       if (request.threadId && !threadNames) {
         return { account: request.account, threadId: request.threadId };
       }
+      // As in the writer: a slot name that only repeats its address is left to the reading.
       const slotClaims = [...(request.to ?? []), ...(request.cc ?? [])].flatMap((slot) =>
-        slot.mailbox?.email && slot.mailbox.name && !slot.mailbox.name.includes("@")
+        slot.mailbox?.email && slot.mailbox.name && !slot.mailbox.name.includes("@") && !isNameFromAddress(slot.mailbox.name, slot.mailbox.email)
           ? [{ email: slot.mailbox.email.toLowerCase(), name: slot.mailbox.name }]
           : []);
       const composed = composeGreeting(input.greeting, finished, {
