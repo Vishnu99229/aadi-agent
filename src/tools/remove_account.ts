@@ -1,7 +1,5 @@
 import type { LlmTool } from "../llm.js";
-import { confirmAction, declined, failedAction, noChange } from "../receipt.js";
-import { askOwner, holdForOwnerChoice } from "../email_outcomes.js";
-import type { AccountRecord } from "../account_logic.js";
+import { confirmAction, toolOutcome } from "../receipt.js";
 import { getAccount, removeAccount } from "../db.js";
 import { findAccountByName, formatAccountListLine } from "../account_logic.js";
 import { decodedAccounts } from "../accounts.js";
@@ -21,10 +19,6 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   },
 };
 
-function accountChoices(accounts: readonly AccountRecord[]) {
-  return accounts.map((account) => ({ label: formatAccountListLine(account), ref: `account:${account.id}` }));
-}
-
 export function handler(input: unknown): string {
   const values = input as { id?: unknown; name?: unknown };
 
@@ -36,14 +30,12 @@ export function handler(input: unknown): string {
     }
     const existing = getAccount(values.id);
     if (!existing) {
-      return declined(JSON.stringify({
+      return toolOutcome("failed", JSON.stringify({
         removed: false,
         reason: "not_found",
         found: decodedAccounts().map((account) => formatAccountListLine(account)),
-      }), "Not removed: that account isn't on record.");
+      }));
     }
-    const held = holdForOwnerChoice(`account:${existing.id}`, existing.name);
-    if (held) return held;
     removeAccount(values.id);
     console.log(`Account ${values.id}: removed`);
     confirmAction(`Account removed: ${existing.name}.`);
@@ -56,29 +48,21 @@ export function handler(input: unknown): string {
   }
   const matches = findAccountByName(decodedAccounts(), query);
   if (matches.length === 0) {
-    return declined(JSON.stringify({
+    return JSON.stringify({
       removed: false,
       reason: "not_found",
       query,
       found: decodedAccounts().map((account) => formatAccountListLine(account)),
-    }), `Nothing removed: no account matches "${query}".`);
+    });
   }
   if (matches.length > 1) {
-    askOwner({
-      kind: "choice", author: "code", operation: "remove_account",
-      text: "More than one account matched, so nothing was removed. Which one do you mean?",
-      choices: accountChoices(matches),
-    });
-    return declined(JSON.stringify({
+    return JSON.stringify({
       removed: false,
       reason: "ambiguous",
       query,
       found: matches.map((account) => formatAccountListLine(account)),
-      hint: "Vishnu is shown these to choose from; do not pick one.",
-    }));
+    });
   }
-  const held = holdForOwnerChoice(`account:${matches[0]!.id}`, matches[0]!.name);
-  if (held) return held;
   const id = matches[0]!.id;
   removeAccount(id);
   console.log(`Account ${id}: removed`);

@@ -1,6 +1,6 @@
 import type { LlmTool } from "../llm.js";
 import type { ToolTurn } from "./index.js";
-import { declined } from "../receipt.js";
+import { toolOutcome } from "../receipt.js";
 import { ownerChat } from "../owner_chat.js";
 import { changeBigJob, startBigJob } from "../job_worker.js";
 
@@ -28,7 +28,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   const values = input as { action?: unknown; request?: unknown; use_recent_upload?: unknown; job_id?: unknown };
   if (turn.ownTurn !== true || turn.confirmation === undefined) {
-    return declined("Big jobs are started or changed only from Vishnu's own chat turn.");
+    return toolOutcome("refused", "Big jobs are started or changed only from Vishnu's own chat turn.");
   }
   if (values.action === "cancel" || values.action === "continue") {
     const jobId = typeof values.job_id === "number" && Number.isInteger(values.job_id) ? values.job_id : undefined;
@@ -40,7 +40,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   const request = typeof values.request === "string" ? values.request.trim() : "";
   const chat = ownerChat();
   if (!request || !chat) {
-    return declined("Not started: give the request, from his own chat turn.");
+    return toolOutcome("refused", "Not started: give the request, from his own chat turn.");
   }
   // The job runs on his words for this turn plus the model's statement of the job.
   const ownerText = [turn.userText?.trim(), request].filter(Boolean).join("\n\n");

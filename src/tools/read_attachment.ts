@@ -10,7 +10,7 @@ import {
   MAX_ATTACHMENT_BYTES,
   messageHeader,
 } from "../gmail_attachments.js";
-import { declined } from "../receipt.js";
+import { toolOutcome } from "../receipt.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -64,7 +64,7 @@ export async function handler(input: unknown): Promise<string> {
     throw new Error("No attachment on that email matched.");
   }
   if (matched.length > 1) {
-    return declined(JSON.stringify({
+    return toolOutcome("refused", JSON.stringify({
       error: "Multiple attachments matched. Pass the exact attachment id.",
       attachments: matched.map((item) => ({
         attachment: item.id,
@@ -74,7 +74,7 @@ export async function handler(input: unknown): Promise<string> {
   }
   const chosen = matched[0]!;
   if (attachmentTooLarge(chosen.size)) {
-    return declined("That attachment is over 25 MB, so I skipped it.");
+    return toolOutcome("refused", "That attachment is over 25 MB, so I skipped it.");
   }
 
   const bytes = await downloadGmailAttachment(resolved, chosen);
@@ -82,7 +82,7 @@ export async function handler(input: unknown): Promise<string> {
     `read_attachment: message_id=${resolved.message.id} size=${bytes.byteLength} account=${resolved.account.id}`,
   );
   if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
-    return declined("That attachment is over 25 MB, so I skipped it.");
+    return toolOutcome("refused", "That attachment is over 25 MB, so I skipped it.");
   }
 
   const subject = messageHeader(resolved.message, "Subject");

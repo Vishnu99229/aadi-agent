@@ -1,7 +1,7 @@
 import type { LlmTool } from "../llm.js";
 import { getDocument } from "../db.js";
 import { selectDocumentText } from "../pdf_text.js";
-import { declined } from "../receipt.js";
+import { toolOutcome } from "../receipt.js";
 
 const MAX_CHARS = 12_000;
 
@@ -44,8 +44,8 @@ export function handler(input: unknown): string {
     typeof values.question === "string" ? values.question : undefined;
   const text = document.extracted_text;
   if (!text.trim()) {
-    return declined("No extracted text is stored for this document yet.");
+    return toolOutcome("failed", "No extracted text is stored for this document yet.");
   }
   // The document's own words, whatever they start with ("NOT FOR DISTRIBUTION").
-  return selectDocumentText(text, question, MAX_CHARS);
+  return toolOutcome("ok", selectDocumentText(text, question, MAX_CHARS));
 }

@@ -1,5 +1,4 @@
 import type { LlmTool } from "../llm.js";
-import { refuseEmail } from "../email_outcomes.js";
 import { cancelScheduledSendFromTool } from "../scheduled_sends.js";
 import { config } from "../config.js";
 import type { ToolTurn } from "./index.js";
@@ -21,10 +20,10 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 
 export function handler(input: unknown, turn: ToolTurn): string {
   if (!config.sendOnCommandEnabled) {
-    return refuseEmail("Not cancelled: send-on-command is switched off. This request made no change.", "refused");
+    return "Not cancelled: send-on-command is switched off. This request made no change.";
   }
   if (!turn.confirmation) {
-    return refuseEmail("Not cancelled: only Vishnu's own message can do that.", "not_authorized");
+    return "Not cancelled: only Vishnu's own message can do that.";
   }
   const values = (input ?? {}) as { target?: unknown; all?: unknown };
   return cancelScheduledSendFromTool(typeof values.target === "string" ? values.target : "", turn, values.all === true);

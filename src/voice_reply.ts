@@ -355,7 +355,7 @@ export async function deliverVoiceTurn(input: {
   replyText: string;
   sourceText: string;
   /** The turn's code-written report, with receipt formatting, and the reply body after it.
-   *  The caption carries the runtime status and any receipts. */
+   *  Only when the report holds a receipt: the caption then carries it. */
   receipt?: { head: Presentation; body: string };
   cards?: VoiceCard[];
   sendText: (text: string, presentation?: Presentation) => Promise<void>;

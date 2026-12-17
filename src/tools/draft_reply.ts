@@ -18,7 +18,7 @@ import { parseAddressList } from "../mail_helpers.js";
 import { isSelfEmail } from "../mom_logic.js";
 import { photoOnlyRecipients } from "../email_references.js";
 import { composeGreeting, greetingField, headerIdentityNames, parseRecipientNameClaims, recipientNamesField, requestedGreetingField } from "../email_grounding.js";
-import { emailProviderRead, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget, refuseEmail } from "../email_outcomes.js";
+import { emailProviderRead, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget } from "../email_outcomes.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -167,7 +167,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   const explicitCc = toAddressList(values.cc).join(", ");
   const threadPeople = [from, header(headers, "To"), header(headers, "Cc")].flatMap(parseAddressList);
   if ((await photoOnlyRecipients(turn, [explicitTo, explicitCc].flatMap(parseAddressList), { threadPeople })).size > 0) {
-    return refuseEmail("Not drafted: a photo address is available only for a new email with a Send card.", "refused");
+    return "Not drafted: a photo address is available only for a new email with a Send card.";
   }
   const fromIsSelf = senders.every((item) =>
     isSelfEmail(item.email),
@@ -253,7 +253,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     body,
     googleAccount: account.id,
     extraLines: cc ? [`Cc: ${cc}`] : undefined,
-  }, { followOn: true });
+  });
   if (turn.confirmation) {
     linkPublishedDraft({
       chatId: turn.confirmation.chatId,

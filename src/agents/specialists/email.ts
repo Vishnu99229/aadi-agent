@@ -5,7 +5,6 @@ import { buttonRows, extractFields } from "../helpers.js";
 import { JOB } from "../../model_settings.js";
 import type { CapabilityContext, SpecialistDefinition, Stoppable } from "../specialist.js";
 import { InputRequiredSignal } from "../types.js";
-import { satisfied } from "../../receipt.js";
 
 interface FoundEmail {
   id?: string;
@@ -81,23 +80,20 @@ export const emailAgent: SpecialistDefinition = {
   tools: [
     { name: "search_emails", effect: "read", retry: "safe" },
     { name: "read_email", effect: "read", retry: "safe" },
-    { name: "query_state", effect: "read", retry: "safe" },
     { name: "read_draft", effect: "read", retry: "safe" },
-    { name: "draft_reply", effect: "draft", retry: "never", result: "email_journal" },
-    { name: "draft_new_email", effect: "draft", retry: "never", result: "email_journal" },
-    { name: "update_draft", effect: "draft", retry: "never", result: "email_journal" },
-    { name: "draft_mom", effect: "draft", retry: "never", result: "email_journal" },
-    { name: "start_sequence", effect: "draft", retry: "never", result: "email_journal" },
-    { name: "resend_draft_card", effect: "write", retry: "never", result: "email_journal" },
-    // Reads Gmail and posts a card per unresolved draft write; only his tap settles one.
-    { name: "check_unresolved_draft_writes", effect: "draft", retry: "never", result: "stated" },
-    { name: "stop_sequence", effect: "write", retry: "never", result: "email_journal" },
-    { name: "set_sequence_timezone", effect: "write", retry: "never", result: "email_journal" },
-    { name: "confirm_send_pending_draft", effect: "external", retry: "never", result: "email_journal" },
-    { name: "discard_pending_draft", effect: "external", retry: "never", result: "email_journal" },
-    { name: "send_email", effect: "external", retry: "never", result: "email_journal" },
-    { name: "cancel_scheduled_send", effect: "external", retry: "never", result: "email_journal" },
-    { name: "edit_scheduled_email", effect: "external", retry: "never", result: "email_journal" },
+    { name: "draft_reply", effect: "draft", retry: "never" },
+    { name: "draft_new_email", effect: "draft", retry: "never" },
+    { name: "update_draft", effect: "draft", retry: "never" },
+    { name: "draft_mom", effect: "draft", retry: "never" },
+    { name: "start_sequence", effect: "draft", retry: "never" },
+    { name: "resend_draft_card", effect: "write", retry: "never" },
+    { name: "stop_sequence", effect: "write", retry: "never" },
+    { name: "set_sequence_timezone", effect: "write", retry: "never" },
+    { name: "confirm_send_pending_draft", effect: "external", retry: "never" },
+    { name: "discard_pending_draft", effect: "external", retry: "never" },
+    { name: "send_email", effect: "external", retry: "never" },
+    { name: "cancel_scheduled_send", effect: "external", retry: "never" },
+    { name: "edit_scheduled_email", effect: "external", retry: "never" },
   ],
   sharedTools: [
     "get_current_time",
@@ -164,10 +160,10 @@ export const emailAgent: SpecialistDefinition = {
           query: `from:(${sender}) newer_than:${days}d${about ? ` ${about}` : ""}`,
           max_results: 5,
         });
-        let found = parseEmails(raw.content);
+        let found = parseEmails(raw);
         if (found.length === 0 && about) {
           found = parseEmails(
-            (await ctx.runTool("search_emails", { query: `from:(${sender}) newer_than:${days}d`, max_results: 5 })).content,
+            await ctx.runTool("search_emails", { query: `from:(${sender}) newer_than:${days}d`, max_results: 5 }),
           );
         }
         const latest = found
@@ -179,7 +175,7 @@ export const emailAgent: SpecialistDefinition = {
             output: { replied: false, summary: `No reply from ${person} in the last ${days} days.` },
           };
         }
-        const { content: body } = await ctx.runTool("read_email", {
+        const body = await ctx.runTool("read_email", {
           id: latest.id,
           ...(latest.account === "work" || latest.account === "personal" ? { account: latest.account } : {}),
         });
@@ -247,13 +243,10 @@ export const emailAgent: SpecialistDefinition = {
         if (prospects.length === 0) {
           return { text: "No accounts need a follow-up.", output: { offered: [] } };
         }
-        // Each offer is its own record: ok only when its card was posted or it completed,
-        // never because the call did not throw (D11).
-        const offered: Array<{ prospect: string; ok: boolean; status?: string; result: string }> = [];
+        const offered: Array<{ prospect: string; ok: boolean; result: string }> = [];
         for (const prospect of prospects) {
           try {
-            const run = await ctx.runTool("start_sequence", { prospect });
-            offered.push({ prospect, ok: run.status === "pending_approval" || satisfied(run.status), status: run.status, result: run.content });
+            offered.push({ prospect, ok: true, result: await ctx.runTool("start_sequence", { prospect }) });
           } catch (error) {
             offered.push({ prospect, ok: false, result: error instanceof Error ? error.message : String(error) });
           }

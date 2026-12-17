@@ -1,4 +1,3 @@
-import { recordTap, reportTap, tapExecution } from "./outcome_records.js";
 import { InlineKeyboard, type Api, type Context } from "grammy";
 import { JOB } from "./model_settings.js";
 import { everyClock, type IntervalJob } from "./scheduler.js";
@@ -163,15 +162,12 @@ export async function handleDateWishCallback(
   dateId: number,
 ): Promise<void> {
   await ctx.answerCallbackQuery();
-  const resource = `important_date:${dateId}`;
   const record = getImportantDate(dateId);
   if (!record) {
-    await reportTap(ctx, "date_wish", { state: "declined", line: "That date was not found, so no wish was drafted.", resource });
+    await ctx.reply("That date was not found.");
     return;
   }
   const wish = await draftWishMessage(record);
-  // A wish to copy changes no record: it is recorded as such, and the text is his to use.
-  recordTap(tapExecution(ctx, "date_wish", resource, "unchanged"), { state: "unchanged", line: "Wish drafted to copy." });
   await ctx.reply(`Copy this wish:\n\n${wish}`);
 }
 

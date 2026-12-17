@@ -1,7 +1,5 @@
-import { recordWorker } from "./outcome_records.js";
 import type { Api } from "grammy";
-import { confirmAction, declined, failedAction } from "./receipt.js";
-import { askOwner, holdForOwnerChoice } from "./email_outcomes.js";
+import { confirmAction } from "./receipt.js";
 import { JOB } from "./model_settings.js";
 import { config } from "./config.js";
 import { completeForJob } from "./job_llm.js";
@@ -337,17 +335,10 @@ function executeCreateTasks(
   const taskIds = Array.isArray(prior.task_ids)
     ? [...(prior.task_ids as number[])]
     : [];
-  // A re-run continues after the tasks its earlier run recorded: none is created twice.
-  const fresh = items.slice(0, 10).slice(taskIds.length);
-  for (const item of fresh) {
+  for (const item of items.slice(0, 10)) {
     const task = createTask(item.slice(0, 200), "work", null);
     taskIds.push(task.id);
   }
-  recordWorker("job_create_tasks", {
-    state: fresh.length > 0 ? "completed" : "unchanged",
-    line: fresh.length > 0 ? `Created ${fresh.length} task(s): ${taskIds.slice(-fresh.length).map((id) => `#${id}`).join(", ")}.` : "No new tasks to create.",
-    resource: `job:${job.job_id}:${step.step_id}`,
-  });
   return { task_ids: taskIds };
 }
 
@@ -674,7 +665,7 @@ export async function startBigJob(input: {
     Boolean(document),
   );
   if (plan.steps.length === 0) {
-    return failedAction("Not started: the planner returned no steps for this job. Nothing changed.", "Not started: no steps could be planned for that job, so nothing changed.");
+    return "Not started: the planner returned no steps for this job. Nothing changed.";
   }
   const job = persistPlannedJob(input.ownerText, plan, { chatId: input.chatId });
   const text = formatPlanMessage(plan);
@@ -688,8 +679,6 @@ export async function startBigJob(input: {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`job plan send failed (${errorType}).`);
   }
-  // The job is on record and running: that is the committed change, stated from its row.
-  confirmAction(`Started job #${job.job_id}: ${job.title}.`, `job:${job.job_id}`);
   // Keep going with the steps now, rather than at the next minute tick.
   void nudgeJobWorker().catch(() => undefined);
   return `Started job #${job.job_id}. Its plan is now in the chat:\n${text}`;
@@ -700,16 +689,8 @@ export function changeBigJob(action: "cancel" | "continue", jobId?: number): str
   const jobs = listJobs(30);
   const job = matchJob(jobs, { jobId });
   if (!job) {
-    const listed = jobs.slice(0, 10);
-    askOwner(listed.length > 0
-      ? { kind: "choice", author: "code", operation: "manage_big_job",
-          text: `${jobId ? `There's no job #${jobId}` : "More than one or no job is active"}, so nothing was ${action === "cancel" ? "cancelled" : "continued"}. Which job?`,
-          choices: listed.map((item) => ({ label: formatJobsList([item]), ref: `job:${item.job_id}` })) }
-      : { kind: "no_match", author: "code", operation: "manage_big_job", text: `There are no jobs, so nothing was ${action === "cancel" ? "cancelled" : "continued"}.` });
-    return declined(`Which job? ${jobId ? `No job #${jobId}.` : "More than one or no job is active."}\n${formatJobsList(listed)}`);
+    return `Which job? ${jobId ? `No job #${jobId}.` : "More than one or no job is active."}\n${formatJobsList(jobs.slice(0, 10))}`;
   }
-  const held = holdForOwnerChoice(`job:${job.job_id}`, job.title);
-  if (held) return held;
   if (action === "cancel") {
     updateJob(job.job_id, { status: "cancelled" });
     for (const step of listJobSteps(job.job_id)) {
@@ -721,12 +702,11 @@ export function changeBigJob(action: "cancel" | "continue", jobId?: number): str
       }
     }
     logJob(job.job_id, "-", "cancelled");
-    confirmAction(`Cancelled ${job.title}.`, `job:${job.job_id}`);
+    confirmAction(`Cancelled ${job.title}.`);
     return `Cancelled ${job.title}.`;
   }
   if (job.status !== "paused" && job.status !== "running") {
-    const text = `${job.title} is ${job.status}.`;
-    return declined(text, `Not continued: ${text}`, { resource: `job:${job.job_id}` });
+    return `${job.title} is ${job.status}.`;
   }
   updateJob(job.job_id, {
     status: "running",
@@ -735,7 +715,7 @@ export function changeBigJob(action: "cancel" | "continue", jobId?: number): str
   logJob(job.job_id, "-", "continued");
   void nudgeJobWorker().catch(() => undefined);
   const continuing = `Continuing ${job.title}. Raised the cap by $${DEFAULT_JOB_BUDGET_USD.toFixed(2)}.`;
-  confirmAction(continuing, `job:${job.job_id}`);
+  confirmAction(continuing);
   return continuing;
 }
 

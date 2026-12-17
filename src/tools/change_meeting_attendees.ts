@@ -1,5 +1,3 @@
-import { declined } from "../receipt.js";
-import { askOwner } from "../email_outcomes.js";
 import { resolveCommandAttendee } from "../command_email.js";
 import type { LlmTool } from "../llm.js";
 import { changeMeetingAttendees, type AttendeeEdit } from "../owner_calendar.js";
@@ -102,22 +100,22 @@ function editFrom(values: Record<string, unknown>): AttendeeEdit | string {
 
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   if (!turn.confirmation) {
-    return declined("Not changed: only Vishnu's own chat message can change a meeting's guests.", "Not changed: only your own message can change a meeting's guests.");
+    return "Not changed: only Vishnu's own chat message can change a meeting's guests.";
   }
   const values = (input ?? {}) as Record<string, unknown>;
   let edit = editFrom(values);
   if (typeof edit === "string") {
-    return declined(edit);
+    return edit;
   }
   const context = { chatId: turn.confirmation.chatId, messageId: turn.confirmation.messageId, ownerText: turn.userText ?? "" };
   // Only the person being invited needs evidence; someone removed is matched on the guest list.
   if (edit.op === "add") {
     const guest = await verifiedGuest(edit.name, context);
-    if ("refused" in guest) return declined(guest.refused);
+    if ("refused" in guest) return guest.refused;
     edit = { ...edit, name: guest.who };
   } else if (edit.op === "replace") {
     const guest = await verifiedGuest(edit.to, context);
-    if ("refused" in guest) return declined(guest.refused);
+    if ("refused" in guest) return guest.refused;
     edit = { ...edit, to: guest.who };
   }
   const result = await changeMeetingAttendees({
@@ -127,21 +125,15 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     notify: values.notify === "all" || values.notify === "external_only" || values.notify === "none" ? values.notify : "default",
     accountId: values.calendar === "work" || values.calendar === "personal" ? values.calendar : undefined,
     confirmation: turn.confirmation,
-    ownerText: turn.userText ?? "",
   });
-  // Each stop is stated where it happened: the change itself confirms (confirmAction) or
-  // states its no-op in owner_calendar.ts; these are the stops before it.
   switch (result.kind) {
     case "handled":
       return result.text;
     case "miss":
-      return declined(result.note, result.note);
+      return result.note;
     case "clarification":
-      askOwner({ kind: "input_required", author: "code", operation: "change_meeting_attendees", fields: ["meeting"],
-        text: `Not changed yet: ${result.text}` });
-      return declined(`Not changed yet. Vishnu is asked: ${result.text}`);
+      return `Not changed yet. Ask him: ${result.text}`;
     case "refusal":
-      // Its producer writes the whole line (owner_calendar.changeMeetingAttendees).
-      return declined(result.text, result.text);
+      return result.text.startsWith("Not ") ? result.text : `Not changed: ${result.text}`;
   }
 }

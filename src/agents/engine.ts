@@ -1,9 +1,6 @@
 import { db } from "../db.js";
 import { resolveGrant, type AuthGrant } from "./auth.js";
-import { WORKER_ID, collectJobRecords, type ExecutionRecord } from "./dispatch.js";
-import { storedRecords } from "./evidence.js";
-import { resolvedRecords } from "../turn_outcomes.js";
-import { combine, satisfied, STATUS_WORDS, type ExecutionStatus } from "../receipt.js";
+import { WORKER_ID, takeWorkflowToolRuns, type WorkflowToolRun } from "./dispatch.js";
 import type { AgentHandle, DependencyResult, ExecutionEnv } from "./handle.js";
 import { findCapability, getAgent } from "./registry.js";
 import {
@@ -115,10 +112,6 @@ export interface TaskSummary {
   nextAction?: string;
   inputRequired?: AgentTaskResult["inputRequired"];
   error?: TaskError;
-  /** A completed step's status, from its records (AgentTaskResult.status). */
-  status?: ExecutionStatus;
-  /** An outside agent's reply: information only. */
-  remote?: true;
   /** True when this task was created earlier under the same idempotency key. */
   reused?: boolean;
 }
@@ -128,12 +121,8 @@ export interface WorkflowSummary {
   title: string;
   state: TaskState;
   tasks: TaskSummary[];
-  /**
-   * The records this run of the workflow produced, each tagged with its step: returned by
-   * the run that drove it, never kept elsewhere. A step reused under its idempotency key
-   * returns the records its stored evidence holds.
-   */
-  records?: readonly ExecutionRecord[];
+  /** Live tool receipts from this run of the workflow. */
+  toolsRun?: readonly WorkflowToolRun[];
 }
 
 function summarizeTask(task: TaskRecord, reused = false): TaskSummary {
@@ -151,8 +140,6 @@ function summarizeTask(task: TaskRecord, reused = false): TaskSummary {
     nextAction: result?.nextAction,
     inputRequired: result?.inputRequired,
     error: parseTaskError(task),
-    ...(result?.status ? { status: result.status } : {}),
-    ...(result?.remote ? { remote: true as const } : {}),
     ...(reused ? { reused: true } : {}),
   };
 }
@@ -201,8 +188,6 @@ function dependencyResults(task: TaskRecord): Record<string, DependencyResult> {
       agentId: dep.agent_id,
       capability: dep.capability,
       state: dep.state,
-      ...(result?.status ? { status: result.status } : {}),
-      ...(result?.remote ? { remote: true as const } : {}),
       text: result?.text,
       output: result?.output,
     };
@@ -273,46 +258,6 @@ async function resolveUncertain(
     },
     note: "uncertain outcome, not retried",
   };
-}
-
-/**
- * What a step that finished running did, from its own records (every tool call, capability
- * write and refusal it made has one, stored as evidence): combine() over them, leaving out
- * its reads when it also acted, and the failed or declined attempts a later call explicitly
- * resolved (resolvedRecords: the dispatcher's validated link, never the tool name). A step
- * with no records did what was asked only if asking was all it could do: a read, or a goal
- * that answered in words. Any other step that
- * stated nothing is uncertain, never success. An outside agent's reply is completed for the
- * request only: information, which never satisfies a change (prerequisiteNotMet).
- */
-function stepStatus(task: TaskRecord, agent: AgentHandle): Pick<AgentTaskResult, "status" | "remote"> {
-  if (agent.manifest.location === "remote") return { status: "completed", remote: true };
-  const stored = storedRecords(task.task_id);
-  const resolved = resolvedRecords(stored);
-  const records = stored.filter(record => !resolved.has(record));
-  const acting = records.filter(record => record.effect !== "read");
-  const status = combine((acting.length ? acting : records).map(record => record.status));
-  if (status) return { status };
-  const capability = findCapability(task.agent_id, task.capability);
-  return { status: capability?.effect === "read" || capability?.kind === "goal" ? "completed" : "uncertain" };
-}
-
-/**
- * Why a step that depends on a finished one must not run, or undefined when it may. Only a
- * prerequisite that completed or needed no change satisfies it. An outside agent's reply
- * satisfies only a step that reads or drafts, which runs under the read-and-draft rule its
- * request is held to (auth.ts).
- */
-function prerequisiteNotMet(dep: TaskRecord, dependent: TaskRecord): string | undefined {
-  const result = parseTaskResult(dep);
-  // A step completed before steps recorded their status: as it was then, it satisfies.
-  const status = result?.status ?? "completed";
-  if (!satisfied(status)) return `it depends on "${dep.task_key}", which ${STATUS_WORDS[status]}.`;
-  const effect = findCapability(dependent.agent_id, dependent.capability)?.effect;
-  if (result?.remote && effect !== "read" && effect !== "draft") {
-    return `it depends on "${dep.task_key}", an outside agent's reply, which can't authorize a change.`;
-  }
-  return undefined;
 }
 
 async function executeClaimed(task: TaskRecord): Promise<void> {
@@ -436,8 +381,6 @@ async function executeClaimed(task: TaskRecord): Promise<void> {
   }
 
   const paused = state === "input-required" || state === "auth-required";
-  // Finished running: whether it did what was asked is its records' status.
-  const step = state === "completed" ? stepStatus(task, agent) : {};
   const settled = settleTask(task.task_id, WORKER_ID, {
     state,
     statusMessage: paused ? result.inputRequired?.question ?? result.text : state === "submitted" ? note : undefined,
@@ -449,7 +392,6 @@ async function executeClaimed(task: TaskRecord): Promise<void> {
             output: result.output,
             nextAction: result.nextAction,
             inputRequired: result.inputRequired,
-            ...step,
           },
     error: state === "submitted" ? undefined : error,
     attemptError: result.error,
@@ -482,7 +424,7 @@ async function executeClaimed(task: TaskRecord): Promise<void> {
   );
 }
 
-function startTask(taskId: string, records: ExecutionRecord[]): boolean {
+function startTask(taskId: string): boolean {
   const budget = executionBudget();
   if (running.has(taskId) || isShuttingDown() ||
       (budget && (budget.controller.signal.aborted || Date.now() >= budget.end))) {
@@ -498,7 +440,7 @@ function startTask(taskId: string, records: ExecutionRecord[]): boolean {
     promise: Promise.resolve(),
   };
   running.set(taskId, entry);
-  entry.promise = collectJobRecords(records, () => executeClaimed(claimed))
+  entry.promise = executeClaimed(claimed)
     .catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
       console.error(`agent engine: task=${taskId} crashed (${message.slice(0, 120)}).`);
@@ -515,8 +457,6 @@ function startTask(taskId: string, records: ExecutionRecord[]): boolean {
 
 async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
   const driveStartedAt = Date.now();
-  /** What this run's steps recorded, returned with its summary. */
-  const produced: ExecutionRecord[] = [];
   const budget = executionBudget();
   let maxParallel = 0;
   for (;;) {
@@ -547,7 +487,7 @@ async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
         forceTaskState(task.task_id, "failed", {
           error: {
             code: "dependency_failed",
-            message: `it depends on "${broken?.task_key ?? "a missing task"}", which ${broken?.state ?? "is missing"}.`,
+            message: `Not run: it depends on "${broken?.task_key ?? "a missing task"}", which ${broken?.state ?? "is missing"}.`,
             retryable: false,
           },
         });
@@ -555,23 +495,6 @@ async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
         continue;
       }
       if (deps.some((dep) => dep && dep.state !== "completed")) {
-        continue;
-      }
-      // Finished running is not done as asked: the prerequisite's record status decides.
-      const unmet = deps.map((dep) => prerequisiteNotMet(dep!, task)).find((reason) => reason !== undefined);
-      // A step that may or may not have gone through stops every later change in the job (U2).
-      const doubt = findCapability(task.agent_id, task.capability)?.effect !== "read" && tasks.some((other) =>
-        other.task_id !== task.task_id && (parseTaskResult(other)?.status === "uncertain" ||
-          (other.state === "failed" && parseTaskError(other)?.uncertain === true)));
-      if (unmet || doubt) {
-        forceTaskState(task.task_id, "failed", {
-          error: {
-            code: "dependency_failed",
-            message: unmet ?? "an earlier step may or may not have gone through, so nothing else was changed.",
-            retryable: false,
-          },
-        });
-        started += 1;
         continue;
       }
       const dueAt = task.next_attempt_at ? Date.parse(task.next_attempt_at) : 0;
@@ -590,7 +513,7 @@ async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
       ) {
         continue;
       }
-      if (startTask(task.task_id, produced)) {
+      if (startTask(task.task_id)) {
         started += 1;
       }
     }
@@ -641,7 +564,7 @@ async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
     directHandoffs: records.filter((task) => taskDependencies(task.task_id).length > 0).length,
     completed: summary.tasks.every((task) => task.state === "completed"),
   });
-  return { ...summary, records: produced };
+  return { ...summary, toolsRun: takeWorkflowToolRuns(workflowId) };
 }
 
 /**
@@ -697,17 +620,12 @@ export async function startWorkflow(plan: WorkflowPlan): Promise<WorkflowSummary
   if (created.reused.size === 0) {
     return summary;
   }
-  // A task that already existed under its idempotency key is reported, not re-run, with
-  // the records its stored evidence holds (identities named as reusedFrom, never claimed).
+  // A task that already existed under its idempotency key is reported, not re-run.
   const reused = [...created.reused.entries()].map(([key, task]) => ({
     ...summarizeTask(getTask(task.task_id) ?? task, true),
     key,
   }));
-  return {
-    ...summary,
-    tasks: [...summary.tasks, ...reused],
-    records: [...summary.records ?? [], ...reused.flatMap(task => storedRecords(task.taskId))],
-  };
+  return { ...summary, tasks: [...summary.tasks, ...reused] };
 }
 
 export interface DelegateInput {
@@ -727,7 +645,7 @@ export interface DelegateInput {
   depth?: number;
 }
 
-function toResult(task: TaskSummary, records: WorkflowSummary["records"]): AgentTaskResult {
+function toResult(task: TaskSummary, toolsRun: WorkflowSummary["toolsRun"]): AgentTaskResult {
   return {
     taskId: task.taskId,
     contextId: task.contextId,
@@ -737,10 +655,7 @@ function toResult(task: TaskSummary, records: WorkflowSummary["records"]): Agent
     nextAction: task.nextAction,
     inputRequired: task.inputRequired,
     error: task.error,
-    records,
-    // Whether it did what was asked (stepStatus), not only that it finished running.
-    ...(task.status ? { status: task.status } : {}),
-    ...(task.remote ? { remote: true as const } : {}),
+    toolsRun,
   };
 }
 
@@ -767,7 +682,7 @@ export async function delegate(input: DelegateInput): Promise<AgentTaskResult> {
       },
     ],
   });
-  return toResult(summary.tasks[0]!, summary.records);
+  return toResult(summary.tasks[0]!, summary.toolsRun);
 }
 
 /**
@@ -796,7 +711,7 @@ export async function continueTask(
   }
   const summary = await runWorkflow(task.workflow_id);
   const settled = summary.tasks.find((item) => item.taskId === taskId);
-  return settled ? toResult(settled, summary.records) : undefined;
+  return settled ? toResult(settled, summary.toolsRun) : undefined;
 }
 
 

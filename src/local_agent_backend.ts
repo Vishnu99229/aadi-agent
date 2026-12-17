@@ -96,12 +96,12 @@ function toOllamaTools(tools: LlmTool[]) {
 
 function parseArguments(value: unknown): unknown {
   if (typeof value !== "string") {
-    return value;
+    return value ?? {};
   }
   try {
     return JSON.parse(value) as unknown;
   } catch {
-    return value; // Preserve invalid arguments for the shared decision decoder.
+    return {};
   }
 }
 
@@ -128,7 +128,6 @@ export async function completeOnLocalModel(params: {
   const tools = toOllamaTools(params.tools);
   let payload: {
     message?: { content?: unknown; tool_calls?: OllamaToolCall[] };
-    done_reason?: string;
     prompt_eval_count?: unknown;
     eval_count?: unknown;
   };
@@ -167,12 +166,14 @@ export async function completeOnLocalModel(params: {
     throw new LocalModelUnavailable("unreachable", error instanceof Error ? error.message : String(error));
   }
   const content = typeof payload.message?.content === "string" ? payload.message.content.trim() : "";
-  const toolCalls: ToolCall[] = (payload.message?.tool_calls ?? []).map(call => ({
-    id: `local-${++callSeq}`,
-    name: typeof call?.function?.name === "string" ? call.function.name : "",
-    input: parseArguments(call?.function?.arguments),
-    execution: "client",
-  }));
+  const toolCalls: ToolCall[] = (payload.message?.tool_calls ?? []).flatMap((call) => {
+    const name = call.function?.name;
+    if (typeof name !== "string" || !name) {
+      return [];
+    }
+    callSeq += 1;
+    return [{ id: `local-${callSeq}`, name, input: parseArguments(call.function?.arguments), execution: "client" as const }];
+  });
   return {
     textParts: content ? [content] : [],
     toolCalls,
@@ -181,7 +182,7 @@ export async function completeOnLocalModel(params: {
       outputTokens: typeof payload.eval_count === "number" ? payload.eval_count : 0,
       estimatedCostUsd: 0,
     },
-    stopReason: payload.done_reason === "length" ? "max_tokens" : toolCalls.length > 0 ? "tool_use" : "end_turn",
+    stopReason: toolCalls.length > 0 ? "tool_use" : "end_turn",
     servedBy: `local:${params.local.model}`,
     servedModel: params.local.model,
   };

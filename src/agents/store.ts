@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { db } from "../db.js";
-import type { StoredEvidence } from "./evidence.js";
 import {
   isTerminal,
   type AgentTaskResult,
@@ -487,13 +486,7 @@ export function beginInlineTask(input: {
 
 export function endInlineTask(
   taskId: string,
-  outcome: {
-    state: Extract<TaskState, "completed" | "failed" | "rejected">;
-    preview: string;
-    error?: TaskError;
-    /** The execution's stored evidence (evidence.ts): never its content. */
-    evidence?: StoredEvidence;
-  },
+  outcome: { state: Extract<TaskState, "completed" | "failed" | "rejected">; preview: string; error?: TaskError },
 ): void {
   const at = nowIso();
   db.prepare(
@@ -503,7 +496,7 @@ export function endInlineTask(
      WHERE task_id = ? AND state = 'working'`,
   ).run(
     outcome.state,
-    JSON.stringify({ text: outcome.preview, ...(outcome.evidence ? { evidence: outcome.evidence } : {}) }),
+    JSON.stringify({ text: outcome.preview }),
     outcome.error ? JSON.stringify(outcome.error) : null,
     at,
     at,
@@ -675,7 +668,7 @@ export function refreshWorkflowState(workflowId: string): TaskState {
 export interface TaskOutcome {
   state: TaskState;
   statusMessage?: string;
-  result?: Pick<AgentTaskResult, "text" | "output" | "nextAction" | "inputRequired" | "status" | "remote">;
+  result?: Pick<AgentTaskResult, "text" | "output" | "nextAction" | "inputRequired">;
   error?: TaskError;
   artifacts?: Artifact[];
   usage?: { llmCalls: number; costUsd: number };

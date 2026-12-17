@@ -13,7 +13,7 @@ import {
   htmlFromSchedulingBody,
 } from "../security/auto_book.js";
 import { assertTestSeam } from "../test_seam.js";
-import { writeGmailDraft, oneLine, outcomeRecipient, recordEmailOutcome } from "../email_outcomes.js";
+import { emailProviderWrite, EmailOperationError, noteEmailFailure, oneLine, outcomeRecipient, recordEmailOutcome } from "../email_outcomes.js";
 
 export interface ResolvedGmailMessage {
   account: LoadedGoogleAccount;
@@ -342,7 +342,7 @@ export async function createNewEmailDraft(params: {
   console.log(`Draft MIME headers: ${mimeHeaderNames(raw)}`);
 
   const evidence = { account: params.account.id, recipient: toHeader, lookup: "drafts" as const };
-  const result = await writeGmailDraft(() => gmail.users.drafts.create({
+  const result = await emailProviderWrite(() => gmail.users.drafts.create({
     userId: "me",
     requestBody: {
       message: {
@@ -353,9 +353,13 @@ export async function createNewEmailDraft(params: {
     rejected: "Gmail rejected the new draft. No draft was created.",
     unconfirmed: "Gmail didn't confirm creation of the draft. Check Gmail before creating another.",
     evidence,
-    subject: params.subject,
   });
 
+  if (!result.data.id) {
+    const error = new EmailOperationError("Gmail didn't return a draft ID. Check Gmail before creating another draft.", "write_unconfirmed", evidence);
+    noteEmailFailure(error);
+    throw error;
+  }
   recordEmailOutcome(`draft:create:${params.account.id}:${result.data.id}`,
     `Draft created for ${outcomeRecipient(toHeader)} on '${oneLine(params.subject)}'.`,
     { draftId: result.data.id, account: params.account.id, event: "created" });
@@ -424,7 +428,7 @@ export async function createThreadReplyDraft(params: {
   console.log(`Draft MIME headers: ${mimeHeaderNames(raw)}`);
 
   const evidence = { account: params.account.id, recipient: params.to, threadId: params.threadId, lookup: "drafts" as const };
-  const result = await writeGmailDraft(() => gmail.users.drafts.create({
+  const result = await emailProviderWrite(() => gmail.users.drafts.create({
     userId: "me",
     requestBody: {
       message: {
@@ -436,9 +440,13 @@ export async function createThreadReplyDraft(params: {
     rejected: "Gmail rejected the reply draft. No draft was created.",
     unconfirmed: "Gmail didn't confirm creation of the reply draft. Read the thread before creating another.",
     evidence,
-    subject: params.subject,
   });
 
+  if (!result.data.id) {
+    const error = new EmailOperationError("Gmail didn't return a reply draft ID. Read the thread before creating another draft.", "write_unconfirmed", evidence);
+    noteEmailFailure(error);
+    throw error;
+  }
   recordEmailOutcome(`draft:create:${params.account.id}:${result.data.id}`,
     `Reply draft created for ${outcomeRecipient(params.to)} on '${oneLine(params.subject)}'.`,
     { draftId: result.data.id, account: params.account.id, event: "created" });

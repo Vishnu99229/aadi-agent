@@ -8,8 +8,7 @@ import {
 } from "./db.js";
 import { allowOwnerChatSalesFacts } from "./security/send_approval.js";
 import type { ToolTurn } from "./tools/index.js";
-import { confirmAction, declined, noChange } from "./receipt.js";
-import { askOwner, holdForOwnerChoice } from "./email_outcomes.js";
+import { confirmAction, toolOutcome } from "./receipt.js";
 
 export const SALES_FACTS_PATH = fileURLToPath(
   new URL("../docs/sales_facts.md", import.meta.url),
@@ -94,7 +93,7 @@ export function addSalesFactFromTool(input: unknown, turn: Pick<ToolTurn, "confi
   const fact = cleanText(values.fact, 600).replace(/^[-*•]\s*/, "");
   const section = cleanText(values.section, 80) || null;
   if (!fact) {
-    return declined("Nothing added: what's the fact? Say \"add to sales facts: <point>\".", "Nothing added: say which fact to add.");
+    return toolOutcome("refused", "Nothing added: what's the fact? Say \"add to sales facts: <point>\".");
   }
   const row = addSalesFact(fact, section);
   const file = readSalesFactsFile();
@@ -113,8 +112,7 @@ export function listSalesFactsFromTool(turn: Pick<ToolTurn, "confirmation">): st
   if (!merged) {
     return "There are no sales facts yet.";
   }
-  // His own view renders this verbatim: a note about the list, never an instruction.
-  return `Lines marked [added #N] were added by chat and can be removed; the rest come from docs/sales_facts.md.\n\n${merged}`;
+  return `Show Vishnu this list as it is. Lines marked [added #N] are ones he added by chat and can remove; the rest come from docs/sales_facts.md.\n\n${merged}`;
 }
 
 export function removeSalesFactFromTool(input: unknown, turn: Pick<ToolTurn, "confirmation">): string {
@@ -124,8 +122,7 @@ export function removeSalesFactFromTool(input: unknown, turn: Pick<ToolTurn, "co
   const listing = (rows: AddedSalesFact[]): string =>
     rows.map((row) => `- #${row.id}${row.section ? ` (${row.section})` : ""}: ${row.fact}`).join("\n");
   if (added.length === 0) {
-    const text = "Nothing removed: there are no added sales facts. Facts in docs/sales_facts.md can only be changed by editing that file.";
-    return declined(text, text);
+    return toolOutcome("no_op", "Nothing removed: there are no added sales facts. Facts in docs/sales_facts.md can only be changed by editing that file.");
   }
   const id = /^#?(\d+)$/.exec(target)?.[1];
   const wanted = squash(target);
@@ -135,20 +132,12 @@ export function removeSalesFactFromTool(input: unknown, turn: Pick<ToolTurn, "co
       ? added.filter((row) => squash(row.fact).includes(wanted))
       : [];
   if (matches.length === 0) {
-    askOwner({ kind: "no_match", author: "code", operation: "remove_sales_fact",
-      text: "No added sales fact matched, so nothing was removed. Added facts:",
-      choices: added.slice(0, 15).map((row) => ({ label: `#${row.id}: ${row.fact}`, ref: `sales_fact:${row.id}` })) });
-    return declined(`Nothing removed: no added fact matches "${target}". Facts in docs/sales_facts.md can only be changed by editing that file. Added facts:\n${listing(added)}`);
+    return toolOutcome("no_op", `Nothing removed: no added fact matches "${target}". Facts in docs/sales_facts.md can only be changed by editing that file. Added facts:\n${listing(added)}`);
   }
   if (matches.length > 1) {
-    askOwner({ kind: "choice", author: "code", operation: "remove_sales_fact",
-      text: "More than one added sales fact matched, so nothing was removed. Which one do you mean?",
-      choices: matches.map((row) => ({ label: `#${row.id}: ${row.fact}`, ref: `sales_fact:${row.id}` })) });
-    return declined(`Nothing removed yet: "${target}" matches more than one added fact. Vishnu is shown them to choose from; do not pick one:\n${listing(matches)}`);
+    return toolOutcome("refused", `Nothing removed yet: "${target}" matches more than one added fact. Ask Vishnu which:\n${listing(matches)}`);
   }
   const row = matches[0]!;
-  const held = holdForOwnerChoice(`sales_fact:${row.id}`, row.fact);
-  if (held) return held;
   deleteAddedSalesFact(row.id);
   confirmAction(`Removed from sales facts: ${row.fact}`);
   return `Removed sales fact #${row.id}: ${row.fact}`;

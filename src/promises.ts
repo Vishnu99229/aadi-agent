@@ -1,4 +1,3 @@
-import { reportTap } from "./outcome_records.js";
 import type { gmail_v1 } from "googleapis";
 import { JOB } from "./model_settings.js";
 import {
@@ -392,16 +391,15 @@ export async function handlePromiseDuplicateCallback(
   taskId: number,
 ): Promise<void> {
   await ctx.answerCallbackQuery();
-  const resource = `task:${taskId}`;
   const task = getTask(taskId);
   if (!task) {
-    await reportTap(ctx, "promise_duplicate", { state: "declined", line: "That promise is no longer available, so nothing changed.", resource });
+    await ctx.reply("That promise is no longer available.");
     return;
   }
   if (operation === "keep") {
     markTaskSuspectedDuplicate(task.id, null);
     console.log(`Promise ${task.id}: duplicate flag cleared (keep both)`);
-    await reportTap(ctx, "promise_duplicate_keep", { state: "completed", line: `Kept both: promise #${task.id} is not a duplicate.`, resource });
+    await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
     return;
   }
   if (markTaskDone(task.id)) {
@@ -409,10 +407,8 @@ export async function handlePromiseDuplicateCallback(
     console.log(
       `Promise ${task.id}: marked duplicate (done); cancelled ${cancelled} reminder(s)`,
     );
-    await reportTap(ctx, "promise_duplicate_remove", { state: "completed", line: `Closed promise #${task.id} as a duplicate.${cancelled > 0 ? ` Cancelled ${cancelled} reminder${cancelled === 1 ? "" : "s"}.` : ""}`, resource });
-    return;
   }
-  await reportTap(ctx, "promise_duplicate_remove", { state: "unchanged", line: `Promise #${task.id} was already closed, so nothing changed.`, resource });
+  await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
 }
 
 async function processCandidate(

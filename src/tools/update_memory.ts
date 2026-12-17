@@ -1,8 +1,7 @@
 import type { LlmTool } from "../llm.js";
 import { getMemory, memoryHistory, updateMemory } from "../db.js";
 import { isMemoryCategory, isSensitiveMemoryText } from "../memory_logic.js";
-import { dropSavedThisTurn, noteDeliberateMemoryWrite, OWN_MESSAGE_ONLY, SAVED_LINE, savesStandThisTurn, SENSITIVE_REFUSAL } from "../memory.js";
-import { confirmAction, declined, withdrawConfirmation } from "../receipt.js";
+import { dropSavedThisTurn, noteDeliberateMemoryWrite, OWN_MESSAGE_ONLY, SENSITIVE_REFUSAL } from "../memory.js";
 import type { ToolTurn } from "./index.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
@@ -37,7 +36,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 export function handler(input: unknown, turn: ToolTurn): string {
   // Set by the dispatcher from the turn's grant, never by a caller: his own chat turn only.
   if (turn.ownTurn !== true || !turn.confirmation) {
-    return declined(OWN_MESSAGE_ONLY, OWN_MESSAGE_ONLY);
+    return OWN_MESSAGE_ONLY;
   }
   const values = input as {
     id?: unknown;
@@ -67,7 +66,7 @@ export function handler(input: unknown, turn: ToolTurn): string {
   }
   // The same secret redaction every save passes.
   if (typeof values.new_fact === "string" && isSensitiveMemoryText(values.new_fact)) {
-    return declined(SENSITIVE_REFUSAL, SENSITIVE_REFUSAL);
+    return SENSITIVE_REFUSAL;
   }
   const updated = updateMemory(values.id, {
     content: typeof values.new_fact === "string" && values.new_fact.trim() ? values.new_fact.trim() : undefined,
@@ -92,16 +91,12 @@ export function handler(input: unknown, turn: ToolTurn): string {
   // Only a save from this same turn can be removed; any other id is left alone.
   const removed = typeof replaces === "number" ? dropSavedThisTurn(turn.confirmation, replaces) : false;
   const kept = memoryHistory(updated.id)[0];
-  // The change is on record: one short code line, never the text, its tag or its id. A
-  // same-turn save it merged is no longer a separate save.
-  // The save line stands only while a save of this turn still does (every save shares it).
-  if (removed && !savesStandThisTurn(turn.confirmation)) withdrawConfirmation(SAVED_LINE);
-  confirmAction("Memory updated.", `memory:${updated.id}`);
+  // Memory writes are silent: no confirmation line is shown to him (no confirmAction).
   return JSON.stringify({
     id: updated.id,
     updated: true,
     memory: updated.content,
-    hint: "Updated. Code confirms it to him in one short line; don't quote the saved text, its tag or its id.",
+    hint: "Updated quietly: nothing was shown to him. If he asked for this change, acknowledge it in a few natural words; don't quote the saved text, its tag or its id.",
     ...(updated.content !== before.content ? { previous: before.content } : {}),
     ...(kept && updated.content !== before.content ? { previous_kept_in_history: kept.id } : {}),
     ...(typeof replaces === "number"
