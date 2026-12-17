@@ -5,7 +5,7 @@
  * in plain words, what did not finish. Tool names stay in the logs.
  */
 
-import { didNotFinish, resolvable, type ExecutionStatus } from "./receipt.js";
+import { didNotFinish, resolvable, satisfied, type ExecutionStatus } from "./receipt.js";
 
 /**
  * A turn's report: the calls reported into it, from their records, and what the turn itself
@@ -84,6 +84,37 @@ export function mayWrite(tool: Pick<TurnTool, "effect">): boolean {
 /** Did not finish as asked, and no later call of the turn resolved it (see TurnTool.resolvedBy). */
 export function stillUnfinished(tool: Pick<TurnTool, "status" | "resolvedBy">): boolean {
   return didNotFinish(tool.status) && tool.resolvedBy === undefined;
+}
+
+/** What a record carries for resolution: its identity and the dispatcher's `resolves` link. */
+interface LinkedRecord {
+  executionId?: string;
+  /** For a record rebuilt from stored evidence, or answered from another call: the
+   *  execution it stands for. */
+  reusedFrom?: string;
+  operation: string;
+  status: ExecutionStatus;
+  resolves?: readonly string[];
+}
+
+/**
+ * The records, in order, that a later record explicitly resolved: an earlier failed or
+ * declined execution of the same operation whose identity a later satisfied record names
+ * in `resolves` (the dispatcher's validated link: an identical re-run or a validated
+ * retry_of). The record-list counterpart of markRetried. Never by the operation's name
+ * alone; an uncertain or partial record, or one no later record names, is never resolved.
+ */
+export function resolvedRecords<T extends LinkedRecord>(records: readonly T[]): Set<T> {
+  const resolved = new Set<T>();
+  records.forEach((later, index) => {
+    if (!satisfied(later.status) || !later.resolves?.length) return;
+    for (const earlier of records.slice(0, index)) {
+      const identity = earlier.executionId ?? earlier.reusedFrom;
+      if (identity === undefined || !later.resolves.includes(identity)) continue;
+      if (earlier.operation === later.operation && resolvable(earlier.status)) resolved.add(earlier);
+    }
+  });
+  return resolved;
 }
 
 /**

@@ -1,4 +1,4 @@
-import { settledForReuse } from "../receipt.js";
+import { resolvedRecords } from "../turn_outcomes.js";
 import { trace } from "../execution_trace.js";
 import { executionBudget, milliseconds, waitForRead } from "../execution_budget.js";
 import { runDetachedJob } from "../scheduler.js";
@@ -318,14 +318,16 @@ function taskQuestions(task: ReportedTask, asked: readonly OwnerQuestion[], iden
 
 /**
  * The questions and owner-facing reads a task's own tool calls recorded, in order. A
- * question a later call of the same tool in that task got past (it then completed) is
- * spent. A read's view is shown when the read was a report he asked to see (its record's
- * role), whatever ran after it in the task (D1).
+ * question stays until a later call explicitly resolves the execution that asked it
+ * (resolvedRecords: the dispatcher's validated link for the same operation on the same
+ * target); a later call of the same tool on another target never spends it. A read's view
+ * is shown when the read was a report he asked to see (its record's role), whatever ran
+ * after it in the task (D1).
  */
 function taskRecords(taskId: string, runs: readonly ExecutionRecord[]) {
   const own = runs.filter(run => run.taskId === taskId);
-  const questions = own.flatMap((run, index) =>
-    own.slice(index + 1).some(later => later.operation === run.operation && settledForReuse(later.status)) ? [] : run.ownerQuestions ?? []);
+  const resolved = resolvedRecords(own);
+  const questions = own.flatMap(run => resolved.has(run) ? [] : run.ownerQuestions ?? []);
   const views = own.flatMap(run => run.report ? run.ownerViews ?? [] : []);
   return { questions, views };
 }

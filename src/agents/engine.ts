@@ -2,6 +2,7 @@ import { db } from "../db.js";
 import { resolveGrant, type AuthGrant } from "./auth.js";
 import { WORKER_ID, collectJobRecords, type ExecutionRecord } from "./dispatch.js";
 import { storedRecords } from "./evidence.js";
+import { resolvedRecords } from "../turn_outcomes.js";
 import { combine, satisfied, STATUS_WORDS, type ExecutionStatus } from "../receipt.js";
 import type { AgentHandle, DependencyResult, ExecutionEnv } from "./handle.js";
 import { findCapability, getAgent } from "./registry.js";
@@ -277,14 +278,18 @@ async function resolveUncertain(
 /**
  * What a step that finished running did, from its own records (every tool call, capability
  * write and refusal it made has one, stored as evidence): combine() over them, leaving out
- * its reads when it also acted. A step with no records did what was asked only if asking
- * was all it could do: a read, or a goal that answered in words. Any other step that
+ * its reads when it also acted, and the failed or declined attempts a later call explicitly
+ * resolved (resolvedRecords: the dispatcher's validated link, never the tool name). A step
+ * with no records did what was asked only if asking was all it could do: a read, or a goal
+ * that answered in words. Any other step that
  * stated nothing is uncertain, never success. An outside agent's reply is completed for the
  * request only: information, which never satisfies a change (prerequisiteNotMet).
  */
 function stepStatus(task: TaskRecord, agent: AgentHandle): Pick<AgentTaskResult, "status" | "remote"> {
   if (agent.manifest.location === "remote") return { status: "completed", remote: true };
-  const records = storedRecords(task.task_id);
+  const stored = storedRecords(task.task_id);
+  const resolved = resolvedRecords(stored);
+  const records = stored.filter(record => !resolved.has(record));
   const acting = records.filter(record => record.effect !== "read");
   const status = combine((acting.length ? acting : records).map(record => record.status));
   if (status) return { status };
