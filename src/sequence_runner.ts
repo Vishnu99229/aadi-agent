@@ -1,3 +1,5 @@
+import { recordTap, recordWorker, tapExecution } from "./outcome_records.js";
+import { sequenceRowStatus } from "./row_status.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import { externalWritesOpen } from "./lifecycle.js";
 import { google, type gmail_v1 } from "googleapis";
@@ -75,8 +77,8 @@ import { prepareSequenceStep } from "./sequence_writer.js";
 import { ownAddressOf, workGmail } from "./sequences.js";
 import { assertTestSeam } from "./test_seam.js";
 import type { ToolTurn } from "./tools/index.js";
-import { confirmAction, noChange } from "./receipt.js";
-import { askOwner, holdForOwnerChoice, refuseEmail, type OwnerChoice } from "./email_outcomes.js";
+import { confirmAction, noChange, type OutcomeState } from "./receipt.js";
+import { askOwner, definitelyRejectedWrite, holdForOwnerChoice, refuseEmail, type OwnerChoice } from "./email_outcomes.js";
 
 const TICK_INTERVAL_MS = 5 * 60 * 1000;
 const TICK_TIMEOUT_MS = 10 * 60 * 1000;
@@ -589,8 +591,11 @@ export async function runSequenceTick(
         now,
       });
       result.sent += 1;
+      stepRecord(row.id, stepNo, "completed", `Follow-up ${stepNo} sent: ${listLine(row)}`);
       break;
     } catch (error) {
+      // Each outcome of the attempt, by its evidence, in the same terms as a tap.
+      stepRecord(row.id, stepNo, stepState(error), error instanceof Error ? error.name : "UnknownError");
       if (error instanceof SequenceSendRefusedError) {
         console.log(`Sequence ${row.id}: send refused reason=${error.reason}`);
         if (error.hold) {
@@ -635,6 +640,19 @@ export async function runSequenceTick(
     `Sequence tick: scanned=${result.scanned} stopped=${result.stopped} postponed=${result.postponed} sent=${result.sent}`,
   );
   return result;
+}
+
+/** What one failed follow-up attempt established: refused or postponed before Gmail,
+ *  refused by Gmail, or not known (unconfirmed, or anything unproven). */
+function stepState(error: unknown): OutcomeState {
+  if (error instanceof SequenceSendRefusedError || error instanceof SequenceSendPostponedError) return "declined";
+  if (error instanceof SequenceSendRejectedError) return "failed";
+  if (error instanceof SequenceSendUnconfirmedError) return "uncertain";
+  return definitelyRejectedWrite(error) ? "failed" : "uncertain";
+}
+
+function stepRecord(id: number, stepNo: number, state: OutcomeState, line: string): void {
+  recordWorker("send_sequence_step", { state, line, resource: `sales_sequence_step:${id}:${stepNo}` });
 }
 
 /** How many follow-ups this sequence has in all: 4 for a Start tap, his own number
@@ -686,7 +704,9 @@ export async function stopSequenceFromTool(
     }
   }
   if (stopped.length === 0) {
-    return noChange("Nothing stopped: that sequence had already ended.");
+    // What each row says now (row_status.ts): already ended, so nothing needed stopping.
+    const lines = free.map((row) => sequenceRowStatus(getSalesSequence(row.id), listLine(row)).line);
+    return noChange(`Nothing stopped: that sequence had already ended.\n${lines.join("\n")}`, lines.join("\n"));
   }
   const line = `Stopped ${stopped.length === 1 ? "this sequence" : `these ${stopped.length} sequences`}. No more automatic emails will go to:\n${options(stopped)}`;
   confirmAction(line);
@@ -767,11 +787,14 @@ export async function handleSequenceStopCallback(ctx: Context): Promise<void> {
   const row = match ? getSalesSequence(Number(match[1])) : undefined;
   const stopped = row?.status === "active" ? await stopSequence(row, "owner_stop") : false;
   const panel = sequencesPanel();
+  // Not stopped by this tap: what its row says now (row_status.ts).
   const heading = row
     ? stopped
       ? `Stopped: ${listLine(row)} (${progress(row)}).`
-      : `Already ended: ${listLine(row)}.`
+      : `Nothing changed. ${sequenceRowStatus(getSalesSequence(row.id), listLine(row)).line}`
     : "That sequence no longer exists.";
+  recordTap(tapExecution(ctx, "sequence_stop", match ? `sales_sequence:${match[1]}` : null, stopped ? "completed" : "declined"),
+    { state: stopped ? "completed" : "declined", line: heading });
   const text = `${heading}\n\n${panel.text}`;
   const extra = panel.keyboard ? { reply_markup: panel.keyboard } : { reply_markup: undefined };
   await ctx.editMessageText(text, extra).catch(async () => {

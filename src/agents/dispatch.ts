@@ -27,7 +27,7 @@ import {
   type EmailRecovery, type EmailRecoveryUpdate, type UntargetedRefusal,
 } from "../email_recovery.js";
 import {
-  currentEmailTurn, definitelyRejectedWrite, EmailOperationError, newEmailTurn, noteConfirmation, noteEmailNotice, observeEmailTool, RECORDS_VIEW_LIMIT, TURN_WRITE_BLOCKED, withEmailTurn,
+  currentEmailTurn, definitelyRejectedWrite, EMAIL_FAILURE_STATE, EmailOperationError, newEmailTurn, noteConfirmation, noteEmailNotice, observeEmailTool, RECORDS_VIEW_LIMIT, TURN_WRITE_BLOCKED, withEmailTurn,
   type EmailExecutionTarget, type EmailOutcome, type EmailToolObservation, type EmailTurnOutcomes,
   type OwnerQuestion, type OwnerView, type RecordNote, type RecordsView,
 } from "../email_outcomes.js";
@@ -343,25 +343,6 @@ function contractOf(ownership: NonNullable<ReturnType<typeof toolOwnership>>): "
   return ownership.effect === "read" ? "read" : ownership.result ?? "stated";
 }
 
-/** What an email failure the call observed or threw establishes. */
-const EMAIL_FAILURE_STATE: Readonly<Record<EmailOperationError["reason"], OutcomeState>> = {
-  write_unconfirmed: "uncertain",
-  approval_required: "pending_approval",
-  provider_rejected: "failed",
-  provider_read_failed: "failed",
-  card_not_shown: "failed",
-  input_needed: "declined",
-  choice_required: "declined",
-  not_authorized: "declined",
-  refused: "declined",
-  excluded: "declined",
-  already_handled: "declined",
-  draft_closed: "declined",
-  draft_missing: "declined",
-  message_missing: "declined",
-  write_blocked: "declined",
-  body_not_read: "declined",
-};
 
 /**
  * The outcomes a call's email journal establishes: each Gmail write it made is completed;

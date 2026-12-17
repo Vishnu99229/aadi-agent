@@ -1,3 +1,4 @@
+import { recordTap, reportTap, tapExecution, type TapOutcome } from "./outcome_records.js";
 import { deliveryApi } from "./telegram_transport.js";
 import { awaitingApproval, confirmAction, declined, failedAction, noChange } from "./receipt.js";
 import { quoted } from "./confirm_text.js";
@@ -614,8 +615,13 @@ export async function handleMemoryConfirmCallback(
   accept: boolean,
   pendingId: number,
 ): Promise<void> {
+  // Memory writes stay silent (answered on the button); each outcome is still recorded.
+  const resource = `memory_offer:${pendingId}`;
+  const note = (state: TapOutcome["state"], line: string) =>
+    recordTap(tapExecution(ctx, accept ? "memory_save" : "memory_skip", resource, state), { state, line });
   const pending = getPendingMemoryConfirm(pendingId);
   if (!pending) {
+    note("declined", "That prompt expired.");
     await ctx.answerCallbackQuery("That prompt expired.");
     return;
   }
@@ -624,10 +630,12 @@ export async function handleMemoryConfirmCallback(
     () => undefined,
   );
   if (!accept) {
+    note("completed", "Skipped.");
     await ctx.answerCallbackQuery("Skipped");
     return;
   }
   if (isSensitiveMemoryText(pending.content)) {
+    note("declined", SENSITIVE_REFUSAL);
     await ctx.answerCallbackQuery();
     await ctx.reply(SENSITIVE_REFUSAL);
     return;
@@ -643,6 +651,7 @@ export async function handleMemoryConfirmCallback(
   // The card he said Yes to named the memory it updates, if any; nothing else is merged.
   const saved = persistFact(fact, "confirmed", pending.update_of_id ?? undefined);
   if (saved.outcome !== "duplicate") noteDeliberateMemoryWrite(saved.memory.id);
+  note(saved.outcome === "duplicate" ? "unchanged" : "completed", saved.outcome === "duplicate" ? "Already saved." : `Saved memory #${saved.memory.id}.`);
   // Memory writes are silent: his tap is answered on the button itself, with no message.
   await ctx.answerCallbackQuery(saved.outcome === "duplicate" ? "Already saved" : "Saved");
 }
@@ -654,6 +663,8 @@ export async function handleMemoryForgetCallback(
   const existed = deleteMemory(memoryId);
   if (existed) noteDeliberateForget([memoryId]);
   dropFromShownForget(ctx.chat?.id, [memoryId]);
+  recordTap(tapExecution(ctx, "memory_forget", `memory:${memoryId}`, existed ? "completed" : "unchanged"),
+    { state: existed ? "completed" : "unchanged", line: existed ? `Forgotten #${memoryId}.` : "Already gone." });
   await ctx.answerCallbackQuery(existed ? "Forgotten" : "Already gone");
   if (existed) {
     await ctx.reply(`Forgotten #${memoryId}.`);
@@ -665,6 +676,7 @@ export async function handleForgetAllCallback(
   confirm: boolean,
 ): Promise<void> {
   if (!confirm) {
+    recordTap(tapExecution(ctx, "memory_forget_all", "memories", "unchanged"), { state: "unchanged", line: "Kept. Nothing was forgotten." });
     await ctx.answerCallbackQuery("Kept");
     await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(
       () => undefined,
@@ -673,6 +685,8 @@ export async function handleForgetAllCallback(
   }
   const count = deleteAllMemories();
   if (count > 0) noteDeliberateForget([]);
+  recordTap(tapExecution(ctx, "memory_forget_all", "memories", count > 0 ? "completed" : "unchanged"),
+    { state: count > 0 ? "completed" : "unchanged", line: count === 0 ? "No memories to forget." : `Forgotten ${count} memories.` });
   await ctx.answerCallbackQuery("Forgotten");
   await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(
     () => undefined,
@@ -688,13 +702,14 @@ export async function handleMemoryReminderCallback(
 ): Promise<void> {
   const memory = getMemory(memoryId);
   await ctx.answerCallbackQuery();
+  const resource = `memory:${memoryId}`;
   if (!memory?.event_date) {
-    await ctx.reply("That memory has no date to remind you of.");
+    await reportTap(ctx, "memory_remind", { state: "declined", line: "That memory has no date to remind you of, so no reminder was set.", resource });
     return;
   }
   const remindAt = reminderAtNine(memory.event_date);
   if (new Date(remindAt).getTime() <= Date.now()) {
-    await ctx.reply("That date is already in the past.");
+    await reportTap(ctx, "memory_remind", { state: "declined", line: "That date is already in the past, so no reminder was set.", resource });
     return;
   }
   const reminder = createReminder(
@@ -704,9 +719,9 @@ export async function handleMemoryReminderCallback(
     "none",
   );
   console.log(`Reminder ${reminder.id}: status -> pending (from memory ${memory.id})`);
-  await ctx.reply(
-    `Reminder set for ${memory.event_date} 9:00am (${memory.tag}).`,
-  );
+  await reportTap(ctx, "memory_remind", {
+    state: "completed", line: `Reminder set for ${memory.event_date} 9:00am (${memory.tag}).`, resource: `reminder:${reminder.id}`,
+  });
 }
 
 export async function handleMemoryAccountCallback(
@@ -714,9 +729,10 @@ export async function handleMemoryAccountCallback(
   memoryId: number,
 ): Promise<void> {
   await ctx.answerCallbackQuery();
+  const resource = `memory:${memoryId}`;
   const memory = getMemory(memoryId);
   if (!memory) {
-    await ctx.reply("That memory is gone.");
+    await reportTap(ctx, "memory_account", { state: "declined", line: "That memory is gone, so no account change was suggested.", resource });
     return;
   }
   const matches = findAccountsInText(
@@ -725,7 +741,7 @@ export async function handleMemoryAccountCallback(
   ) as AccountRecord[];
   const account = matches[0];
   if (!account) {
-    await ctx.reply("No tracked account matched that memory.");
+    await reportTap(ctx, "memory_account", { state: "unchanged", line: "No tracked account matched that memory, so nothing changed.", resource });
     return;
   }
   const suggestion = suggestedUpdateFromWrapUp(account, {
@@ -736,7 +752,7 @@ export async function handleMemoryAccountCallback(
     action_items: [],
   });
   if (!suggestion) {
-    await ctx.reply(`No account change suggested for ${account.name}.`);
+    await reportTap(ctx, "memory_account", { state: "unchanged", line: `No account change suggested for ${account.name}.`, resource });
     return;
   }
   const pending = createPendingAccountUpdate({
@@ -745,6 +761,8 @@ export async function handleMemoryAccountCallback(
     suggestedNextStep: suggestion.next_step,
     suggestedWaitingOn: suggestion.waiting_on,
   });
+  recordTap(tapExecution(ctx, "memory_account", `account_update:${pending.id}`, "pending_approval"),
+    { state: "pending_approval", line: `Update ${account.name}? Waiting for your answer.` });
   await ctx.reply(`Update ${account.name}?`, {
     reply_markup: new InlineKeyboard()
       .text(

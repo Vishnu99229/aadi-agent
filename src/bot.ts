@@ -1,3 +1,4 @@
+import { recordTap, reportTap, tapExecution } from "./outcome_records.js";
 import { confirmAction, declined } from "./receipt.js";
 import { evidenceDelivered } from "./agents/evidence.js";
 import { deliverDiscardTranscript } from "./discard_evidence.js";
@@ -803,13 +804,12 @@ registerOwnerSurface({
 /** Only his tap clears the conversation history. */
 bot.callbackQuery(/^history:(clear|keep)$/, async (ctx) => {
   await ctx.answerCallbackQuery().catch(() => undefined);
-  await ctx.editMessageReplyMarkup().catch(() => undefined);
   if (ctx.match[1] === "clear") {
     clearMessages();
-    await ctx.reply("Conversation history cleared.");
+    await reportTap(ctx, "clear_history", { state: "completed", line: "Conversation history cleared.", resource: "history" });
     return;
   }
-  await ctx.reply("Kept. Nothing was cleared.");
+  await reportTap(ctx, "clear_history", { state: "unchanged", line: "Kept. Nothing was cleared.", resource: "history" });
 });
 
 // No slash commands: everything Aadi can do is asked for in his own words, and Aadi
@@ -819,6 +819,8 @@ bot.callbackQuery(/^history:(clear|keep)$/, async (ctx) => {
 /** Only his tap changes an agent's model. */
 bot.callbackQuery(/^rec:(a|r):(\d+)$/, async (ctx) => {
   const decision = decideRecommendation(Number(ctx.match[2]), ctx.match[1] === "a");
+  recordTap(tapExecution(ctx, ctx.match[1] === "a" ? "accept_model_recommendation" : "reject_model_recommendation", `recommendation:${ctx.match[2]}`,
+    decision.ok ? "completed" : "declined"), { state: decision.ok ? "completed" : "declined", line: decision.message });
   await ctx.answerCallbackQuery(decision.ok ? "Saved" : decision.message.slice(0, 200)).catch(() => undefined);
   await ctx.reply(decision.message);
 });
@@ -836,9 +838,13 @@ bot.callbackQuery(/^settings:(agents|model|models|voice|keyboard|ignored)$/, asy
     return;
   }
   if (action === "voice") {
-    await setVoiceReplies(ctx, !voiceRepliesEnabled());
+    const on = !voiceRepliesEnabled();
+    await setVoiceReplies(ctx, on);
+    recordTap(tapExecution(ctx, "set_voice_replies", "setting:voice_replies", "completed"), { state: "completed", line: on ? "Voice replies turned on." : "Voice replies turned off." });
   } else {
-    await setReplyKeyboard(ctx, !replyKeyboardOn());
+    const on = !replyKeyboardOn();
+    await setReplyKeyboard(ctx, on);
+    recordTap(tapExecution(ctx, "set_reply_keyboard", "setting:keyboard", "completed"), { state: "completed", line: on ? "Quick-action keyboard turned on." : "Quick-action keyboard turned off." });
   }
   try {
     await ctx.editMessageText(settingsCaption(), { reply_markup: settingsKeyboard() });

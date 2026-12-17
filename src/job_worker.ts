@@ -1,3 +1,4 @@
+import { recordWorker } from "./outcome_records.js";
 import type { Api } from "grammy";
 import { confirmAction, declined, failedAction } from "./receipt.js";
 import { askOwner, holdForOwnerChoice } from "./email_outcomes.js";
@@ -336,10 +337,17 @@ function executeCreateTasks(
   const taskIds = Array.isArray(prior.task_ids)
     ? [...(prior.task_ids as number[])]
     : [];
-  for (const item of items.slice(0, 10)) {
+  // A re-run continues after the tasks its earlier run recorded: none is created twice.
+  const fresh = items.slice(0, 10).slice(taskIds.length);
+  for (const item of fresh) {
     const task = createTask(item.slice(0, 200), "work", null);
     taskIds.push(task.id);
   }
+  recordWorker("job_create_tasks", {
+    state: fresh.length > 0 ? "completed" : "unchanged",
+    line: fresh.length > 0 ? `Created ${fresh.length} task(s): ${taskIds.slice(-fresh.length).map((id) => `#${id}`).join(", ")}.` : "No new tasks to create.",
+    resource: `job:${job.job_id}:${step.step_id}`,
+  });
   return { task_ids: taskIds };
 }
 

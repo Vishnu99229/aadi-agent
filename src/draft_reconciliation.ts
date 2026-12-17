@@ -1,3 +1,5 @@
+import { reportTap } from "./outcome_records.js";
+import type { OutcomeState } from "./receipt.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import type { gmail_v1 } from "googleapis";
 import { parseAddressList } from "./address_list.js";
@@ -322,6 +324,7 @@ export async function handleDraftReconciliationCallback(ctx: Context): Promise<v
   const check = match ? db.prepare("SELECT id, evidence_id, evidence_json, card_chat_id, card_message_id FROM draft_write_checks WHERE id = ?")
     .get(Number(match[1])) as { id: number; evidence_id: string; evidence_json: string; card_chat_id: number | null; card_message_id: number | null } | undefined : undefined;
   let text: string;
+  let state: OutcomeState = "declined";
   if (!match || !check || !ctx.from || (check.card_message_id !== null && check.card_message_id !== messageId)) {
     text = "That card is out of date. Ask me to check unresolved draft writes again.";
   } else {
@@ -349,11 +352,12 @@ export async function handleDraftReconciliationCallback(ctx: Context): Promise<v
           ctx.chat?.id ?? check.card_chat_id, messageId ?? check.card_message_id, ctx.from!.id);
       db.prepare("DELETE FROM draft_write_labels WHERE evidence_id = ?").run(check.evidence_id);
       console.log(`draft reconciliation: ${check.evidence_id} ${row.status} -> ${decision} by owner`);
+      // The only path that changes a record; every other return changed nothing.
+      state = "completed";
       return release
         ? "Settled on your check: recorded that nothing was saved. I can write to this draft or recipient again."
         : "Settled on your choice: recorded that draft as the result. I can write to this draft or recipient again.";
     }).immediate();
   }
-  await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => undefined);
-  await ctx.reply(text).catch(() => undefined);
+  await reportTap(ctx, "settle_draft_write", { state, line: text, resource: check ? `draft_write:${check.evidence_id}` : undefined });
 }

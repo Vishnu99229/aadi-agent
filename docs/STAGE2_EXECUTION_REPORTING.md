@@ -102,7 +102,7 @@ Every registered tool whose effect is not `read` now declares a result contract 
   - `failedAction`: a failure.
   - `unconfirmedAction`: the provider never confirmed or refused the write.
 
-  A stated tool that returns normally without stating anything is never read as success. The dispatcher logs it and applies the historical text convention, which yields at best an unverified status.
+  A stated tool that returns normally without stating anything is never read as success. The dispatcher logs it and records it as uncertain; its words are never read.
 - `silent`: `react_to_message` and `answer_contact_question`.
 
 Evidence comes from the commit point, not from the tool returning. A voice-reply or keyboard setting is confirmed right after its write in `bot.ts`, and a meeting note right after `createNote`. A confirmation message that fails afterwards therefore cannot turn a committed change into a failure.
@@ -184,5 +184,20 @@ No row is expired, replayed or released by code. Bodies and raw addresses are ne
 **What is not protected.** A dependency the model does not declare with `after` is not checked in a direct turn. Calls in one batch cannot name each other, because their ids exist only once they run. Approving a card does not resume a step that depended on it; he asks again.
 
 **An outside agent's reply never authorizes a change.** A job that asks an outside agent is registered before any of its steps start (`auth.admitRemoteAgents`). From then on his whole request, keyed by his message, runs under the forwarded rule: reads and drafts only. That covers his own turn, every step of the job, steps running in parallel with the remote one, and any later job of the same request. Only the job registered for it may call outside agents; one planned after a reply is refused, and a path that reaches an outside agent without registering fails closed. A change he wants after a reply waits for his next message. The cost: "ask agent X, then save its answer as a task" stops before the task, and so does an unrelated change in the same request.
+
+## Taps, background senders and outside callers
+
+A button tap and a background sender run no model and no dispatcher. Their code states each outcome through one helper (`outcome_records.ts`), in the same states as a tool call (`receipt.ts`), and every outcome is recorded in `outcome_records` (kept 14 days, audit only, never read to decide anything).
+
+| Where | Rule |
+| --- | --- |
+| Taps that resolve a card | Each outcome names the card it resolves (`ExecutionRef.card`, `telegram:<chat>:<message>`), which is how the card's own record names it. Approval, scheduled-send, command-send, meeting-slot, sequence, build, draft-reconciliation, memory, account and history cards record every exit: done, refused, failed or unknown. A refusal that was only an alert is now recorded too. |
+| Taps on a background notice | Bills, duplicate bills and promises, reminders, documents, notes, attachments, meeting nudges, date wishes, ignore rules and memory reminders state a line on the card (`reportTap`). Only a completed change is shown as a receipt; anything else is a plain statement of its state. A tap that changed nothing says so. When the card can't be edited, the line comes as a reply. A failed tap that can be tried again keeps its buttons. |
+| Settings taps | Voice replies, the keyboard, model roles, effort and recommendations record what they saved. |
+| Background senders | Reminder delivery, scheduled-send firing, follow-up step sends and the big-job task step record each row's outcome by its evidence. A refusal Telegram, Gmail or GitHub answered is failed; anything unproven is uncertain. |
+| Row status | One mapping (`row_status.ts`) turns a scheduled send's, sequence's or reminder's row into its state, its span kind and his words. The scheduled-send lines are unchanged and now come from it. |
+| A2A peers | A finished task is reported to the peer as completed only when its status, `combine` over its own records, is completed or unchanged. Otherwise the peer is told it was refused, failed, waits for the owner or may not have gone through. |
+
+Corrections found while converting: a build discard no longer says the PR is closed when closing it failed; "Slots sent" is no longer said when an automatic-email limit stopped the send; and a retried big-job task step no longer creates its tasks a second time.
 
 Validation for this change is static inspection and TypeScript compilation only. No automated tests, CI, live provider exercise, merge or deployment are part of this change.

@@ -87,10 +87,11 @@ import {
 import { holdForVoiceNote } from "./voice_cards.js";
 import { sameConversation } from "./subject_logic.js";
 import type { ToolTurn } from "./tools/index.js";
-import { awaitingApproval, declined } from "./receipt.js";
+import { awaitingApproval, declined, type OutcomeState } from "./receipt.js";
+import { recordTap, tapExecution } from "./outcome_records.js";
 import type { EmailFailureReason } from "./email_outcomes.js";
 import {
-  emailCardAcknowledgement, emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure, refuseEmail,
+  definitelyRejectedWrite, EMAIL_FAILURE_STATE, emailCardAcknowledgement, emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure, refuseEmail,
   noteEmailTarget, outcomeRecipient, recordEmailOutcome, requireWritableEmailTurn, scheduleResultLine, trackEmailProviderWrite,
   askOwner, holdAddressForOwnerChoice, holdOfferedAddresses,
 } from "./email_outcomes.js";
@@ -126,6 +127,23 @@ export interface Outcome {
   /** A meeting that was not booked and is not in doubt: his request stays open for the
    *  missing piece (bookMeetingFromTool). */
   meetingOpen?: true;
+  /** What it established when neither a reason nor a send result says: a schedule set, a
+   *  meeting booked or in doubt. Read by a tap that ran it (tapOutcomeState). */
+  state?: OutcomeState;
+}
+
+/** What a command a tap continued established, from what its code stated: a failure
+ *  reason, a send result, or its own state. Stated nothing: unknown, never success. */
+function tapOutcomeState(outcome: Outcome): OutcomeState {
+  if (outcome.reason) return EMAIL_FAILURE_STATE[outcome.reason];
+  if (outcome.awaitingConfirm) return "pending_approval";
+  switch (outcome.result) {
+    case "sent": return "completed";
+    case "unknown": return "uncertain";
+    case "rejected": case "write_failed": return "failed";
+    case "not_sent": case "cancelled": case "recent_send": case "recipient_unconfirmed": case "postponed": return "declined";
+    case undefined: return outcome.state ?? (outcome.meetingOpen ? "declined" : "uncertain");
+  }
 }
 
 function asToolResult(outcome: Outcome): string {
@@ -1123,6 +1141,7 @@ async function scheduleRequest(
     text: `Scheduled: ${itemText}`,
     hint: "It's on his task list, and he's been shown it with a Cancel button. Answer in one short line.",
     shown: true,
+    state: "completed",
   };
 }
 
@@ -1188,7 +1207,12 @@ async function finishRequest(
       })),
     }, now);
   }
-  return { text: result.text, ...(result.open ? { meetingOpen: true as const } : {}) };
+  return {
+    text: result.text,
+    ...(result.open ? { meetingOpen: true as const } : {}),
+    // A meeting booked, still open for a missing piece, or neither: in doubt.
+    state: result.booked ? "completed" : result.open ? "declined" : "uncertain",
+  };
 }
 
 /** Fills in each recipient it can. Collects genuine ambiguities and asks once. */
@@ -1780,6 +1804,9 @@ export async function handleCommandSendCallback(ctx: Context): Promise<void> {
     await ctx.editMessageText(text, { reply_markup: undefined }).catch(() => undefined);
   };
   const expired = "That choice is no longer available. This tap made no change.";
+  const resource = `command_choice:${match?.[2] ?? "unknown"}`;
+  const note = (state: OutcomeState, line: string) =>
+    recordTap(tapExecution(ctx, match?.[1] === "drop" ? "command_choice_drop" : "command_choice_pick", resource, state), { state, line });
   if (
     !match ||
     !choice ||
@@ -1787,10 +1814,12 @@ export async function handleCommandSendCallback(ctx: Context): Promise<void> {
     // One tap wins: a double tap finds this already closed.
     !closeCommandChoice(choice.id, match[1] === "drop" ? "cancelled" : "used")
   ) {
+    note("declined", expired);
     await finish(expired);
     return;
   }
   if (match[1] === "drop") {
+    note("completed", "Not sent: the choice is closed.");
     await finish("Not sent.");
     return;
   }
@@ -1798,6 +1827,7 @@ export async function handleCommandSendCallback(ctx: Context): Promise<void> {
   const slot = [...request.to, ...request.cc].find((item) => !item.mailbox && item.options);
   const picked = slot?.options?.[Number(match[3])];
   if (!slot || !picked) {
+    note("declined", expired);
     await finish(expired);
     return;
   }
@@ -1805,6 +1835,7 @@ export async function handleCommandSendCallback(ctx: Context): Promise<void> {
   const tappedCard = ctx.callbackQuery?.message?.message_id;
   const shownThere = tappedCard === undefined ? new Set<string>() : cardRecipientsForMessage(choiceCardKey(choice.id), tappedCard);
   if (shownThere.size > 0 && !shownThere.has(picked.email.toLowerCase())) {
+    note("declined", expired);
     await finish(expired);
     return;
   }
@@ -1822,12 +1853,15 @@ export async function handleCommandSendCallback(ctx: Context): Promise<void> {
       { chatId: message?.chat.id ?? config.ownerTelegramId, messageId: message?.message_id ?? 0 },
       now,
     );
+    // The tap's record carries what the continued command established, linked to this card.
+    note(tapOutcomeState(outcome), outcome.text);
     if (!outcome.shown) {
       await ctx.reply(outcome.text);
     }
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Command send: tap failed (${errorType})`);
+    note(definitelyRejectedWrite(error) ? "failed" : "uncertain", "The command stopped with an error; its rows say what happened.");
     if (request.kind === "meeting") {
       await ctx.reply(commandFailureText(`choice:${choice.id}`));
       return;

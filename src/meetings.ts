@@ -1,3 +1,4 @@
+import { reportTap } from "./outcome_records.js";
 import { postScheduledNotice } from "./telegram_notice.js";
 import { InlineKeyboard, type Api, type Context } from "grammy";
 import { everyMs, runTrackedJob, type IntervalJob } from "./scheduler.js";
@@ -515,9 +516,10 @@ export async function handleMeetingCallback(
   briefId: number,
 ): Promise<void> {
   await ctx.answerCallbackQuery();
+  const resource = `meeting_brief:${briefId}`;
   const brief = getMeetingBrief(briefId);
   if (!brief) {
-    await ctx.reply("That meeting nudge is no longer available.");
+    await reportTap(ctx, `meeting_${operation}`, { state: "declined", line: "That meeting nudge is no longer available, so nothing changed.", resource });
     return;
   }
   if (
@@ -525,25 +527,26 @@ export async function handleMeetingCallback(
     brief.nudge_status === "wrapped" ||
     brief.nudge_status === "wrapping"
   ) {
-    await ctx.reply("That meeting nudge is already handled.");
+    await reportTap(ctx, `meeting_${operation}`, { state: "unchanged", line: "That meeting nudge is already handled, so nothing changed.", resource });
     return;
   }
 
   if (operation === "skip") {
-    updateMeetingNudge(brief.id, "skipped");
-    await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
+    await reportTap(ctx, "meeting_skip", updateMeetingNudge(brief.id, "skipped")
+      ? { state: "completed", line: `Skipped wrap-up notes for ${brief.title}.`, resource }
+      : { state: "failed", line: `Not skipped: the nudge for ${brief.title} could not be updated.`, resource });
     return;
   }
 
   if (operation === "remind") {
     if (brief.nudge_status === "remind_scheduled" || brief.nudge_status === "re_nudged") {
-      await ctx.reply("I'll only remind once.");
+      await reportTap(ctx, "meeting_remind", { state: "unchanged", line: "I'll only remind once, so nothing changed.", resource });
       return;
     }
     const when = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-    updateMeetingNudge(brief.id, "remind_scheduled", when);
-    await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
-    await ctx.reply("I'll ask again in 1 hour.");
+    await reportTap(ctx, "meeting_remind", updateMeetingNudge(brief.id, "remind_scheduled", when)
+      ? { state: "completed", line: "I'll ask again in 1 hour.", resource }
+      : { state: "failed", line: "Not set: the reminder for this nudge could not be saved.", resource });
     return;
   }
 
@@ -552,16 +555,16 @@ export async function handleMeetingCallback(
     .map((item) => item.name)
     .filter(Boolean)
     .join(", ");
-  updateMeetingNudge(brief.id, "wrapping");
+  if (!updateMeetingNudge(brief.id, "wrapping")) {
+    await reportTap(ctx, "meeting_wrap", { state: "failed", line: `Not started: the nudge for ${brief.title} could not be updated.`, resource });
+    return;
+  }
   setPendingMeetingWrapUp({
     briefId: brief.id,
     title: brief.title,
     attendeeLine: attendeeLine || brief.title,
   });
-  await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
-  await ctx.reply(
-    `Send a voice note or text and I'll save wrap-up notes for ${brief.title}.`,
-  );
+  await reportTap(ctx, "meeting_wrap", { state: "completed", line: `Send a voice note or text and I'll save wrap-up notes for ${brief.title}.`, resource });
 }
 
 export function markMeetingWrapped(briefId: number): void {

@@ -1,6 +1,8 @@
 import { deliveryApi } from "./telegram_transport.js";
 import { randomUUID } from "node:crypto";
-import { awaitingApproval, declined, failedAction, unconfirmedAction } from "./receipt.js";
+import { awaitingApproval, declined, failedAction, unconfirmedAction, type OutcomeState } from "./receipt.js";
+import { definitelyRejectedWrite } from "./email_outcomes.js";
+import { recordTap, tapExecution } from "./outcome_records.js";
 import {
   calendarWriteFailure, createOnce, sendOnce, rejectionReason, UNRESOLVED_CREATE_TEXT,
 } from "./calendar_writes.js";
@@ -1135,13 +1137,13 @@ export async function bookSelectedSlot(input: {
   api: Api;
   now?: Date;
   skipConfirm?: boolean;
-}): Promise<number | undefined> {
+}): Promise<number | { stopped: OutcomeState }> {
   const now = input.now ?? new Date();
   const slots = parseSlots(input.proposal.slots);
   const slot = slots[input.slotIndex];
   if (!slot) {
     await sendOwner(input.api, "That slot is no longer available.");
-    return undefined;
+    return { stopped: "declined" };
   }
   const send = await prepareWorkEvent(slot, input.proposal);
   const inserted = await createOnce({
@@ -1157,7 +1159,8 @@ export async function bookSelectedSlot(input: {
       : inserted.kind === "unresolved"
         ? `Not booked (${who}): ${UNRESOLVED_CREATE_TEXT} No invite email was sent.`
         : `Not booked (${who}): ${rejectionReason(inserted)}. Nothing was booked or sent.`);
-    return undefined;
+    // By the calendar write's evidence: unknown, held back by an unresolved earlier write, or refused.
+    return { stopped: inserted.kind === "unconfirmed" ? "uncertain" : inserted.kind === "unresolved" ? "declined" : "failed" };
   }
   const eventId = inserted.kind === "created" ? inserted.value : inserted.eventId;
   const sendAt = new Date(now.getTime() + config.autoBookDelayMinutes * 60 * 1000);
@@ -2208,6 +2211,7 @@ export async function handleMeetingBookCallback(
   }
   const cancel = /^meet:cancel:(\d+)$/.exec(data);
   if (cancel) {
+    meetingTap(ctx, "meeting_cancel_ask", `meeting_booking:${cancel[1]}`, "pending_approval", "Cancel this meeting? Waiting for your answer.");
     await ctx.answerCallbackQuery();
     await ctx.reply("Cancel this meeting and notify them?", {
       reply_markup: confirmCancelKeyboard(Number(cancel[1])),
@@ -2221,23 +2225,27 @@ export async function handleMeetingBookCallback(
   }
   const keep = /^meet:keep:(\d+)$/.exec(data);
   if (keep) {
+    meetingTap(ctx, "meeting_keep", `meeting_booking:${keep[1]}`, "unchanged", "Kept.");
     await ctx.answerCallbackQuery("Kept.");
     return true;
   }
   const autoSlots = /^meet:autoslots:(\d+)$/.exec(data);
   if (autoSlots) {
     const inboundId = Number(autoSlots[1]);
+    const resource = `meeting_inbound:${inboundId}`;
     const card = parseCard(getMeetingCardState(inboundId));
     if (!card) {
+      meetingTap(ctx, "meeting_send_slots", resource, "declined", "That card expired.");
       await ctx.answerCallbackQuery("That card expired.");
       return true;
     }
     const slots = await computeSlots(card);
     if (slots.length === 0) {
+      meetingTap(ctx, "meeting_send_slots", resource, "declined", "No free slots.");
       await ctx.answerCallbackQuery("No free slots.");
       return true;
     }
-    await sendAutoEmail({
+    const sent = await meetingWrite(ctx, "meeting_send_slots", resource, () => sendAutoEmail({
       kind: "proposal",
       api: ctx.api,
       card,
@@ -2245,14 +2253,18 @@ export async function handleMeetingBookCallback(
       bodySource: { subject: card.subject, body: "" },
       now: new Date(),
       threadStatus: "proposed",
-    });
-    await ctx.answerCallbackQuery("Slots sent.");
+    }));
+    // No proposal means a limit stopped it before sending: say so, never "sent".
+    meetingTap(ctx, "meeting_send_slots", resource, sent ? "completed" : "declined",
+      sent ? "Slots sent." : "Not sent: the automatic email limit for this thread or today is reached.");
+    await ctx.answerCallbackQuery(sent ? "Slots sent." : "Not sent: automatic email limit reached.");
     return true;
   }
   const ignore = /^meet:ignore:(\d+)$/.exec(data);
   if (ignore) {
     setMeetingInboundProcessedAs(Number(ignore[1]), "ignore");
     deleteMeetingCardState(Number(ignore[1]));
+    meetingTap(ctx, "meeting_ignore", `meeting_inbound:${ignore[1]}`, "completed", "Ignored.");
     await ctx.editMessageReplyMarkup().catch(() => undefined);
     await ctx.answerCallbackQuery("Ignored.");
     return true;
@@ -2277,43 +2289,53 @@ export async function handleMeetingBookCallback(
   const draft = /^meet:draft:(\d+)$/.exec(data);
   if (draft) {
     const inboundId = Number(draft[1]);
+    const resource = `meeting_inbound:${inboundId}`;
     const card = parseCard(getMeetingCardState(inboundId));
     if (!card) {
+      meetingTap(ctx, "meeting_draft", resource, "declined", "That card expired.");
       await ctx.answerCallbackQuery("That card expired.");
       return true;
     }
     const slots = await computeSlots(card);
     if (slots.length === 0) {
+      meetingTap(ctx, "meeting_draft", resource, "declined", "No free slots.");
       await ctx.answerCallbackQuery("No free slots.");
       return true;
     }
-    await queueProposalDraft(card, slots, proposalDraftBody(card, slots));
+    await meetingWrite(ctx, "meeting_draft", resource, () => queueProposalDraft(card, slots, proposalDraftBody(card, slots)));
+    meetingTap(ctx, "meeting_draft", resource, "pending_approval", "Draft ready for your approval.");
     await ctx.answerCallbackQuery("Draft ready.");
     return true;
   }
   const accept = /^meet:accept:(\d+):(\d+)$/.exec(data);
   if (accept) {
     const inboundId = Number(accept[1]);
+    const resource = `meeting_inbound:${inboundId}`;
     const slotIndex = Number(accept[2]);
     const card = parseCard(getMeetingCardState(inboundId));
     if (!card) {
+      meetingTap(ctx, "meeting_accept", resource, "declined", "That card expired.");
       await ctx.answerCallbackQuery("That card expired.");
       return true;
     }
     const slots = await computeSlots(card);
     const slot = slots[slotIndex];
     if (!slot) {
+      meetingTap(ctx, "meeting_accept", resource, "declined", "That slot is gone.");
       await ctx.answerCallbackQuery("That slot is gone.");
       return true;
     }
-    await queueProposalDraft(card, [slot], acceptDraftBody(card, slot));
+    await meetingWrite(ctx, "meeting_accept", resource, () => queueProposalDraft(card, [slot], acceptDraftBody(card, slot)));
+    meetingTap(ctx, "meeting_accept", resource, "pending_approval", "Draft ready for your approval.");
     await ctx.answerCallbackQuery("Draft ready.");
     return true;
   }
   const book = /^meet:book:(\d+):(\d+)$/.exec(data);
   if (book) {
+    const resource = `meeting_proposal:${book[1]}`;
     const proposal = getMeetingProposal(Number(book[1]));
     if (!proposal) {
+      meetingTap(ctx, "meeting_book", resource, "declined", "Proposal gone.");
       await ctx.answerCallbackQuery("Proposal gone.");
       return true;
     }
@@ -2323,19 +2345,27 @@ export async function handleMeetingBookCallback(
       api: ctx.api,
     });
     // Why it wasn't booked was sent as a message; the toast doesn't say otherwise.
-    await ctx.answerCallbackQuery(booked === undefined ? "See the message." : "Booking.");
+    if (typeof booked === "number") {
+      meetingTap(ctx, "meeting_book", `meeting_booking:${booked}`, "completed", "Booked; the invite goes out after the undo window.");
+    } else {
+      meetingTap(ctx, "meeting_book", resource, booked.stopped, "Not booked; the reason was sent as a message.");
+    }
+    await ctx.answerCallbackQuery(typeof booked === "number" ? "Booking." : "See the message.");
     return true;
   }
   const pignore = /^meet:pignore:(\d+)$/.exec(data);
   if (pignore) {
+    meetingTap(ctx, "meeting_proposal_ignore", `meeting_proposal:${pignore[1]}`, "completed", "Ignored.");
     await ctx.editMessageReplyMarkup().catch(() => undefined);
     await ctx.answerCallbackQuery("Ignored.");
     return true;
   }
   const pdraft = /^meet:pdraft:(\d+)$/.exec(data);
   if (pdraft) {
+    const resource = `meeting_proposal:${pdraft[1]}`;
     const proposal = getMeetingProposal(Number(pdraft[1]));
     if (!proposal) {
+      meetingTap(ctx, "meeting_proposal_draft", resource, "declined", "Proposal gone.");
       await ctx.answerCallbackQuery("Proposal gone.");
       return true;
     }
@@ -2370,21 +2400,43 @@ export async function handleMeetingBookCallback(
       card.references = header(last?.payload?.headers, "References");
       card.subject = header(last?.payload?.headers, "Subject") || card.subject;
     }
-    await queueProposalDraft(card, parseSlots(proposal.slots), proposalDraftBody(card, parseSlots(proposal.slots)));
+    await meetingWrite(ctx, "meeting_proposal_draft", resource,
+      () => queueProposalDraft(card, parseSlots(proposal.slots), proposalDraftBody(card, parseSlots(proposal.slots))));
+    meetingTap(ctx, "meeting_proposal_draft", resource, "pending_approval", "Draft ready for your approval.");
     await ctx.answerCallbackQuery("Draft ready.");
     return true;
   }
   return false;
 }
 
+/** A meeting card tap's outcome, recorded and linked to the card (outcome_records.ts). */
+function meetingTap(ctx: Context, operation: string, resource: string, state: OutcomeState, line: string): void {
+  recordTap(tapExecution(ctx, operation, resource, state), { state, line });
+}
+
+/** Runs a tap's Gmail write. A throw is recorded by its evidence (refused, or unknown) and
+ *  passed on to the bot's error reply as before. */
+async function meetingWrite<T>(ctx: Context, operation: string, resource: string, write: () => Promise<T>): Promise<T> {
+  try {
+    return await write();
+  } catch (error) {
+    const rejected = definitelyRejectedWrite(error);
+    meetingTap(ctx, operation, resource, rejected ? "failed" : "uncertain", rejected ? "Gmail refused it." : "Gmail didn't confirm it.");
+    throw error;
+  }
+}
+
 async function undoBooking(ctx: Context, bookingId: number, now: Date): Promise<void> {
+  const resource = `meeting_booking:${bookingId}`;
   const booking = getMeetingPendingBooking(bookingId);
   if (!booking) {
+    meetingTap(ctx, "meeting_undo", resource, "declined", "Nothing to undo.");
     await ctx.answerCallbackQuery("Nothing to undo.");
     return;
   }
   const proposal = getMeetingProposal(booking.proposal_id);
   if (booking.status !== "pending" || new Date(booking.send_at).getTime() <= now.getTime()) {
+    meetingTap(ctx, "meeting_undo", resource, "declined", "Not undone: the invite may already be going out.");
     await ctx.answerCallbackQuery();
     await ctx.reply("The invite may already be going out.", {
       reply_markup: cancelKeyboard(bookingId),
@@ -2400,6 +2452,11 @@ async function undoBooking(ctx: Context, bookingId: number, now: Date): Promise<
   const left = removal === "rejected"
     ? " The event is still on your calendar: Google Calendar refused to remove it."
     : removal === "unconfirmed" ? " I couldn't confirm the event was removed from your calendar; check it." : "";
+  // Two outcomes: the invite held back, and the event's removal by its own evidence.
+  meetingTap(ctx, "meeting_undo", resource, "completed", "Undone: the invite was not sent.");
+  meetingTap(ctx, "meeting_undo_event", `event:${booking.event_id}`,
+    removal === "rejected" ? "failed" : removal === "unconfirmed" ? "uncertain" : "completed",
+    removal === "rejected" ? "Event not removed." : removal === "unconfirmed" ? "Event removal unconfirmed." : "Event removed.");
   await ctx.answerCallbackQuery("Undone.");
   await ctx.reply(
     `Undone. Nothing was sent to ${proposal?.recipient_name ?? "them"}.${left}`,
@@ -2409,8 +2466,10 @@ async function undoBooking(ctx: Context, bookingId: number, now: Date): Promise<
 }
 
 async function cancelSentBooking(ctx: Context, bookingId: number): Promise<void> {
+  const resource = `meeting_booking:${bookingId}`;
   const booking = getMeetingPendingBooking(bookingId);
   if (!booking) {
+    meetingTap(ctx, "meeting_cancel", resource, "unchanged", "Already gone.");
     await ctx.answerCallbackQuery("Already gone.");
     return;
   }
@@ -2420,6 +2479,8 @@ async function cancelSentBooking(ctx: Context, bookingId: number): Promise<void>
     transitionMeetingPendingBooking(bookingId, "pending", "cancelled");
   }
   if (removal === "rejected" || removal === "unconfirmed") {
+    meetingTap(ctx, "meeting_cancel", resource, removal === "rejected" ? "failed" : "uncertain",
+      removal === "rejected" ? "Not cancelled: Google Calendar refused it." : "Cancellation unconfirmed.");
     await ctx.answerCallbackQuery("Not confirmed.");
     await ctx.reply(removal === "rejected"
       ? "Not cancelled: Google Calendar refused it, so the event is unchanged and they weren't told."
@@ -2431,6 +2492,8 @@ async function cancelSentBooking(ctx: Context, bookingId: number): Promise<void>
   if (proposal) {
     setMeetingProposalStatus(proposal.id, "cancelled");
   }
+  meetingTap(ctx, "meeting_cancel", resource, removal === "gone" ? "unchanged" : "completed",
+    removal === "gone" ? "Already off the calendar." : "Meeting cancelled.");
   await ctx.answerCallbackQuery("Cancelled.");
   await ctx.reply(removal === "gone" ? "That meeting was already off your calendar. Nothing was sent now." : "Meeting cancelled.");
 }

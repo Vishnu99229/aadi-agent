@@ -1,3 +1,4 @@
+import { recordTap, tapExecution } from "./outcome_records.js";
 import { discardCheckpointSaved, earlierDiscardUnsettled, beginDiscard, currentDiscardExecution, identifyDiscard, checkpointDiscard, noteDiscardException } from "./discard_evidence.js";
 import { currentExecutionScope, receiptText, textWithReceipt, wholeSpan, withEarlierReceipts, type ExecutionRef } from "./provenance.js";
 import { editPresented, present } from "./receipt_delivery.js";
@@ -67,9 +68,9 @@ import { messageTime } from "./chat_history.js";
 import {
   definitelyRejectedWrite, emailOutcomeTime, writeGmailDraft, EmailOperationError,
   currentEmailTurn, noteEmailFailure, noteEmailNotice, noteEmailTarget, oneLine, outcomeRecipient, recordEmailOutcome,
-  refuseEmail, sentOutcomeLine, trackEmailProviderWrite, type EmailFailureReason,
+  refuseEmail, sentOutcomeLine, trackEmailProviderWrite, EMAIL_FAILURE_STATE, type EmailFailureReason,
 } from "./email_outcomes.js";
-import { completed, confirmAction, failedAction, unconfirmedAction } from "./receipt.js";
+import { completed, confirmAction, failedAction, unconfirmedAction, type OutcomeState } from "./receipt.js";
 
 const PREVIEW_LIMIT = 3800;
 /** Only a draft that would not fit in one Telegram message is shortened on the card. */
@@ -367,10 +368,19 @@ function callbackMessageText(ctx: Context): string {
     : "Approval";
 }
 
-/** This tap's own execution, for a card status it just verified. */
+/** A tap on an approval card that did not do what was asked: recorded with what it
+ *  established and linked to the card, then said in the alert as before. */
+async function alertTap(ctx: Context, operation: string, actionId: number, state: OutcomeState, text: string): Promise<void> {
+  recordTap(tapExecution(ctx, `approval_${operation}`, `approval:${actionId}`, state), { state, line: text });
+  await ctx.answerCallbackQuery({ text, show_alert: true });
+}
+
+/** This tap's own execution, for a card status it just verified: recorded and linked to
+ *  the card it resolves, through the one tap route (outcome_records.ts). */
 function callbackReceipt(ctx: Context, operation: string, resource: string, state: string, executionId: string | null = null): ExecutionRef {
-  const id = ctx.callbackQuery?.id;
-  return { executionId, operation, resource, source: "callback", origin: id ? `callback:${id}` : null, state };
+  const execution: ExecutionRef = { ...tapExecution(ctx, operation, resource, state), executionId };
+  recordTap(execution, { state: "completed", line: state });
+  return execution;
 }
 
 function callbackMeta(ctx: Context) {
@@ -722,10 +732,7 @@ async function currentPendingAction(
 
   if (action) identifyDiscard(action);
   if (!action) {
-    await ctx.answerCallbackQuery({
-      text: "This approval no longer exists.",
-      show_alert: true,
-    });
+    await alertTap(ctx, "tap", actionId, "declined", "This approval no longer exists.");
     return undefined;
   }
 
@@ -737,7 +744,7 @@ async function currentPendingAction(
   }
 
   if (action.status === "superseded") {
-    await ctx.answerCallbackQuery({ text: DRAFT_REPLACED, show_alert: true });
+    await alertTap(ctx, "tap", actionId, "declined", DRAFT_REPLACED);
     return undefined;
   }
   if (action.status !== "pending") {
@@ -870,12 +877,9 @@ async function textSendVerdict(
 async function answerRecentSend(ctx: Context, action: PendingAction, shown: ReadonlySet<string>, sends: readonly RecentSend[]): Promise<void> {
   const refreshed = await postRefreshedCard(action, shown);
   const line = recentSendLine(sends);
-  await ctx.answerCallbackQuery({
-    text: refreshed.ok
-      ? `Not sent: ${line} Tap Send on the new card to send it.`
-      : `Not sent: ${line} I couldn't post a new card, so ask me to show it again.`,
-    show_alert: true,
-  }).catch(() => undefined);
+  await alertTap(ctx, "send", action.id, "declined", refreshed.ok
+    ? `Not sent: ${line} Tap Send on the new card to send it.`
+    : `Not sent: ${line} I couldn't post a new card, so ask me to show it again.`).catch(() => undefined);
 }
 
 function sendFailureText(reason: Exclude<SendOutcome, { ok: true }>["reason"], detail?: string): string {
@@ -1322,7 +1326,11 @@ async function createEvent(ctx: Context, action: PendingAction): Promise<void> {
       status_update_failed: "The event was created, but its approval status could not be updated.",
       missing_fields: "Event data is incomplete; cannot create.",
     }[outcome.reason];
-    await ctx.answerCallbackQuery({ text: message, show_alert: true });
+    // By the calendar write's evidence; an event created whose card status lags is created.
+    const state: OutcomeState = {
+      rejected: "failed", unconfirmed: "uncertain", unresolved: "declined", status_update_failed: "completed", missing_fields: "declined",
+    }[outcome.reason] as OutcomeState;
+    await alertTap(ctx, "create", action.id, state, message);
     return;
   }
   const trailer = outcome.htmlLink ? `Link: ${outcome.htmlLink}` : undefined;
@@ -1334,10 +1342,7 @@ async function createEvent(ctx: Context, action: PendingAction): Promise<void> {
 
 async function cancelEvent(ctx: Context, action: PendingAction): Promise<void> {
   if (!transitionPendingAction(action.id, "pending", "cancelled")) {
-    await ctx.answerCallbackQuery({
-      text: "Could not update the approval status.",
-      show_alert: true,
-    });
+    await alertTap(ctx, "cancel", action.id, "failed", "Could not update the approval status.");
     return;
   }
   console.log(`Approval action ${action.id}: status -> cancelled`);
@@ -1362,7 +1367,7 @@ async function sendDraft(ctx: Context, action: PendingAction): Promise<void> {
       ({ recipients, to: liveTo } = await readDraftRecipients(action.google_account, action.draft_id));
     } catch {
       console.log(`Approval action ${action.id}: send refused, draft unreadable`);
-      await ctx.answerCallbackQuery({ text: DRAFT_REREAD_FAILED, show_alert: true });
+      await alertTap(ctx, "send", action.id, "failed", DRAFT_REREAD_FAILED);
       return;
     }
   }
@@ -1388,14 +1393,12 @@ async function sendDraft(ctx: Context, action: PendingAction): Promise<void> {
   }
   if (verdict.action === "card" && verdict.newAddresses.length > 0) {
     console.log(`Approval action ${action.id}: send refused, draft has addresses the card didn't show`);
-    await ctx.answerCallbackQuery({
-      text: `Not sent: ${verdict.newAddresses.join(", ")} is on the draft now but wasn't on this card. ${
+    await alertTap(ctx, "send", action.id, "declined",
+      `Not sent: ${verdict.newAddresses.join(", ")} is on the draft now but wasn't on this card. ${
         tappedMessage !== undefined && action.telegram_message_id && action.telegram_message_id !== tappedMessage
           ? "Tap Send on the newer card."
           : "Ask me to show the card again (it will show who it goes to now), then tap Send."
-      }`,
-      show_alert: true,
-    });
+      }`);
     return;
   }
   const outcome = await performDraftSend(action, liveTo, verdict, undefined, tapAcknowledged);
@@ -1409,7 +1412,8 @@ async function sendDraft(ctx: Context, action: PendingAction): Promise<void> {
       await showSentCard(ctx, action).catch(() => undefined);
     }
     const text = outcome.reason === "superseded" ? DRAFT_REPLACED : sendFailureText(outcome.reason, outcome.detail);
-    await ctx.answerCallbackQuery({ text, show_alert: true });
+    // The same state a typed send's stop states (SEND_STOP_REASON, EMAIL_FAILURE_STATE).
+    await alertTap(ctx, "send", action.id, EMAIL_FAILURE_STATE[SEND_STOP_REASON[outcome.reason]], text);
     return;
   }
   // Gmail returned its message id and the approval is settled (performDraftSend).
@@ -2024,10 +2028,7 @@ async function discardDraft(
   const outcome = await performDraftDiscard(action);
   if (!outcome.ok) {
     if (outcome.reason === "no_draft") {
-      await ctx.answerCallbackQuery({
-        text: "This approval has no draft to discard.",
-        show_alert: true,
-      });
+      await alertTap(ctx, "discard", action.id, "declined", "This approval has no draft to discard.");
       return;
     }
     const text =
@@ -2040,10 +2041,11 @@ async function discardDraft(
           : outcome.reason === "already_sent"
             ? "That email was already delivered, so I didn't discard it."
             : "The draft was discarded, but its approval status could not be updated.";
-    await ctx.answerCallbackQuery({
-      text,
-      show_alert: true,
-    });
+    const state: OutcomeState = outcome.reason === "delete_uncertain" ? "uncertain"
+      : outcome.reason === "delete_failed" ? "failed"
+        : outcome.reason === "in_progress" || outcome.reason === "already_sent" ? "declined"
+          : "completed";
+    await alertTap(ctx, "discard", action.id, state, text);
     return;
   }
 
@@ -2067,10 +2069,7 @@ export type ApprovalOperation =
 
 async function showFullDraft(ctx: Context, action: PendingAction): Promise<void> {
   if (action.type !== "send_draft" || !action.draft_id) {
-    await ctx.answerCallbackQuery({
-      text: "That approval is not a draft.",
-      show_alert: true,
-    });
+    await alertTap(ctx, "draft", action.id, "declined", "That approval is not a draft.");
     return;
   }
   const gmail = await gmailFor(action.google_account);
@@ -2082,10 +2081,7 @@ async function showFullDraft(ctx: Context, action: PendingAction): Promise<void>
   const payload = draft.data.message?.payload;
   const body = payload ? stripSignature(plainTextBody(payload).trim()).body.trim() : "";
   if (!body) {
-    await ctx.answerCallbackQuery({
-      text: "That draft has no text.",
-      show_alert: true,
-    });
+    await alertTap(ctx, "draft", action.id, "declined", "That draft has no text.");
     return;
   }
   await ctx.answerCallbackQuery("Sending the full draft.");
@@ -2129,24 +2125,19 @@ async function processApprovalCallback(ctx: Context, operation: ApprovalOperatio
     } catch (error) {
       const errorType = error instanceof Error ? error.name : "UnknownError";
       console.error(`Approval action ${action.id}: full draft failed (${errorType})`);
-      await ctx.answerCallbackQuery({
-        text: "I couldn't load that draft.",
-        show_alert: true,
-      });
+      await alertTap(ctx, "draft", action.id, "failed", "I couldn't load that draft.");
     }
     return;
   }
 
   if (operation === "edit") {
     if (action.type !== "send_draft") {
-      await ctx.answerCallbackQuery({
-        text: "Edit only applies to drafts.",
-        show_alert: true,
-      });
+      await alertTap(ctx, "edit", action.id, "declined", "Edit only applies to drafts.");
       return;
     }
     editingActionByUser.set(config.ownerTelegramId, action.id);
     console.log(`Approval action ${action.id}: awaiting edit instructions`);
+    recordTap(tapExecution(ctx, "approval_edit", `approval:${action.id}`, "completed"), { state: "completed", line: "Waiting for your edit instructions." });
     await ctx.answerCallbackQuery("Send your edit instructions.");
     await ctx.reply("What would you like to change in this draft?");
     return;
@@ -2159,20 +2150,14 @@ async function processApprovalCallback(ctx: Context, operation: ApprovalOperatio
     action.type !== "send_draft"
   ) {
     if (operation === "discard") checkpointDiscard({ status: "refused" });
-    await ctx.answerCallbackQuery({
-      text: "That approval is for an event, not a draft.",
-      show_alert: true,
-    });
+    await alertTap(ctx, operation, action.id, "declined", "That approval is for an event, not a draft.");
     return;
   }
   if (
     (operation === "create" || operation === "cancel") &&
     action.type !== "create_event"
   ) {
-    await ctx.answerCallbackQuery({
-      text: "That approval is for a draft, not an event.",
-      show_alert: true,
-    });
+    await alertTap(ctx, operation, action.id, "declined", "That approval is for a draft, not an event.");
     return;
   }
 

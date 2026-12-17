@@ -1,4 +1,5 @@
 import { failureLine, type TurnReport, type ExecutionState } from "./turn_outcomes.js";
+import { scheduleRowStatus } from "./row_status.js";
 import type { ExecutionRecord } from "./agents/dispatch.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
@@ -12,7 +13,7 @@ import {
   type EmailRecovery, type EmailRecoveryUpdate,
 } from "./email_recovery.js";
 import { isRawPayload } from "./raw_text_guard.js";
-import { combine, declined, noteProviderAttempt, type ExecutionStatus } from "./receipt.js";
+import { combine, declined, noteProviderAttempt, type ExecutionStatus, type OutcomeState } from "./receipt.js";
 
 /**
  * Which Gmail draft one outcome line is about, and what happened to it. Presentation
@@ -530,40 +531,16 @@ export function ownerVisibleOutcomes(outcomes: readonly EmailOutcome[]): string[
   return [...new Set([...cards, ...scheduleCards, ...presentedOutcomeLines(outcomes)])];
 }
 
-/** What a schedule row's line establishes. Only a settled state is a receipt: held is
- *  waiting for him, sending and a claimed failure are unknown, a missing row is unknown. */
+/** What a schedule row's line establishes, from the one row-status mapping (row_status.ts).
+ *  Only a settled state is a receipt: held is waiting for him, sending and a claimed
+ *  failure are unknown, a missing row is unknown. */
 export function scheduleLineKind(row: ScheduledSendRecord | undefined): SpanKind {
-  if (!row) return "uncertain";
-  switch (row.status) {
-    case "sent":
-      return row.sent_message_id && row.sent_message_id !== "unknown" ? "receipt" : "uncertain";
-    case "scheduled":
-    case "cancelled":
-      return "receipt";
-    case "held":
-      return "pending";
-    case "sending":
-      return "uncertain";
-    case "failed":
-      return row.claimed_at ? "uncertain" : "failed";
-  }
+  return scheduleRowStatus(row, row ? oneLine(row.item_text) : "").kind;
 }
 
-/** A schedule can change while a reply is being composed. A held or
- * claimed row never establishes delivery, even after a Confirm tap. */
+/** His line for a scheduled email's current row: the one row-status mapping (row_status.ts). */
 export function scheduleResultLine(row: ScheduledSendRecord | undefined): string {
-  if (!row) return "I couldn't confirm the current state of that email request.";
-  const item = oneLine(row.item_text);
-  switch (row.status) {
-    case "scheduled": return `Scheduled: ${item}`;
-    case "held": return `Held for your confirmation: ${item}`;
-    case "sending": return `Sending is in progress. Delivery is still unconfirmed: ${item}`;
-    case "sent": return scheduleLineKind(row) === "receipt" ? `Sent: ${item}` : `Delivery unverified: ${item}`;
-    case "cancelled": return `Cancelled: ${item}`;
-    case "failed": return row.claimed_at
-      ? `I can't confirm whether this went out. Check Sent mail: ${item}`
-      : `Sending failed: ${item}`;
-  }
+  return scheduleRowStatus(row, row ? oneLine(row.item_text) : "").line;
 }
 
 /** One line of the report above a reply, with what it establishes. Code writes every
@@ -994,6 +971,27 @@ export class EmailOperationError extends Error {
  * plain line for the action.
  */
 const MODEL_FACING_REASONS: ReadonlySet<EmailFailureReason> = new Set(["input_needed", "draft_missing", "refused"]);
+
+/** What an email failure establishes, wherever it is observed: a tool call (dispatch) or a
+ *  tap that runs the same command (command_email). */
+export const EMAIL_FAILURE_STATE: Readonly<Record<EmailFailureReason, OutcomeState>> = {
+  write_unconfirmed: "uncertain",
+  approval_required: "pending_approval",
+  provider_rejected: "failed",
+  provider_read_failed: "failed",
+  card_not_shown: "failed",
+  input_needed: "declined",
+  choice_required: "declined",
+  not_authorized: "declined",
+  refused: "declined",
+  excluded: "declined",
+  already_handled: "declined",
+  draft_closed: "declined",
+  draft_missing: "declined",
+  message_missing: "declined",
+  write_blocked: "declined",
+  body_not_read: "declined",
+};
 
 /**
  * An email tool's stop, stated where it happens (plan step 6): its reason says what it

@@ -733,6 +733,9 @@ function toResult(task: TaskSummary, records: WorkflowSummary["records"]): Agent
     inputRequired: task.inputRequired,
     error: task.error,
     records,
+    // Whether it did what was asked (stepStatus), not only that it finished running.
+    ...(task.status ? { status: task.status } : {}),
+    ...(task.remote ? { remote: true as const } : {}),
   };
 }
 

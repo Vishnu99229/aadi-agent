@@ -1,3 +1,4 @@
+import { reportTap } from "./outcome_records.js";
 import type { gmail_v1 } from "googleapis";
 import { JOB } from "./model_settings.js";
 
@@ -429,23 +430,28 @@ export async function handleBillDuplicateCallback(
   billId: number,
 ): Promise<void> {
   await ctx.answerCallbackQuery();
+  const resource = `bill:${billId}`;
   const bill = getBill(billId);
   if (!bill) {
-    await ctx.reply("That bill is no longer available.");
+    await reportTap(ctx, "bill_duplicate", { state: "declined", line: "That bill is no longer available, so nothing changed.", resource });
     return;
   }
   if (operation === "keep") {
     markBillSuspectedDuplicate(bill.id, null);
     console.log(`Bill ${bill.id}: duplicate flag cleared (keep both)`);
-    await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
+    await reportTap(ctx, "bill_duplicate_keep", { state: "completed", line: `Kept both: bill #${bill.id} is not a duplicate.`, resource });
     return;
   }
   // Mark as duplicate: cancel this bill's reminders and set status 'ignored'.
-  cancelPendingRemindersForBill(bill.id);
-  if (transitionBillStatus(bill.id, ["upcoming", "paid"], "ignored", "duplicate")) {
-    console.log(`Bill ${bill.id}: status -> ignored (marked as duplicate)`);
-  }
-  await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
+  const cancelled = cancelPendingRemindersForBill(bill.id);
+  const changed = transitionBillStatus(bill.id, ["upcoming", "paid"], "ignored", "duplicate");
+  if (changed) console.log(`Bill ${bill.id}: status -> ignored (marked as duplicate)`);
+  const reminders = cancelled > 0 ? ` Cancelled ${cancelled} reminder${cancelled === 1 ? "" : "s"}.` : "";
+  await reportTap(ctx, "bill_duplicate_remove", changed
+    ? { state: "completed", line: `Marked bill #${bill.id} as a duplicate.${reminders}`, resource }
+    : cancelled > 0
+      ? { state: "completed", line: `Bill #${bill.id} was already closed.${reminders}`, resource }
+      : { state: "unchanged", line: `Bill #${bill.id} was already closed, so nothing changed.`, resource });
 }
 
 export async function runBillScan(api: Api): Promise<void> {
@@ -715,28 +721,30 @@ export async function handleBillCallback(
   billId: number,
 ): Promise<void> {
   await ctx.answerCallbackQuery();
+  const resource = `bill:${billId}`;
   const bill = getBill(billId);
   if (!bill || bill.status !== "upcoming") {
-    await ctx.reply("That bill is no longer actionable.");
+    await reportTap(ctx, `bill_${operation}`, { state: "declined", line: "That bill is no longer open, so nothing changed.", resource });
     return;
   }
 
   if (operation === "paid") {
-    if (transitionBillStatus(billId, "upcoming", "paid")) {
-      console.log(`Bill ${billId}: status -> paid`);
-    }
+    const changed = transitionBillStatus(billId, "upcoming", "paid");
+    if (changed) console.log(`Bill ${billId}: status -> paid`);
     const cancelled = cancelPendingRemindersForBill(billId);
     if (cancelled > 0) {
       console.log(
         `Bill ${billId}: cancelled ${cancelled} pending reminder(s)`,
       );
     }
-    await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
+    await reportTap(ctx, "bill_paid", changed
+      ? { state: "completed", line: `Marked paid: ${bill.biller}.${cancelled > 0 ? ` Its ${cancelled} reminder${cancelled === 1 ? " is" : "s are"} cancelled.` : ""}`, resource }
+      : { state: "unchanged", line: `${bill.biller} was no longer open, so nothing changed.`, resource });
     return;
   }
 
   if (operation === "ignore") {
-    applyIgnore({
+    const ignored = applyIgnore({
       entityType: "bill",
       matchKey: bill.biller,
       matchScope: "record",
@@ -745,14 +753,16 @@ export async function handleBillCallback(
       instruction: "telegram:bill-ignore",
       authRef: `telegram:callback:${billId}`,
     });
-    await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
+    await reportTap(ctx, "bill_ignore", ignored.duplicate
+      ? { state: "unchanged", line: `${bill.biller} was already ignored.`, resource }
+      : { state: "completed", line: `Ignored: ${bill.biller}.`, resource });
     return;
   }
 
   // The "Remind me" button has been removed from the keyboard; reminders
   // are scheduled on detection. This branch is now a no-op kept only to
   // satisfy the exhaustive-operation type.
-  await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
+  await reportTap(ctx, "bill_remind", { state: "unchanged", line: "Its reminders are already set.", resource });
 }
 
 export function registerBillScan(api: Api): IntervalJob {

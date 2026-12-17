@@ -1904,7 +1904,38 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_receipt_presentations_message
     ON receipt_presentations(chat_id, telegram_message_id);
+  CREATE TABLE IF NOT EXISTS outcome_records (
+    id INTEGER PRIMARY KEY,
+    source TEXT NOT NULL CHECK (source IN ('callback', 'worker')),
+    operation TEXT NOT NULL,
+    status TEXT NOT NULL,
+    resource TEXT,
+    card TEXT,
+    origin_id TEXT,
+    line TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE INDEX IF NOT EXISTS idx_outcome_records_card ON outcome_records(card);
 `);
+
+/**
+ * The outcome of a tap or a background sender, as its code stated it (outcome_records.ts):
+ * what ran, its status, the record it changed and, for a tap, the card it resolves. Audit
+ * only: losing it loses nothing he needs, and it is never read to decide anything. Rows go
+ * after 14 days.
+ */
+export function recordSideOutcome(input: {
+  source: "callback" | "worker"; operation: string; status: string; resource: string | null;
+  card: string | null; originId: string | null; line: string;
+}): void {
+  try {
+    db.prepare(`INSERT INTO outcome_records (source, operation, status, resource, card, origin_id, line) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(input.source, input.operation, input.status, input.resource, input.card, input.originId, input.line.slice(0, 300));
+    db.prepare(`DELETE FROM outcome_records WHERE created_at < datetime('now', '-14 days')`).run();
+  } catch {
+    console.error("An outcome could not be recorded.");
+  }
+}
 
 const insertMessage = db.prepare(
   "INSERT INTO messages (role, content, tool_name) VALUES (?, ?, ?)",

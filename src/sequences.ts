@@ -1,3 +1,5 @@
+import { recordTap, tapExecution } from "./outcome_records.js";
+import { sequenceRowStatus } from "./row_status.js";
 import { deliveryApi } from "./telegram_transport.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import { JOB } from "./model_settings.js";
@@ -60,7 +62,7 @@ import {
   emailCardAcknowledgement, emailProviderWrite, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget, oneLine,
   recordEmailOutcome, refuseEmail, requireWritableEmailTurn, type EmailFailureReason,
 } from "./email_outcomes.js";
-import { awaitingApproval, declined } from "./receipt.js";
+import { awaitingApproval, declined, type OutcomeState } from "./receipt.js";
 import {
   companyFromDomain,
   countManualFollowups,
@@ -565,25 +567,40 @@ export async function handleSequenceCallback(ctx: Context): Promise<void> {
   const action = match[1]!;
   const id = Number(match[2]);
   await ctx.answerCallbackQuery().catch(() => undefined);
-  const row = getSalesSequence(id);
-  if (!row || row.status !== "proposed") {
-    await ctx.editMessageReplyMarkup().catch(() => undefined);
-    return;
-  }
+  const operation = `sequence_${action}`;
+  const resource = `sales_sequence:${id}`;
+  const note = (state: OutcomeState, line: string) => recordTap(tapExecution(ctx, operation, resource, state), { state, line });
   const finish = async (text: string): Promise<void> => {
     await ctx.editMessageText(text, { reply_markup: undefined }).catch(async () => {
       await ctx.reply(text);
     });
   };
+  // A card no longer waiting changes nothing, and says what its row is now (row_status.ts).
+  const notWaiting = async (): Promise<void> => {
+    const now = getSalesSequence(id);
+    const line = now ? `Nothing changed. ${sequenceRowStatus(now, prospectLabel(now)).line}` : "Nothing changed: that sequence no longer exists.";
+    note("declined", line);
+    await finish(line);
+  };
+  const row = getSalesSequence(id);
+  if (!row || row.status !== "proposed") {
+    await notWaiting();
+    return;
+  }
 
   if (action === "no") {
-    stopProposedSalesSequence(id, SALES_SEQUENCE_DECLINED);
+    if (!stopProposedSalesSequence(id, SALES_SEQUENCE_DECLINED)) {
+      await notWaiting();
+      return;
+    }
+    note("completed", `No sequence for ${prospectLabel(row)}.`);
     await finish(`No sequence for ${prospectLabel(row)}.`);
     return;
   }
   if (action === "never") {
     addSalesDoNotContact(row.prospect_email, "owner_card");
     stopProposedSalesSequence(id, "do_not_contact");
+    note("completed", `Never again: ${prospectLabel(row)} is marked do-not-contact.`);
     await finish(`Never again: ${prospectLabel(row)} is marked do-not-contact.`);
     return;
   }
@@ -591,6 +608,7 @@ export async function handleSequenceCallback(ctx: Context): Promise<void> {
   // Each Start is bound to its own card: once a newer card replaced the settings, an
   // older card can't enrol them.
   if (match[3] !== cardVersion(row)) {
+    note("declined", "This card is out of date.");
     await finish(`This card is out of date: a newer card for ${prospectLabel(row)} replaced it. Tap Start on the newest card.`);
     return;
   }
@@ -598,16 +616,25 @@ export async function handleSequenceCallback(ctx: Context): Promise<void> {
   const outcome = await enrolProposed(id, settingsOfRow(row));
   if (!outcome.ok) {
     if (outcome.reason === "check_failed") {
+      note("failed", "I couldn't check that thread, so nothing started.");
       await ctx.reply("I couldn't check that thread, so nothing started. Tap Start again.");
       return;
     }
     if (outcome.reason === "excluded") {
+      note("declined", `Not started: ${EXCLUSION_LABELS[outcome.exclusion]}.`);
       await finish(`Not started for ${prospectLabel(row)}: ${EXCLUSION_LABELS[outcome.exclusion]}.`);
       return;
     }
-    await ctx.editMessageReplyMarkup().catch(() => undefined);
+    if (outcome.reason === "too_many") {
+      const line = `Not started for ${prospectLabel(row)}: the thread reached its follow-up limit while I was checking it.`;
+      note("declined", line);
+      await finish(line);
+      return;
+    }
+    await notWaiting();
     return;
   }
+  note("completed", `Started follow-ups for ${prospectLabel(row)}.`);
   await finish(
     row.command_key
       ? commandStartedText(outcome.row)

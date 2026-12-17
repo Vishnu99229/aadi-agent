@@ -1,3 +1,4 @@
+import { reportTap } from "./outcome_records.js";
 import { addressesFromReference } from "./email_references.js";
 import { JOB, NoModelError } from "./model_settings.js";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -674,20 +675,24 @@ export async function handleDocumentCallback(
   documentId: number,
 ): Promise<void> {
   await ctx.answerCallbackQuery();
+  const resource = `document:${documentId}`;
   const document = getDocument(documentId);
   if (!document) {
-    await ctx.reply("That document is no longer available.");
+    await reportTap(ctx, `document_${operation}`, { state: "declined", line: "That document is no longer available, so nothing changed.", resource });
     return;
   }
 
   if (operation === "skip") {
+    const had = !!document.pending_action_items;
     clearDocumentPendingTasks(documentId);
-    await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
+    await reportTap(ctx, "document_skip", had
+      ? { state: "completed", line: "Skipped: no tasks added from this document.", resource }
+      : { state: "unchanged", line: "Nothing was waiting from this document.", resource });
     return;
   }
 
   if (!document.pending_action_items) {
-    await ctx.reply("No pending action items for that document.");
+    await reportTap(ctx, "document_tasks", { state: "unchanged", line: "No pending action items for that document, so nothing was added.", resource });
     return;
   }
 
@@ -701,10 +706,9 @@ export async function handleDocumentCallback(
     console.log(`Task ${task.id}: status -> open`);
   }
   clearDocumentPendingTasks(documentId);
-  await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
-  await ctx.reply(
-    `Added ${created.length} task(s): ${created.map((id) => `#${id}`).join(", ")}.`,
-  );
+  await reportTap(ctx, "document_tasks", created.length
+    ? { state: "completed", line: `Added ${created.length} task(s): ${created.map((id) => `#${id}`).join(", ")}.`, resource }
+    : { state: "unchanged", line: "No action items to add, so nothing was added.", resource });
 }
 
 export function startDocumentExpirySweep(): NodeJS.Timeout {

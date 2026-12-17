@@ -45,6 +45,9 @@ export interface ExecutionRef {
   origin: string | null;
   /** The record state the span was read from, when the span reports a state. */
   state?: string;
+  /** For a tap: the card it resolves (telegram:<chat>:<message>), which links the tap's
+   *  record to the record of the call that posted the card (outcome_records.ts). */
+  card?: string;
 }
 
 export interface ReplySpan {
@@ -252,11 +255,13 @@ export function restoreExecutionRef(value: unknown): ExecutionRef | undefined {
   if (typeof ref !== "object" || ref === null) return undefined;
   if (!nullableString(ref.executionId) || typeof ref.operation !== "string" || !nullableString(ref.resource) ||
     typeof ref.source !== "string" || !SOURCES.has(ref.source) || !nullableString(ref.origin) ||
-    (ref.state !== undefined && typeof ref.state !== "string")) return undefined;
+    (ref.state !== undefined && typeof ref.state !== "string") ||
+    (ref.card !== undefined && typeof ref.card !== "string")) return undefined;
   return {
     executionId: ref.executionId, operation: ref.operation, resource: ref.resource,
     source: ref.source as ExecutionRef["source"], origin: ref.origin,
     ...(ref.state !== undefined ? { state: ref.state as string } : {}),
+    ...(ref.card !== undefined ? { card: ref.card as string } : {}),
   };
 }
 

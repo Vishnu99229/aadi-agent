@@ -1,3 +1,6 @@
+import { recordTap, recordWorker, tapExecution } from "./outcome_records.js";
+import { scheduleRowStatus } from "./row_status.js";
+import type { OutcomeState } from "./receipt.js";
 import { InlineKeyboard, type Context } from "grammy";
 import { externalWritesOpen } from "./lifecycle.js";
 import {
@@ -369,6 +372,7 @@ export async function runScheduledSendTick(now = new Date()): Promise<void> {
   for (const row of listScheduledSendsWithClosedTask()) {
     if (transitionScheduledSend(row.id, ["scheduled", "held"], "cancelled")) {
       console.log(`Scheduled send ${row.id}: status -> cancelled reason=task_closed`);
+      recordScheduleRow(row.id);
       await tell(`Cancelled, nothing was sent: ${row.item_text}\nIts task was closed.`);
     }
   }
@@ -376,6 +380,7 @@ export async function runScheduledSendTick(now = new Date()): Promise<void> {
   for (const row of listStaleScheduledSends(cutoff)) {
     if (transitionScheduledSend(row.id, ["sending"], "failed")) {
       console.log(`Scheduled send ${row.id}: status -> failed reason=unconfirmed`);
+      recordScheduleRow(row.id);
       await tell(`I can't confirm this went out, and I won't resend it. Check your Sent mail: ${row.item_text}`);
     }
   }
@@ -395,7 +400,20 @@ export async function runScheduledSendTick(now = new Date()): Promise<void> {
         retryScheduledSend(row.id, new Date(now.getTime() + RETRY_AFTER_MS).toISOString());
       }
     }
+    recordScheduleRow(row.id);
   }
+}
+
+/** What one due schedule's row says after this tick, as the worker's record (row_status.ts).
+ *  Still scheduled (a retry, a hold, a newer version) is recorded as unchanged. */
+function recordScheduleRow(id: number): void {
+  const now = getScheduledSend(id);
+  const status = scheduleRowStatus(now, "");
+  recordWorker("fire_scheduled_send", {
+    state: status.state === "waiting" ? "unchanged" : status.outcome,
+    line: scheduleResultLine(now),
+    resource: `scheduled_send:${id}`,
+  });
 }
 
 function cancelRow(row: ScheduledSendRecord, onCancelled?: () => void): boolean {
@@ -714,10 +732,23 @@ export async function handleScheduledSendsCommand(ctx: Context): Promise<void> {
 }
 
 /** The Cancel button, and the buttons on a held send. */
-/** This tap's change to one schedule row, when the conditional update made it. */
+/** This tap's change to one schedule row, when the conditional update made it: recorded
+ *  and linked to the card it resolves, through the one tap route (outcome_records.ts). */
 function tapReceipt(ctx: Context, operation: string, id: number, state: string): ExecutionRef {
-  const tap = ctx.callbackQuery?.id;
-  return { executionId: null, operation, resource: `scheduled_send:${id}`, source: "callback", origin: tap ? `callback:${tap}` : null, state };
+  const execution = tapExecution(ctx, operation, `scheduled_send:${id}`, state);
+  recordTap(execution, { state: "completed", line: state });
+  return execution;
+}
+
+/** A schedule tap that changed nothing, or whose result its row now states. */
+function noteScheduleTap(ctx: Context, operation: string, id: number | null, state: OutcomeState, line: string): void {
+  recordTap(tapExecution(ctx, operation, id === null ? null : `scheduled_send:${id}`, state), { state, line });
+}
+
+/** What a schedule row says now, as a tap's record (row_status.ts). */
+function noteScheduleRow(ctx: Context, operation: string, id: number): void {
+  const row = getScheduledSend(id);
+  noteScheduleTap(ctx, operation, id, scheduleRowStatus(row, "").outcome, scheduleResultLine(row));
 }
 
 /** Edits the tapped card. A receipt span is formatted (receipt_delivery.ts); the rest is plain. */
@@ -741,6 +772,7 @@ export async function handleScheduledSendCallback(ctx: Context): Promise<void> {
     const heading = cancelled
       ? `Cancelled: ${row!.item_text}`
       : `No change. ${scheduleResultLine(row && getScheduledSend(row.id))}`;
+    if (!cancelled) noteScheduleTap(ctx, "cancel_scheduled_send", row?.id ?? null, "declined", heading);
     const text = after.keyboard ? `${heading}\n\n${after.text}` : heading;
     // Only this tap's own conditional cancellation is a receipt; "No change" is not.
     const composed = cancelled
@@ -755,6 +787,7 @@ export async function handleScheduledSendCallback(ctx: Context): Promise<void> {
   if (confirm) {
     const held = getScheduledSend(Number(confirm[1]));
     if (!held || held.status !== "held") {
+      noteScheduleTap(ctx, "confirm_scheduled_send", held?.id ?? null, "declined", scheduleResultLine(held));
       await ctx.editMessageText(scheduleResultLine(held), { reply_markup: undefined }).catch(() => undefined);
       return;
     }
@@ -767,6 +800,7 @@ export async function handleScheduledSendCallback(ctx: Context): Promise<void> {
     if (!confirm[2] || confirm[2] !== recipientFingerprint(everyone) || beyondCard) {
       // The people changed after that card: nothing is confirmed. A fresh card shows who now.
       console.log(`Scheduled send ${held.id}: confirm refused, recipients changed since the card`);
+      noteScheduleTap(ctx, "confirm_scheduled_send", held.id, "declined", "Held: the recipients changed. This tap didn't confirm the new recipients.");
       await ctx
         .editMessageText("Held: the recipients changed. This tap didn't confirm the new recipients.", { reply_markup: undefined })
         .catch(() => undefined);
@@ -788,6 +822,7 @@ export async function handleScheduledSendCallback(ctx: Context): Promise<void> {
     delete request.recentSendsConfirmed;
     request.everScheduled = true;
     if (!releaseHeldScheduledSend(held.id, JSON.stringify(request), held.request)) {
+      noteScheduleTap(ctx, "confirm_scheduled_send", held.id, "declined", `This tap made no change. ${scheduleResultLine(getScheduledSend(held.id))}`);
       await ctx.editMessageText(`This tap made no change. ${scheduleResultLine(getScheduledSend(held.id))}`, { reply_markup: undefined }).catch(() => undefined);
       return;
     }
@@ -795,6 +830,7 @@ export async function handleScheduledSendCallback(ctx: Context): Promise<void> {
     // The row as it is now, after this tap released it: a receipt only for a settled state.
     const now = getScheduledSend(held.id);
     const line = scheduleResultLine(now);
+    if (scheduleLineKind(now) !== "receipt") noteScheduleRow(ctx, "confirm_scheduled_send", held.id);
     await editTappedCard(ctx, scheduleLineKind(now) === "receipt" && now
       ? receiptText(line, tapReceipt(ctx, "confirm_scheduled_send", held.id, now.status))
       : { text: line, spans: wholeSpan(line, "code") }, undefined).catch(() => undefined);
@@ -812,6 +848,7 @@ export async function handleScheduledSendCallback(ctx: Context): Promise<void> {
   const pick = /^cmdsend:hold:(\d+):(\d+):(\d+)$/.exec(data);
   const row = pick ? getScheduledSend(Number(pick[1])) : undefined;
   if (!pick || !row || row.status !== "held") {
+    noteScheduleTap(ctx, "pick_scheduled_recipient", row?.id ?? null, "declined", "That's already been handled.");
     await ctx.editMessageText("That's already been handled.", { reply_markup: undefined }).catch(() => undefined);
     return;
   }
@@ -819,6 +856,7 @@ export async function handleScheduledSendCallback(ctx: Context): Promise<void> {
   const slot = [...request.to, ...request.cc][Number(pick[2])];
   const picked = slot?.options?.[Number(pick[3])];
   if (!slot || !picked) {
+    noteScheduleTap(ctx, "pick_scheduled_recipient", row.id, "declined", "That's already been handled.");
     await ctx.editMessageText("That's already been handled.", { reply_markup: undefined }).catch(() => undefined);
     return;
   }
@@ -828,6 +866,7 @@ export async function handleScheduledSendCallback(ctx: Context): Promise<void> {
   request.everScheduled = true;
   // One tap wins: a double tap finds it no longer held.
   if (!releaseHeldScheduledSend(row.id, JSON.stringify(request))) {
+    noteScheduleTap(ctx, "pick_scheduled_recipient", row.id, "declined", "That's already been handled.");
     await ctx.editMessageText("That's already been handled.", { reply_markup: undefined }).catch(() => undefined);
     return;
   }
@@ -840,6 +879,8 @@ export async function handleScheduledSendCallback(ctx: Context): Promise<void> {
     console.error(`Scheduled send ${row.id}: fire after tap failed (${errorType})`);
     await ctx.reply(scheduleResultLine(getScheduledSend(row.id)));
   }
+  // What the send established, from its row as it is now.
+  noteScheduleRow(ctx, "pick_scheduled_recipient", row.id);
 }
 
 export function registerScheduledSends(): IntervalJob | undefined {
