@@ -2,7 +2,7 @@ import { Resolver } from "node:dns/promises";
 import type { gmail_v1 } from "googleapis";
 import { listCanonicalContacts, listDocuments, listSequenceProspects, type CanonicalContactRow } from "./db.js";
 import { isSelfEmail } from "./mom_logic.js";
-import { parseAddressList } from "./mail_helpers.js";
+import { parseWrittenAddressList } from "./address_list.js";
 import { assertTestSeam } from "./test_seam.js";
 
 /** Generic mailboxes. A greeting may not treat the local part as a person's name. */
@@ -170,12 +170,13 @@ export function ocrTextForAddress(email: string): string | undefined {
   return undefined;
 }
 
-/** Display name on a From header whose address is the reply's To. Later headers win. */
+/** Display name on a From header whose address is the reply's To. Later headers win, but only
+ *  a name the header wrote: a bare address gives none, so it can't replace one. */
 export function fromNameForAddress(fromHeaders: readonly string[], toEmail: string): string | undefined {
   const want = toEmail.toLowerCase();
   let found: string | undefined;
   for (const header of fromHeaders) {
-    for (const mailbox of parseAddressList(header)) {
+    for (const mailbox of parseWrittenAddressList(header)) {
       if (mailbox.email !== want) {
         continue;
       }
@@ -575,7 +576,8 @@ export function composeGreeting(
  * Names the thread's own headers give addresses, from messages that aren't drafts: each
  * sender's display name for its own address, and the To and Cc names on mail others sent.
  * Names on mail from his own mailbox were written on his side, possibly by Aadi, so they
- * aren't evidence of who an address is.
+ * aren't evidence of who an address is. A bare address gives no name: one the parser made
+ * from it would be no record, and could read as a second person beside the header's own.
  */
 export function headerIdentityNames(messages: readonly { from: string; to: string; cc: string }[]): Map<string, string[]> {
   const names = new Map<string, string[]>();
@@ -586,10 +588,10 @@ export function headerIdentityNames(messages: readonly { from: string; to: strin
     names.set(email, [...new Set([...(names.get(email) ?? []), name])]);
   };
   for (const message of messages) {
-    const senders = parseAddressList(message.from);
+    const senders = parseWrittenAddressList(message.from);
     senders.forEach(add);
     if (senders.length > 0 && senders.every((box) => !isSelfEmail(box.email))) {
-      [...parseAddressList(message.to), ...parseAddressList(message.cc)].forEach(add);
+      [...parseWrittenAddressList(message.to), ...parseWrittenAddressList(message.cc)].forEach(add);
     }
   }
   return names;

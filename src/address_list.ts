@@ -6,8 +6,9 @@ export interface ParsedMailbox {
 const MAILBOXES =
   /(?:"([^"]+)"|([^,<>]+?))?\s*<([^>]+)>|([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})/gi;
 
-/** Every address in `raw`, once each, with the name `unquotedName` reads from the text before it. */
-function mailboxes(raw: string, unquotedName: (before: string) => string): ParsedMailbox[] {
+/** Every address in `raw`, once each, with the name `unquotedName` reads from the text before it.
+ *  Without a written name, `fill` makes one from the address; otherwise the name is "". */
+function mailboxes(raw: string, unquotedName: (before: string) => string, fill = true): ParsedMailbox[] {
   const results: ParsedMailbox[] = [];
   const seen = new Set<string>();
   for (const match of raw.matchAll(MAILBOXES)) {
@@ -17,16 +18,29 @@ function mailboxes(raw: string, unquotedName: (before: string) => string): Parse
     }
     seen.add(email);
     const name = match[1]?.trim() || unquotedName(match[2]?.trim() ?? "");
-    results.push({ name: displayName(name, email), email });
+    results.push({ name: displayName(name, email, fill), email });
   }
   return results;
 }
 
 /** Parse actual mailbox addresses, excluding address-like text in display names. */
 export function parseAddressList(raw: string): ParsedMailbox[] {
-  // A header continues on the next line only when that line is indented. Any other line
-  // break ends what came before it, so it is never part of the name.
-  return mailboxes(raw, (before) => lastLine(before.replace(/\r?\n(?=[ \t])/g, " ")));
+  return mailboxes(raw, headerName);
+}
+
+/**
+ * The same mailboxes with only the display names the header itself wrote: "" for a bare
+ * address, never a name made from it. For telling who an address is, where a made-up name
+ * would count as a second record of the person.
+ */
+export function parseWrittenAddressList(raw: string): ParsedMailbox[] {
+  return mailboxes(raw, headerName, false);
+}
+
+/** A header continues on the next line only when that line is indented. Any other line
+ *  break ends what came before it, so it is never part of the name. */
+function headerName(before: string): string {
+  return lastLine(before.replace(/\r?\n(?=[ \t])/g, " "));
 }
 
 /**
@@ -91,10 +105,13 @@ function localPart(email: string): string {
   return email.split("@")[0] ?? "";
 }
 
-function displayName(rawName: string, email: string): string {
+function displayName(rawName: string, email: string, fill = true): string {
   const cleaned = rawName.replace(/^['"]|['"]$/g, "").trim();
   if (cleaned && !cleaned.includes("@")) {
     return cleaned.replace(/\s+/g, " ");
+  }
+  if (!fill) {
+    return "";
   }
   return localPart(email)
     .split(/[._-]+/)
