@@ -161,6 +161,7 @@ Each email must introduce a new reason for the prospect to engage. Use SEQUENCE 
 - Make every follow-up distinct, creative and relevant. Never repeat the same pitch.
 - Write like an experienced technology business development professional, not an automated sales bot.
 - Keep each email between 60 and 120 words.
+- Open with "Hi <first name>,": the RECIPIENT's first name, or when RECIPIENT is only an address, the first name it plainly shows (Priya for priya@…, Rahul for rahul.sharma@…); a shared mailbox (sales@, info@) or an address that shows no name gets "Hi,".
 - Use compelling but natural subject lines that stay a Re: of the original thread subject.
 - Be conversational, commercially aware and confident.
 - Avoid generic openings such as "Just following up", "Gentle reminder" or "Hope you are doing well".

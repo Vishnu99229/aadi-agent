@@ -2,7 +2,7 @@ import { Resolver } from "node:dns/promises";
 import type { gmail_v1 } from "googleapis";
 import { listCanonicalContacts, listDocuments, listSequenceProspects, type CanonicalContactRow } from "./db.js";
 import { isSelfEmail } from "./mom_logic.js";
-import { parseAddressList } from "./mail_helpers.js";
+import { parseWrittenAddressList } from "./address_list.js";
 import { assertTestSeam } from "./test_seam.js";
 
 /** Generic mailboxes. A greeting may not treat the local part as a person's name. */
@@ -143,13 +143,11 @@ export function neutralGreeting(email: string, ocrText?: string): string {
 
 function usableContactName(name: string | undefined, email: string): string | undefined {
   const clean = name?.trim() ?? "";
-  const local = email.split("@")[0]?.toLowerCase() ?? "";
   if (
     !clean ||
     clean.includes("@") ||
     clean.toLowerCase() === email.toLowerCase() ||
-    GENERIC_LOCAL.has(clean.toLowerCase()) ||
-    clean.toLowerCase() === local
+    GENERIC_LOCAL.has(clean.toLowerCase())
   ) {
     return undefined;
   }
@@ -172,12 +170,13 @@ export function ocrTextForAddress(email: string): string | undefined {
   return undefined;
 }
 
-/** Display name on a From header whose address is the reply's To. Later headers win. */
+/** Display name on a From header whose address is the reply's To. Later headers win, but only
+ *  a name the header wrote: a bare address gives none, so it can't replace one. */
 export function fromNameForAddress(fromHeaders: readonly string[], toEmail: string): string | undefined {
   const want = toEmail.toLowerCase();
   let found: string | undefined;
   for (const header of fromHeaders) {
-    for (const mailbox of parseAddressList(header)) {
+    for (const mailbox of parseWrittenAddressList(header)) {
       if (mailbox.email !== want) {
         continue;
       }
@@ -258,8 +257,13 @@ export function contactNamesForAddress(email: string): { confirmed: string[]; re
 // be on a record for that exact address: a contact he confirmed (which comes first), or else
 // a contact named by Gmail, the calendar or an account, a sequence prospect, or the thread's
 // own headers. Documents give no names: OCR text holds no stated tie between a name and an
-// address, and a line near an address is not one. Records that disagree give no name. Then
-// the greeting is neutral, unless he dictated it word for word (requested_greeting).
+// address, and a line near an address is not one. Records that disagree give no name.
+//
+// When no record names the address, the model may greet by the first name the address
+// itself shows ("Priya" for priya@…, "Rahul" for rahul.sharma@…): which name that is, is
+// its reading, and code checks only that the name opens the address (addressShowsName) and
+// that it isn't a shared mailbox. Otherwise the greeting is neutral, unless he dictated it
+// word for word (requested_greeting).
 
 /** The model's claim: greet the person at this address by this name. */
 export interface RecipientNameClaim {
@@ -270,7 +274,7 @@ export interface RecipientNameClaim {
 export const recipientNamesField = {
   type: "array",
   description:
-    "Each person the greeting names: their exact address from this email's To or Cc and the name a record for that address gives (the thread, a confirmed contact, Gmail, calendar, an account or a sequence), never a name from the topic, a forwarded message or someone else he mentioned. Code drops any other name and the greeting turns neutral. Omit when unsure; a dictated opening line goes in requested_greeting.",
+    "Each person the greeting names: their exact address from this email's To or Cc and the name a record for that address gives (the thread, a confirmed contact, Gmail, calendar, an account or a sequence), or else the first name the address itself plainly shows (Priya for priya@…, Rahul for rahul.sharma@…; none for sales@ or info@); never a name from the topic, a forwarded message or someone else he mentioned. Code drops any other name and the greeting turns neutral. Omit when unsure; a dictated opening line goes in requested_greeting.",
   items: {
     type: "object",
     properties: {
@@ -324,6 +328,8 @@ interface VerifiedRecipient {
   names: string[];
   /** The name to greet with: a verified claim as given, else a record's first name. */
   greet?: string;
+  /** No record names this address, and none disagree: a name it shows may greet them. */
+  unrecorded: boolean;
 }
 
 function folded(text: string): string {
@@ -360,12 +366,26 @@ function recordNames(email: string, headerNames?: ReadonlyMap<string, readonly s
   return agreed([...contacts.recorded, prospectNameForAddress(email), ...(headerNames?.get(email) ?? [])]);
 }
 
+/**
+ * Whether the address itself shows this name: it opens the address's local part ("Priya"
+ * for priya@…, "Rahul" for rahul.sharma@…) and the address isn't a shared mailbox (sales@,
+ * info@). Which name an address shows is the model's reading; this only keeps a name from
+ * the topic, a memory or someone else off an address it isn't in.
+ */
+function addressShowsName(name: string, email: string): boolean {
+  const letters = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+  const local = email.split("@")[0]?.toLowerCase() ?? "";
+  const wanted = letters(name);
+  return wanted.length >= 2 && !GENERIC_LOCAL.has(local.split(/[._+-]/)[0] ?? "") && letters(local).startsWith(wanted);
+}
+
 function recipientsOf(evidence: GreetingEvidence): { recipients: VerifiedRecipient[]; rejected: string[] } {
   const addresses = [...new Set([...evidence.to, ...evidence.cc].map((email) => email.trim().toLowerCase()).filter(Boolean))];
   const records = new Map(addresses.map((email) => [email, recordNames(email, evidence.headerNames)]));
   const recipients: VerifiedRecipient[] = addresses.map((email) => {
-    const names = [...records.get(email)!.names];
-    return { email, names, ...(names[0] ? { greet: names[0].split(" ")[0]! } : {}) };
+    const record = records.get(email)!;
+    const names = [...record.names];
+    return { email, names, unrecorded: names.length === 0 && !record.conflict, ...(names[0] ? { greet: names[0].split(" ")[0]! } : {}) };
   });
   const rejected: string[] = [];
   for (const claim of evidence.claims ?? []) {
@@ -379,7 +399,14 @@ function recipientsOf(evidence: GreetingEvidence): { recipients: VerifiedRecipie
     } else if (record?.conflict) {
       rejected.push(`${claim.name}: the records for ${claim.email} disagree (${record.conflict})`);
     } else if (known.length === 0) {
-      rejected.push(`${claim.name}: no contact, thread or other record names ${claim.email}`);
+      // No record: the first name the address shows, greeted as the model read it.
+      const first = claim.name.trim().split(/\s+/)[0]!;
+      if (addressShowsName(first, claim.email)) {
+        if (!nameMatches(first, recipient.names)) recipient.names.unshift(first);
+        recipient.greet = first;
+      } else {
+        rejected.push(`${claim.name}: no record names ${claim.email}, and the address doesn't show that name`);
+      }
     } else if (!nameMatches(claim.name, known)) {
       rejected.push(`${claim.name}: ${claim.email} is ${known.join(" / ")} in the records`);
     } else {
@@ -448,6 +475,8 @@ function checkLine(current: string, evidence: GreetingEvidence, structured: bool
     return { ok: true, rejected };
   }
   const names = [...recipients.flatMap((item) => item.names), ...(evidence.keptNames ?? [])];
+  // A recipient no record names may be greeted by the name their own address shows.
+  const shown = (part: string) => recipients.some((item) => item.unrecorded && addressShowsName(part, item.email));
   const companies = recipients.map((item) => folded(companyLabel(item.email, ocrTextForAddress(item.email)))).filter(Boolean);
   const unverified = rest.split(/\s*(?:,|&|\band\b)\s*/i).filter(Boolean).filter((part) => {
     const want = folded(part);
@@ -458,7 +487,7 @@ function checkLine(current: string, evidence: GreetingEvidence, structured: bool
       const team = want.slice(0, -" team".length).trim();
       return !companies.includes(team) && !nameMatches(team, names);
     }
-    return !nameMatches(part, names);
+    return !nameMatches(part, names) && !shown(part);
   });
   if (unverified.length === 0) {
     return { ok: true, rejected };
@@ -547,7 +576,8 @@ export function composeGreeting(
  * Names the thread's own headers give addresses, from messages that aren't drafts: each
  * sender's display name for its own address, and the To and Cc names on mail others sent.
  * Names on mail from his own mailbox were written on his side, possibly by Aadi, so they
- * aren't evidence of who an address is.
+ * aren't evidence of who an address is. A bare address gives no name: one the parser made
+ * from it would be no record, and could read as a second person beside the header's own.
  */
 export function headerIdentityNames(messages: readonly { from: string; to: string; cc: string }[]): Map<string, string[]> {
   const names = new Map<string, string[]>();
@@ -558,10 +588,10 @@ export function headerIdentityNames(messages: readonly { from: string; to: strin
     names.set(email, [...new Set([...(names.get(email) ?? []), name])]);
   };
   for (const message of messages) {
-    const senders = parseAddressList(message.from);
+    const senders = parseWrittenAddressList(message.from);
     senders.forEach(add);
     if (senders.length > 0 && senders.every((box) => !isSelfEmail(box.email))) {
-      [...parseAddressList(message.to), ...parseAddressList(message.cc)].forEach(add);
+      [...parseWrittenAddressList(message.to), ...parseWrittenAddressList(message.cc)].forEach(add);
     }
   }
   return names;
