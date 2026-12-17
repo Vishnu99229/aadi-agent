@@ -7,7 +7,8 @@
  * formatting. Model-written text is always plain: no parse mode is ever sent, and a
  * blockquote entity that this module did not create is removed before it reaches Telegram.
  *
- * Pure: no database, no Telegram client. Persistence and historical attribution are in db.ts.
+ * Pure: no database, no Telegram client. Persistence is in db.ts. Nothing here is read
+ * back into model context.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { MessageEntity } from "grammy/types";
@@ -45,9 +46,6 @@ export interface ExecutionRef {
   origin: string | null;
   /** The record state the span was read from, when the span reports a state. */
   state?: string;
-  /** For a tap: the card it resolves (telegram:<chat>:<message>), which links the tap's
-   *  record to the record of the call that posted the card (outcome_records.ts). */
-  card?: string;
 }
 
 export interface ReplySpan {
@@ -59,8 +57,6 @@ export interface ReplySpan {
 }
 
 export interface ComposedText {
-  /** A runtime-owned first line. Its emphasis does not grant receipt status. */
-  statusLength?: number;
   text: string;
   spans: ReplySpan[];
 }
@@ -200,10 +196,6 @@ export function receiptEntities(composed: ComposedText): MessageEntity[] {
     }
   }
   const entities: MessageEntity[] = [];
-  const first = composed.spans[0];
-  if (composed.statusLength && first?.origin === "code" && !isReceiptSpan(first) && composed.statusLength <= first.length) {
-    entities.push({ type: "bold", offset: 0, length: composed.statusLength });
-  }
   for (const block of blocks) {
     let { start, end } = block;
     while (start < end && isSpace(text.charCodeAt(start))) start += 1;
@@ -231,11 +223,11 @@ export function restoreReceiptEntities(value: unknown, text: string): MessageEnt
   const out: MessageEntity[] = [];
   for (const item of value) {
     const entity = item as { type?: unknown; offset?: unknown; length?: unknown };
-    if (entity?.type !== "blockquote" && entity?.type !== "bold") continue;
+    if (entity?.type !== "blockquote") continue;
     const offset = Number(entity.offset);
     const length = Number(entity.length);
     if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length <= 0 || offset + length > text.length) continue;
-    out.push({ type: entity.type, offset, length });
+    out.push({ type: "blockquote", offset, length });
   }
   return approve(out);
 }
@@ -255,13 +247,11 @@ export function restoreExecutionRef(value: unknown): ExecutionRef | undefined {
   if (typeof ref !== "object" || ref === null) return undefined;
   if (!nullableString(ref.executionId) || typeof ref.operation !== "string" || !nullableString(ref.resource) ||
     typeof ref.source !== "string" || !SOURCES.has(ref.source) || !nullableString(ref.origin) ||
-    (ref.state !== undefined && typeof ref.state !== "string") ||
-    (ref.card !== undefined && typeof ref.card !== "string")) return undefined;
+    (ref.state !== undefined && typeof ref.state !== "string")) return undefined;
   return {
     executionId: ref.executionId, operation: ref.operation, resource: ref.resource,
     source: ref.source as ExecutionRef["source"], origin: ref.origin,
     ...(ref.state !== undefined ? { state: ref.state as string } : {}),
-    ...(ref.card !== undefined ? { card: ref.card as string } : {}),
   };
 }
 

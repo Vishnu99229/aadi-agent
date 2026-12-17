@@ -12,7 +12,6 @@ import {
 } from "./email_outcomes.js";
 import type { ToolTurn } from "./tools/index.js";
 import { failureLine } from "./turn_outcomes.js";
-import type { ExecutionStatus } from "./receipt.js";
 
 /** @deprecated Prefer EmailExecutionTarget. */
 export type EmailExecutionRecord = EmailExecutionTarget;
@@ -66,7 +65,7 @@ export function recordEmailRecovery(journal: EmailTurnOutcomes, update: EmailRec
 }
 
 /**
- * Argument-dedupe key used by dispatch (inflight and its one reuse map).
+ * Argument-dedupe key used by dispatch (inflight / doneCalls / emailFailures).
  * Not the recovery identity — each dispatch allocates a turn-wide execution id.
  */
 export function emailWriteDedupeKey(tool: string, input: unknown): string {
@@ -345,16 +344,41 @@ function commandRecord(account: GoogleAccountId, turn: ToolTurn) {
     } | undefined;
 }
 
+/** Reads the fixed wording of tools that still return plain replies, never the owner's words. */
+function legacyFailure(message: string): EmailFailureReason | undefined {
+  if (/^(?:\{|Sent (?:to|the draft)|Draft created|Draft saved|Scheduled:|Start card sent|Started |Enrolled )/i.test(message)) return undefined;
+  if (/only Vishnu|only your own|didn't come straight|forwarded|can't confirm a send|only allowed after.*approval/i.test(message)) return "not_authorized";
+  if (/not confirmed|didn't confirm|already being (?:sent|processed)|may or may not|(?:still|already) going out/i.test(message)) return "write_unconfirmed";
+  if (/^(?:New address:|Ready to schedule)|waiting on your Confirm|Tap Send|Tap Confirm/i.test(message)) return "approval_required";
+  if (/already (?:handled|started|sent)|not (?:sent|scheduled) again/i.test(message)) return "already_handled";
+  if (/draft was replaced|already went out|draft was never sent|cancelled|superseded/i.test(message)) return "draft_closed";
+  if (/couldn't (?:re-read|read|check)|couldn't write the email|no email to |couldn't find/i.test(message)) return "provider_read_failed";
+  if (/No draft is waiting|draft_id is not in|missing.*draft/i.test(message)) return "draft_missing";
+  if (/Which |more than one|matches several/i.test(message)) return "choice_required";
+  if (/^Not started for |caps follow-ups|only run from your work mailbox|more than \d+ emails/i.test(message)) return "excluded";
+  if (/\b(?:pass|give me|say who|who should|what it should say|give the|ask him|must be|specify)\b/i.test(message)) return "input_needed";
+  if (/nothing (?:has |is )?|no follow-ups|no card sent|one person per message|not in the pending set/i.test(message)) return "refused";
+  return "refused";
+}
+
 /**
- * What he is shown for a stopped email write, from what the stop stated (refuseEmail,
- * EmailOperationError): its owner text, else its message as written, unless that is
- * written for the model. A call that threw without stating one gets a plain line for
- * the action, as does a stop written for the model. Never read from the tool's text.
+ * Failure reasons whose plain-text tool results are written for the model (an argument to
+ * pass, a draft id it got wrong, another tool to use), not for him. He is shown a plain
+ * line for these; the model still gets the tool's own text.
  */
-function ownerMessage(tool: string, reason: EmailFailureReason, failure?: EmailOperationError): string {
-  if (failure?.ownerText) return failure.ownerText;
-  if (failure && !failure.forModel) return failure.message;
-  return failureLine({ name: tool, effect: "external", status: reason === "write_unconfirmed" ? "uncertain" : "declined" })
+const MODEL_FACING_REASONS: ReadonlySet<EmailFailureReason> = new Set(["input_needed", "draft_missing", "refused"]);
+
+/**
+ * What he is shown for a failed email write. A designed EmailOperationError: its owner text
+ * when it has one (its message is then written for the model), else its message as written.
+ * Otherwise the tool's own text, except when it is a crash (the dispatcher's
+ * "Tool failed: <exception>") or written for the model: then a plain line for the action.
+ */
+function ownerMessage(tool: string, reason: EmailFailureReason, content: string, failure?: EmailOperationError, isError?: boolean): string {
+  if (failure) return failure.ownerText ?? failure.message;
+  const crashed = Boolean(isError) && content.startsWith("Tool failed:");
+  if (!crashed && !MODEL_FACING_REASONS.has(reason) && content.trim()) return content;
+  return failureLine({ name: tool, effect: "external", status: reason === "write_unconfirmed" ? "uncertain" : "refused" })
     ?? "A change I tried didn't go through.";
 }
 
@@ -364,19 +388,16 @@ export function emailRecoveryFor(
   turn: ToolTurn,
   content: string,
   failure?: EmailOperationError,
-  /** The call's record status, when it threw without stating a stop: what the throw established. */
-  thrown?: ExecutionStatus,
+  isError?: boolean,
   resolved?: EmailExecutionTarget["resolved"],
 ): EmailRecovery | undefined {
   if (!hasEmailRecovery(tool)) return undefined;
-  // What the call stated where it stopped; a throw that stated nothing is classified by
-  // its evidence (dispatch.thrownState), never by its words.
-  const reason = failure?.reason ?? (thrown === undefined ? undefined : thrown === "uncertain" ? "write_unconfirmed" : "refused");
+  const reason = failure?.reason ?? (isError && !content.trim() ? "input_needed" : legacyFailure(content));
   if (!reason) return undefined;
   /** The tool's own words, for the model's next step. */
   const detail = failure?.message ?? content;
   /** What he is shown. */
-  const userMessage = ownerMessage(tool, reason, failure);
+  const userMessage = ownerMessage(tool, reason, content, failure, isError);
   const scheduleId = tool === "send_email" ? failure?.evidence.scheduleId : undefined;
   // A refused grant must not disclose records for identifiers guessed by a caller.
   if (reason === "not_authorized") return {
@@ -462,10 +483,7 @@ export function emailRecoveryFor(
     return { reason: "draft_closed", state, next: readSent, read_only: readOnly, terminal: true, userMessage };
   }
   let next: NextAction;
-  if (reason === "write_blocked") {
-    // Nothing was attempted: an earlier write is the unresolved one, and only he settles it.
-    next = { owner_input: "Nothing was attempted. An earlier email write is unresolved and only Vishnu can settle it. If he asks, call check_unresolved_draft_writes for a draft write, or check Gmail with read-only tools." };
-  } else if (readOnly) next = draftId && tool === "update_draft" && !uncertainty ? readDraft : search;
+  if (readOnly) next = draftId && tool === "update_draft" && !uncertainty ? readDraft : search;
   else if (reason === "approval_required") next = { owner_input: tool === "start_sequence" ? "Wait for Vishnu to tap Start." : "Wait for Vishnu to tap Send or Confirm on the shown card." };
   else if (reason === "choice_required" && choice) next = { owner_input: "Wait for Vishnu to choose the intended address on the posted card." };
   else if (reason === "choice_required" || reason === "input_needed") next = { owner_input: detail.replace(/\bTry again\./gi, "").trim() };
@@ -480,7 +498,7 @@ export function emailRecoveryFor(
   } else next = search;
   return {
     reason, state, next, read_only: readOnly,
-    terminal: readOnly || ["approval_required", "excluded", "refused", "choice_required", "already_handled", "draft_closed", "write_blocked"].includes(reason),
+    terminal: readOnly || ["approval_required", "excluded", "refused", "choice_required", "already_handled", "draft_closed"].includes(reason),
     userMessage, scheduleId,
   };
 }

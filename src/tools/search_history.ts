@@ -1,5 +1,4 @@
 import type { LlmTool } from "../llm.js";
-import { failedAction } from "../receipt.js";
 import {
   SEARCH_HISTORY_DEFAULT_LIMIT,
   SEARCH_HISTORY_MAX_LIMIT,
@@ -44,6 +43,6 @@ export async function handler(input: unknown): Promise<string> {
     return await searchHistory(values.query, limit);
   } catch {
     console.log("search_history: provider=gemini status=error hits=0");
-    return failedAction("Not searched: embedding request failed");
+    return "Not searched: embedding request failed";
   }
 }

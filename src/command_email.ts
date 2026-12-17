@@ -87,13 +87,10 @@ import {
 import { holdForVoiceNote } from "./voice_cards.js";
 import { sameConversation } from "./subject_logic.js";
 import type { ToolTurn } from "./tools/index.js";
-import { awaitingApproval, declined, type OutcomeState } from "./receipt.js";
-import { recordTap, tapExecution } from "./outcome_records.js";
-import type { EmailFailureReason } from "./email_outcomes.js";
+import { toolOutcome } from "./receipt.js";
 import {
-  definitelyRejectedWrite, EMAIL_FAILURE_STATE, emailCardAcknowledgement, emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure, refuseEmail,
+  emailCardAcknowledgement, emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure,
   noteEmailTarget, outcomeRecipient, recordEmailOutcome, requireWritableEmailTurn, scheduleResultLine, trackEmailProviderWrite,
-  askOwner, holdAddressForOwnerChoice, holdOfferedAddresses,
 } from "./email_outcomes.js";
 
 const CHOICE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -121,34 +118,10 @@ export interface Outcome {
   awaitingConfirm?: boolean;
   cardActionId?: number;
   recoverable?: boolean;
-  /** Why the email command stopped, when it did not state that where it stopped
-   *  (noteEmailFailure): stated at the tool boundary (asToolResult). Never set on a meeting. */
-  reason?: EmailFailureReason;
-  /** A meeting that was not booked and is not in doubt: his request stays open for the
-   *  missing piece (bookMeetingFromTool). */
-  meetingOpen?: true;
-  /** What it established when neither a reason nor a send result says: a schedule set, a
-   *  meeting booked or in doubt. Read by a tap that ran it (tapOutcomeState). */
-  state?: OutcomeState;
-}
-
-/** What a command a tap continued established, from what its code stated: a failure
- *  reason, a send result, or its own state. Stated nothing: unknown, never success. */
-function tapOutcomeState(outcome: Outcome): OutcomeState {
-  if (outcome.reason) return EMAIL_FAILURE_STATE[outcome.reason];
-  if (outcome.awaitingConfirm) return "pending_approval";
-  switch (outcome.result) {
-    case "sent": return "completed";
-    case "unknown": return "uncertain";
-    case "rejected": case "write_failed": return "failed";
-    case "not_sent": case "cancelled": case "recent_send": case "recipient_unconfirmed": case "postponed": return "declined";
-    case undefined: return outcome.state ?? (outcome.meetingOpen ? "declined" : "uncertain");
-  }
 }
 
 function asToolResult(outcome: Outcome): string {
-  const text = outcome.hint ? `${outcome.text} ${outcome.hint}` : outcome.text;
-  return outcome.reason ? refuseEmail(text, outcome.reason) : text;
+  return outcome.hint ? `${outcome.text} ${outcome.hint}` : outcome.text;
 }
 
 export interface RecipientSlot {
@@ -308,16 +281,16 @@ async function repeatedCommand(key: string): Promise<Outcome | undefined> {
   if (!command) return undefined;
   const card = pendingActionForCommandKey(key);
   if (card?.status === "sent") {
-    return { text: "Not sent again: this command was already handled.", result: "not_sent", repeat: true, reason: "already_handled" };
+    return { text: "Not sent again: this command was already handled.", result: "not_sent", repeat: true };
   }
   if (command.status === "unconfirmed") {
     noteEmailFailure(new EmailOperationError("Gmail didn't confirm the earlier attempt. Check Gmail before any further action.", "write_unconfirmed"));
     return { text: "Not sent again: this command was already handled.", result: "unknown", repeat: true };
   }
   if (!card) {
-    return { text: "Not sent again: this command was already handled.", result: "not_sent", repeat: true, reason: "already_handled" };
+    return { text: "Not sent again: this command was already handled.", result: "not_sent", repeat: true };
   }
-  if (card.status === "superseded") return { text: DRAFT_REPLACED, result: "not_sent", repeat: true, reason: "draft_closed" };
+  if (card.status === "superseded") return { text: DRAFT_REPLACED, result: "not_sent", repeat: true };
   let status = card.status;
   if (status === "pending") {
     const reposted = await repostPendingCard(card);
@@ -329,20 +302,19 @@ async function repeatedCommand(key: string): Promise<Outcome | undefined> {
         hint: "Nothing has been sent and no new draft was made. Answer in one short line.",
         shown: true,
         repeat: true,
-        reason: "approval_required",
       };
     }
     if (reposted.state === "read_failed") {
-      return { text: DRAFT_REREAD_FAILED, result: "not_sent", repeat: true, reason: "provider_read_failed" };
+      return { text: DRAFT_REREAD_FAILED, result: "not_sent", repeat: true };
     }
     if (reposted.state === "unconfirmed") {
       // Only Telegram is unsure: the card is still pending, and so is the command.
-      return { text: "Telegram didn't confirm the refreshed card. Check Telegram before using it.", result: "unknown", repeat: true, reason: "write_unconfirmed" };
+      return { text: "Telegram didn't confirm the refreshed card. Check Telegram before using it.", result: "unknown", repeat: true };
     }
     if (reposted.state === "failed") {
       return {
         text: "Not sent yet: it's still waiting on its card above. Tap Send to confirm.",
-        result: "not_sent", repeat: true, reason: "approval_required",
+        result: "not_sent", repeat: true,
       };
     }
     status = "expired";
@@ -352,7 +324,7 @@ async function repeatedCommand(key: string): Promise<Outcome | undefined> {
       ? "Not sent: the draft from this message expired, so nothing went out. Want me to make a new one?"
       : "Not sent: you discarded the draft from this message, so nothing went out. Want me to make a new one?",
     hint: "Ask him before making a new draft; don't make one now.",
-    result: "not_sent", repeat: true, reason: "draft_closed",
+    result: "not_sent", repeat: true,
   };
 }
 
@@ -364,7 +336,6 @@ function gateRefusal(reason: string): Outcome {
       text: "Not sent: the email it wrote mentions an attachment and I can't attach anything, so nothing went out.",
       hint: "Ask Vishnu how he wants to handle the file.",
       result: "not_sent",
-      reason: "refused",
     };
   }
   return {
@@ -373,7 +344,6 @@ function gateRefusal(reason: string): Outcome {
         ? "Not sent again: this command was already handled."
         : `Not sent: a delivery check refused it (${reason}), so nothing went out.`,
     result: "not_sent",
-    reason: reason === "already_handled" ? "already_handled" : "refused",
     ...(reason === "already_handled" ? { repeat: true } : {}),
   };
 }
@@ -396,7 +366,7 @@ async function showSendCard(input: {
   // repeat of this command finds this card instead of making another.
   // It waits on his tap, so it is 'awaiting_approval', not 'sending': the card settles it.
   if (!claimCommandSend({ key: input.key, account: input.account.id, threadId: input.request.threadId, status: "awaiting_approval" })) {
-    return (await repeatedCommand(input.key)) ?? { text: "Not sent again: this command was already handled.", result: "not_sent", reason: "already_handled" };
+    return (await repeatedCommand(input.key)) ?? { text: "Not sent again: this command was already handled.", result: "not_sent" };
   }
   let signatureHtml: string;
   let draftId: string;
@@ -441,7 +411,6 @@ async function showSendCard(input: {
     return {
       text: error instanceof EmailOperationError ? error.message : "I couldn't prepare the draft. Check Gmail before asking for a new one.",
       result: uncertain ? "unknown" : "not_sent", recoverable: true,
-      ...(error instanceof EmailOperationError ? {} : { reason: "refused" as const }),
     };
   }
   const signature = signaturePlainText(signatureHtml);
@@ -470,13 +439,10 @@ async function showSendCard(input: {
         "The draft is saved, but its card wasn't shown. Read the saved draft before requesting its card.";
     if (!uncertain && saved?.status !== "superseded") noteEmailFailure(new EmailOperationError(text, "card_not_shown",
       { draftId, account: input.account.id, recipient: input.toHeader }));
-    return {
-      text, result: uncertain ? "unknown" : "not_sent", recoverable: saved?.status !== "superseded",
-      ...(saved?.status === "superseded" ? { reason: "draft_closed" as const } : uncertain ? { reason: "write_unconfirmed" as const } : {}),
-    };
+    return { text, result: uncertain ? "unknown" : "not_sent", recoverable: saved?.status !== "superseded" };
   }
   if (latestDraftAction(draftId, input.account.id)?.status === "superseded") {
-    return { text: DRAFT_REPLACED, result: "not_sent", reason: "draft_closed" };
+    return { text: DRAFT_REPLACED, result: "not_sent" };
   }
   if (input.confirmation) {
     linkPublishedDraft({
@@ -577,7 +543,7 @@ export async function writeAndSend(
   const cc = request.cc.map((slot) => slot.mailbox!);
   const domainRefusal = await mailDomainRefusal([...to, ...cc].map((item) => item.email));
   if (domainRefusal) {
-    return { text: domainRefusal, result: "not_sent", reason: "refused" };
+    return { text: domainRefusal, result: "not_sent" };
   }
   const key = sendKey(base, to);
   const repeat = await repeatedCommand(key);
@@ -601,7 +567,6 @@ export async function writeAndSend(
         hint: "Ask Vishnu which thread he means.",
         result: "not_sent",
         recoverable: true,
-        reason: "provider_read_failed",
       };
     }
     const onThread = new Set(thread.mailboxes.map((item) => item.email));
@@ -610,7 +575,6 @@ export async function writeAndSend(
         text: `Not sent: ${formatMailboxList(to)} isn't on that thread, so nothing went out.`,
         hint: "Ask Vishnu whether this is the right thread.",
         result: "not_sent",
-        reason: "refused",
       };
     }
   }
@@ -638,7 +602,6 @@ export async function writeAndSend(
     return {
       text: "Not sent: I couldn't write the email because the writer didn't answer. No email went out.",
       result: "write_failed",
-      reason: "provider_read_failed",
     };
   }
 
@@ -706,7 +669,7 @@ export async function writeAndSend(
   }
   if (!deliveryClaim) {
     if (getCommandSendByKey(key)) return gateRefusal("already_handled");
-    return { text: "Not sent: another email to that recipient is already going out.", result: "cancelled", recoverable: true, reason: "write_blocked" };
+    return { text: "Not sent: another email to that recipient is already going out.", result: "cancelled", recoverable: true };
   }
   let messageId: string;
   let unconfirmed = false;
@@ -733,7 +696,7 @@ export async function writeAndSend(
       });
     }
     if (options.beforeSend && !options.beforeSend()) {
-      return { text: "Not sent: it was cancelled.", result: "cancelled", reason: "draft_closed" };
+      return { text: "Not sent: it was cancelled.", result: "cancelled" };
     }
     noteEmailTarget("send_email", {
       account: account.id, to: to.map(({ email }) => email), cc: cc.map(({ email }) => email),
@@ -769,7 +732,6 @@ export async function writeAndSend(
         hint: "Tell Vishnu to ask again once Aadi is back.",
         result: "postponed",
         recoverable: true,
-        reason: "refused",
       };
     }
     if (error instanceof CommandSendRejectedError) {
@@ -795,7 +757,6 @@ export async function writeAndSend(
       return {
         text: "Not sent: that didn't come from your own message, so nothing went out.",
         result: "not_sent",
-        reason: "not_authorized",
       };
     }
     // Anything else came after the claim (Gmail may already have it): the call has ended,
@@ -853,20 +814,6 @@ export async function writeAndSend(
   }
 }
 
-/**
- * A meeting booking that stopped before Google Calendar, stated where it stopped
- * (book_meeting's result contract). An email command's stops are the email journal's.
- */
-function meetingStop(request: CommandRequest, status: "refused", text: string, line?: string): string {
-  return request.kind === "meeting" ? declined(text, line) : text;
-}
-
-/** A stop before anything was attempted: a meeting states its own (meetingStop) and stays
- *  open; an email states its reason at the tool boundary. */
-function stopFields(request: CommandRequest, reason: EmailFailureReason): Pick<Outcome, "reason" | "meetingOpen"> {
-  return request.kind === "meeting" ? { meetingOpen: true } : { reason };
-}
-
 function notDone(request: CommandRequest): string {
   if (request.sendAt) {
     return "Not scheduled";
@@ -902,18 +849,17 @@ function addressSet(items: readonly { email: string }[]): string {
  */
 async function draftForSchedule(
   request: CommandRequest,
-): Promise<{ subject: string; body: string; threadId: string | null } | { stop: string; reason: EmailFailureReason }> {
+): Promise<{ subject: string; body: string; threadId: string | null } | string> {
   const draftId = request.draftId!;
-  const refused = (stop: string) => ({ stop, reason: "refused" as const });
-  if (latestDraftAction(draftId, request.account)?.status === "superseded") return { stop: DRAFT_REPLACED, reason: "draft_closed" };
+  if (latestDraftAction(draftId, request.account)?.status === "superseded") return DRAFT_REPLACED;
   let found: Awaited<ReturnType<typeof resolveGmailDraft>>;
   try {
     found = await resolveGmailDraft(draftId, request.account);
   } catch {
-    return { stop: `Not scheduled: I couldn't find that draft in your ${request.account} mailbox, so nothing was scheduled.`, reason: "provider_read_failed" };
+    return `Not scheduled: I couldn't find that draft in your ${request.account} mailbox, so nothing was scheduled.`;
   }
   if (found.account.id !== request.account) {
-    return refused(`Not scheduled: that draft is in a different mailbox, so nothing was scheduled.`);
+    return `Not scheduled: that draft is in a different mailbox, so nothing was scheduled.`;
   }
   const message = found.draft.message;
   const headers = message?.payload?.headers;
@@ -923,15 +869,15 @@ async function draftForSchedule(
   const cc = request.cc.map((slot) => slot.mailbox!);
   if (addressSet(draftTo) !== addressSet(to) || addressSet(draftCc) !== addressSet(cc)) {
     const shown = [formatMailboxList(draftTo), draftCc.length ? `Cc ${formatMailboxList(draftCc)}` : ""].filter(Boolean).join(", ");
-    return refused(`Not scheduled: that draft is addressed to ${shown || "nobody"}, not ${formatMailboxList([...to, ...cc])}, so nothing was scheduled.`);
+    return `Not scheduled: that draft is addressed to ${shown || "nobody"}, not ${formatMailboxList([...to, ...cc])}, so nothing was scheduled.`;
   }
   const body = stripSignature(plainTextBody(message?.payload ?? {}).trim()).body.trim();
   if (!body) {
-    return refused("Not scheduled: that draft is empty, so nothing was scheduled.");
+    return "Not scheduled: that draft is empty, so nothing was scheduled.";
   }
   const replyThread = draftHeader(headers, "In-Reply-To") ? message?.threadId ?? null : null;
   if (replyThread && request.threadId && replyThread !== request.threadId) {
-    return refused("Not scheduled: that draft replies on a different thread, so nothing was scheduled.");
+    return "Not scheduled: that draft replies on a different thread, so nothing was scheduled.";
   }
   return { subject: draftHeader(headers, "Subject").trim(), body, threadId: request.threadId ?? replyThread };
 }
@@ -942,20 +888,20 @@ async function scheduleRequest(
   confirmation: { chatId: number; messageId: number } | undefined,
 ): Promise<Outcome> {
   if (!confirmation) {
-    return { text: "Not scheduled: only Vishnu's own message can do that.", reason: "not_authorized" };
+    return { text: "Not scheduled: only Vishnu's own message can do that." };
   }
   const domainRefusal = await mailDomainRefusal(
     [...request.to, ...request.cc].flatMap((slot) => (slot.mailbox ? [slot.mailbox.email] : [])),
   );
   if (domainRefusal) {
-    return { text: domainRefusal, result: "not_sent", reason: "refused" };
+    return { text: domainRefusal, result: "not_sent" };
   }
   const to = request.to.map((slot) => slot.mailbox!);
   let draft: { subject: string; body: string } | undefined;
   if (request.draftId) {
     const checked = await draftForSchedule(request);
-    if ("stop" in checked) {
-      return { text: checked.stop, hint: "Tell Vishnu as it is. Nothing was scheduled.", reason: checked.reason };
+    if (typeof checked === "string") {
+      return { text: checked, hint: "Tell Vishnu as it is. Nothing was scheduled." };
     }
     draft = checked;
     request = { ...request, threadId: checked.threadId, subject: checked.subject || request.subject };
@@ -969,7 +915,6 @@ async function scheduleRequest(
       return {
         text: "Not scheduled: I couldn't read that thread.",
         hint: "Ask Vishnu which thread he means.",
-        reason: "provider_read_failed",
       };
     }
     const onThread = new Set(thread.mailboxes.map((item) => item.email));
@@ -977,7 +922,6 @@ async function scheduleRequest(
       return {
         text: `Not scheduled: ${formatMailboxList(to)} isn't on that thread.`,
         hint: "Ask Vishnu whether this is the right thread.",
-        reason: "refused",
       };
     }
     // A reply keeps the thread's "Re:" subject unless the draft he named carries a subject
@@ -1009,7 +953,7 @@ async function scheduleRequest(
     request = { ...request, confirmedRecipients: [...new Set([...(request.confirmedRecipients ?? []), ...recipients])] };
   }
   if (request.draftId && latestDraftAction(request.draftId, request.account)?.status === "superseded") {
-    return { text: DRAFT_REPLACED, reason: "draft_closed" };
+    return { text: DRAFT_REPLACED };
   }
   const scheduleKey = `${sendKey(base, to)}:${request.sendAt}`;
   requireWritableEmailTurn();
@@ -1049,7 +993,7 @@ async function scheduleRequest(
       try {
         current = JSON.parse(existing.request) as Pick<CommandRequest, "to" | "cc">;
       } catch {
-        return { text: "Not scheduled again: this command was already handled.", repeat: true, reason: "already_handled" };
+        return { text: "Not scheduled again: this command was already handled.", repeat: true };
       }
       const text = `Not scheduled yet: ${existing.item_text}\nIt's waiting on your Confirm. Tap Confirm to schedule for ${scheduledWhen(existing.send_at)}.`;
       await postConfirmCard(
@@ -1065,7 +1009,7 @@ async function scheduleRequest(
       noteEmailFailure(new EmailOperationError(text, "approval_required", { account: request.account, scheduleId: existing.id }));
       console.log(`Scheduled send ${existing.id}: repeat of a held command; Confirm card posted again`);
       return {
-        text: awaitingApproval(text),
+        text: toolOutcome("awaiting_approval", text),
         hint: "Nothing is scheduled until he taps Confirm. Answer in one short line.",
         shown: true,
         repeat: true,
@@ -1075,9 +1019,9 @@ async function scheduleRequest(
     if (existing) {
       const text = `No new schedule created. ${scheduleResultLine(existing)}`;
       noteEmailFailure(new EmailOperationError(text, "already_handled", { account: request.account, scheduleId: existing.id }));
-      return { text: declined(text), repeat: true };
+      return { text: toolOutcome("refused", text), repeat: true };
     }
-    return { text: "Not scheduled again: this command was already handled.", repeat: true, reason: "already_handled" };
+    return { text: "Not scheduled again: this command was already handled.", repeat: true };
   }
   console.log(`Scheduled send ${row.id}: status -> ${held ? "held for confirm" : "scheduled"}`);
   if (!held) recordEmailOutcome(`schedule:${row.id}`,
@@ -1114,7 +1058,7 @@ async function scheduleRequest(
     noteEmailFailure(new EmailOperationError(heldText, "approval_required",
       { account: request.account, scheduleId: row.id, recipient: formatMailboxList(to) }));
     return {
-      text: awaitingApproval(heldText),
+      text: toolOutcome("awaiting_approval", heldText),
       hint: "Nothing is scheduled until he taps Confirm. Answer in one short line.",
       shown: true,
       awaitingConfirm: true,
@@ -1141,7 +1085,6 @@ async function scheduleRequest(
     text: `Scheduled: ${itemText}`,
     hint: "It's on his task list, and he's been shown it with a Cancel button. Answer in one short line.",
     shown: true,
-    state: "completed",
   };
 }
 
@@ -1207,12 +1150,7 @@ async function finishRequest(
       })),
     }, now);
   }
-  return {
-    text: result.text,
-    ...(result.open ? { meetingOpen: true as const } : {}),
-    // A meeting booked, still open for a missing piece, or neither: in doubt.
-    state: result.booked ? "completed" : result.open ? "declined" : "uncertain",
-  };
+  return { text: result.text };
 }
 
 /** Fills in each recipient it can. Collects genuine ambiguities and asks once. */
@@ -1238,17 +1176,14 @@ async function resolveAndContinue(
       continue;
     }
     if (options.length > MAX_BUTTONS) {
-      const text = `${notDone(request)}: "${slot.query}" matches ${options.length} addresses, so nothing went out.`;
       return {
-        text: meetingStop(request, "refused", text, `Not booked: "${slot.query}" matches ${options.length} addresses. Say the full name or address.`),
+        text: `${notDone(request)}: "${slot.query}" matches ${options.length} addresses, so nothing went out.`,
         hint: "Ask Vishnu for the person's full name or address.",
-        ...stopFields(request, "input_needed"),
       };
     }
     ambiguous.push({ slot, options });
   }
   if (ambiguous.length > 0) {
-    holdOfferedAddresses(ambiguous.flatMap((item) => item.options.map((option) => option.email)));
     const first = ambiguous[0]!;
     const choiceId = createCommandChoice(JSON.stringify(request), now.toISOString());
     const extra =
@@ -1274,20 +1209,15 @@ async function resolveAndContinue(
       { account: request.account, choiceId },
     ));
     return {
-      // The card's question is his (its line is the email journal's choice_required).
-      text: meetingStop(request, "refused", `${notDone(request)} yet: ${found}"${first.slot.query}" matches ${first.options.length} people and I've asked with buttons.${extra}`),
+      text: `${notDone(request)} yet: ${found}"${first.slot.query}" matches ${first.options.length} people and I've asked with buttons.${extra}`,
       hint: "Tell him to tap one, and don't pick one yourself.",
       shown: true,
-      // Stated above (choice_required) for an email.
-      ...(request.kind === "meeting" ? { meetingOpen: true as const } : {}),
     };
   }
   if (missing.length > 0) {
-    const text = `${notDone(request)}: I found no address for ${missing.map((name) => `"${name}"`).join(", ")}, so nothing went out.`;
     return {
-      text: meetingStop(request, "refused", text, text),
+      text: `${notDone(request)}: I found no address for ${missing.map((name) => `"${name}"`).join(", ")}, so nothing went out.`,
       hint: "Ask Vishnu for the address.",
-      ...stopFields(request, "input_needed"),
     };
   }
   return finishRequest(request, base, confirmation, now);
@@ -1316,7 +1246,7 @@ async function recipientSlots(
   now: Date,
   refusal: string,
   record: (effect: () => void) => void = effect => effect(),
-): Promise<RecipientSlot[] | { stop: string; reason: EmailFailureReason }> {
+): Promise<RecipientSlot[] | string> {
   // A card that offered him addresses to pick from: typing one of them answers it.
   const open = listOpenCommandChoices(new Date(now.getTime() - CHOICE_TTL_MS).toISOString());
   const offeredBy = new Map<string, number[]>();
@@ -1338,7 +1268,7 @@ async function recipientSlots(
     // The thread he wants a reply on is one this chat refers to: its people count.
     const match = await resolvePersonFromFacts(query, { ...context, offered, now });
     if (match.kind === "none") {
-      return { stop: personRefusal(refusal, query, match), reason: match.reason === "self" || match.reason === "address_not_known" ? "refused" : "input_needed" };
+      return personRefusal(refusal, query, match);
     }
     if (match.kind === "many") {
       slots.push({ query, options: match.options });
@@ -1397,11 +1327,11 @@ export async function sendEmailFromTool(
   now = new Date(),
 ): Promise<string> {
   if (!config.sendOnCommandEnabled) {
-    return refuseEmail("Not sent: send-on-command is switched off. Use draft_new_email or draft_reply.", "refused");
+    return "Not sent: send-on-command is switched off. Use draft_new_email or draft_reply.";
   }
   const confirmation = turn.confirmation;
   if (!confirmation) {
-    return refuseEmail("Not sent: only Vishnu's own message can send an email.", "not_authorized");
+    return "Not sent: only Vishnu's own message can send an email.";
   }
   const ownWords = turn.userText ?? "";
   const values = (input ?? {}) as {
@@ -1423,11 +1353,11 @@ export async function sendEmailFromTool(
   const closed = sentEmailBoundary(turn);
   if (closed) return closed;
   if (values.attachment_requested === true) {
-    return refuseEmail("Not sent: I can't attach a file here. Ask whether to send without it or draft the email so Vishnu can add it.", "refused");
+    return "Not sent: I can't attach a file here. Ask whether to send without it or draft the email so Vishnu can add it.";
   }
   const pendingEmail = getPendingAction(confirmation.chatId, now)?.email;
   const parsedWhen = parseSendAt(values.send_on, values.send_time, now);
-  if (typeof parsedWhen === "object") return refuseEmail(parsedWhen.refused, "input_needed");
+  if (typeof parsedWhen === "object") return parsedWhen.refused;
   const when = parsedWhen ?? (typeof values.draft_id === "string" && pendingEmail?.draftId === values.draft_id ? pendingEmail?.sendAt : undefined);
   const toQueries = stringList(values.to);
   const ccQueries = stringList(values.cc);
@@ -1437,19 +1367,19 @@ export async function sendEmailFromTool(
   const photo = await photoRecipientForNewEmail(
     turn, toQueries.flatMap(parseAddressList), ccQueries.flatMap(parseAddressList), values.photo_address, sourceOptions,
   );
-  if (photo.error) return refuseEmail(`Not sent: ${photo.error}`, "refused");
+  if (photo.error) return `Not sent: ${photo.error}`;
   const referencedEmail = photo.recipient;
   if (referencedEmail && (when || values.thread_id || values.draft_id)) {
-    return refuseEmail("Not sent: a photo-only address requires a new email with a Send card. Use draft_new_email to prepare it.", "refused");
+    return "Not sent: a photo-only address requires a new email with a Send card. Use draft_new_email to prepare it.";
   }
   if (!when && values.draft_id !== undefined) {
-    return refuseEmail("Use confirm_send_pending_draft to send an existing draft from its card.", "refused");
+    return "Use confirm_send_pending_draft to send an existing draft from its card.";
   }
   if (toQueries.length === 0) {
-    return refuseEmail("Not sent: he didn't name anyone. Ask him who it's for.", "input_needed");
+    return "Not sent: he didn't name anyone. Ask him who it's for.";
   }
   if (!instruction) {
-    return refuseEmail("Not sent: I don't know what it should say. Ask him.", "input_needed");
+    return "Not sent: I don't know what it should say. Ask him.";
   }
   // Only a photo-only recipient needs a Send card because of its source.
   const referencedSlot: RecipientSlot | undefined = referencedEmail
@@ -1466,8 +1396,8 @@ export async function sendEmailFromTool(
     when ? "Not scheduled" : "Not sent",
     effect => { recipientEffects.push(effect); },
   );
-  const slots = "stop" in resolvedSlots || !referencedSlot ? resolvedSlots : [referencedSlot, ...resolvedSlots];
-  if ("stop" in slots) {
+  const slots = typeof resolvedSlots === "string" || !referencedSlot ? resolvedSlots : [referencedSlot, ...resolvedSlots];
+  if (typeof slots === "string") {
     // A missing address must not discard the owner's original scheduled
     // instruction and time. A follow-up can identify the person without
     // having to repeat all the wording. This stores no permission beyond the
@@ -1488,9 +1418,9 @@ export async function sendEmailFromTool(
           waiting: "recipient",
         },
       }, now);
-      return refuseEmail(`${slots.stop} I kept the email wording and scheduled time. Identify the recipient, then explicitly confirm scheduling.`, slots.reason);
+      return `${slots} I kept the email wording and scheduled time. Identify the recipient, then explicitly confirm scheduling.`;
     }
-    return refuseEmail(slots.stop, slots.reason);
+    return slots;
   }
   const to = slots.slice(0, toQueries.length);
   const cc = slots.slice(toQueries.length);
@@ -1502,7 +1432,7 @@ export async function sendEmailFromTool(
   const resolvedPeople = slots.slice(referencedEmail ? 1 : 0)
     .flatMap(slot => slot.mailbox ? [slot.mailbox] : slot.options ?? []);
   if ((await photoOnlyRecipients(turn, resolvedPeople, sourceOptions)).size > 0) {
-    return refuseEmail("Not sent: select the address from the linked photo as To to prepare its Send card.", "refused");
+    return "Not sent: select the address from the linked photo as To to prepare its Send card.";
   }
   for (const effect of recipientEffects) effect();
   const request: CommandRequest = {
@@ -1578,11 +1508,11 @@ export async function bookMeetingFromTool(
   now = new Date(),
 ): Promise<string> {
   if (!config.sendOnCommandEnabled) {
-    return declined("Not booked: this is switched off. Use create_meeting.");
+    return "Not booked: this is switched off. Use create_meeting.";
   }
   const confirmation = turn.confirmation;
   if (!confirmation) {
-    return declined("Not booked: only Vishnu's own message can book a meeting.", "Not booked: only your own message can book a meeting.");
+    return "Not booked: only Vishnu's own message can book a meeting.";
   }
   const ownWords = turn.userText?.trim() ?? "";
   // Whether he wants it booked now is the model's reading; with no attendees named, the
@@ -1601,26 +1531,16 @@ export async function bookMeetingFromTool(
     queries = pending.meeting.attendees.map((item) => item.query);
   }
   if (queries.length === 0) {
-    return declined("Not booked: he didn't name anyone. For a calendar-only event use create_event.");
+    return "Not booked: he didn't name anyone. For a calendar-only event use create_event.";
   }
-  // What resolving would record (an answered address card, a remembered contact) waits:
-  // an address he hasn't chosen records nothing.
-  const effects: Array<() => void> = [];
   const slots = await recipientSlots(
     queries,
     { chatId: confirmation.chatId, messageId: confirmation.messageId, ownerText: ownWords },
     now,
     "Not booked",
-    (effect) => { effects.push(effect); },
   );
-  for (const slot of "stop" in slots ? [] : slots) {
-    const held = slot.mailbox ? holdAddressForOwnerChoice(slot.mailbox.email, ownWords) : undefined;
-    if (held) return held;
-  }
-  for (const effect of effects) effect();
-  if ("stop" in slots) {
-    // No single address for someone he named: stated as not booked (the runtime's line).
-    return declined(slots.stop);
+  if (typeof slots === "string") {
+    return slots;
   }
   const calendar = pending?.meeting?.calendar === "personal" ? "personal" : "work";
   const duration =
@@ -1635,7 +1555,7 @@ export async function bookMeetingFromTool(
   if (!startTime.trim()) {
     const resolved = await resolveAttendeesForPending(slots, now);
     if (typeof resolved === "string") {
-      return declined(resolved);
+      return resolved;
     }
     savePendingAction(confirmation.chatId, {
       action: "create_meeting",
@@ -1657,7 +1577,6 @@ export async function bookMeetingFromTool(
       .map((item) => `${item.name} at ${item.email}`)
       .join(", ");
     const prefix = found ? `I found ${found}. ` : "";
-    // freeSlotsText asks him for a time (askOwner) and states that nothing was booked.
     return `${prefix}${await freeSlotsText(duration, now)}`;
   }
   const times = parseCommandTimes({
@@ -1667,7 +1586,7 @@ export async function bookMeetingFromTool(
     now,
   });
   if ("problem" in times) {
-    return declined(`Not booked: ${times.problem}`);
+    return `Not booked: ${times.problem}`;
   }
   const request: CommandRequest = {
     kind: "meeting",
@@ -1683,18 +1602,18 @@ export async function bookMeetingFromTool(
       endIso: times.endIso,
     },
   };
-  const outcome = await resolveAndContinue(
-    request,
-    `meeting:${confirmation.chatId}:${confirmation.messageId}`,
-    confirmation,
-    now,
+  const result = asToolResult(
+    await resolveAndContinue(
+      request,
+      `meeting:${confirmation.chatId}:${confirmation.messageId}`,
+      confirmation,
+      now,
+    ),
   );
-  // Booked, or in doubt: his request is finished. Anything else leaves it open for the
-  // missing piece. From the outcome, never from its words.
-  if (!outcome.meetingOpen) {
+  if (!result.startsWith("Not booked")) {
     clearPendingAction(confirmation.chatId, now);
   }
-  return asToolResult(outcome);
+  return result;
 }
 
 async function resolveAttendeesForPending(
@@ -1726,11 +1645,6 @@ async function resolveAttendeesForPending(
     attendees.push({ query: slot.query, name: slot.query, email: "", resolved: false });
   }
   if (ambiguous.length > 0) {
-    askOwner({ kind: "choice", author: "code", operation: "book_meeting",
-      text: "More than one address matched, so nothing was booked. Which one?",
-      choices: slots.flatMap((slot) => (slot.options ?? []).map((option) => ({
-        label: formatMailbox(option), ref: `mailbox:${option.email.toLowerCase()}`,
-      }))) });
     const found = attendees
       .filter((item) => item.resolved)
       .map((item) => item.name)
@@ -1759,18 +1673,13 @@ export async function resolveCommandAttendee(
   // a quoted message and he hasn't typed it.
   const external = externalAddresses(context.chatId);
   const remembered = pendingResolvedEmails(context.chatId).get(typed ?? query.trim().toLowerCase());
-  // While he is choosing between addresses, one of them is never invited for him.
-  const resolvedTo = (email: string): { email: string } | { refused: string } => {
-    const held = holdAddressForOwnerChoice(email, context.ownerText);
-    return held ? { refused: held } : { email };
-  };
   if (remembered?.resolved && (!external.has(remembered.email.toLowerCase()) || ownWords.includes(remembered.email.toLowerCase()))) {
-    return resolvedTo(remembered.email);
+    return { email: remembered.email };
   }
   const { people, picked } = confirmedContacts(typed ? "" : query);
   if (typed) {
     if (ownWords.includes(typed) || people.has(typed)) {
-      return resolvedTo(typed);
+      return { email: typed };
     }
     return {
       refused: `Not added: ${typed} isn't in Vishnu's own message or one of his confirmed contacts. An address from a photo, an email or a lookup is never invited; ask him to type it.`,
@@ -1781,12 +1690,9 @@ export async function resolveCommandAttendee(
     .filter(([email, person]) => picked.has(email) || (tokens.length > 0 && personMatches(email, person, tokens)))
     .map(([email, person]) => ({ email, name: person.name }));
   if (matches.length === 1) {
-    return resolvedTo(matches[0]!.email);
+    return { email: matches[0]!.email };
   }
   if (matches.length > 1) {
-    askOwner({ kind: "choice", author: "code", operation: "add_calendar_attendee",
-      text: `More than one contact matched "${query}", so nobody was added. Which one?`,
-      choices: matches.map((match) => ({ label: formatMailbox(match), ref: `mailbox:${match.email.toLowerCase()}` })) });
     return { refused: `Not added: "${query}" matches ${matches.map(formatMailbox).join(", ")}. Ask Vishnu which one.` };
   }
   return {
@@ -1804,9 +1710,6 @@ export async function handleCommandSendCallback(ctx: Context): Promise<void> {
     await ctx.editMessageText(text, { reply_markup: undefined }).catch(() => undefined);
   };
   const expired = "That choice is no longer available. This tap made no change.";
-  const resource = `command_choice:${match?.[2] ?? "unknown"}`;
-  const note = (state: OutcomeState, line: string) =>
-    recordTap(tapExecution(ctx, match?.[1] === "drop" ? "command_choice_drop" : "command_choice_pick", resource, state), { state, line });
   if (
     !match ||
     !choice ||
@@ -1814,12 +1717,10 @@ export async function handleCommandSendCallback(ctx: Context): Promise<void> {
     // One tap wins: a double tap finds this already closed.
     !closeCommandChoice(choice.id, match[1] === "drop" ? "cancelled" : "used")
   ) {
-    note("declined", expired);
     await finish(expired);
     return;
   }
   if (match[1] === "drop") {
-    note("completed", "Not sent: the choice is closed.");
     await finish("Not sent.");
     return;
   }
@@ -1827,7 +1728,6 @@ export async function handleCommandSendCallback(ctx: Context): Promise<void> {
   const slot = [...request.to, ...request.cc].find((item) => !item.mailbox && item.options);
   const picked = slot?.options?.[Number(match[3])];
   if (!slot || !picked) {
-    note("declined", expired);
     await finish(expired);
     return;
   }
@@ -1835,7 +1735,6 @@ export async function handleCommandSendCallback(ctx: Context): Promise<void> {
   const tappedCard = ctx.callbackQuery?.message?.message_id;
   const shownThere = tappedCard === undefined ? new Set<string>() : cardRecipientsForMessage(choiceCardKey(choice.id), tappedCard);
   if (shownThere.size > 0 && !shownThere.has(picked.email.toLowerCase())) {
-    note("declined", expired);
     await finish(expired);
     return;
   }
@@ -1853,15 +1752,12 @@ export async function handleCommandSendCallback(ctx: Context): Promise<void> {
       { chatId: message?.chat.id ?? config.ownerTelegramId, messageId: message?.message_id ?? 0 },
       now,
     );
-    // The tap's record carries what the continued command established, linked to this card.
-    note(tapOutcomeState(outcome), outcome.text);
     if (!outcome.shown) {
       await ctx.reply(outcome.text);
     }
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Command send: tap failed (${errorType})`);
-    note(definitelyRejectedWrite(error) ? "failed" : "uncertain", "The command stopped with an error; its rows say what happened.");
     if (request.kind === "meeting") {
       await ctx.reply(commandFailureText(`choice:${choice.id}`));
       return;

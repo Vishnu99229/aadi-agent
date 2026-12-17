@@ -1,6 +1,3 @@
-import { definitelyRejectedWrite } from "./email_outcomes.js";
-import { reminderRowStatus } from "./row_status.js";
-import { recordTap, recordWorker, reportTap, tapExecution } from "./outcome_records.js";
 import { postScheduledNotice } from "./telegram_notice.js";
 import { refreshIgnoreRules, reminderIsIgnored } from "./ignore.js";
 import { runTrackedJob } from "./scheduler.js";
@@ -114,21 +111,13 @@ async function deliverReminder(
   const posted = await postScheduledNotice(`reminder:${reminder.id}`, () => api.sendMessage(config.ownerTelegramId, message, {
     reply_markup: reminderKeyboard(reminder.id),
   }));
-  if (!posted) {
-    // Another attempt holds it, or an interrupted one is unresolved: not known to be posted.
-    recordWorker("deliver_reminder", { state: "uncertain", line: "An earlier attempt to post this reminder is unresolved; it stays pending.", resource: `reminder:${reminder.id}` });
-    return;
-  }
+  if (!posted) return;
 
-  const settled = db.transaction((): boolean => {
-    if (!transitionReminderStatus(reminder.id, "pending", "sent")) return false;
+  db.transaction(() => {
+    if (!transitionReminderStatus(reminder.id, "pending", "sent")) return;
     const nextAt = nextOccurrence(reminder, new Date());
     if (nextAt) createReminder(reminder.text, reminder.tag, nextAt, reminder.recurrence, { seriesId: reminder.series_id });
-    return true;
   }).immediate();
-  // What its row says now (row_status.ts), in the same terms as a tap.
-  const status = reminderRowStatus(getReminder(reminder.id), `"${reminder.text.slice(0, 80)}"`);
-  recordWorker("deliver_reminder", { state: settled ? "completed" : "unchanged", line: status.line, resource: `reminder:${reminder.id}` });
 }
 
 async function processDue(
@@ -155,9 +144,6 @@ async function processDue(
         console.error(
           `Reminder ${reminder.id}: delivery failed (${errorType}); status remains pending`,
         );
-        recordWorker("deliver_reminder", definitelyRejectedWrite(error)
-          ? { state: "failed", line: "Telegram refused the reminder; it stays pending.", resource: `reminder:${reminder.id}` }
-          : { state: "uncertain", line: "Telegram didn't confirm the reminder; it stays pending.", resource: `reminder:${reminder.id}` });
       }
     }
   } finally {
@@ -185,6 +171,20 @@ export async function registerReminderScheduler(
   return interval;
 }
 
+function callbackMessageText(ctx: Context): string {
+  const text = ctx.callbackQuery?.message?.text;
+  return typeof text === "string" ? text : "⏰ Reminder";
+}
+
+async function editHandledMessage(
+  ctx: Context,
+  statusLine: string,
+): Promise<void> {
+  await ctx.editMessageText(`${callbackMessageText(ctx)}\n\n${statusLine}`, {
+    reply_markup: { inline_keyboard: [] },
+  });
+}
+
 export async function handleReminderCallback(
   ctx: Context,
   operation: "done" | "snooze" | "tomorrow",
@@ -196,10 +196,7 @@ export async function handleReminderCallback(
   }
   const reminder = getReminder(reminderId);
   if (!reminder || reminder.status !== "sent") {
-    // What its row says now (row_status.ts), recorded against the card it was tapped on.
-    const status = reminderRowStatus(reminder, reminder ? `"${reminder.text.slice(0, 80)}"` : "");
-    recordTap(tapExecution(ctx, `reminder_${operation}`, `reminder:${reminderId}`, "declined"), { state: "declined", line: status.line });
-    await ctx.answerCallbackQuery(`Nothing changed. ${status.line}`.slice(0, 190));
+    await ctx.answerCallbackQuery("This reminder is no longer available.");
     return;
   }
 
@@ -228,13 +225,7 @@ export async function handleReminderCallback(
       createReminder(reminder.text, reminder.tag, at.toISOString(), "none");
       return `${operation === "snooze" ? "Snoozed" : "Rescheduled"} until ${formatKolkataDateTime(at)}`;
     }).immediate();
-    const resource = `reminder:${reminderId}`;
-    if (statusLine) {
-      await reportTap(ctx, `reminder_${operation}`, { state: "completed", line: statusLine, resource });
-    } else {
-      // Another tap already handled it and showed its own line on the card: record only.
-      recordTap(tapExecution(ctx, `reminder_${operation}`, resource, "unchanged"), { state: "unchanged", line: "Already handled." });
-    }
+    if (statusLine) await editHandledMessage(ctx, statusLine);
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(

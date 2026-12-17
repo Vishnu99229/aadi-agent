@@ -1,7 +1,7 @@
 import type { LlmTool } from "../llm.js";
 import { answerContactQuestion } from "../contact_questions.js";
 import type { ToolTurn } from "./index.js";
-import { completed, declined } from "../receipt.js";
+import { toolOutcome } from "../receipt.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -23,7 +23,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   const chatId = turn.confirmation?.chatId;
   if (chatId === undefined || turn.ownTurn !== true) {
-    return declined("Only Vishnu's own message can answer a question about who he meant.");
+    return toolOutcome("refused", "Only Vishnu's own message can answer a question about who he meant.");
   }
   const values = input as { option?: unknown; email?: unknown; name?: unknown; drop?: unknown };
   const answer = await answerContactQuestion(
@@ -37,12 +37,12 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     turn.userText ?? "",
   );
   if (answer.kind === "resume") {
-    return completed(`${answer.note}\nHis earlier request: ${JSON.stringify(answer.request)}`);
+    return `${answer.note}\nHis earlier request: ${JSON.stringify(answer.request)}`;
   }
   if (answer.kind === "reply") {
     // A question asked again is a new open question: the loop ends the turn on it and
     // posts it with its buttons (contactQuestionAsked), as for the first time it was asked.
-    return completed(answer.text);
+    return answer.text;
   }
-  return declined("Nothing to answer.");
+  return toolOutcome("no_op", "Nothing to answer.");
 }

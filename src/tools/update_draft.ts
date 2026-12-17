@@ -32,8 +32,8 @@ import { parseAddressList } from "../address_list.js";
 import { composeGreeting, greetingField, greetingNames, parseRecipientNameClaims, recipientNamesField, requestedGreetingField, threadIdentityNames } from "../email_grounding.js";
 import { photoOnlyRecipients } from "../email_references.js";
 import {
-  emailProviderRead, writeGmailDraft, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget,
-  oneLine, outcomeRecipient, recordEmailOutcome, refuseEmail,
+  emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget,
+  oneLine, outcomeRecipient, recordEmailOutcome,
 } from "../email_outcomes.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
@@ -127,7 +127,7 @@ function unavailableDraft(draftId: string, account: GoogleAccountId): string | u
   const closed = recordedClosedEmail(linked);
   if (locked) return noteEmailFailure(new EmailOperationError(tooLateText(locked),
     locked.sent ? "draft_closed" : "write_unconfirmed", linked));
-  if (closed?.status === "superseded") return refuseEmail(DRAFT_REPLACED, "draft_closed", linked);
+  if (closed?.status === "superseded") return DRAFT_REPLACED;
   if (closed?.status === "sent" || closed?.status === "discarded") {
     return noteEmailFailure(new EmailOperationError(
       closed.status === "sent" ? "That draft was already sent. Use its thread for a new reply." : "That draft was discarded.",
@@ -201,10 +201,10 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
 
   const changedRecipients = [...toAddressList(values.to), ...toAddressList(values.cc)].flatMap(parseAddressList);
   if ((await photoOnlyRecipients(turn ?? {}, changedRecipients)).size > 0) {
-    return refuseEmail("Not updated: a photo address is available only for a new email with a Send card.", "refused");
+    return "Not updated: a photo address is available only for a new email with a Send card.";
   }
   const draftId = values.draft_id.trim();
-  if (latestDraftAction(draftId)?.status === "superseded") return refuseEmail(DRAFT_REPLACED, "draft_closed", { draftId });
+  if (latestDraftAction(draftId)?.status === "superseded") return DRAFT_REPLACED;
   const hintedAccount = latestDraftAction(draftId)?.google_account ?? accountBoundToDraft(draftId);
   // The email this draft was scheduled as may already be going out, or gone. Its history
   // stays as sent: say so before reading or changing the draft.
@@ -353,7 +353,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     if (edited && !edited.ok) throw new EmailOperationError(edited.message, "body_not_read", evidence);
   }
   if (greetingRefused) throw new EmailOperationError(greetingRefused, "refused", { draftId, account: account.id, recipient: to });
-  const result = await writeGmailDraft(() => gmail.users.drafts.update({
+  const result = await emailProviderWrite(() => gmail.users.drafts.update({
     userId: "me",
     id: draftId,
     requestBody: {
@@ -367,10 +367,9 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     rejected: "Gmail rejected the draft edit. Read the draft to check its current wording.",
     unconfirmed: "Gmail didn't confirm the edit. Read the draft to see what was saved before making another change.",
     evidence: { draftId, account: account.id, recipient: to, threadId },
-    subject,
   });
 
-  const savedDraftId = result.data.id;
+  const savedDraftId = result.data.id ?? draftId;
   const changed = changedFields(
     { to: header(headers, "To"), cc: header(headers, "Cc"), subject: header(headers, "Subject"), body: current.body },
     { to, cc, subject, body },
@@ -427,7 +426,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
       ...(conversationNote ? [conversationNote] : []),
       ...(scheduleNote ? [scheduleNote] : []),
     ],
-  }, { followOn: true });
+  });
   // His own edit this turn: a "send it" in the same message may now confirm this draft.
   noteDraftEditedThisTurn(turn?.confirmation, savedDraftId);
 

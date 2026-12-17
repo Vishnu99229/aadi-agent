@@ -1,12 +1,9 @@
 import type { LlmTool } from "../llm.js";
-import { confirmAction, declined, failedAction, noChange } from "../receipt.js";
-import { askOwner, holdForOwnerChoice } from "../email_outcomes.js";
-import type { AccountRecord } from "../account_logic.js";
+import { confirmAction, toolOutcome } from "../receipt.js";
 import { getAccount, updateAccount } from "../db.js";
 import {
   accountRelationshipAndStage,
   findAccountByName,
-  formatAccountListLine,
   parseRelationship,
   parseStringList,
   parseWaitingOn,
@@ -66,10 +63,6 @@ function parseDue(value: unknown): string | null | undefined {
   return date.toISOString();
 }
 
-function accountChoices(accounts: readonly AccountRecord[]) {
-  return accounts.map((account) => ({ label: formatAccountListLine(account), ref: `account:${account.id}` }));
-}
-
 export function handler(input: unknown, turn?: ToolTurn): string {
   const values = input as {
     id?: unknown;
@@ -95,31 +88,22 @@ export function handler(input: unknown, turn?: ToolTurn): string {
   } else if (typeof values.name === "string" && values.name.trim()) {
     const matches = findAccountByName(decodedAccounts(), values.name.trim());
     if (matches.length === 0) {
-      return declined(JSON.stringify({ updated: false, reason: "not_found" }), `Nothing updated: no account matches "${values.name.trim()}".`);
+      return JSON.stringify({ updated: false, reason: "not_found" });
     }
     if (matches.length > 1) {
-      askOwner({
-        kind: "choice", author: "code", operation: "update_account",
-        text: "More than one account matched, so nothing was updated. Which one do you mean?",
-        choices: accountChoices(matches),
-      });
-      return declined(JSON.stringify({
+      return JSON.stringify({
         updated: false,
         reason: "ambiguous",
         found: matches.map((item) => `#${item.id} ${item.name}`),
-        hint: "Vishnu is shown these to choose from; do not pick one.",
-      }));
+      });
     }
     id = matches[0]!.id;
   } else {
     throw new Error("Provide id or name.");
   }
-  const target = getAccount(id);
-  if (!target) {
-    return declined(JSON.stringify({ updated: false, reason: "not_found" }), "Not updated: that account isn't on record.");
+  if (!getAccount(id)) {
+    return toolOutcome("failed", JSON.stringify({ updated: false, reason: "not_found" }));
   }
-  const held = holdForOwnerChoice(`account:${id}`, target.name);
-  if (held) return held;
   let viaPartnerId: number | null | undefined;
   if (typeof values.via_partner === "string" && values.via_partner.trim()) {
     const matches = findAccountByName(
@@ -127,22 +111,17 @@ export function handler(input: unknown, turn?: ToolTurn): string {
       values.via_partner.trim(),
     ).filter((item) => item.relationship === "partner" && item.id !== id);
     if (matches.length === 0) {
-      return declined(JSON.stringify({
+      return JSON.stringify({
         updated: false,
         reason: "partner_not_found",
-      }), `Not updated: no partner account matches "${values.via_partner.trim()}". Add the partner first.`);
+      });
     }
     if (matches.length > 1) {
-      askOwner({
-        kind: "choice", author: "code", operation: "update_account",
-        text: "More than one partner account matched, so nothing was updated. Which partner do you mean?",
-        choices: accountChoices(matches),
-      });
-      return declined(JSON.stringify({
+      return JSON.stringify({
         updated: false,
         reason: "partner_ambiguous",
         found: matches.map((item) => `#${item.id} ${item.name}`),
-      }));
+      });
     }
     viaPartnerId = matches[0]!.id;
   } else if (values.via_partner === null || values.via_partner === "") {
@@ -186,11 +165,8 @@ export function handler(input: unknown, turn?: ToolTurn): string {
     relationship,
     viaPartnerId,
   });
-  if (!updated) {
-    return declined(JSON.stringify({ updated: false, reason: "not_found" }), "Not updated: that account isn't on record.");
-  }
   console.log(`Account ${id}: updated`);
-  confirmAction(`Account updated: ${updated.name}.`);
+  if (updated) confirmAction(`Account updated: ${updated.name}.`);
   return JSON.stringify({
     id: updated?.id,
     name: updated?.name,

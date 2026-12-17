@@ -1,8 +1,7 @@
-import { noteEmailNotice, refuseEmail } from "../email_outcomes.js";
 import type { LlmTool } from "../llm.js";
 import { resendDraftCard } from "../approvals.js";
 import type { ToolTurn } from "./index.js";
-import { awaitingApproval } from "../receipt.js";
+import { toolOutcome } from "../receipt.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -24,7 +23,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   if (!turn.confirmation) {
-    return refuseEmail("No card posted: only Vishnu's own chat message can request the card.", "not_authorized");
+    return toolOutcome("refused", "No card posted: only Vishnu's own chat message can request the card.");
   }
   const draftId =
     typeof input === "object" &&
@@ -34,12 +33,8 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
       ? (input as { draft_id: string }).draft_id.trim()
       : "";
   if (!draftId) {
-    return refuseEmail("No card posted: pass draft_id from the pending-draft list in your context.", "input_needed");
+    return toolOutcome("refused", "No card posted: pass draft_id from the pending-draft list in your context.");
   }
   const result = await resendDraftCard(turn.confirmation, draftId);
-  if (result.ok) {
-    noteEmailNotice(result.message, "pending");
-    return awaitingApproval(result.message);
-  }
-  return refuseEmail(result.message, result.reason ?? "card_not_shown", { draftId });
+  return result.message;
 }

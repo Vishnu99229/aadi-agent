@@ -1,6 +1,5 @@
 import type { LlmTool } from "../llm.js";
-import { confirmAction, failedAction, noChange } from "../receipt.js";
-import { holdForOwnerChoice } from "../email_outcomes.js";
+import { confirmAction } from "../receipt.js";
 import { quoted } from "../confirm_text.js";
 import { getTask, markTaskDone } from "../db.js";
 
@@ -36,17 +35,15 @@ export function handler(input: unknown): string {
     throw new Error(`Task ${values.id} was not found.`);
   }
   if (task.status === "done") {
-    return noChange(JSON.stringify({
+    return JSON.stringify({
       id: task.id,
       tag: task.tag,
       status: "done",
       already_done: true,
-    }), `Already done: ${quoted(task.text)}.`, `task:${task.id}`);
+    });
   }
-  const held = holdForOwnerChoice(`task:${task.id}`, quoted(task.text));
-  if (held) return held;
   if (!markTaskDone(task.id)) {
-    return failedAction(`Task ${task.id} could not be completed.`, `Not marked done: ${quoted(task.text)} changed before it could be.`, `task:${task.id}`);
+    throw new Error(`Task ${task.id} could not be completed.`);
   }
 
   console.log(`Task ${task.id}: status -> done`);

@@ -1,6 +1,5 @@
 import type { LlmTool } from "../llm.js";
 import { forgetMemoriesFromTool, offerForgetEverything, OWN_MESSAGE_ONLY } from "../memory.js";
-import { declined } from "../receipt.js";
 import type { ToolTurn } from "./index.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
@@ -28,7 +27,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   // Set by the dispatcher from the turn's grant, never by a caller: his own chat turn only.
   if (turn.ownTurn !== true || !turn.confirmation) {
-    return declined(OWN_MESSAGE_ONLY, OWN_MESSAGE_ONLY);
+    return OWN_MESSAGE_ONLY;
   }
   const values = input as { memory_ids?: unknown; everything?: unknown };
   const chatId = turn.confirmation.chatId;

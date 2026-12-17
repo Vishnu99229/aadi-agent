@@ -1,5 +1,4 @@
 import type { LlmTool } from "../llm.js";
-import { refuseEmail } from "../email_outcomes.js";
 import { config } from "../config.js";
 import { editScheduledSendFromTool } from "../scheduled_sends.js";
 import { greetingField, parseRecipientNameClaims, recipientNamesField, requestedGreetingField } from "../email_grounding.js";
@@ -37,10 +36,10 @@ const strings = (value: unknown): string[] | undefined =>
 
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   if (!config.sendOnCommandEnabled) {
-    return refuseEmail("Not changed: send-on-command is switched off, so there are no scheduled emails to change.", "refused");
+    return "Not changed: send-on-command is switched off, so there are no scheduled emails to change.";
   }
   if (!turn.confirmation) {
-    return refuseEmail("Not changed: only Vishnu's own message can change a scheduled email.", "not_authorized");
+    return "Not changed: only Vishnu's own message can change a scheduled email.";
   }
   const values = (input ?? {}) as Record<string, unknown>;
   return editScheduledSendFromTool(

@@ -1,5 +1,4 @@
-import { recordTap, tapExecution } from "./outcome_records.js";
-import { discardCheckpointSaved, earlierDiscardUnsettled, beginDiscard, currentDiscardExecution, identifyDiscard, checkpointDiscard, noteDiscardException } from "./discard_evidence.js";
+import { beginDiscard, currentDiscardExecution, identifyDiscard, checkpointDiscard, noteDiscardException } from "./discard_evidence.js";
 import { currentExecutionScope, receiptText, textWithReceipt, wholeSpan, withEarlierReceipts, type ExecutionRef } from "./provenance.js";
 import { editPresented, present } from "./receipt_delivery.js";
 import { allocateExecutionId } from "./tool_executions.js";
@@ -40,6 +39,7 @@ import {
   draftHasCardRecords,
   recentSendWarningsForMessage,
   recentSendWarningsShownBefore,
+  recordImmediateDraftSend,
 } from "./db.js";
 import { draftRecentSendWarningKey, recentSendsFor, sameRecentSendWarnings, toAddresses } from "./recent_sends.js";
 import { getGoogleClientFor } from "./google/auth.js";
@@ -63,14 +63,13 @@ import { plainTextBody, stripSignature } from "./google/mail.js";
 import { collectAttachmentParts } from "./gmail_attachments.js";
 import { evaluateCommandSendGate } from "./security/command_send.js";
 import { assertTestSeam } from "./test_seam.js";
-import { createOnce, sendOnce } from "./calendar_writes.js";
 import { messageTime } from "./chat_history.js";
 import {
-  definitelyRejectedWrite, emailOutcomeTime, writeGmailDraft, EmailOperationError,
+  definitelyRejectedWrite, emailOutcomeTime, emailProviderWrite, EmailOperationError,
   currentEmailTurn, noteEmailFailure, noteEmailNotice, noteEmailTarget, oneLine, outcomeRecipient, recordEmailOutcome,
-  refuseEmail, sentOutcomeLine, trackEmailProviderWrite, EMAIL_FAILURE_STATE, type EmailFailureReason,
+  sentOutcomeLine, trackEmailProviderWrite,
 } from "./email_outcomes.js";
-import { completed, confirmAction, failedAction, unconfirmedAction, type OutcomeState } from "./receipt.js";
+import { confirmAction, toolOutcome } from "./receipt.js";
 
 const PREVIEW_LIMIT = 3800;
 /** Only a draft that would not fit in one Telegram message is shortened on the card. */
@@ -368,19 +367,10 @@ function callbackMessageText(ctx: Context): string {
     : "Approval";
 }
 
-/** A tap on an approval card that did not do what was asked: recorded with what it
- *  established and linked to the card, then said in the alert as before. */
-async function alertTap(ctx: Context, operation: string, actionId: number, state: OutcomeState, text: string): Promise<void> {
-  recordTap(tapExecution(ctx, `approval_${operation}`, `approval:${actionId}`, state), { state, line: text });
-  await ctx.answerCallbackQuery({ text, show_alert: true });
-}
-
-/** This tap's own execution, for a card status it just verified: recorded and linked to
- *  the card it resolves, through the one tap route (outcome_records.ts). */
+/** This tap's own execution, for a card status it just verified. */
 function callbackReceipt(ctx: Context, operation: string, resource: string, state: string, executionId: string | null = null): ExecutionRef {
-  const execution: ExecutionRef = { ...tapExecution(ctx, operation, resource, state), executionId };
-  recordTap(execution, { state: "completed", line: state });
-  return execution;
+  const id = ctx.callbackQuery?.id;
+  return { executionId, operation, resource, source: "callback", origin: id ? `callback:${id}` : null, state };
 }
 
 function callbackMeta(ctx: Context) {
@@ -568,11 +558,6 @@ export async function queueDraftApproval(
     onShown?: (actionId: number) => void;
     commandKey?: string;
     repeated?: boolean;
-    /**
-     * The caller was asked to write the draft, so its Send card offers a follow-on
-     * operation (receipt.ts gate). Without it the card is the asked operation, pending.
-     */
-    followOn?: boolean;
   } = {},
 ): Promise<number> {
   const previous = getPendingActionForDraft(preview.draftId, preview.googleAccount);
@@ -628,7 +613,7 @@ export async function queueDraftApproval(
     recentSends, recentSendWarningsForMessage(draftRecentSendWarningKey(preview.googleAccount, preview.draftId), messageId),
   )) {
     try {
-      await postConfirmCard(spec, { api: telegram, editMessageId: messageId, onShown: () => shown(action.id), followOn: options.followOn });
+      await postConfirmCard(spec, { api: telegram, editMessageId: messageId, onShown: () => shown(action.id) });
       console.log(`Approval action ${action.id}: preview updated`);
       return action.id;
     } catch (error) {
@@ -641,7 +626,6 @@ export async function queueDraftApproval(
   const posted = await postConfirmCard(spec, {
     api: telegram,
     repeated: options.repeated,
-    followOn: options.followOn,
     onShown: (messageId) => {
       setPendingActionTelegramMessage(draftActionId, messageId);
       shown(draftActionId);
@@ -732,7 +716,10 @@ async function currentPendingAction(
 
   if (action) identifyDiscard(action);
   if (!action) {
-    await alertTap(ctx, "tap", actionId, "declined", "This approval no longer exists.");
+    await ctx.answerCallbackQuery({
+      text: "This approval no longer exists.",
+      show_alert: true,
+    });
     return undefined;
   }
 
@@ -744,7 +731,7 @@ async function currentPendingAction(
   }
 
   if (action.status === "superseded") {
-    await alertTap(ctx, "tap", actionId, "declined", DRAFT_REPLACED);
+    await ctx.answerCallbackQuery({ text: DRAFT_REPLACED, show_alert: true });
     return undefined;
   }
   if (action.status !== "pending") {
@@ -877,9 +864,12 @@ async function textSendVerdict(
 async function answerRecentSend(ctx: Context, action: PendingAction, shown: ReadonlySet<string>, sends: readonly RecentSend[]): Promise<void> {
   const refreshed = await postRefreshedCard(action, shown);
   const line = recentSendLine(sends);
-  await alertTap(ctx, "send", action.id, "declined", refreshed.ok
-    ? `Not sent: ${line} Tap Send on the new card to send it.`
-    : `Not sent: ${line} I couldn't post a new card, so ask me to show it again.`).catch(() => undefined);
+  await ctx.answerCallbackQuery({
+    text: refreshed.ok
+      ? `Not sent: ${line} Tap Send on the new card to send it.`
+      : `Not sent: ${line} I couldn't post a new card, so ask me to show it again.`,
+    show_alert: true,
+  }).catch(() => undefined);
 }
 
 function sendFailureText(reason: Exclude<SendOutcome, { ok: true }>["reason"], detail?: string): string {
@@ -1083,11 +1073,10 @@ async function performDraftSend(
         commandKey: action.command_key, schedule: claim.state === "claimed" ? claim : undefined,
       });
       unconfirmed = false;
-    } catch {
-      noteEmailFailure(new EmailOperationError("Gmail acknowledged a send but I couldn't verify the saved delivery. Do not resend.", "write_unconfirmed"));
-      return { ok: false, reason: "unconfirmed" };
+    } finally {
+      // Do not depend on another successful database read to report Gmail's receipt.
+      recordEmailOutcome(`send:${action.google_account}:${sentMessageId}`, sentOutcomeLine(to, deliveredAt, subject || action.subject));
     }
-    recordEmailOutcome(`send:${action.google_account}:${sentMessageId}`, sentOutcomeLine(to, deliveredAt, subject || action.subject));
     markRecipientsKnown(recipients);
   } finally {
     deliveryClaim.release(unconfirmed);
@@ -1222,18 +1211,19 @@ export async function sendCreatedDraftNow(params: {
     }
     sentMessageId = delivery.id;
     const deliveredAt = new Date().toISOString();
+    // No card means no pending_actions row: record the delivery where the recent-send
+    // check reads it.
+    recordImmediateDraftSend({
+      key: `draftnow:${params.googleAccount}:${params.draftId}`, account: params.googleAccount,
+      threadId: delivery.threadId ?? null, to, sentMessageId,
+    });
     settleDraftDelivery({
-      immediate: true,
       account: params.googleAccount, to, draftId: params.draftId, sentMessageId, sentThreadId: delivery.threadId, origin: params.confirmation,
       schedule: claim.state === "claimed" ? claim : undefined,
     });
     unconfirmed = false;
     recordEmailOutcome(`send:${params.googleAccount}:${sentMessageId}`, sentOutcomeLine(to, deliveredAt, subject));
     markRecipientsKnown(recipients);
-  } catch (error) {
-    if (!sentMessageId || !unconfirmed) throw error;
-    noteEmailFailure(new EmailOperationError("Gmail acknowledged a send but I couldn't verify the saved delivery. Do not resend.", "write_unconfirmed"));
-    return { ok: false, reason: "unconfirmed", message: unconfirmedMessage };
   } finally {
     deliveryClaim.release(unconfirmed);
   }
@@ -1250,7 +1240,7 @@ export async function sendCreatedDraftNow(params: {
 
 type EventOutcome =
   | { ok: true; htmlLink: string | undefined }
-  | { ok: false; reason: "rejected" | "unconfirmed" | "unresolved" | "status_update_failed" | "missing_fields" };
+  | { ok: false; reason: "insert_failed" | "status_update_failed" | "missing_fields" };
 
 async function performEventInsert(action: PendingAction): Promise<EventOutcome> {
   if (
@@ -1261,43 +1251,30 @@ async function performEventInsert(action: PendingAction): Promise<EventOutcome> 
     return { ok: false, reason: "missing_fields" };
   }
   let htmlLink: string | undefined;
-  const attendees = parseEventAttendees(action.event_attendees).map(
-    (email) => ({ email }),
-  );
-  let calendar: ReturnType<typeof google.calendar>;
   try {
     const auth = await getGoogleClientFor(action.google_account);
-    calendar = google.calendar({ version: "v3", auth });
-  } catch (error) {
-    const errorType = error instanceof Error ? error.name : "UnknownError";
-    console.log(`Approval action ${action.id}: event insert not sent (${errorType})`);
-    return { ok: false, reason: "rejected" };
-  }
-  const title = action.event_title;
-  const start = action.event_start;
-  const end = action.event_end;
-  const result = await createOnce({
-    account: action.google_account,
-    start,
-    attendees: attendees.map((item) => item.email),
-    title,
-  }, () => calendar.events.insert({
+    const calendar = google.calendar({ version: "v3", auth });
+    const attendees = parseEventAttendees(action.event_attendees).map(
+      (email) => ({ email }),
+    );
+    const created = await calendar.events.insert({
       calendarId: "primary",
       requestBody: {
-        summary: title,
+        summary: action.event_title,
         description: action.event_description ?? undefined,
-        start: { dateTime: start, timeZone: "Asia/Kolkata" },
-        end: { dateTime: end, timeZone: "Asia/Kolkata" },
+        start: { dateTime: action.event_start, timeZone: "Asia/Kolkata" },
+        end: { dateTime: action.event_end, timeZone: "Asia/Kolkata" },
         attendees: attendees.length ? attendees : undefined,
       },
       sendUpdates: attendees.length ? "all" : "none",
-    }, sendOnce()));
-  if (result.kind === "created") {
-    htmlLink = result.value.data.htmlLink ?? undefined;
-  } else if (result.kind === "exists") {
-    htmlLink = result.htmlLink;
-  } else {
-    return { ok: false, reason: result.kind };
+    });
+    htmlLink = created.data.htmlLink ?? undefined;
+  } catch (error) {
+    const errorType = error instanceof Error ? error.name : "UnknownError";
+    console.log(
+      `Approval action ${action.id}: event insert failed (${errorType})`,
+    );
+    return { ok: false, reason: "insert_failed" };
   }
   if (!transitionPendingAction(action.id, "pending", "created")) {
     console.log(
@@ -1318,19 +1295,13 @@ async function createEvent(ctx: Context, action: PendingAction): Promise<void> {
   });
   const outcome = await performEventInsert(action);
   if (!outcome.ok) {
-    const message = {
-      // Callback alerts are limited to 200 characters.
-      rejected: "Google Calendar didn't accept it, so nothing was created. The approval is still pending.",
-      unconfirmed: "Google Calendar didn't confirm it. It may or may not exist: check your calendar. I won't send it again while that's unresolved.",
-      unresolved: "An earlier attempt is unconfirmed and I don't see the event, so I haven't sent it again. Check your calendar; if it's missing, add it there.",
-      status_update_failed: "The event was created, but its approval status could not be updated.",
-      missing_fields: "Event data is incomplete; cannot create.",
-    }[outcome.reason];
-    // By the calendar write's evidence; an event created whose card status lags is created.
-    const state: OutcomeState = {
-      rejected: "failed", unconfirmed: "uncertain", unresolved: "declined", status_update_failed: "completed", missing_fields: "declined",
-    }[outcome.reason] as OutcomeState;
-    await alertTap(ctx, "create", action.id, state, message);
+    const message =
+      outcome.reason === "insert_failed"
+        ? "Could not create the event. The approval is still pending; try again."
+        : outcome.reason === "status_update_failed"
+          ? "The event was created, but its approval status could not be updated."
+          : "Event data is incomplete; cannot create.";
+    await ctx.answerCallbackQuery({ text: message, show_alert: true });
     return;
   }
   const trailer = outcome.htmlLink ? `Link: ${outcome.htmlLink}` : undefined;
@@ -1342,7 +1313,10 @@ async function createEvent(ctx: Context, action: PendingAction): Promise<void> {
 
 async function cancelEvent(ctx: Context, action: PendingAction): Promise<void> {
   if (!transitionPendingAction(action.id, "pending", "cancelled")) {
-    await alertTap(ctx, "cancel", action.id, "failed", "Could not update the approval status.");
+    await ctx.answerCallbackQuery({
+      text: "Could not update the approval status.",
+      show_alert: true,
+    });
     return;
   }
   console.log(`Approval action ${action.id}: status -> cancelled`);
@@ -1367,7 +1341,7 @@ async function sendDraft(ctx: Context, action: PendingAction): Promise<void> {
       ({ recipients, to: liveTo } = await readDraftRecipients(action.google_account, action.draft_id));
     } catch {
       console.log(`Approval action ${action.id}: send refused, draft unreadable`);
-      await alertTap(ctx, "send", action.id, "failed", DRAFT_REREAD_FAILED);
+      await ctx.answerCallbackQuery({ text: DRAFT_REREAD_FAILED, show_alert: true });
       return;
     }
   }
@@ -1393,12 +1367,14 @@ async function sendDraft(ctx: Context, action: PendingAction): Promise<void> {
   }
   if (verdict.action === "card" && verdict.newAddresses.length > 0) {
     console.log(`Approval action ${action.id}: send refused, draft has addresses the card didn't show`);
-    await alertTap(ctx, "send", action.id, "declined",
-      `Not sent: ${verdict.newAddresses.join(", ")} is on the draft now but wasn't on this card. ${
+    await ctx.answerCallbackQuery({
+      text: `Not sent: ${verdict.newAddresses.join(", ")} is on the draft now but wasn't on this card. ${
         tappedMessage !== undefined && action.telegram_message_id && action.telegram_message_id !== tappedMessage
           ? "Tap Send on the newer card."
           : "Ask me to show the card again (it will show who it goes to now), then tap Send."
-      }`);
+      }`,
+      show_alert: true,
+    });
     return;
   }
   const outcome = await performDraftSend(action, liveTo, verdict, undefined, tapAcknowledged);
@@ -1412,8 +1388,7 @@ async function sendDraft(ctx: Context, action: PendingAction): Promise<void> {
       await showSentCard(ctx, action).catch(() => undefined);
     }
     const text = outcome.reason === "superseded" ? DRAFT_REPLACED : sendFailureText(outcome.reason, outcome.detail);
-    // The same state a typed send's stop states (SEND_STOP_REASON, EMAIL_FAILURE_STATE).
-    await alertTap(ctx, "send", action.id, EMAIL_FAILURE_STATE[SEND_STOP_REASON[outcome.reason]], text);
+    await ctx.answerCallbackQuery({ text, show_alert: true });
     return;
   }
   // Gmail returned its message id and the approval is settled (performDraftSend).
@@ -1482,29 +1457,6 @@ export interface TextSendDraftResult {
   ok: boolean;
   message: string;
   failure?: "miss" | "clarification" | "refusal" | "uncertain";
-  /** Why it stopped, for the tool that asked to state (refuseEmail). Unset: it already
-   *  stated so where it stopped (noteEmailFailure), or it did not stop. */
-  reason?: EmailFailureReason;
-}
-
-/** What each way a draft send stops establishes: stated, never read from its words. */
-const SEND_STOP_REASON: Readonly<Record<Extract<SendOutcome, { ok: false }>["reason"], EmailFailureReason>> = {
-  send_failed: "provider_rejected",
-  already_sent: "already_handled",
-  in_progress: "write_unconfirmed",
-  unconfirmed: "write_unconfirmed",
-  not_decided: "approval_required",
-  reread_failed: "provider_read_failed",
-  gate_refused: "refused",
-  superseded: "draft_closed",
-  to_changed: "refused",
-  recent_send: "refused",
-  postponed: "approval_required",
-};
-
-/** Why a card refresh failed, as a stop. */
-function cardRefreshReason(reason: "read_failed" | "unconfirmed" | string): EmailFailureReason {
-  return reason === "read_failed" ? "provider_read_failed" : reason === "unconfirmed" ? "write_unconfirmed" : "card_not_shown";
 }
 
 export interface SendConfirmation {
@@ -1561,7 +1513,7 @@ export async function editAndSendPendingDraft(
         : "That draft is no longer waiting for approval." };
       if (!draftToMatchesApproval(fresh, previousTo)) return { ok: false, message: sendFailureText("to_changed") };
       if (updated !== headers) {
-        await writeGmailDraft(() => gmail.users.drafts.update({
+        await emailProviderWrite(() => gmail.users.drafts.update({
           userId: "me", id: draftId,
           requestBody: { id: draftId, message: {
             ...(message.threadId ? { threadId: message.threadId } : {}),
@@ -1571,7 +1523,6 @@ export async function editAndSendPendingDraft(
           rejected: "Gmail rejected the recipient edit. The email wasn't sent.",
           unconfirmed: "Gmail didn't confirm the recipient edit. Read the current draft before any further action.",
           evidence: { draftId, account: action.google_account, recipient: to },
-          subject: action.subject,
         });
         recordEmailOutcome(`draft:update:${action.google_account}:${draftId}:${randomUUID()}`,
           `Updated the draft to ${outcomeRecipient(to)}${action.subject ? ` on '${oneLine(action.subject)}'` : ""}.`,
@@ -1590,7 +1541,7 @@ export async function editAndSendPendingDraft(
     return {
       ok: false,
       failure: error instanceof EmailOperationError && error.reason === "write_unconfirmed" ? "uncertain" : "miss",
-      message: error instanceof EmailOperationError ? error.ownerText ?? error.message : "I couldn't update the draft's recipients, so nothing was sent.",
+      message: error instanceof EmailOperationError ? error.message : "I couldn't update the draft's recipients, so nothing was sent.",
     };
   } finally {
     activeActions.delete(action.id);
@@ -1705,31 +1656,30 @@ export async function sendPendingDraftByText(
   options: { ownTurn?: boolean; replyToMessageId?: number; refreshOnCard?: boolean; [OWNER_TO_EDIT]?: OwnerToEdit } = {},
 ): Promise<TextSendDraftResult> {
   if (confirmation.chatId !== config.ownerTelegramId) {
-    return { ok: false, failure: "miss", message: "No draft is waiting for your approval in this chat.", reason: "draft_missing" };
+    return { ok: false, failure: "miss", message: "No draft is waiting for your approval in this chat." };
   }
   const shown = await shownPendingDrafts(confirmation);
   const replyDraft = options.replyToMessageId === undefined ? undefined : pendingDraftActionForMessage(options.replyToMessageId);
-  if (replyDraft?.status === "superseded") return { ok: false, message: DRAFT_REPLACED, reason: "draft_closed" };
+  if (replyDraft?.status === "superseded") return { ok: false, message: DRAFT_REPLACED };
   if (replyDraft && draftId && draftId.trim() !== replyDraft.draft_id) {
-    return { ok: false, message: "Not sent: that draft is different from the card you replied to.", reason: "refused" };
+    return { ok: false, message: "Not sent: that draft is different from the card you replied to." };
   }
   if (replyDraft?.status !== undefined && replyDraft.status !== "pending") {
-    return { ok: false, failure: "miss", message: "No draft is waiting for your approval, so nothing was sent.", reason: "draft_missing" };
+    return { ok: false, failure: "miss", message: "No draft is waiting for your approval, so nothing was sent." };
   }
   if (shown.length === 0) {
     return {
       ok: false,
       failure: "miss",
       message: "No draft is waiting for your approval, so nothing was sent.",
-      reason: "draft_missing",
     };
   }
   const action = shown.find(item => item.draft_id === draftId.trim() && (!replyDraft || item.id === replyDraft.id));
   if (!action) {
-    return { ok: false, message: "Not sent: that draft_id is not in the pending set you were shown before this message.", reason: "draft_missing" };
+    return { ok: false, message: "Not sent: that draft_id is not in the pending set you were shown before this message." };
   }
   if (activeActions.has(action.id)) {
-    return { ok: false, failure: "uncertain", message: "That draft is already being sent.", reason: "write_unconfirmed" };
+    return { ok: false, failure: "uncertain", message: "That draft is already being sent." };
   }
   // Another draft is waiting too, and his message is not a reply to this draft's card: the
   // model's choice of draft is never the approval by itself, so nothing is sent from text.
@@ -1744,13 +1694,13 @@ export async function sendPendingDraftByText(
       const message = refreshed.reason === "read_failed" ? DRAFT_REREAD_FAILED
         : refreshed.reason === "unconfirmed" ? "Telegram didn't confirm the card. Check Telegram before using it. Nothing was sent."
           : "Telegram rejected the card, so nothing was sent.";
-      return { ok: false, message, failure: refreshed.reason === "unconfirmed" ? "uncertain" : "miss", reason: cardRefreshReason(refreshed.reason) };
+      return { ok: false, message, failure: refreshed.reason === "unconfirmed" ? "uncertain" : "miss" };
     }
     const subject = oneLine(action.subject?.trim() || "(no subject)");
     const message = `Not sent: ${others.length + 1} drafts are waiting for your approval. Tap Send on the card for '${subject}' to ${recipient} to send that one.`;
     console.log(`Approval action ${action.id}: card, not sent (${others.length} other draft(s) awaiting approval)`);
     noteEmailNotice(message);
-    return { ok: false, message, reason: "approval_required" };
+    return { ok: false, message };
   }
   activeActions.add(action.id);
   try {
@@ -1787,12 +1737,12 @@ export async function sendPendingDraftByText(
           const message = refreshed.reason === "read_failed" ? DRAFT_REREAD_FAILED
             : refreshed.reason === "unconfirmed" ? "Telegram didn't confirm the refreshed card. Check Telegram before using it."
               : "The draft was updated, but Telegram rejected its refreshed card.";
-          return { ok: false, message, failure: refreshed.reason === "unconfirmed" ? "uncertain" : "miss", reason: cardRefreshReason(refreshed.reason) };
+          return { ok: false, message, failure: refreshed.reason === "unconfirmed" ? "uncertain" : "miss" };
         }
       }
       const message = cardReason(verdict, to);
       noteEmailNotice(message);
-      return { ok: false, message, reason: "approval_required" };
+      return { ok: false, message };
     }
     const outcome = await performDraftSend(action, liveTo, verdict, options[OWNER_TO_EDIT], acknowledged);
     if (!outcome.ok && outcome.reason === "recent_send") {
@@ -1804,13 +1754,13 @@ export async function sendPendingDraftByText(
         ? `Not sent: ${line} Tap Send on the new card to send it.`
         : `Not sent: ${line} I couldn't post a new card, so ask me to show it again.`;
       noteEmailNotice(message);
-      return { ok: false, message, reason: refreshed.ok ? "approval_required" : "card_not_shown" };
+      return { ok: false, message };
     }
     if (!outcome.ok) {
       const failure = outcome.reason === "reread_failed" ? "miss"
         : outcome.reason === "unconfirmed" || outcome.reason === "in_progress"
           ? "uncertain" : "refusal";
-      return { ok: false, failure, message: sendFailureText(outcome.reason, outcome.detail), reason: SEND_STOP_REASON[outcome.reason] };
+      return { ok: false, failure, message: sendFailureText(outcome.reason, outcome.detail) };
     }
     if (action.telegram_message_id) {
       try {
@@ -1838,7 +1788,7 @@ export async function sendPendingDraftByText(
 
 type DiscardOutcome =
   | { ok: true }
-  | { ok: false; reason: "no_draft" | "delete_uncertain" | "delete_failed" | "status_update_failed" | "in_progress" | "already_sent" };
+  | { ok: false; reason: "no_draft" | "delete_failed" | "status_update_failed" | "in_progress" | "already_sent" };
 
 async function performDraftDiscard(action: PendingAction): Promise<DiscardOutcome> {
   const draftId = action.draft_id;
@@ -1846,12 +1796,6 @@ async function performDraftDiscard(action: PendingAction): Promise<DiscardOutcom
     checkpointDiscard({ status: "refused" });
     return { ok: false, reason: "no_draft" };
   }
-  const uncertain = (): DiscardOutcome => {
-    noteEmailFailure(new EmailOperationError("The previous deletion is unresolved. Check Gmail before taking further action.",
-      "write_unconfirmed", { account: action.google_account, draftId }));
-    return { ok: false, reason: "delete_uncertain" };
-  };
-  if (earlierDiscardUnsettled(draftId, action.google_account)) return uncertain();
   const blocked = draftDeliveryBlocksDiscard(draftId, action.google_account);
   if (blocked) {
     if (blocked === "already_sent") {
@@ -1861,20 +1805,16 @@ async function performDraftDiscard(action: PendingAction): Promise<DiscardOutcom
     return { ok: false, reason: blocked };
   }
   let cancelled = 0;
-  cancelOpenDraftSchedules(draftId, action.google_account, row => {
-    checkpointDiscard({ cancelled: ++cancelled });
-    recordEmailOutcome(`cancel_schedule:${row.id}`, `Cancelled schedule for ${oneLine(row.item_text)}.`, undefined, row.id);
-  });
+  cancelOpenDraftSchedules(draftId, action.google_account, () => checkpointDiscard({ cancelled: ++cancelled }));
   let requested = false;
   try {
     const gmail = await gmailFor(action.google_account);
-    checkpointDiscard({ gmail: "uncertain" });
-    if (!discardCheckpointSaved("uncertain")) throw new Error("Discard claim missing");
     requested = true;
-    await trackEmailProviderWrite(() => gmail.users.drafts.delete({
+    checkpointDiscard({ gmail: "uncertain" });
+    await gmail.users.drafts.delete({
       userId: "me",
       id: draftId,
-    }, { retry: false }));
+    });
   } catch (error) {
     const unknown = requested && !definitelyRejectedWrite(error);
     checkpointDiscard({ gmail: unknown ? "uncertain" : requested ? "rejected" : "unattempted",
@@ -1882,10 +1822,9 @@ async function performDraftDiscard(action: PendingAction): Promise<DiscardOutcom
     console.log(
       `Approval action ${action.id}: discard failed; status -> pending`,
     );
-    return unknown ? uncertain() : { ok: false, reason: "delete_failed" };
+    return { ok: false, reason: "delete_failed" };
   }
   checkpointDiscard({ gmail: "confirmed", status: "partial" });
-  if (!discardCheckpointSaved("confirmed")) return uncertain();
   if (!transitionPendingAction(action.id, "pending", "discarded")) {
     console.log(`Approval action ${action.id}: discarded; status update failed`);
     return { ok: false, reason: "status_update_failed" };
@@ -1924,19 +1863,16 @@ async function markCardDiscarded(action: PendingAction): Promise<void> {
 function discardRefusal(reason: Extract<DiscardOutcome, { ok: false }>["reason"]): string {
   switch (reason) {
     case "in_progress":
-      return failedAction(refuseEmail("Too late to discard: that email is already being sent.", "draft_closed"));
+      return toolOutcome("failed", "Too late to discard: that email is already being sent.");
     case "already_sent":
-      return failedAction(refuseEmail("Too late to discard: that email already went out.", "draft_closed"));
+      return toolOutcome("failed", "Too late to discard: that email already went out.");
     case "no_draft":
-      return refuseEmail("Not discarded: that card has no Gmail draft.", "draft_missing");
-    case "delete_uncertain":
-      // performDraftDiscard stated the unresolved deletion (write_unconfirmed).
-      return unconfirmedAction("Deletion unresolved. Check Gmail before taking further action.");
+      return toolOutcome("refused", "Not discarded: that card has no Gmail draft.");
     case "delete_failed":
-      return failedAction(refuseEmail("Discarding failed. The draft is still pending; please try again.", "provider_rejected"));
+      return toolOutcome("failed", "Discarding failed. The draft is still pending; please try again.");
     case "status_update_failed":
       // The Gmail draft is gone: the discard happened; only its card record lags.
-      return completed("The draft was discarded, but its approval status could not be updated.");
+      return toolOutcome("ok", "The draft was discarded, but its approval status could not be updated.");
   }
 }
 
@@ -1953,24 +1889,19 @@ export async function discardPendingDraftByText(
     );
     return {
       ok: false,
-      message: refuseEmail("Not discarded: that draft_id is not in the pending set you were shown before this message.", "draft_missing"),
+      message:
+        "Not discarded: that draft_id is not in the pending set you were shown before this message.",
     };
   }
   identifyDiscard(action);
   if (activeActions.has(action.id)) {
     checkpointDiscard({ status: "refused" });
-    // Another operation on this draft is under way: this one was not attempted.
-    return { ok: false, message: refuseEmail("That draft is already being processed.", "write_blocked") };
+    return { ok: false, message: toolOutcome("refused", "That draft is already being processed.") };
   }
   activeActions.add(action.id);
   try {
     const outcome = await performDraftDiscard(action);
     if (!outcome.ok) {
-      if (outcome.reason === "status_update_failed") {
-        recordEmailOutcome(`discard:${action.google_account}:${draftId}`, "Gmail confirmed deletion of the draft.");
-        // The deletion is on record; the card's status lagging behind it did not finish.
-        noteEmailNotice("The approval status could not be updated.", "failed");
-      }
       return { ok: false, message: discardRefusal(outcome.reason) };
     }
     await markCardDiscarded(action);
@@ -1978,7 +1909,7 @@ export async function discardPendingDraftByText(
     // Several drafts may go to the same person: the line names which one, by its subject.
     const line = `Discarded the draft to ${recipient}${action.subject?.trim() ? ` on '${oneLine(action.subject)}'` : ""}.`;
     confirmAction(line, `draft:${action.google_account}:${action.draft_id}`);
-    return { ok: true, message: line };
+    return { ok: true, message: toolOutcome("ok", line) };
   } finally {
     activeActions.delete(action.id);
   }
@@ -1996,8 +1927,8 @@ export async function resendDraftCard(
     );
     return {
       ok: false,
-      message: "Not resent: that draft_id is not in the pending set you were shown before this message.",
-      reason: "draft_missing",
+      message:
+        "Not resent: that draft_id is not in the pending set you were shown before this message.",
     };
   }
   // The draft as it is in Gmail now (he may have changed its people there).
@@ -2005,8 +1936,6 @@ export async function resendDraftCard(
   if (!refreshed.ok) {
     return {
       ok: false,
-      failure: refreshed.reason === "unconfirmed" ? "uncertain" : "miss",
-      reason: cardRefreshReason(refreshed.reason),
       message: refreshed.reason === "read_failed" ? DRAFT_REREAD_FAILED
         : refreshed.reason === "unconfirmed" ? "Telegram didn't confirm the card. Check Telegram before requesting another."
           : "Not resent: Telegram rejected the card. Read the draft in Gmail to check it.",
@@ -2028,24 +1957,24 @@ async function discardDraft(
   const outcome = await performDraftDiscard(action);
   if (!outcome.ok) {
     if (outcome.reason === "no_draft") {
-      await alertTap(ctx, "discard", action.id, "declined", "This approval has no draft to discard.");
+      await ctx.answerCallbackQuery({
+        text: "This approval has no draft to discard.",
+        show_alert: true,
+      });
       return;
     }
     const text =
-      outcome.reason === "delete_uncertain"
-        ? "Deletion unresolved. Check Gmail before taking further action."
-        : outcome.reason === "delete_failed"
+      outcome.reason === "delete_failed"
         ? "Discarding failed. The draft is still pending; please try again."
         : outcome.reason === "in_progress"
           ? "That email is already being sent, so I didn't discard it."
           : outcome.reason === "already_sent"
             ? "That email was already delivered, so I didn't discard it."
             : "The draft was discarded, but its approval status could not be updated.";
-    const state: OutcomeState = outcome.reason === "delete_uncertain" ? "uncertain"
-      : outcome.reason === "delete_failed" ? "failed"
-        : outcome.reason === "in_progress" || outcome.reason === "already_sent" ? "declined"
-          : "completed";
-    await alertTap(ctx, "discard", action.id, state, text);
+    await ctx.answerCallbackQuery({
+      text,
+      show_alert: true,
+    });
     return;
   }
 
@@ -2069,7 +1998,10 @@ export type ApprovalOperation =
 
 async function showFullDraft(ctx: Context, action: PendingAction): Promise<void> {
   if (action.type !== "send_draft" || !action.draft_id) {
-    await alertTap(ctx, "draft", action.id, "declined", "That approval is not a draft.");
+    await ctx.answerCallbackQuery({
+      text: "That approval is not a draft.",
+      show_alert: true,
+    });
     return;
   }
   const gmail = await gmailFor(action.google_account);
@@ -2081,7 +2013,10 @@ async function showFullDraft(ctx: Context, action: PendingAction): Promise<void>
   const payload = draft.data.message?.payload;
   const body = payload ? stripSignature(plainTextBody(payload).trim()).body.trim() : "";
   if (!body) {
-    await alertTap(ctx, "draft", action.id, "declined", "That draft has no text.");
+    await ctx.answerCallbackQuery({
+      text: "That draft has no text.",
+      show_alert: true,
+    });
     return;
   }
   await ctx.answerCallbackQuery("Sending the full draft.");
@@ -2125,19 +2060,24 @@ async function processApprovalCallback(ctx: Context, operation: ApprovalOperatio
     } catch (error) {
       const errorType = error instanceof Error ? error.name : "UnknownError";
       console.error(`Approval action ${action.id}: full draft failed (${errorType})`);
-      await alertTap(ctx, "draft", action.id, "failed", "I couldn't load that draft.");
+      await ctx.answerCallbackQuery({
+        text: "I couldn't load that draft.",
+        show_alert: true,
+      });
     }
     return;
   }
 
   if (operation === "edit") {
     if (action.type !== "send_draft") {
-      await alertTap(ctx, "edit", action.id, "declined", "Edit only applies to drafts.");
+      await ctx.answerCallbackQuery({
+        text: "Edit only applies to drafts.",
+        show_alert: true,
+      });
       return;
     }
     editingActionByUser.set(config.ownerTelegramId, action.id);
     console.log(`Approval action ${action.id}: awaiting edit instructions`);
-    recordTap(tapExecution(ctx, "approval_edit", `approval:${action.id}`, "completed"), { state: "completed", line: "Waiting for your edit instructions." });
     await ctx.answerCallbackQuery("Send your edit instructions.");
     await ctx.reply("What would you like to change in this draft?");
     return;
@@ -2150,14 +2090,20 @@ async function processApprovalCallback(ctx: Context, operation: ApprovalOperatio
     action.type !== "send_draft"
   ) {
     if (operation === "discard") checkpointDiscard({ status: "refused" });
-    await alertTap(ctx, operation, action.id, "declined", "That approval is for an event, not a draft.");
+    await ctx.answerCallbackQuery({
+      text: "That approval is for an event, not a draft.",
+      show_alert: true,
+    });
     return;
   }
   if (
     (operation === "create" || operation === "cancel") &&
     action.type !== "create_event"
   ) {
-    await alertTap(ctx, operation, action.id, "declined", "That approval is for a draft, not an event.");
+    await ctx.answerCallbackQuery({
+      text: "That approval is for a draft, not an event.",
+      show_alert: true,
+    });
     return;
   }
 

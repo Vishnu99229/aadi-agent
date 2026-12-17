@@ -200,11 +200,7 @@ export function renderConfirmCard(spec: ConfirmCardSpec): RenderedConfirmCard {
  */
 export async function postConfirmCard(
   spec: ConfirmCardSpec,
-  options: {
-    api: Api; editMessageId?: number; onShown?: (messageId: number) => void; repeated?: boolean;
-    /** A Send card after a draft its caller was asked to write: a follow-on gate (receipt.ts). */
-    followOn?: boolean;
-  },
+  options: { api: Api; editMessageId?: number; onShown?: (messageId: number) => void; repeated?: boolean },
 ): Promise<number | undefined> {
   const card = renderConfirmCard(spec);
   const editing = options.editMessageId !== undefined;
@@ -222,11 +218,11 @@ export async function postConfirmCard(
       ? { draftId: spec.key, account: spec.account, event: editing ? "card_updated" : "card_posted" }
       : undefined,
     spec.kind === "schedule_confirm" ? { id: spec.scheduleId, status: "held" } : undefined,
-    spec.kind === "draft_send" && options.followOn === true,
   );
   const evidence = spec.kind === "draft_send" ? { draftId: spec.key, recipient: spec.to } :
     spec.kind === "schedule_confirm" || spec.kind === "schedule_pick" ? { scheduleId: spec.scheduleId } : {};
   const shown = (messageId: number): void => {
+    if (!options.repeated) acknowledged(messageId);
     recordCardRecipients(messageId, card.key, card.confirms.join(","));
     // What this message now says about recent sends, and nothing it said before.
     const warningKey = spec.kind === "draft_send"
@@ -234,7 +230,6 @@ export async function postConfirmCard(
       : card.key;
     if (warningKey) recordCardRecentSendWarnings(messageId, warningKey, card.recentSends);
     options.onShown?.(messageId);
-    if (!options.repeated) acknowledged(messageId);
   };
   if (options.editMessageId !== undefined) {
     const messageId = options.editMessageId;

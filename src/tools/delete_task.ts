@@ -1,7 +1,5 @@
 import type { LlmTool } from "../llm.js";
-import { confirmAction, declined, failedAction, noChange } from "../receipt.js";
-import { askOwner, holdForOwnerChoice } from "../email_outcomes.js";
-import { confirmWhen } from "../confirm_text.js";
+import { confirmAction } from "../receipt.js";
 import { quoted } from "../confirm_text.js";
 import { getTask, getTasks, markTaskDone, type TaskRecord } from "../db.js";
 
@@ -56,17 +54,12 @@ export function handler(input: unknown): string {
   }
   const matches = findByQuery(values.query as string);
   if (matches.length === 0) {
-    return declined(`No open task found matching "${values.query}". Nothing changed. Use list_tasks to see what's there.`,
-      `Nothing removed: no open task matches ${quoted(String(values.query))}.`);
+    throw new Error(
+      `No open task found matching "${values.query}". Use list_tasks to see what's there.`,
+    );
   }
   if (matches.length > 1) {
-    // His choice, from the records: nothing is removed and none is picked for him.
-    askOwner({
-      kind: "choice", author: "code", operation: "delete_task",
-      text: "More than one open task matched, so nothing was removed. Which one do you mean?",
-      choices: matches.map((t) => ({ label: `${t.text}${t.due_at ? ` (due ${confirmWhen(t.due_at) ?? t.due_at})` : ""} · #${t.id}`, ref: `task:${t.id}` })),
-    });
-    return declined(JSON.stringify({
+    return JSON.stringify({
       ambiguous: true,
       matches: matches.map((t) => ({
         id: t.id,
@@ -75,26 +68,23 @@ export function handler(input: unknown): string {
         due_at: t.due_at,
         status: t.status,
       })),
-      hint: "Nothing was removed. Vishnu is shown these matches to choose from; do not pick one.",
-    }));
+    });
   }
   return dismissTask(matches[0]!);
 }
 
 function dismissTask(task: TaskRecord): string {
   if (task.status === "done") {
-    return noChange(JSON.stringify({
+    return JSON.stringify({
       id: task.id,
       tag: task.tag,
       status: "done",
       already_done: true,
-    }), `Already off your tasks: ${quoted(task.text)}.`, `task:${task.id}`);
+    });
   }
-  const held = holdForOwnerChoice(`task:${task.id}`, quoted(task.text));
-  if (held) return held;
 
   if (!markTaskDone(task.id)) {
-    return failedAction(`Task ${task.id} could not be dismissed.`, `Not removed: ${quoted(task.text)} changed before it could be.`, `task:${task.id}`);
+    throw new Error(`Task ${task.id} could not be dismissed.`);
   }
 
   console.log(`Task ${task.id}: status -> done (deleted)`);

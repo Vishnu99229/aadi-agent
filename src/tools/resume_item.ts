@@ -6,11 +6,9 @@ import {
   resumeAllIgnoreRules,
   resumeIgnore,
   resumeIgnoreByQuery,
-  formatIgnoreRule,
 } from "../ignore.js";
 import type { ToolTurn } from "./index.js";
-import { declined, noChange } from "../receipt.js";
-import { askOwner, holdForOwnerChoice } from "../email_outcomes.js";
+import { toolOutcome } from "../receipt.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -39,7 +37,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 
 export function handler(input: unknown, turn: ToolTurn): string {
   if (!ownerMayChangeIgnore(turn)) {
-    return declined("Ignore preferences can only be changed from Vishnu's own chat or voice message.", "Not changed: ignore settings change only from your own message.");
+    return "Ignore preferences can only be changed from Vishnu's own chat or voice message.";
   }
   const values = input as { query?: unknown; id?: unknown; all?: unknown };
   const authRef = turn.confirmation
@@ -52,7 +50,7 @@ export function handler(input: unknown, turn: ToolTurn): string {
   if (typeof values.id === "number" && Number.isSafeInteger(values.id) && values.id > 0) {
     const rule = resumeIgnore(values.id, authRef, instruction);
     if (!rule) {
-      return noChange("That ignore rule is not active.", "Nothing resumed: that ignore rule isn't active.");
+      return toolOutcome("no_op", "That ignore rule is not active.");
     }
     return confirmationForResume([rule]);
   }
@@ -62,27 +60,17 @@ export function handler(input: unknown, turn: ToolTurn): string {
       throw new Error("Provide id or query for the ignored item to resume, or all.");
     }
     if (findActiveRulesForQuery("").length === 0) {
-      return declined("Nothing is currently ignored.", "Nothing resumed: nothing is currently ignored.");
+      return toolOutcome("no_op", "Nothing is currently ignored.");
     }
     return confirmationForResume(resumeAllIgnoreRules(authRef, instruction));
   }
 
-  // The guard runs before the write: a rule he is choosing between is never resumed for him.
-  const candidates = findActiveRulesForQuery(query);
-  if (candidates.length === 1 || all) {
-    for (const rule of candidates) {
-      const held = holdForOwnerChoice(`ignore_rule:${rule.id}`, formatIgnoreRule(rule));
-      if (held) return held;
-    }
-  }
   const result = resumeIgnoreByQuery(query, authRef, instruction, all);
   if (result.kind === "clarify") {
-    askOwner({ kind: "choice", author: "code", operation: "resume_item", text: "More than one ignored item matched, so nothing was resumed. Which one?",
-      choices: (result.rules ?? []).map((rule) => ({ label: `${formatIgnoreRule(rule)} (id ${rule.id})`, ref: `ignore_rule:${rule.id}` })) });
-    return declined(result.question);
+    return result.question;
   }
   if (result.kind === "none") {
-    return declined(result.message, "Nothing resumed: nothing matching that is ignored.");
+    return result.message;
   }
   return confirmationForResume(result.rules);
 }

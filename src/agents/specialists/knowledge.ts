@@ -27,15 +27,15 @@ export const knowledgeAgent: SpecialistDefinition = {
     // Public GitHub release data only: nothing of Vishnu's, so other agents may ask for it.
     { name: "latest_release", effect: "read", retry: "safe", remoteExposed: true },
     { name: "search_memory", effect: "read", retry: "safe" },
-    { name: "list_memories", effect: "read", retry: "safe", presents: "your memories" },
+    { name: "list_memories", effect: "read", retry: "safe" },
     { name: "search_history", effect: "read", retry: "safe" },
     { name: "search_notes", effect: "read", retry: "safe" },
     // Notes, past chat, memories, documents, Drive and Gmail in one read: a local run gets mail search through it.
     { name: "search_everywhere", effect: "read", retry: "safe" },
-    { name: "learn_qa_bank", effect: "write", retry: "never", result: "stated" },
-    { name: "save_memory", effect: "write", retry: "never", result: "stated" },
-    { name: "update_memory", effect: "write", retry: "never", result: "stated" },
-    { name: "forget_memory", effect: "write", retry: "never", result: "stated" },
+    { name: "learn_qa_bank", effect: "write", retry: "never" },
+    { name: "save_memory", effect: "write", retry: "never" },
+    { name: "update_memory", effect: "write", retry: "never" },
+    { name: "forget_memory", effect: "write", retry: "never" },
   ],
   sharedTools: [
     "get_current_time",
@@ -80,7 +80,7 @@ export const knowledgeAgent: SpecialistDefinition = {
             from: "user",
           });
         }
-        const { content: text } = await ctx.runTool("read_document", { id, question: "amount due and due date" });
+        const text = await ctx.runTool("read_document", { id, question: "amount due and due date" });
         const fields = await extractFields<{
           biller: string | null;
           amount: number | null;

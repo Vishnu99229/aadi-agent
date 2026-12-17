@@ -484,7 +484,7 @@ export class RemoteA2AAgent implements AgentHandle {
       const known = env.remoteTaskId;
       return this.counted(env, () => this.follow(request, env, known));
     }
-    const decision = authorize(env.grant, { effect: "external", remoteAgent: true });
+    const decision = authorize(env.grant, { effect: "external" });
     if (!decision.ok) {
       return this.denied(request, decision.reason ?? "This needs Vishnu's own message or tap.");
     }
@@ -495,7 +495,7 @@ export class RemoteA2AAgent implements AgentHandle {
     if (!env.remoteTaskId) {
       return this.executeTask(request, env);
     }
-    const decision = authorize(env.grant, { effect: "external", remoteAgent: true });
+    const decision = authorize(env.grant, { effect: "external" });
     if (!decision.ok) {
       return this.denied(request, decision.reason ?? "This needs Vishnu's own message or tap.");
     }

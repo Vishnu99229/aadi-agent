@@ -1,5 +1,4 @@
 import { config } from "../config.js";
-import { declined } from "../receipt.js";
 import type { LlmTool } from "../llm.js";
 import { createOwnerMeeting } from "../owner_meeting.js";
 import type { ToolTurn } from "./index.js";
@@ -44,7 +43,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   // book_meeting is the path while this is on, so its recipient check can't be bypassed.
   if (config.sendOnCommandEnabled) {
-    return declined("Not created: use book_meeting for this.");
+    return "Not created: use book_meeting for this.";
   }
   const values = (input ?? {}) as {
     person?: unknown;
@@ -65,6 +64,5 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
         ? values.duration_minutes
         : undefined,
     confirmation: turn.confirmation,
-    ownerText: turn.userText,
   });
 }

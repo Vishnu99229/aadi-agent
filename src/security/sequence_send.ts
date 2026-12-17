@@ -342,7 +342,7 @@ export async function sendSequenceStep(
         threadId: params.threadId,
         raw: Buffer.from(raw, "utf8").toString("base64url"),
       },
-    }, { retry: false });
+    });
     messageId = sent.data.id;
   } catch (error) {
     // Checked first: the gate's refusal also carries 423, but it is not Gmail's answer.
@@ -352,7 +352,7 @@ export async function sendSequenceStep(
       throw new SequenceSendPostponedError();
     }
     const status = httpStatus(error);
-    if (status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 409) {
+    if (status !== undefined && status >= 400 && status < 500 && status !== 408) {
       releaseSalesStepClaim(params.sequenceId, params.stepNo);
       console.error(`${tag} status=rejected code=${status}`);
       throw new SequenceSendRejectedError(status);

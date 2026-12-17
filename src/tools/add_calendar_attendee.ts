@@ -3,7 +3,7 @@ import { config } from "../config.js";
 import type { LlmTool } from "../llm.js";
 import { addOwnerCalendarAttendee } from "../owner_calendar.js";
 import type { ToolTurn } from "./index.js";
-import { declined } from "../receipt.js";
+import { toolOutcome } from "../receipt.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -44,7 +44,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   // The invite takes the same path as email while this is on.
   if (config.sendOnCommandEnabled) {
     if (!turn.confirmation) {
-      return declined("Not added: only Vishnu's own message can add a calendar attendee.");
+      return "Not added: only Vishnu's own message can add a calendar attendee.";
     }
     const resolved = await resolveCommandAttendee(attendeeEmail, {
       chatId: turn.confirmation.chatId,
@@ -52,17 +52,21 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
       ownerText: turn.userText ?? "",
     });
     if ("refused" in resolved) {
-      return declined(resolved.refused);
+      return resolved.refused;
     }
     attendeeEmail = resolved.email;
   }
-  // A throw is classified by its evidence (dispatch.thrownState): once the calendar write was
-  // sent it is uncertain, never "failed" by assumption; before it, what the error establishes.
-  return await addOwnerCalendarAttendee({
-    eventTitle,
-    date: typeof values.date === "string" ? values.date : undefined,
-    attendeeEmail,
-    confirmation: turn.confirmation,
-    ownerText: turn.userText ?? "",
-  });
+  try {
+    return await addOwnerCalendarAttendee({
+      eventTitle,
+      date: typeof values.date === "string" ? values.date : undefined,
+      attendeeEmail,
+      confirmation: turn.confirmation,
+    });
+  } catch (error) {
+    const errorType = error instanceof Error ? error.name : "UnknownError";
+    console.log(`add_calendar_attendee: handler failed (${errorType})`);
+    const message = error instanceof Error ? error.message : String(error);
+    return toolOutcome("failed", `Failed to add ${attendeeEmail} to ${eventTitle}. Error: ${message}`);
+  }
 }

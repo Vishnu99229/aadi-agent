@@ -2,17 +2,14 @@ import type { Api } from "grammy";
 import { readFile } from "node:fs/promises";
 import type { MetaTool } from "../agent.js";
 import type { LlmTool, ToolCall } from "../llm.js";
-import { completedLines, runStatedBody, satisfied, type StatedCall } from "../receipt.js";
+import { toolSucceeded } from "../receipt.js";
 import { tools as toolRegistry, type ToolTurn } from "../tools/index.js";
 import { authorize } from "./auth.js";
-import { dispatchTool, newTurnContext, recordCapabilityRun, thrownState, type ExecutionRecord, type TurnContext } from "./dispatch.js";
-import { storedRecords } from "./evidence.js";
+import { dispatchTool, newTurnContext, type TurnContext } from "./dispatch.js";
 import type { AgentHandle, ExecutionEnv, ReconcileVerdict } from "./handle.js";
-import { normalizeOptionalNulls, validateSchema } from "./schema.js";
+import { validateSchema } from "./schema.js";
 import { capsForTask, goalLimits, goalMeter } from "./goal_policy.js";
-import { recordGoalRun, taskDependents } from "./store.js";
-import { validOwnerQuestion } from "../email_outcomes.js";
-import { callRole } from "../turn_decision.js";
+import { recordGoalRun } from "./store.js";
 import { getAgentModelSetting, isReasoningTier, resolveAgentModel } from "../models/agent_models.js";
 import { getModel } from "../models/registry.js";
 import { recordAgentRun } from "../metrics.js";
@@ -20,7 +17,7 @@ import { formatTaskForAgent, measureTask } from "./context.js";
 import { approvalStateNote } from "../approval_state.js";
 import { taskMessage } from "./protocol.js";
 import { parseRef } from "./refs.js";
-import { findCapability, type ToolDeclaration } from "./registry.js";
+import { findCapability } from "./registry.js";
 import { acquire } from "../governor.js";
 import {
   AgentTaskError,
@@ -52,13 +49,8 @@ export interface CapabilityReturn {
 export interface CapabilityContext extends ExecutionEnv {
   request: DelegationRequest;
   agent: LocalSpecialist;
-  /**
-   * Runs one of this agent's own tools, under the task's grant, and returns its record: the
-   * call's status is its outcomes', never its text's. A read that did not complete throws,
-   * so data a capability needs fails closed; a write's record is returned whatever its
-   * status, and is part of the step's own status (engine.stepStatus).
-   */
-  runTool(name: string, input: Record<string, unknown>): Promise<ExecutionRecord>;
+  /** Runs one of this agent's own tools, under the task's grant. */
+  runTool(name: string, input: Record<string, unknown>): Promise<string>;
 }
 
 export interface LocalCapability {
@@ -77,12 +69,13 @@ export interface LocalCapability {
   reconcile?(input: Record<string, unknown>, ctx: CapabilityContext): Promise<ReconcileVerdict>;
 }
 
-/**
- * A tool an agent owns. remoteExposed (offered to other agents over A2A) is only ever set
- * on a read. Every tool that can change anything declares how it states its result
- * (registry.ResultContract), so its outcome is never inferred from its text.
- */
-export type OwnedTool = ToolDeclaration;
+export interface OwnedTool {
+  name: string;
+  effect: CapabilityEffect;
+  retry: RetryPolicy;
+  /** May be offered to other agents over A2A. Only ever true for reads. */
+  remoteExposed?: boolean;
+}
 
 /** A scheduled job an agent owns. */
 export interface Stoppable {
@@ -175,7 +168,6 @@ async function runGoal(
   const text = formatTaskForAgent(message, new Set(agent.toolNames()), { asked });
   const contextMeasure = measureTask(message, ctx.dependencies, text, compressStarted);
   const reported: { value?: StructuredReport } = {};
-  const requested: RequestedInput = {};
   const startedAt = Date.now();
   let reply = "";
   let failure: unknown;
@@ -212,7 +204,7 @@ async function runGoal(
         budgetUsd: caps.goalUsd,
         meter: goalMeter(ctx.request.workflowId, caps.workflowUsd),
       },
-      metaTools: [requestInputTool(requested), reportResultTool(reported)],
+      metaTools: [requestInputTool, reportResultTool(reported)],
     });
   } catch (error) {
     failure = error;
@@ -308,66 +300,30 @@ async function runGoal(
   if (report.stopped !== undefined) {
     dialogue.push({ question: report.stopped });
     ctx.checkpoint.set(DIALOGUE_CHECKPOINT, dialogue);
-    // Who wrote the question stays with the paused task, so it is never shown as code's.
-    const runtime = report.stoppedBy === "runtime";
-    throw new InputRequiredSignal({
-      question: report.stopped,
-      from: "user",
-      author: runtime ? "runtime" : "model",
-      ...(runtime && report.stoppedFields?.length ? { fields: report.stoppedFields } : {}),
-      ...(!runtime && requested.fields?.length ? { fields: requested.fields } : {}),
-      ...(!runtime && requested.refs?.length ? { refs: requested.refs } : {}),
-    });
+    throw new InputRequiredSignal({ question: report.stopped, from: "user" });
   }
   return { text: reply, output: { tools, run } };
 }
 
-/** What request_input carried besides its question, after validation. */
-interface RequestedInput {
-  fields?: string[];
-  refs?: string[];
-}
-
-const FIELD_NAME = /^[a-z][a-z0-9_]{0,31}$/;
-
-/**
- * The goal loop's question for Vishnu. The question stays the model's words (shown as
- * the model's, never as code's); fields and refs are checked here and kept with the
- * paused task so his answer resumes the same task.
- */
-function requestInputTool(into: RequestedInput): MetaTool {
-  return {
-    definition: {
-      type: "function",
-      name: "request_input",
-      description:
-        "Ask Vishnu one short question when the task can't go on without his answer. The task pauses and resumes with what he says.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          question: { type: "string", description: "The one thing you need to know." },
-          fields: { type: "array", items: { type: "string" }, description: "Named values his answer supplies, in snake_case." },
-          refs: { type: "array", items: { type: "string" }, description: "References to the candidates he is choosing between, e.g. email:work:<id>." },
-        },
-        required: ["question"],
-      },
+const requestInputTool: MetaTool = {
+  definition: {
+    type: "function",
+    name: "request_input",
+    description:
+      "Ask Vishnu one short question when the task can't go on without his answer. The task pauses and resumes with what he says.",
+    inputSchema: {
+      type: "object",
+      properties: { question: { type: "string", description: "The one thing you need to know." } },
+      required: ["question"],
     },
-    handler: (raw) => {
-      const values = (raw ?? {}) as { question?: unknown; fields?: unknown; refs?: unknown };
-      const question = validOwnerQuestion(values.question);
-      if (!question) {
-        return { content: "A short plain question (at most 500 characters) is required.", isError: true };
-      }
-      const fields = (Array.isArray(values.fields) ? values.fields : [])
-        .filter((field): field is string => typeof field === "string" && FIELD_NAME.test(field)).slice(0, 5);
-      const refs = (Array.isArray(values.refs) ? values.refs : [])
-        .filter((ref): ref is string => typeof ref === "string" && parseRef(ref) !== undefined).slice(0, 12);
-      into.fields = fields.length ? fields : undefined;
-      into.refs = refs.length ? refs : undefined;
-      return { content: "Paused until Vishnu answers.", stop: question };
-    },
-  };
-}
+  },
+  handler: (raw) => {
+    const question = String((raw as { question?: unknown }).question ?? "").trim();
+    return question
+      ? { content: "Paused until Vishnu answers.", stop: question }
+      : { content: "A question is required.", isError: true };
+  },
+};
 
 interface StructuredReport {
   summary: string;
@@ -475,17 +431,8 @@ function toolDefinition(name: string): Extract<LlmTool, { type: "function" }> | 
   return toolRegistry[name]?.definition;
 }
 
-/**
- * Whether a step that threw may have changed something, from its evidence: a record of its
- * own that is uncertain or only partly went through. Never from the capability's declared
- * effect.
- */
-function stepInDoubt(taskId: string): boolean {
-  return storedRecords(taskId).some(record => record.status === "uncertain" || record.status === "partial");
-}
-
 /** Turns "anything thrown" into a task result, keeping retryable failures apart. */
-function failureResult(request: DelegationRequest, error: unknown): AgentTaskResult {
+function failureResult(request: DelegationRequest, error: unknown, effect: CapabilityEffect): AgentTaskResult {
   if (error instanceof InputRequiredSignal) {
     return {
       taskId: request.taskId,
@@ -529,15 +476,10 @@ function failureResult(request: DelegationRequest, error: unknown): AgentTaskRes
       code: transient ? "transient" : "failed",
       message: message.slice(0, 300),
       retryable: transient,
-      // Only its records can say it may have half-happened.
-      uncertain: stepInDoubt(request.taskId),
+      // Something that changes the world and then threw may have half-happened.
+      uncertain: effect === "external" || effect === "draft",
     },
   };
-}
-
-/** A body that threw after stating a change, or after sending a provider write. */
-function bodyInDoubt(stated: StatedCall, error: unknown): boolean {
-  return !!completedLines(stated.outcomes) || thrownState(error, stated) === "uncertain";
 }
 
 /** Network trouble, rate limits and server errors: worth another try. */
@@ -575,13 +517,8 @@ export class LocalSpecialist implements AgentHandle {
       if (!toolRegistry[tool.name]) {
         throw new Error(`Agent ${definition.id} lists unknown tool ${tool.name}.`);
       }
-      // The types already require both; this holds for definitions built at runtime too.
-      const declared = tool as { name: string; effect: string; remoteExposed?: unknown; result?: unknown };
-      if (declared.remoteExposed && declared.effect !== "read") {
-        throw new Error(`Agent ${definition.id}: only read tools may be offered to other agents (${declared.name}).`);
-      }
-      if (declared.effect !== "read" && !["stated", "email_journal", "silent"].includes(String(declared.result))) {
-        throw new Error(`Agent ${definition.id}: ${declared.name} can change something but doesn't declare how it states its result.`);
+      if (tool.remoteExposed && tool.effect !== "read") {
+        throw new Error(`Agent ${definition.id}: only read tools may be offered to other agents (${tool.name}).`);
       }
       this.toolEffects.set(tool.name, tool);
     }
@@ -654,15 +591,14 @@ export class LocalSpecialist implements AgentHandle {
   /** Capabilities another agent may call over A2A. */
   remoteCapabilities(): CapabilityDescriptor[] {
     const exposed = new Set<string>([
-      ...this.definition.tools.filter((tool) => "remoteExposed" in tool && tool.remoteExposed).map((tool) => tool.name),
+      ...this.definition.tools.filter((tool) => tool.remoteExposed).map((tool) => tool.name),
       ...[...this.capabilities.values()].filter((item) => item.remoteExposed).map((item) => item.name),
     ]);
     return this.getCapabilities().filter((item) => exposed.has(item.name));
   }
 
   isRemoteExposed(capability: string): boolean {
-    const owned = this.toolEffects.get(capability);
-    return (!!owned && "remoteExposed" in owned && owned.remoteExposed === true) || this.capabilities.get(capability)?.remoteExposed === true;
+    return this.toolEffects.get(capability)?.remoteExposed === true || this.capabilities.get(capability)?.remoteExposed === true;
   }
 
   retryPolicy(capability: string): RetryPolicy {
@@ -673,19 +609,19 @@ export class LocalSpecialist implements AgentHandle {
     return this.toolEffects.get(capability)?.effect ?? this.capabilities.get(capability)?.effect;
   }
 
-  private toolTurn(env: ExecutionEnv, calledTools: readonly string[], displayRead = false): ToolTurn {
+  private toolTurn(env: ExecutionEnv, calledTools: readonly string[]): ToolTurn {
     return {
       iteration: 1,
       calledTools,
       confirmation: env.grant?.confirmation,
       userText: env.grant?.ownerText,
       ctx: env.grant?.ctx,
-      ...(displayRead ? { displayRead } : {}),
     };
   }
 
-  private turnContext(request: DelegationRequest, env: ExecutionEnv): TurnContext {
+  private turnContext(request: DelegationRequest, env: ExecutionEnv, skipRecord = false): TurnContext {
     return newTurnContext({
+      skipRecord,
       actor: this.definition.id,
       origin: "delegate",
       title: `${this.definition.id}.${request.capability}`,
@@ -699,7 +635,8 @@ export class LocalSpecialist implements AgentHandle {
     });
   }
 
-  private context(request: DelegationRequest, env: ExecutionEnv, turnContext = this.turnContext(request, env)): CapabilityContext {
+  private context(request: DelegationRequest, env: ExecutionEnv): CapabilityContext {
+    const turnContext = this.turnContext(request, env);
     return {
       ...env,
       request,
@@ -707,53 +644,19 @@ export class LocalSpecialist implements AgentHandle {
       runTool: async (name, input) => {
         const call: ToolCall = { id: `${request.taskId}:${name}`, name, input, execution: "client" };
         const outcome = await dispatchTool(call, this.toolTurn(env, [name]), turnContext);
-        if (outcome.effect === "read" && !satisfied(outcome.status)) {
+        if (outcome.isError) {
           throw new AgentTaskError({
             code: "failed",
             message: outcome.content.slice(0, 300),
             retryable: false,
-            uncertain: stepInDoubt(request.taskId),
           });
         }
-        return outcome;
+        return outcome.content;
       },
     };
   }
 
-  /**
-   * A capability's own body, under the shared result contract: a write it makes itself
-   * (not through ctx.runTool, whose calls are dispatched and recorded on their own) is
-   * stated where it commits, and recorded as one of the workflow's runs, even when a later
-   * step of the body throws.
-   */
-  private async runCapabilityBody(request: DelegationRequest, env: ExecutionEnv, effect: CapabilityEffect): Promise<CapabilityReturn> {
-    const turnContext = this.turnContext(request, env);
-    const ran = await runStatedBody(() => this.capabilities.get(request.capability)!.handler(request.input, this.context(request, env, turnContext)));
-    const name = `${this.definition.id}.${request.capability}`;
-    recordCapabilityRun(turnContext, name, effect, ran.stated, "value" in ran ? ran.value.text ?? "" : String(ran.error instanceof Error ? ran.error.message : ran.error));
-    if ("error" in ran) {
-      // What the step may have changed, from its evidence: a change it stated before the
-      // failure, a provider write it sent (thrownState), or a record of a tool it ran.
-      if (bodyInDoubt(ran.stated, ran.error) || stepInDoubt(request.taskId)) {
-        if (ran.error instanceof AgentTaskError) {
-          if (!ran.error.detail.uncertain && ran.error.detail.code !== "step_limit") {
-            throw new AgentTaskError({ ...ran.error.detail, retryable: false, uncertain: true });
-          }
-        } else if (!(ran.error instanceof InputRequiredSignal || ran.error instanceof AuthRequiredSignal)) {
-          const message = ran.error instanceof Error ? ran.error.message : String(ran.error);
-          throw new AgentTaskError({ code: "failed", message: message.slice(0, 300), retryable: false, uncertain: true });
-        }
-      }
-      throw ran.error;
-    }
-    return ran.value;
-  }
-
-  private async run(given: DelegationRequest, env: ExecutionEnv): Promise<AgentTaskResult> {
-    // An optional input sent as null is an absent one, before validation and for the run
-    // (schema.normalizeOptionalNulls). A required one still fails.
-    const schema = this.getCapabilities().find((item) => item.name === given.capability)?.inputSchema;
-    const request: DelegationRequest = { ...given, input: normalizeOptionalNulls(given.input, schema) };
+  private async run(request: DelegationRequest, env: ExecutionEnv): Promise<AgentTaskResult> {
     const effect = this.effectOf(request.capability);
     if (!effect) {
       return {
@@ -808,7 +711,7 @@ export class LocalSpecialist implements AgentHandle {
       }
       const produced = tool
         ? await this.runOwnedTool(tool, request, env)
-        : await this.runCapabilityBody(request, env, effect);
+        : await this.capabilities.get(request.capability)!.handler(request.input, this.context(request, env));
       const outputProblems = validateSchema(produced.output ?? {}, descriptor.outputSchema, "output");
       if (descriptor.outputSchema && outputProblems.length > 0) {
         throw new AgentTaskError({
@@ -827,7 +730,7 @@ export class LocalSpecialist implements AgentHandle {
         nextAction: produced.nextAction,
       };
     } catch (error) {
-      result = failureResult(request, error);
+      result = failureResult(request, error, effect);
     }
     this.running.set(request.taskId, {
       state: result.state,
@@ -857,23 +760,18 @@ export class LocalSpecialist implements AgentHandle {
       input: request.input,
       execution: "client",
     };
-    // The shared rule (callRole): a report capability (read_draft) that no later step of
-    // the job consumes was asked for to be seen. One a dependent step uses is a lookup.
-    const shown = !!env.grant?.confirmation && callRole(tool.name, true) === "report" &&
-      taskDependents(request.taskId).length === 0;
-    const outcome = await dispatchTool(call, this.toolTurn(env, [tool.name], shown), this.turnContext(request, env));
+    const outcome = await dispatchTool(call, this.toolTurn(env, [tool.name]), this.turnContext(request, env, true));
     if (outcome.isError) {
       throw new AgentTaskError({
         code: "failed",
         message: outcome.content.slice(0, 300),
         retryable: false,
-        // From the call's own record, never from the tool's declared effect (D26).
-        uncertain: outcome.status === "uncertain" || outcome.status === "partial",
+        uncertain: tool.effect === "external",
       });
     }
     return {
       text: outcome.content,
-      output: { ok: satisfied(outcome.status), status: outcome.status },
+      output: { ok: toolSucceeded(outcome.status) },
     };
   }
 

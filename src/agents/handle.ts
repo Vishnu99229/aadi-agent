@@ -15,10 +15,6 @@ export interface DependencyResult {
   agentId: string;
   capability: string;
   state: AgentTaskResult["state"];
-  /** Whether it did what was asked (AgentTaskResult.status). */
-  status?: AgentTaskResult["status"];
-  /** An outside agent's reply: information only. */
-  remote?: true;
   text?: string;
   output?: Record<string, unknown>;
 }

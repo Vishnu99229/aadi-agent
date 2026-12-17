@@ -889,12 +889,8 @@ function geminiToolCalls(message: {
 }): ToolCall[] {
   const calls = (message.tool_calls ?? []).filter(
     (toolCall): toolCall is { id?: string; type?: string; function?: { name?: string; arguments?: string } } =>
-      (toolCall as { type?: string } | null)?.type === "function",
+      (toolCall as { type?: string }).type === "function",
   );
-  // Never execute a well-formed subset of a malformed native call batch.
-  if (calls.length !== (message.tool_calls?.length ?? 0)) {
-    return [{ id: "", name: "", input: null, execution: "client" }];
-  }
   const messageSignature = readGeminiThoughtSignature(message);
   return calls.map((toolCall, index) => {
     const own = readGeminiThoughtSignature(toolCall);

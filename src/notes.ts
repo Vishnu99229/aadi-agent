@@ -1,4 +1,3 @@
-import { reportTap } from "./outcome_records.js";
 import { InlineKeyboard, type Context } from "grammy";
 import { JOB } from "./model_settings.js";
 import {
@@ -10,12 +9,10 @@ import {
   type NoteActionItem,
 } from "./db.js";
 import { runAgent } from "./agent.js";
-import { confirmAction } from "./receipt.js";
 import { complete } from "./llm.js";
 import { offerAccountUpdateAfterWrapUp } from "./accounts.js";
 import { DEAL_STAGES, parseDealStage, type DealStage } from "./account_logic.js";
-import { draftMomForNote, MomNotDrafted } from "./mom.js";
-import { definitelyRejectedWrite } from "./email_outcomes.js";
+import { draftMomForNote } from "./mom.js";
 import {
   hasMomRecipients,
   type NoteMeeting,
@@ -137,8 +134,6 @@ export async function deliverWrapUp(
     meeting ? JSON.stringify(meeting) : null,
   );
   console.log(`Note ${note.id}: stored`);
-  // The note is on record: confirmed here, at the write (outside a tool call it records nothing).
-  confirmAction(`Meeting notes filed: ${analysis.title}.`, `note:${note.id}`);
 
   const reply = `${analysis.title} (${analysis.tag})\n\n${analysis.content}\n\nNote id: ${note.id}`;
   await ctx.reply(reply, {
@@ -158,43 +153,32 @@ export async function handleNoteCallback(
   noteId: number,
 ): Promise<void> {
   await ctx.answerCallbackQuery();
-  const resource = `note:${noteId}`;
   const note = getNote(noteId);
   if (!note) {
-    await reportTap(ctx, `note_${operation}`, { state: "declined", line: "That note is no longer available, so nothing changed.", resource });
+    await ctx.reply("That note is no longer available.");
     return;
   }
 
   if (operation === "done") {
-    const had = !!note.pending_action_items;
     clearNotePendingTasks(noteId);
-    await reportTap(ctx, "note_done", had
-      ? { state: "completed", line: "Done: no tasks added from this note.", resource }
-      : { state: "unchanged", line: "Nothing was waiting from this note.", resource });
+    await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
     return;
   }
 
   if (operation === "mom") {
-    // The note's other buttons stay: a MoM leaves its action items where they were.
     try {
       await draftMomForNote(noteId);
-      await reportTap(ctx, "note_mom", { state: "pending_approval", line: "MoM draft is waiting for your approval. It will not send until you tap Send.", resource }, { keepButtons: true });
+      await ctx.reply("MoM draft is waiting for your approval. It will not send until you tap Send.");
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      // By evidence: stopped before Gmail, rejected by Gmail, or a draft that may exist.
-      const state = error instanceof MomNotDrafted ? "declined" : definitelyRejectedWrite(error) ? "failed" : "uncertain";
-      await reportTap(ctx, "note_mom", {
-        state,
-        line: state === "uncertain" ? `I can't confirm whether the MoM draft was created. Check Gmail drafts before trying again. (${message})` : `No MoM drafted: ${message}`,
-        resource,
-      }, { keepButtons: true });
+      await ctx.reply(message);
     }
     return;
   }
 
   if (operation === "tasks") {
     if (!note.pending_action_items) {
-      await reportTap(ctx, "note_tasks", { state: "unchanged", line: "No pending action items for that note, so nothing was added.", resource });
+      await ctx.reply("No pending action items for that note.");
       return;
     }
     const items = JSON.parse(note.pending_action_items) as NoteActionItem[];
@@ -206,9 +190,12 @@ export async function handleNoteCallback(
       console.log(`Task ${task.id}: status -> open`);
     }
     clearNotePendingTasks(noteId);
-    await reportTap(ctx, "note_tasks", created.length
-      ? { state: "completed", line: `Added ${created.length} task(s): ${created.map((id) => `#${id}`).join(", ")}.`, resource }
-      : { state: "unchanged", line: "No action items assigned to you in that note, so nothing was added.", resource });
+    await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
+    await ctx.reply(
+      created.length
+        ? `Added ${created.length} task(s): ${created.map((id) => `#${id}`).join(", ")}.`
+        : "No action items assigned to you in that note.",
+    );
     return;
   }
 

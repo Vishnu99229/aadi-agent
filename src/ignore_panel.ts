@@ -1,4 +1,3 @@
-import { recordTap, tapExecution } from "./outcome_records.js";
 import { InlineKeyboard, type Context } from "grammy";
 import {
   formatIgnoreRule,
@@ -87,11 +86,8 @@ export async function handleIgnorePanelCallback(
     return;
   }
   if (data === "ign:all:yes") {
-    const resumed = resumeAllIgnoreRules(authRef, "telegram:resume-all");
-    const line = resumed.length > 0 ? "Resumed all ignored items." : "Nothing was ignored, so nothing changed.";
-    recordTap(tapExecution(ctx, "resume_all_ignored", "ignore_rules", resumed.length > 0 ? "completed" : "unchanged"),
-      { state: resumed.length > 0 ? "completed" : "unchanged", line });
-    await editIgnoredPanel(ctx, `${line}\n\n${ignoredItemsCaption()}`);
+    resumeAllIgnoreRules(authRef, "telegram:resume-all");
+    await editIgnoredPanel(ctx, "Resumed all ignored items.\n\n" + ignoredItemsCaption());
     return;
   }
   if (data === "ign:list") {
@@ -107,6 +103,5 @@ export async function handleIgnorePanelCallback(
   const line = rule
     ? `${labelForRule(rule)} resumed.`
     : "That item is no longer ignored.";
-  recordTap(tapExecution(ctx, "resume_ignored", `ignore_rule:${id}`, rule ? "completed" : "unchanged"), { state: rule ? "completed" : "unchanged", line });
   await editIgnoredPanel(ctx, `${line}\n\n${ignoredItemsCaption()}`);
 }

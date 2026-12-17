@@ -1,7 +1,5 @@
 import type { LlmTool } from "../llm.js";
-import { confirmAction, declined } from "../receipt.js";
-import { askOwner } from "../email_outcomes.js";
-import { formatAccountListLine } from "../account_logic.js";
+import { confirmAction } from "../receipt.js";
 import { createAccount } from "../db.js";
 import {
   accountRelationshipAndStage,
@@ -112,18 +110,16 @@ export function handler(input: unknown, turn?: ToolTurn): string {
       values.via_partner.trim(),
     ).filter((item) => item.relationship === "partner");
     if (matches.length === 0) {
-      return declined(`Not added: no partner account matching "${values.via_partner.trim()}". Add the partner first.`,
-        `Not added: no partner account matches "${values.via_partner.trim()}". Add the partner first.`);
+      throw new Error(
+        `No partner account matching "${values.via_partner.trim()}". Add the partner first.`,
+      );
     }
     if (matches.length > 1) {
-      askOwner({
-        kind: "choice", author: "code", operation: "add_account",
-        text: "More than one partner account matched, so the account wasn't added. Which partner do you mean?",
-        choices: matches.map((item) => ({ label: formatAccountListLine(item), ref: `account:${item.id}` })),
-      });
-      return declined(`Not added: several partners match "${values.via_partner.trim()}": ${matches
-        .map((item) => `#${item.id} ${item.name}`)
-        .join(", ")}. Vishnu is shown them to choose from; do not pick one.`);
+      throw new Error(
+        `Several partners match "${values.via_partner.trim()}": ${matches
+          .map((item) => `#${item.id} ${item.name}`)
+          .join(", ")}`,
+      );
     }
     viaPartnerId = matches[0]!.id;
   }

@@ -19,8 +19,7 @@ import {
 } from "../ignore_pending.js";
 import { addOneMonthYmd } from "../bill_cycle.js";
 import type { ToolTurn } from "./index.js";
-import { confirmAction, declined, noChange } from "../receipt.js";
-import { askOwner, holdForOwnerChoice, type OwnerChoice } from "../email_outcomes.js";
+import { confirmAction, toolOutcome } from "../receipt.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -70,14 +69,6 @@ function formatMatchList(bills: BillRecord[]): string {
     .join("\n");
 }
 
-/** The bills he can choose between, from their records. */
-function billChoices(bills: BillRecord[]): OwnerChoice[] {
-  return bills.map((bill) => ({
-    label: `${bill.biller}${bill.amount == null ? "" : ` ${bill.currency} ${bill.amount}`}, due ${bill.due_date} (id ${bill.id})`,
-    ref: `bill:${bill.id}`,
-  }));
-}
-
 /** A shown bill, ready to ignore by its biller. */
 function billCandidate(bill: BillRecord): IgnoreCandidate {
   const amount = bill.amount == null ? "" : ` ${bill.currency} ${bill.amount}`;
@@ -98,8 +89,7 @@ export function handler(input: unknown, turn: ToolTurn = { iteration: 1, calledT
     const query = values.query.trim();
     const userText = turn.userText?.trim() ?? "";
     if (!ownerMayChangeIgnore(turn)) {
-      const text = "Ignore preferences can only be changed from Vishnu's own chat or voice message.";
-      return declined(text, `Not changed: ${text.charAt(0).toLowerCase()}${text.slice(1)}`);
+      return "Ignore preferences can only be changed from Vishnu's own chat or voice message.";
     }
     // Whether he wants it at all, and for one cycle or for good, is the model's reading
     // of his message, passed as skip_cycle; nothing here reads his wording.
@@ -134,9 +124,7 @@ export function handler(input: unknown, turn: ToolTurn = { iteration: 1, calledT
           const picked = matches.filter((bill) => ids.includes(bill.id));
           if (picked.length === 0) {
             remember();
-            askOwner({ kind: "choice", author: "code", operation: "ignore_bill", choices: billChoices(matches),
-              text: "Those bills aren't among the matches, so nothing was ignored. Which one should I ignore?" });
-            return declined(`None of those ids is in the matching bills. Which one should I ignore?\n${formatMatchList(matches)}`);
+            return toolOutcome("refused", `None of those ids is in the matching bills. Which one should I ignore?\n${formatMatchList(matches)}`);
           }
           return choose(
             picked.map(billCandidate),
@@ -149,17 +137,11 @@ export function handler(input: unknown, turn: ToolTurn = { iteration: 1, calledT
         }
         // Ask, and remember exactly what was shown: his next message answers it.
         remember();
-        askOwner({ kind: "choice", author: "code", operation: "ignore_bill", choices: billChoices(matches),
-          text: `${matches.length} bills matched, so nothing was ignored. Which one should I ignore?` });
-        return declined(
+        return (
           `Found ${matches.length} matching bills — which one should I ignore?\n` +
-          formatMatchList(matches),
+          formatMatchList(matches)
         );
       }
-    }
-    if (matches[0]) {
-      const held = holdForOwnerChoice(`bill:${matches[0].id}`, matches[0].biller);
-      if (held) return held;
     }
     const source = matches[0]?.biller ?? query;
     const result = applyIgnore({
@@ -189,19 +171,15 @@ export function handler(input: unknown, turn: ToolTurn = { iteration: 1, calledT
 function skipCurrentCycle(query: string): string {
   const matches = searchUpcomingBills(query);
   if (matches.length === 0) {
-    return declined("No active bills found matching that description.", "Nothing skipped: no active bill matches that.");
+    return toolOutcome("no_op", "No active bills found matching that description.");
   }
   if (matches.length > 1) {
-    askOwner({ kind: "choice", author: "code", operation: "ignore_bill", choices: billChoices(matches),
-      text: `${matches.length} bills matched, so nothing was skipped. Which one should I skip?` });
-    return declined(
+    return (
       `Found ${matches.length} matching bills — which one should I skip?\n` +
-      formatMatchList(matches),
+      formatMatchList(matches)
     );
   }
   const bill = matches[0]!;
-  const held = holdForOwnerChoice(`bill:${bill.id}`, bill.biller);
-  if (held) return held;
   if (!transitionBillStatus(bill.id, "upcoming", "ignored", "skip_cycle")) {
     throw new Error(`Bill ${bill.id} could not be skipped.`);
   }

@@ -4,8 +4,7 @@
  * it ran, and the record id the call acted on. No reply, result text, name, title or other
  * descriptive argument is compared.
  *
- * A failed or declined call is resolved only when a later call left the record as asked
- * (completed or unchanged) and
+ * A failed or refused call is resolved only when a later call completed (status ok) and
  * either
  *   - ran the identical operation: same tool, same canonical input; or
  *   - named it with `retry_of`, and both calls name the same record id: same tool, a tool
@@ -24,7 +23,7 @@
  */
 import { randomUUID } from "node:crypto";
 import type { UntargetedRefusal } from "./email_recovery.js";
-import { resolvable, satisfied, type ExecutionStatus } from "./receipt.js";
+import type { ToolStatus } from "./receipt.js";
 
 /** One dispatched call, as the dispatcher recorded it. */
 export interface ToolExecution {
@@ -36,7 +35,7 @@ export interface ToolExecution {
   argumentNames: string;
   /** The record id the call named (canonical), for a tool in RETRY_LINKS; undefined when it named none. */
   recordId?: string;
-  status: ExecutionStatus;
+  status: ToolStatus;
   /** The execution id of the later call that resolved this one. */
   resolvedBy?: string;
   /** Set when an email write was refused on its arguments before reaching any target. */
@@ -72,6 +71,9 @@ const RETRY_LINKS: Readonly<Record<string, RetryLink>> = {
   remove_account: { recordId: "id" },
   discard_pending_draft: { recordId: "draft_id" },
 };
+
+/** Statuses a later call can resolve: it did not happen (TurnTool failed or refused). */
+const RESOLVABLE: ReadonlySet<ToolStatus> = new Set<ToolStatus>(["failed", "refused", "expired", "cancelled"]);
 
 export function allocateExecutionId(): string {
   return `exec:${randomUUID()}`;
@@ -118,7 +120,7 @@ function supplied(input: unknown): Record<string, unknown> {
 }
 
 /** The record of one call, from the tool name, the dispatcher's key and the input the tool ran with. */
-export function toolExecution(id: string, tool: string, operationKey: string, input: unknown, status: ExecutionStatus): ToolExecution {
+export function toolExecution(id: string, tool: string, operationKey: string, input: unknown, status: ToolStatus): ToolExecution {
   const args = supplied(input);
   const field = RETRY_LINKS[tool]?.recordId;
   return {
@@ -137,7 +139,7 @@ function linkProblem(prior: ToolExecution | undefined, current: ToolExecution): 
   if (prior.tool !== current.tool) return "different tool";
   if (!acceptsRetryLink(current.tool)) return "tool takes no linked retries";
   if (prior.resolvedBy !== undefined) return "already resolved";
-  if (!resolvable(prior.status)) return `prior status ${prior.status}`;
+  if (!RESOLVABLE.has(prior.status)) return `prior status ${prior.status}`;
   if (prior.recordId === undefined || current.recordId === undefined) return "record id not named";
   if (prior.recordId !== current.recordId) return "different record";
   if (RETRY_LINKS[current.tool]?.sameArguments && prior.argumentNames !== current.argumentNames) return "different change";
@@ -145,23 +147,22 @@ function linkProblem(prior: ToolExecution | undefined, current: ToolExecution): 
 }
 
 /**
- * The earlier executions `current` resolves, marked resolved by it. Only a call that left
- * the record as asked (completed or unchanged; not a card awaiting his tap, not partial)
- * resolves anything. `rejected` says why a `retry_of` named by the call did not link, for
- * the log.
+ * The earlier executions `current` resolves, marked resolved by it. Only a completed call
+ * (status ok, not a card awaiting his tap) resolves anything. `rejected` says why a
+ * `retry_of` named by the call did not link, for the log.
  */
 export function resolveEarlierExecutions(
   executions: ReadonlyMap<string, ToolExecution>,
   current: ToolExecution,
   retryOf: string | undefined,
 ): { resolves: string[]; rejected?: string } {
-  if (!satisfied(current.status)) {
+  if (current.status !== "ok") {
     return { resolves: [], ...(retryOf ? { rejected: `status ${current.status}` } : {}) };
   }
   const resolves: string[] = [];
   for (const prior of executions.values()) {
     if (prior.id === current.id || prior.tool !== current.tool || prior.resolvedBy !== undefined) continue;
-    if (!resolvable(prior.status)) continue;
+    if (!RESOLVABLE.has(prior.status)) continue;
     if (prior.operationKey === current.operationKey) resolves.push(prior.id);
   }
   let rejected: string | undefined;

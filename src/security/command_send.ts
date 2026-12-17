@@ -1,4 +1,4 @@
-import { EmailOperationError, noteEmailFailure, recordEmailOutcome, sentOutcomeLine } from "../email_outcomes.js";
+import { recordEmailOutcome, sentOutcomeLine } from "../email_outcomes.js";
 import { referencesAttachment } from "../command_logic.js";
 import { config } from "../config.js";
 import {
@@ -202,7 +202,7 @@ export async function sendCommandEmail(
         ...(params.threadId ? { threadId: params.threadId } : {}),
         raw: Buffer.from(raw, "utf8").toString("base64url"),
       },
-    }, { retry: false });
+    });
     messageId = sent.data.id;
   } catch (error) {
     // Checked first: the gate's refusal also carries 423, but it is not Gmail's answer.
@@ -212,7 +212,7 @@ export async function sendCommandEmail(
       throw new CommandSendPostponedError();
     }
     const status = httpStatus(error);
-    if (status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 409) {
+    if (status !== undefined && status >= 400 && status < 500 && status !== 408) {
       releaseCommandSend(params.key);
       console.error(`${tag} status=rejected code=${status}`);
       throw new CommandSendRejectedError(status);
@@ -226,18 +226,18 @@ export async function sendCommandEmail(
     console.error(`${tag} status=unconfirmed`);
     throw new CommandSendUnconfirmedError();
   }
+  // Gmail supplied a message ID. Retain that effect in the existing turn
+  // journal even if local settlement throws. The claim still follows its
+  // normal failure path and nothing is retried here.
   try {
     settleDraftDelivery({
       account: params.account.id, to: params.to, draftId: params.sourceDraftId,
       commandKey: params.key, sentMessageId: messageId,
     });
-  } catch {
-    noteEmailFailure(new EmailOperationError("Gmail acknowledged a send but I couldn't verify the saved delivery. Do not resend.", "write_unconfirmed"));
-    markCommandSendUnconfirmed(params.key);
-    throw new CommandSendUnconfirmedError();
+  } finally {
+    recordEmailOutcome(`send:${params.account.id}:${messageId}`,
+      sentOutcomeLine(params.to, new Date().toISOString(), params.subject));
   }
-  recordEmailOutcome(`send:${params.account.id}:${messageId}`,
-    sentOutcomeLine(params.to, new Date().toISOString(), params.subject));
   console.log(`${tag} status=sent`);
   return { messageId };
 }
