@@ -12,10 +12,11 @@ import { draftBodyFromCall, DRAFT_CARD_ONLY, REACTION_ONLY, shortenDraftReply } 
 import {
   CONVERSATION_SUMMARY_KEY,
   CONVERSATION_SUMMARY_UNTIL_KEY,
+  executionEvidenceFor,
   getActiveRecentMessages,
   getRecentMessages,
   getSetting,
-  saveMessage, saveDiscardReply, type DiscardReplyPart, type StoredProvenance,
+  saveMessage, saveDiscardReply, saveToolMessage, type DiscardReplyPart, type ExecutionEvidence, type StoredProvenance,
   setSetting,
   type StoredMessage,
 } from "./db.js";
@@ -73,6 +74,7 @@ import {
   summarizerTurns,
   toolRecordsContext,
   toolRowRecord,
+  turnRecordsContext,
 } from "./chat_history.js";
 import { draftOnRecord } from "./approval_state.js";
 import { saveOwnerMessageFirst } from "./conversation_record.js";
@@ -347,6 +349,8 @@ async function runTool(
 ): Promise<AgentToolResult> {
   const meta = state.meta.get(call.name);
   if (meta) {
+    // Counted like a dispatched call (dispatchTool), so a turn with one never reads as having none.
+    state.turnContext.emailTurn.calls += 1;
     if (state.turnContext.emailTurn.uncertain) {
       return { role: "tool", toolCallId: call.id, content: "An email write is unconfirmed. Use read-only tools to check its status.", isError: true };
     }
@@ -537,9 +541,10 @@ type FoldSummaryResult = {
 async function summariseOlderMessages(
   older: StoredMessage[],
   previous: string,
+  evidence: ExecutionEvidence,
 ): Promise<FoldSummaryResult> {
   // Tool rows go in as their call lines, never their results (summarizerTurns).
-  const input = buildSummarizerInput(summarizerTurns(attributeDiscardReplies(older)), previous);
+  const input = buildSummarizerInput(summarizerTurns(attributeDiscardReplies(older), evidence), previous);
   const result = await complete({
     role: JOB.conversationSummary,
     effort: "low",
@@ -610,7 +615,9 @@ async function historyForAgent(skipHistory: boolean): Promise<{
   const all = getRecentMessages(lookback);
   const storedUntil = Number(getSetting(CONVERSATION_SUMMARY_UNTIL_KEY) ?? 0);
   let summary = getSetting(CONVERSATION_SUMMARY_KEY) ?? "";
-  const plan = planHistoryWindow(all, storedUntil);
+  // Read once: the same evidence sizes the window, marks what folds and describes what stays.
+  const evidence = executionEvidenceFor(all.map((message) => message.id));
+  const plan = planHistoryWindow(all, storedUntil, evidence);
   // The plan's blocks have long tool rows stubbed, and a stub has no ids: the summary is
   // written from the stored rows (only tool rows ever differ), so its references survive.
   const stored = new Map(all.map((message) => [message.id, message]));
@@ -624,6 +631,7 @@ async function historyForAgent(skipHistory: boolean): Promise<{
       const folded = await summariseOlderMessages(
         block.map((message) => stored.get(message.id) ?? message),
         summary,
+        evidence,
       );
       summary = folded.summary;
       foldedBlocks += 1;
@@ -655,7 +663,7 @@ async function historyForAgent(skipHistory: boolean): Promise<{
     messages: stubLongToolOutputs(kept),
     // From the stored rows: their ids are what the log points to, and a stub has none.
     // Calls on one email draft are grouped under it, with its state on record now.
-    records: toolRecordsContext(kept, draftOnRecord),
+    records: [toolRecordsContext(kept, draftOnRecord), turnRecordsContext(kept, evidence)].filter(Boolean).join("\n"),
   };
 }
 
@@ -752,7 +760,7 @@ export async function runAgent(
         // Every outcome is already on its card: the failure is still reported as a failure.
         if (!reply) throw error;
         return saveAssistantReply(reply, options.saveAssistantMessage ?? true, [{ origin: "code", length: reply.length }],
-          { source: "agent", originId: replyOrigin(options), spans: replySpans(reply, composed, []) });
+          { source: "agent", originId: replyOrigin(options), spans: replySpans(reply, composed, []), toolCalls: journal.calls });
       }
     });
   }
@@ -772,7 +780,9 @@ export async function runAgent(
     saveTurnOpening(userText, options.saveUserMessage ?? true, options.saveAssistantMessage ?? true);
     if (options.saveAssistantMessage ?? true) {
       // The laptop loop does not record who wrote which part of its answer.
-      saveMessage("assistant", reply, null, { source: "local_model", originId: replyOrigin(options), spans: wholeSpan(reply, "unattributed") });
+      saveMessage("assistant", reply, null, {
+        source: "local_model", originId: replyOrigin(options), spans: wholeSpan(reply, "unattributed"), toolCalls: currentEmailTurn()?.calls,
+      });
     }
     if (options.report && localReport) {
       Object.assign(options.report, localReport);
@@ -828,6 +838,7 @@ async function runAgentLoop(
           source: options.delegation ? "delegation" : "agent",
           originId: replyOrigin(options),
           spans: replySpans(text, composed, body),
+          toolCalls: journal?.calls,
         });
       }
     }
@@ -892,12 +903,13 @@ async function runAgentLoop(
     const storedUntil = Number(getSetting(CONVERSATION_SUMMARY_UNTIL_KEY) ?? 0);
     // The stored rows: references come from them before any stub (historyForSpecialist).
     const recent = getRecentMessages(historyLimits().keepMax).filter((message) => message.id > storedUntil);
-    return historyForSpecialist(options.guardText ?? userText, recent, getSetting(CONVERSATION_SUMMARY_KEY) ?? "", compressStarted);
+    return historyForSpecialist(options.guardText ?? userText, recent, getSetting(CONVERSATION_SUMMARY_KEY) ?? "", compressStarted,
+      executionEvidenceFor(recent.map((message) => message.id)));
   };
   const historyLoaded = !options.delegation && options.skipHistory !== true;
   if (specialist && historyLoaded) {
     const compressed = specialistWindow();
-    history = { summary: compressed.summary, messages: compressed.messages };
+    history = { summary: compressed.summary, messages: compressed.messages, records: compressed.records };
     historyRefs = compressed.refs;
     if (report) {
       report.context = compressed.measure;
@@ -911,8 +923,9 @@ async function runAgentLoop(
     : undefined;
   const memories = await memoriesPending;
   saveTurnOpening(userText, saveUserMessage, saveAssistantMessage);
-  // records: the window's tool calls (toolRecordsContext). Only Aadi's own window holds tool
-  // rows; a specialist's window, also after a hand-off, has references instead.
+  // records: what ran in each turn of the window (turnRecordsContext), for Aadi with the full
+  // call log (toolRecordsContext). A specialist, also after a hand-off, has references instead
+  // of that log.
   const dynamicContext = (summary: string, refs: readonly string[], records = ""): string => [
       `Current date and time in ${TIME_ZONE}: ${formatCurrentTime()}`,
       // The standing instructions (delivery, send on command, documents) are in the cached
@@ -1110,7 +1123,7 @@ async function runAgentLoop(
       const window = storedToLlmMessages(handOffWindow.messages);
       messages.splice(0, historyCount, ...window);
       historyCount = window.length;
-      system.dynamic = dynamicContext(handOffWindow.summary, handOffWindow.refs);
+      system.dynamic = dynamicContext(handOffWindow.summary, handOffWindow.refs, handOffWindow.records);
       if (report) {
         report.context = handOffWindow.measure;
       }
@@ -1462,7 +1475,7 @@ async function runAgentLoop(
         }
         if (saveAssistantMessage) {
           // A call ending describes the attempt. Effects come from records.
-          saveMessage("tool", result.content + toolRowRecord(call.name, call.input, result.content, status), call.name);
+          saveToolMessage(result.content + toolRowRecord(call.name, call.input, result.content, status), call.name, result.executionId);
         }
       }
       messages.push({

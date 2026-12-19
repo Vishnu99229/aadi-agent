@@ -308,6 +308,7 @@ export async function dispatchTool(
   ctx: TurnContext,
 ): Promise<ToolOutcome> {
   checkExecution();
+  ctx.emailTurn.calls += 1;
   // `fresh` / `retry_of` are dispatcher-only; the tool never sees them.
   const fresh = isRecord(call.input) && call.input.fresh === true;
   const retryOf = retryOfFromInput(call.input);

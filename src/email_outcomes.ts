@@ -80,6 +80,9 @@ export interface EmailTurnOutcomes {
   executions: Map<string, EmailExecutionTarget>;
   uncertain: boolean;
   inFlight: number;
+  /** Tool calls made this turn, whatever became of them (refused, repeated, delegated). Zero
+   *  when the reply is stored is the evidence that no tool ran. */
+  calls: number;
   /** Tools that changed something this turn (any write that went through). */
   changed: Set<string>;
   /** Plain-word confirmations of changes this turn's tools completed, from their own
@@ -117,6 +120,7 @@ export function newEmailTurn(): EmailTurnOutcomes {
     executions: new Map(),
     uncertain: false,
     inFlight: 0,
+    calls: 0,
     changed: new Set(),
     confirmations: new Set(),
   };
