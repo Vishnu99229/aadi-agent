@@ -544,9 +544,10 @@ function withoutItems(turn: Turn, evidence: ExecutionEvidence): string {
 const DELEGATING: ReadonlySet<string> = new Set(["delegate_tasks", "continue_task"]);
 
 /**
- * The outcomes of one call: those that carry its execution id. A tool row stored before ids
- * were kept is matched by name only when nothing else fits: the turn's one call of that tool,
- * no delegated work, and one execution of it that ended the way the call did.
+ * The outcomes of one call: those that carry its execution id. For a tool row stored before ids
+ * were kept, a receipt is matched by name only when nothing else fits: the turn's one call of
+ * that tool, which ended ok, no delegated work, and one execution of it. A failure is never
+ * matched by name: without the id it stays an outcome of its own (turnItems).
  */
 function outcomesOf(entry: CallEntry, turn: Turn, outcomes: readonly OutcomeSpan[], evidence: ExecutionEvidence): OutcomeSpan[] {
   const executionId = evidence.calls.get(entry.messageId);
@@ -558,8 +559,8 @@ function outcomesOf(entry: CallEntry, turn: Turn, outcomes: readonly OutcomeSpan
   const oneExecution = first !== undefined && (same.length === 1 ||
     (first.execution.executionId !== null && same.every(({ execution }) => execution.executionId === first.execution.executionId)));
   const onlyCall = turn.calls.every((call) => call === entry || (call.tool !== entry.tool && !DELEGATING.has(call.tool)));
-  const agrees = same.every(({ kind }) => (kind === "receipt") === (entry.ending === "ok"));
-  return oneExecution && onlyCall && agrees ? same : [];
+  const receiptsOnly = entry.ending === "ok" && same.every(({ kind }) => kind === "receipt");
+  return oneExecution && onlyCall && receiptsOnly ? same : [];
 }
 
 /** The turn's calls, one per execution: a duplicate that joined a running call shares its id. */
@@ -583,7 +584,8 @@ function ranNothingNew(entry: CallEntry, turn: Turn, evidence: ExecutionEvidence
 
 /**
  * What ran in one turn. An outcome no call can be shown to own (delegated work, or calls that
- * can't be told apart) is listed on its own, never given to one of several calls.
+ * can't be told apart) is listed on its own, one entry per execution: never given to one of
+ * several calls, and a failure never dropped because a call of the same tool also failed.
  */
 function turnItems(turn: Turn, evidence: ExecutionEvidence): string[] {
   const outcomes = turn.replies.flatMap((message) => outcomeSpans(evidence.replies.get(message.id)));
@@ -601,15 +603,18 @@ function turnItems(turn: Turn, evidence: ExecutionEvidence): string[] {
   });
   const left = new Map<string, OutcomeSpan[]>();
   for (const span of unclaimed) {
-    const same = turn.calls.filter(({ tool }) => tool === span.execution.operation);
-    // A failure one of those calls already shows adds nothing.
-    if (span.kind !== "receipt" && same.some(({ ending }) => ending !== "ok")) continue;
-    // With their ids on record, none of those calls is the one; without, it can't be said.
-    const which = same.length === 0 ? "" : same.every(({ messageId }) => evidence.calls.has(messageId)) ? " (a different call)" : " (which call is not recorded)";
-    const name = `${span.execution.operation.replace(/[^\w.-]/g, "")}${which}`;
-    left.set(name, [...(left.get(name) ?? []), span]);
+    const { executionId, operation } = span.execution;
+    const key = executionId === null ? `unidentified ${left.size}` : `${executionId} ${operation}`;
+    left.set(key, [...(left.get(key) ?? []), span]);
   }
-  for (const [name, spans] of left) items.push(`${name}: ${outcomeWords(spans)}`);
+  for (const spans of left.values()) {
+    const { executionId, operation } = spans[0]!.execution;
+    const same = turn.calls.filter(({ tool }) => tool === operation);
+    // With every id on record, none of those calls is the one; otherwise it can't be said.
+    const known = executionId !== null && same.every(({ messageId }) => evidence.calls.has(messageId));
+    const which = same.length === 0 ? "" : known ? " (a different call)" : " (which call is not recorded)";
+    items.push(`${operation.replace(/[^\w.-]/g, "")}${which}: ${outcomeWords(spans)}`);
+  }
   const counts = new Map<string, number>();
   for (const item of items) counts.set(item, (counts.get(item) ?? 0) + 1);
   return [...counts].map(([item, count]) => (count > 1 ? `${item} x${count}` : item));
