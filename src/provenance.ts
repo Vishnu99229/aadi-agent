@@ -7,8 +7,9 @@
  * formatting. Model-written text is always plain: no parse mode is ever sent, and a
  * blockquote entity that this module did not create is removed before it reaches Telegram.
  *
- * Pure: no database, no Telegram client. Persistence is in db.ts. Nothing here is read
- * back into model context.
+ * Pure: no database, no Telegram client. Persistence is in db.ts. The model is never given
+ * spans, their text or an execution id: only each turn's operations and how they ended
+ * (turnRecordsContext in chat_history.ts).
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { MessageEntity } from "grammy/types";

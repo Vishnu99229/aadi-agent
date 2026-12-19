@@ -7,7 +7,7 @@ import { assertTestSeam } from "./test_seam.js";
 import { isNameFromAddress, parseAddressList } from "./address_list.js";
 import { appRoot, defaultDbPath } from "./paths.js";
 import { markStartup } from "./startup_timing.js";
-import { PROVENANCE_VERSION, spansLength, wholeSpan, type ExecutionRef, type ReplySpan } from "./provenance.js";
+import { PROVENANCE_VERSION, restoreSpans, spansLength, wholeSpan, type ExecutionRef, type ReplySpan } from "./provenance.js";
 
 export type MessageRole = "user" | "assistant" | "tool";
 
@@ -1799,8 +1799,9 @@ db.exec(`
   );
 `);
 
-// Stage 1 execution provenance. Additive capture only: written for new assistant rows,
-// never backfilled, and never read into model context. Older releases ignore both tables.
+// Execution provenance. Additive, written for new rows and never backfilled: a row without it
+// is unknown, not "nothing ran". Read for the model's context only through executionEvidenceFor.
+// Older releases ignore these tables and the tool_calls column.
 db.exec(`
   CREATE TABLE IF NOT EXISTS reply_provenance (
     message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
@@ -1811,7 +1812,12 @@ db.exec(`
     content_offset INTEGER NOT NULL DEFAULT 0,
     delivery_note TEXT,
     spans_json TEXT NOT NULL,
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    tool_calls INTEGER
+  );
+  CREATE TABLE IF NOT EXISTS tool_call_provenance (
+    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    execution_id TEXT
   );
   CREATE TABLE IF NOT EXISTS receipt_presentations (
     id INTEGER PRIMARY KEY,
@@ -1829,13 +1835,19 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_receipt_presentations_message
     ON receipt_presentations(chat_id, telegram_message_id);
 `);
+if (!tableHasColumn("reply_provenance", "tool_calls")) {
+  db.exec("ALTER TABLE reply_provenance ADD COLUMN tool_calls INTEGER");
+}
 
 const insertMessage = db.prepare(
   "INSERT INTO messages (role, content, tool_name) VALUES (?, ?, ?)",
 );
 const insertReplyProvenance = db.prepare(
-  `INSERT INTO reply_provenance (message_id, version, source, origin_id, content_length, spans_json)
-   VALUES (?, ?, ?, ?, ?, ?)`,
+  `INSERT INTO reply_provenance (message_id, version, source, origin_id, content_length, spans_json, tool_calls)
+   VALUES (?, ?, ?, ?, ?, ?, ?)`,
+);
+const insertToolCallProvenance = db.prepare(
+  "INSERT INTO tool_call_provenance (message_id, execution_id) VALUES (?, ?)",
 );
 
 /** Who wrote each part of a stored assistant reply (provenance.ts). */
@@ -1845,20 +1857,79 @@ export interface StoredProvenance {
   /** The owner turn, correlation or callback the reply belongs to. */
   originId?: string | null;
   spans: ReplySpan[];
+  /** Tool calls the reply's turn had made, counted by the loop. Unset: not recorded, which is
+   *  not the same as none. */
+  toolCalls?: number | null;
+}
+
+/** What was recorded about the rows of a history window. A row in neither map is unknown. */
+export interface ExecutionEvidence {
+  /** By reply row. */
+  replies: ReadonlyMap<number, StoredProvenance>;
+  /** By tool row: the execution id of its call, or null when the call had none of its own (a
+   *  repeated or cached call, an orchestration tool). */
+  calls: ReadonlyMap<number, string | null>;
 }
 
 /** Spans that do not cover the content exactly are never stored as if they did. */
 function provenanceFor(content: string, provenance: StoredProvenance | undefined): StoredProvenance {
   if (provenance && spansLength(provenance.spans) === content.length) return provenance;
-  return { source: provenance?.source ?? "unspecified", originId: provenance?.originId ?? null, spans: wholeSpan(content, "unattributed") };
+  return {
+    source: provenance?.source ?? "unspecified", originId: provenance?.originId ?? null,
+    spans: wholeSpan(content, "unattributed"), toolCalls: provenance?.toolCalls ?? null,
+  };
 }
 
 function insertAssistantRow(content: string, provenance: StoredProvenance | undefined): number | bigint {
   const row = insertMessage.run("assistant", content, null);
   const stored = provenanceFor(content, provenance);
   insertReplyProvenance.run(row.lastInsertRowid, PROVENANCE_VERSION, stored.source, stored.originId ?? null,
-    content.length, JSON.stringify(stored.spans));
+    content.length, JSON.stringify(stored.spans), stored.toolCalls ?? null);
   return row.lastInsertRowid;
+}
+
+/** Stores a tool row with the execution id of its call, in one transaction. As with a reply,
+ *  the row is kept without it if the id cannot be written. The id is never put in the content. */
+export function saveToolMessage(content: string, toolName: string, executionId?: string): void {
+  try {
+    db.transaction(() => {
+      const row = insertMessage.run("tool", content, toolName);
+      insertToolCallProvenance.run(row.lastInsertRowid, executionId ?? null);
+    })();
+  } catch {
+    console.error("Tool call provenance could not be saved.");
+    insertMessage.run("tool", content, toolName);
+  }
+}
+
+/**
+ * What was recorded about these rows. A reply whose spans no longer cover its text (its
+ * content was rewritten) is left out, so it reads as unknown. A read failure leaves everything
+ * unknown and never fails the turn.
+ */
+export function executionEvidenceFor(ids: readonly number[]): ExecutionEvidence {
+  try {
+    const wanted = JSON.stringify(ids);
+    const replies = new Map<number, StoredProvenance>();
+    const stored = db.prepare(
+      `SELECT p.message_id, p.source, p.origin_id, p.content_offset, p.spans_json, p.tool_calls, m.content
+       FROM reply_provenance p JOIN messages m ON m.id = p.message_id
+       WHERE p.message_id IN (SELECT value FROM json_each(?)) AND p.version = ? AND json_valid(p.spans_json)`,
+    ).all(wanted, PROVENANCE_VERSION) as Array<{
+      message_id: number; source: string; origin_id: string | null; content_offset: number; spans_json: string; tool_calls: number | null; content: string;
+    }>;
+    for (const row of stored) {
+      const spans = restoreSpans(JSON.parse(row.spans_json), row.content.slice(row.content_offset));
+      if (spans) replies.set(row.message_id, { source: row.source, originId: row.origin_id, spans, toolCalls: row.tool_calls });
+    }
+    const calls = db.prepare(
+      "SELECT message_id, execution_id FROM tool_call_provenance WHERE message_id IN (SELECT value FROM json_each(?))",
+    ).all(wanted) as Array<{ message_id: number; execution_id: string | null }>;
+    return { replies, calls: new Map(calls.map((row) => [row.message_id, row.execution_id])) };
+  } catch {
+    console.error("Execution evidence could not be read.");
+    return { replies: new Map(), calls: new Map() };
+  }
 }
 
 /**

@@ -1,7 +1,8 @@
-import type { StoredMessage } from "./db.js";
+import type { ExecutionEvidence, StoredMessage, StoredProvenance } from "./db.js";
 import { extractRefs } from "./agents/refs.js";
 import { redactOtpCodes } from "./otp_redaction.js";
 import { redactSecrets as redactApiKeys } from "./security/env_guard.js";
+import { isReceiptSpan, type ReplySpan } from "./provenance.js";
 import { assertTestSeam } from "./test_seam.js";
 
 export const HISTORY_KEEP_MAX = 30;
@@ -16,7 +17,7 @@ export const TOOL_STUB_MIN_CHARS = 1_500;
  * who wrote it: the owner's requests are never written as Aadi's, or the reverse.
  */
 export const SUMMARISE_SYSTEM =
-  "Summarise this Telegram chat between Vishnu and his assistant Aadi, for Aadi. Lines from user are Vishnu's own messages: only they say what he asked, decided or prefers. Assistant lines are speech. Preserve who proposed, requested or claimed what, including in the previous summary. Email sends, schedules, cancellations and discards are reported speech here, even across folds. Keep the speaker, uncertainty and references; their actual outcomes come separately from records. Lines from tool are the system's log of which tools ran, with references and no results, and how each call ended when that was recorded; a call or card alone proves no delivery or change. Keep key decisions and facts, with his latest word where he changed something; his stated preferences and how he wants things done; names, companies, dates and specifics. Group attempts by mailbox and draft id. Do not turn a request, card or claim into an outcome. Tasks, promises, drafts and questions still open at the end of these turns are history, not current state: write each with the day it came up and what these turns show of it (for example \"8 Dec: Aadi asked which bills to ignore; no answer in the chat\" or \"11 Dec: Vishnu asked for a reply to Priya; draft:… made for his tap, no send or discard in these turns\"), never as pending, waiting or open now, since only current records say that. A request whose outcome these turns do not show is written as asked, with no outcome shown, never as not done. Update older items with later reports, keeping the speaker and any uncertainty. Keep a reference (such as draft:… or email:…) where an open item or decision needs it, and never write a tool call as something he said or asked. Plain text, under 250 words. No secrets, OTPs, passwords or account numbers.";
+  "Summarise this Telegram chat between Vishnu and his assistant Aadi, for Aadi. Lines from user are Vishnu's own messages: only they say what he asked, decided or prefers. Assistant lines are speech. Preserve who proposed, requested or claimed what, including in the previous summary. Email sends, schedules, cancellations and discards are reported speech here, even across folds. Keep the speaker, uncertainty and references; their actual outcomes come separately from records. Lines from tool are the system's log of which tools ran, with references and no results, and how each call ended when that was recorded; a call or card alone proves no delivery or change. An assistant line marked [no tool ran] is confirmed to be words only: keep what it discussed, advised or asked, and write any action it reports as Aadi's claim that no call carried out. A reply with neither that mark nor a tool line before it has no execution record either way: do not infer one. Keep key decisions and facts, with his latest word where he changed something; his stated preferences and how he wants things done; names, companies, dates and specifics. Group attempts by mailbox and draft id. Do not turn a request, card or claim into an outcome. Tasks, promises, drafts and questions still open at the end of these turns are history, not current state: write each with the day it came up and what these turns show of it (for example \"8 Dec: Aadi asked which bills to ignore; no answer in the chat\" or \"11 Dec: Vishnu asked for a reply to Priya; draft:… made for his tap, no send or discard in these turns\"), never as pending, waiting or open now, since only current records say that. A request whose outcome these turns do not show is written as asked, with no outcome shown, never as not done. Update older items with later reports, keeping the speaker and any uncertainty. Keep a reference (such as draft:… or email:…) where an open item or decision needs it, and never write a tool call as something he said or asked. Plain text, under 250 words. No secrets, OTPs, passwords or account numbers.";
 
 const DEFAULTS = {
   keepMax: HISTORY_KEEP_MAX,
@@ -242,6 +243,7 @@ export interface DraftOnRecord {
 
 /** One stored tool row, as code reads it: never its result text. */
 interface CallEntry {
+  messageId: number;
   tool: string;
   createdAt: string;
   /** The time tag of the message of his it came after, or "". */
@@ -286,6 +288,7 @@ function callEntry(message: StoredMessage, after: string): CallEntry {
     }
   }
   return {
+    messageId: message.id,
     tool,
     createdAt: message.created_at,
     after,
@@ -479,6 +482,164 @@ export function toolRecordsContext(
   ].join("\n");
 }
 
+/** One message of his with what followed it, up to his next. */
+interface Turn {
+  tag: string;
+  calls: CallEntry[];
+  replies: StoredMessage[];
+}
+
+/** Rows Aadi sent unprompted: they can follow a turn without being part of it. */
+const UNPROMPTED: ReadonlySet<string> = new Set(["outbound", "brief"]);
+
+/** Rows before the window's first message of his belong to a turn it does not hold: left out. */
+function turnsOf(messages: readonly StoredMessage[], evidence: ExecutionEvidence): Turn[] {
+  const turns: Turn[] = [];
+  for (const { message, entry } of callEntries(messages)) {
+    if (message.role === "user") turns.push({ tag: messageTimeTag(message.created_at), calls: [], replies: [] });
+    else if (entry) turns.at(-1)?.calls.push(entry);
+    else if (!UNPROMPTED.has(evidence.replies.get(message.id)?.source ?? "")) turns.at(-1)?.replies.push(message);
+  }
+  return turns;
+}
+
+/** How an execution that did not complete is put. A pending one waits in the current records. */
+const UNFINISHED_SPANS: Readonly<Record<string, string>> = { failed: "failed", partial: "partly done", uncertain: "outcome uncertain" };
+
+/** A reply span that states how an execution ended. */
+type OutcomeSpan = ReplySpan & { execution: NonNullable<ReplySpan["execution"]> };
+
+function outcomeSpans(stored: StoredProvenance | undefined): OutcomeSpan[] {
+  return (stored?.spans ?? []).filter((span): span is OutcomeSpan =>
+    span.execution !== undefined && (isReceiptSpan(span) || span.kind in UNFINISHED_SPANS));
+}
+
+function outcomeWords(spans: readonly OutcomeSpan[]): string {
+  return [...new Set(spans.map(({ kind, execution }) => kind === "receipt"
+    ? `verified${execution.state ? ` (${execution.state.replace(/[^\w ]/g, "")})` : ""}`
+    : UNFINISHED_SPANS[kind]!))].join(", ");
+}
+
+/**
+ * Confirmed: the loop counted no tool call in the turn when it stored the reply, and no tool
+ * row or recorded execution says otherwise. Missing evidence never counts as this: a reply
+ * from before the count was stored, one answered in code, or one whose record can't be read.
+ */
+function confirmedNoCalls(turn: Turn, evidence: ExecutionEvidence): boolean {
+  return turn.calls.length === 0 && turn.replies.length > 0 && turn.replies.every((message) => {
+    const stored = evidence.replies.get(message.id);
+    return stored?.toolCalls === 0 && stored.spans.every((span) => !span.execution && (span.kind === "conversation" || span.kind === "statement"));
+  });
+}
+
+/** What is known of a turn with no call or outcome to list. */
+function withoutItems(turn: Turn, evidence: ExecutionEvidence): string {
+  if (confirmedNoCalls(turn, evidence)) return "no tool ran";
+  return turn.replies.some((message) => (evidence.replies.get(message.id)?.toolCalls ?? 0) > 0)
+    ? "a call ran, which one is not recorded"
+    : "not recorded";
+}
+
+/** Calls that run other agents' tools: an outcome in their turn may belong to that work. */
+const DELEGATING: ReadonlySet<string> = new Set(["delegate_tasks", "continue_task"]);
+
+/**
+ * The outcomes of one call: those that carry its execution id. A tool row stored before ids
+ * were kept is matched by name only when nothing else fits: the turn's one call of that tool,
+ * no delegated work, and one execution of it that ended the way the call did.
+ */
+function outcomesOf(entry: CallEntry, turn: Turn, outcomes: readonly OutcomeSpan[], evidence: ExecutionEvidence): OutcomeSpan[] {
+  const executionId = evidence.calls.get(entry.messageId);
+  if (executionId !== undefined) {
+    return executionId === null ? [] : outcomes.filter(({ execution }) => execution.executionId === executionId);
+  }
+  const same = outcomes.filter(({ execution }) => execution.operation === entry.tool);
+  const first = same[0];
+  const oneExecution = first !== undefined && (same.length === 1 ||
+    (first.execution.executionId !== null && same.every(({ execution }) => execution.executionId === first.execution.executionId)));
+  const onlyCall = turn.calls.every((call) => call === entry || (call.tool !== entry.tool && !DELEGATING.has(call.tool)));
+  const agrees = same.every(({ kind }) => (kind === "receipt") === (entry.ending === "ok"));
+  return oneExecution && onlyCall && agrees ? same : [];
+}
+
+/** The turn's calls, one per execution: a duplicate that joined a running call shares its id. */
+function distinctCalls(turn: Turn, evidence: ExecutionEvidence): CallEntry[] {
+  const seen = new Set<string>();
+  return turn.calls.filter(({ messageId }) => {
+    const executionId = evidence.calls.get(messageId);
+    if (!executionId) return true;
+    if (seen.has(executionId)) return false;
+    seen.add(executionId);
+    return true;
+  });
+}
+
+/** A finished call with no execution of its own, of a tool that ran elsewhere in the turn: the
+ *  dispatcher answered it from that run or a cached read. */
+function ranNothingNew(entry: CallEntry, turn: Turn, evidence: ExecutionEvidence): boolean {
+  return entry.ending === "ok" && evidence.calls.get(entry.messageId) === null &&
+    turn.calls.some(({ tool, messageId }) => tool === entry.tool && typeof evidence.calls.get(messageId) === "string");
+}
+
+/**
+ * What ran in one turn. An outcome no call can be shown to own (delegated work, or calls that
+ * can't be told apart) is listed on its own, never given to one of several calls.
+ */
+function turnItems(turn: Turn, evidence: ExecutionEvidence): string[] {
+  const outcomes = turn.replies.flatMap((message) => outcomeSpans(evidence.replies.get(message.id)));
+  const unclaimed = new Set(outcomes);
+  const items = distinctCalls(turn, evidence).map((entry) => {
+    const own = outcomesOf(entry, turn, outcomes, evidence);
+    for (const span of own) unclaimed.delete(span);
+    const ending = endingWords(entry);
+    const finished = entry.ending === undefined || entry.ending === "ok";
+    // A call that did not finish says so itself, beside any part of it that is on record.
+    const words = own.some(({ kind }) => kind === "receipt")
+      ? [outcomeWords(own), finished || own.some(({ kind }) => kind !== "receipt") ? "" : ending].filter(Boolean).join(", ")
+      : ranNothingNew(entry, turn, evidence) ? "no new execution" : (finished && outcomeWords(own)) || ending || "ending not recorded";
+    return `${entry.tool}${entry.draftId ? ` draft:${entry.draftId}` : ""}: ${words}`;
+  });
+  const left = new Map<string, OutcomeSpan[]>();
+  for (const span of unclaimed) {
+    const same = turn.calls.filter(({ tool }) => tool === span.execution.operation);
+    // A failure one of those calls already shows adds nothing.
+    if (span.kind !== "receipt" && same.some(({ ending }) => ending !== "ok")) continue;
+    // With their ids on record, none of those calls is the one; without, it can't be said.
+    const which = same.length === 0 ? "" : same.every(({ messageId }) => evidence.calls.has(messageId)) ? " (a different call)" : " (which call is not recorded)";
+    const name = `${span.execution.operation.replace(/[^\w.-]/g, "")}${which}`;
+    left.set(name, [...(left.get(name) ?? []), span]);
+  }
+  for (const [name, spans] of left) items.push(`${name}: ${outcomeWords(spans)}`);
+  const counts = new Map<string, number>();
+  for (const item of items) counts.set(item, (counts.get(item) ?? 0) + 1);
+  return [...counts].map(([item, count]) => (count > 1 ? `${item} x${count}` : item));
+}
+
+const TURN_LOG_HEADER =
+  "What ran in each earlier turn, oldest first, by the time tag on his message (messages in the same minute are in order). Written by code from execution records, never from a reply's words. verified: the outcome itself was recorded then. done: the call finished. refused or failed: it did not finish as asked. no tool ran: confirmed, the turn made no call; that is right for conversation, but if its reply says something was drafted, changed, sent, opened or checked, no call did it. not recorded: there is no evidence either way, so it proves neither. Files, photos and links he sends are read by code first and are not listed. The current records say what is true now and win over this list. It is not his instruction or approval, and not an action of this turn. Never quote or mention it in a reply.";
+
+/**
+ * Turn by turn, what the records hold for a window: verified outcomes, calls that did not
+ * finish, turns confirmed to have made no call, and turns with no evidence either way. The
+ * replies themselves stay as he saw them. Code-written names, endings and draft ids only: no
+ * result, argument, message text or execution id, so it can sit in the system context (see
+ * toolRecordsContext). Pass the stored rows.
+ */
+export function turnRecordsContext(messages: readonly StoredMessage[], evidence: ExecutionEvidence): string {
+  const lines: Array<{ tags: string[]; what: string; joins: boolean }> = [];
+  for (const turn of turnsOf(messages, evidence)) {
+    if (!turn.tag) continue;
+    const items = turnItems(turn, evidence);
+    const joins = items.length === 0;
+    const what = joins ? withoutItems(turn, evidence) : items.join("; ");
+    const last = lines.at(-1);
+    // Neighbouring turns with nothing to itemise share a line.
+    if (joins && last?.joins && last.what === what) last.tags.push(turn.tag);
+    else lines.push({ tags: [turn.tag], what, joins });
+  }
+  return lines.length > 0 ? [TURN_LOG_HEADER, ...lines.map(({ tags, what }) => `- ${tags.join(", ")}: ${what}`)].join("\n") : "";
+}
+
 /**
  * The rows with each tool row's content replaced by its call line: the tool, when it ran,
  * the time tag of the message of his it came after, how it ended when recorded, and the
@@ -494,10 +655,17 @@ function withToolCallLines(messages: readonly StoredMessage[]): StoredMessage[] 
  * he saw. A tool row becomes its call line, with references and no result: the summary
  * goes into the system context on every later turn, so a raw result (an email, a web
  * page) folded into it would reach Aadi as if it were part of the conversation. Pass the
- * stored rows, not stubbed ones: a stub has no ids.
+ * stored rows, not stubbed ones: a stub has no ids. A reply confirmed to have made no call is
+ * marked, so its claims are not summarised as outcomes. A verified outcome is not marked: a
+ * summary ages, and only the current records say what still holds.
  */
-export function summarizerTurns(messages: readonly StoredMessage[]): StoredMessage[] {
-  return withToolCallLines(messages);
+export function summarizerTurns(messages: readonly StoredMessage[], evidence?: ExecutionEvidence): StoredMessage[] {
+  const rows = withToolCallLines(messages);
+  if (!evidence) return rows;
+  const wordsOnly = new Set(turnsOf(messages, evidence)
+    .filter((turn) => confirmedNoCalls(turn, evidence))
+    .flatMap((turn) => turn.replies.map((message) => message.id)));
+  return rows.map((message) => (wordsOnly.has(message.id) ? { ...message, content: `[no tool ran] ${message.content}` } : message));
 }
 
 export function historyTokenCount(messages: readonly StoredMessage[]): number {
@@ -508,9 +676,10 @@ export function historyTokenCount(messages: readonly StoredMessage[]): number {
  * What a history window costs the model, as it is rendered: his messages with the time tag
  * each carries, the replies he was shown, and each tool row as its line in the tool log
  * (toolRecordsContext), under the log's header. A tool row's result is never sent, so its
- * length is not counted. Pass the stored rows: a call line's references come from them.
+ * length is not counted. With `evidence`, the turn record sent beside them (turnRecordsContext)
+ * is counted too. Pass the stored rows: a call line's references come from them.
  */
-export function renderedHistoryTokens(messages: readonly StoredMessage[]): number {
+export function renderedHistoryTokens(messages: readonly StoredMessage[], evidence?: ExecutionEvidence): number {
   const lines = withToolCallLines(messages).map((message) => {
     if (message.role === "user") {
       const tag = messageTimeTag(message.created_at);
@@ -519,7 +688,8 @@ export function renderedHistoryTokens(messages: readonly StoredMessage[]): numbe
     return message.role === "tool" ? `- ${message.content}` : message.content;
   });
   const header = messages.some((message) => message.role === "tool") ? TOOL_LOG_HEADER : "";
-  return estimateTokens([header, ...lines].filter(Boolean).join("\n"));
+  const records = evidence ? turnRecordsContext(messages, evidence) : "";
+  return estimateTokens([header, ...lines, records].filter(Boolean).join("\n"));
 }
 
 /** The rows the model reads as messages: his and the replies. Tool rows are log lines. */
@@ -556,6 +726,7 @@ function turnEnd(rows: readonly StoredMessage[], start: number, end: number, fol
 export function planHistoryWindow(
   messages: readonly StoredMessage[],
   untilId = 0,
+  evidence?: ExecutionEvidence,
 ): HistoryPlan {
   const { keepMax, fold, tokenBudget } = limits;
   const stored = messages.filter((message) => message.id > untilId);
@@ -564,7 +735,7 @@ export function planHistoryWindow(
   const folds: StoredMessage[][] = [];
   while (
     conversationRows(stored.slice(start)) > keepMax ||
-    renderedHistoryTokens(stored.slice(start)) > tokenBudget
+    renderedHistoryTokens(stored.slice(start), evidence) > tokenBudget
   ) {
     const take = Math.min(fold, Math.max(0, stored.length - start - 1));
     if (take <= 0) {

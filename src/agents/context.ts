@@ -1,5 +1,5 @@
-import { stubLongToolOutputs } from "../chat_history.js";
-import type { StoredMessage } from "../db.js";
+import { stubLongToolOutputs, turnRecordsContext } from "../chat_history.js";
+import type { ExecutionEvidence, StoredMessage } from "../db.js";
 import type { DependencyResult } from "./handle.js";
 import { type AgentMessage } from "./protocol.js";
 import { describeRef, extractRefs } from "./refs.js";
@@ -108,9 +108,9 @@ export function measureTask(message: AgentMessage, deps: Record<string, Dependen
  * its wording (no pronoun or keyword gate): his latest messages and the replies he saw,
  * newest kept first within a fixed budget, with earlier tool output reduced to references.
  * Budget: the same message count as Aadi's window (30), at most 4,000 characters each (a
- * whole draft body) and 16,000 in all, about 4,000 tokens; Aadi's own window is up to 30
- * messages and 8,000 tokens. Measured in test-conversation-context: 20 short turns
- * fill about 5,000 characters.
+ * whole draft body) and 16,000 in all with the turn record, about 4,000 tokens; Aadi's own
+ * window is up to 30 messages and 8,000 tokens. Measured in test-conversation-context: 20
+ * short turns fill about 5,000 characters.
  */
 export const RECENT_MESSAGES = 30;
 export const RECENT_MESSAGE_CHARS = 4_000;
@@ -128,6 +128,8 @@ export interface SpecialistHistory {
   summary: string;
   /** Pointers found in the earlier tool results that were left out. */
   refs: string[];
+  /** What ran in each turn of the window, written by code (turnRecordsContext). */
+  records: string;
   measure: ContextMeasure;
 }
 
@@ -139,12 +141,15 @@ export interface SpecialistHistory {
  * `stored` is the window's rows as stored. Tool rows are never shown; their references
  * are read from the stored result, before any stub or clip, since a stub has no ids.
  * What is measured is the window as it was always counted, long old tool output stubbed.
+ * With `evidence`, the turns it keeps come with what ran in them, inside the same budget: the
+ * oldest messages give way to it, never the latest exchange.
  */
 export function historyForSpecialist(
   request: string,
   stored: StoredMessage[],
   runningSummary: string,
   startedAt = Date.now(),
+  evidence?: ExecutionEvidence,
 ): SpecialistHistory {
   const recent = stubLongToolOutputs(stored);
   const fullText = `${runningSummary}\n${recent.map((message) => message.content).join("\n")}`;
@@ -169,12 +174,20 @@ export function historyForSpecialist(
     kept.unshift(message);
     total += message.content.length;
   }
+  const recordsFrom = (oldest: StoredMessage | undefined): string =>
+    evidence && oldest ? turnRecordsContext(stored.filter((message) => message.id >= oldest.id), evidence) : "";
+  let records = recordsFrom(kept[0]);
+  while (kept.length > 2 && total + records.length > RECENT_TOTAL_CHARS) {
+    total -= kept.shift()!.content.length;
+    records = recordsFrom(kept[0]);
+  }
   const summary = clipped(runningSummary.trim(), SUMMARY_CHARS);
-  const keptText = `${summary}\n${kept.map((message) => message.content).join("\n")}\n${[...refs].join(" ")}`;
+  const keptText = `${summary}\n${kept.map((message) => message.content).join("\n")}\n${[...refs].join(" ")}\n${records}`;
   return {
     messages: kept,
     summary,
     refs: [...refs].slice(-8),
+    records,
     measure: {
       originalTokens: estimateTokens(fullText) + estimateTokens(request),
       compressedTokens: estimateTokens(keptText) + estimateTokens(request),
