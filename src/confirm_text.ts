@@ -41,30 +41,3 @@ export function dateLabel(record: { person: string; type: string; month_day: str
   const kind = record.type === "other" ? "date" : record.type;
   return `${record.person}'s ${kind} on ${when}`;
 }
-
-/** A long memory is cut only well past one sentence, so the part that changed stays visible. */
-const MEMORY_TEXT_MAX = 300;
-
-/**
- * What a completed memory write did: a new row, a changed fact, or (the fact already read this
- * way) a memory the background step had kept, now his own request.
- */
-export type MemoryWriteKind = "Saved to memory" | "Memory updated" | "Confirmed in memory";
-
-/**
- * 'Saved to memory (work): "Ravi prefers calls after 2 pm".' from a stored memory, with its
- * date when it has one ("(work, 5 Jan 2027)"). withId adds its #id, for a memory whose line
- * would otherwise read the same as another memory's in the same reply.
- */
-export function memoryWriteLine(
-  kind: MemoryWriteKind,
-  memory: { id: number; content: string; tag: string; event_date: string | null },
-  withId = false,
-): string {
-  const day = memory.event_date ? new Date(`${memory.event_date}T00:00:00Z`) : undefined;
-  const when = day && Number.isFinite(day.getTime())
-    ? new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }).format(day)
-    : memory.event_date;
-  const about = [memory.tag, when, withId ? `#${memory.id}` : undefined].filter(Boolean).join(", ");
-  return `${kind} (${about}): ${quoted(memory.content, MEMORY_TEXT_MAX)}.`;
-}

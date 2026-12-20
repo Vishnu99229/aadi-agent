@@ -1,5 +1,6 @@
 import { checkExecution, providerOptions, waitForRead } from "./execution_budget.js";
-import { trace } from "./execution_trace.js";
+import { createHash } from "node:crypto";
+import { currentCorrelation, trace } from "./execution_trace.js";
 import Anthropic from "@anthropic-ai/sdk";
 import type {
   ContentBlockParam,
@@ -215,6 +216,26 @@ export class LlmChainError extends Error {
 
 function unusableOutcome(reason: string): CallOutcome {
   return reason === "circuit open" ? "server" : "auth";
+}
+
+/** Tool sets already listed by name in this process's log. */
+const listedToolSets = new Set<string>();
+
+/**
+ * Diagnostic only: which tools a request really carries, read from the list put in its body,
+ * and the tool_choice sent with it. Tool names only, never a message, a description or an
+ * argument. The names are listed once per process for each set; requests then refer to its id.
+ */
+function logToolsSent(provider: string, model: string, names: readonly string[], toolChoice: unknown): void {
+  if (names.length === 0) return;
+  const set = createHash("sha256").update(names.join("\n")).digest("hex").slice(0, 8);
+  if (!listedToolSets.has(set)) {
+    listedToolSets.add(set);
+    console.log(`LLM tool set ${set}: ${names.join(",")}`);
+  }
+  console.log(
+    `LLM request: turn=${currentCorrelation() ?? "none"} model=${provider}:${model} tools_sent=${names.length} tool_set=${set} tool_choice=${toolChoice ? JSON.stringify(toolChoice) : "not sent"}`,
+  );
 }
 
 /** The OpenAI-compatible tool_choice (DeepSeek, Gemini, local) for a forced call. */
@@ -651,6 +672,7 @@ async function completeWithClaude(
   const effort = params.effort;
   const messages = toAnthropicMessages(params.messages);
   const tools = toAnthropicTools(params.tools);
+  logToolsSent("anthropic", model, params.tools.map((tool) => tool.name), undefined);
   const usage: Omit<LlmUsage, "estimatedCostUsd"> = {
     inputTokens: 0,
     outputTokens: 0,
@@ -941,6 +963,7 @@ async function completeWithOpenAiCompatible(
   }
   const forced =
     tools.length > 0 && !options.thinking && options.forcesTools !== false ? openAiToolChoice(params.toolChoice) : undefined;
+  logToolsSent(label, model, tools.flatMap((tool) => (tool.type === "function" ? [tool.function.name] : [])), forced);
   const response = await client.chat.completions.create(
     {
       model,
@@ -1012,6 +1035,7 @@ async function completeWithOpenAiResponses(
   spec: ModelSpec,
 ): Promise<CompleteResult> {
   const request = buildResponsesRequest(params, spec);
+  logToolsSent("openai", spec.modelId, params.tools.map((tool) => tool.name), (request as { tool_choice?: unknown }).tool_choice);
   const response = await client.responses.create(
     request as unknown as OpenAI.Responses.ResponseCreateParamsNonStreaming,
     providerOptions(params.timeoutMs),
