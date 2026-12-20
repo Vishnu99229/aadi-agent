@@ -1,6 +1,7 @@
 import { deliveryApi } from "./telegram_transport.js";
-import { confirmAction, toolOutcome } from "./receipt.js";
-import { memoryWriteLine, quoted } from "./confirm_text.js";
+import { confirmAction, toolOutcome, withdrawConfirmation } from "./receipt.js";
+import { memoryWriteLine, quoted, type MemoryWriteKind } from "./confirm_text.js";
+import { currentEmailTurn } from "./email_outcomes.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import { getRoleModel, JOB } from "./model_settings.js";
 import { config } from "./config.js";
@@ -333,6 +334,43 @@ export function notePresentedMemories(
 /** True when this memory id was shown to the model in this same turn. */
 export function memoryPresentedThisTurn(confirmation: { chatId: number; messageId: number }, id: number): boolean {
   return presentedThisTurn.get(turnKey(confirmation))?.ids.has(id) === true;
+}
+
+/**
+ * Which memory each confirmation of a turn is about, kept with the turn's own journal. A line
+ * is withdrawn by the memory's id, never by matching text: within a turn a line belongs to the
+ * first memory that used it, and another memory that would read the same carries its #id.
+ */
+const turnMemoryLines = new WeakMap<object, { current: Map<number, string>; owner: Map<string, number> }>();
+
+function memoryLinesThisTurn(): { current: Map<number, string>; owner: Map<string, number> } | undefined {
+  const journal = currentEmailTurn();
+  if (!journal) return undefined;
+  let lines = turnMemoryLines.get(journal);
+  if (!lines) turnMemoryLines.set(journal, (lines = { current: new Map(), owner: new Map() }));
+  return lines;
+}
+
+/** Confirms a completed write from the stored row. It replaces this memory's earlier line of
+ *  the turn, so only the memory's final state is shown. */
+export function confirmMemoryWrite(kind: MemoryWriteKind, memory: MemoryRecord): void {
+  const lines = memoryLinesThisTurn();
+  const plain = memoryWriteLine(kind, memory);
+  const line = (lines?.owner.get(plain) ?? memory.id) === memory.id ? plain : memoryWriteLine(kind, memory, true);
+  const earlier = lines?.current.get(memory.id);
+  if (earlier !== undefined && earlier !== line) withdrawConfirmation(earlier);
+  lines?.owner.set(line, memory.id);
+  lines?.current.set(memory.id, line);
+  confirmAction(line, `memory:${memory.id}`);
+}
+
+/** This memory was removed by the call running now: its line of the turn, if any, no longer holds. */
+export function withdrawMemoryConfirmation(id: number): void {
+  const lines = memoryLinesThisTurn();
+  const earlier = lines?.current.get(id);
+  if (earlier === undefined) return;
+  withdrawConfirmation(earlier);
+  lines?.current.delete(id);
 }
 
 /** Removes a memory save_memory created in this same turn. False for any other id. */
@@ -1024,7 +1062,7 @@ export async function saveMemoryFromTool(input: {
   noteDeliberateMemoryWrite(memory.id);
   // He asked for this one: its confirmation is the stored row, read back after the write. If
   // the model then merges it into a similar memory, update_memory withdraws this line.
-  confirmAction(memoryWriteLine("Saved to memory", memory), `memory:${memory.id}`);
+  confirmMemoryWrite("Saved to memory", memory);
   if (similar.length > 0) {
     return JSON.stringify({
       id: memory.id,

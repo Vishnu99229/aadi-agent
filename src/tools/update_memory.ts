@@ -1,16 +1,17 @@
 import type { LlmTool } from "../llm.js";
-import { memoryWriteLine } from "../confirm_text.js";
 import { getMemory, memoryHistory, updateMemory } from "../db.js";
 import { isMemoryCategory, isSensitiveMemoryText, normalizedMemoryText } from "../memory_logic.js";
 import {
+  confirmMemoryWrite,
   dropSavedThisTurn,
   memoryPresentedThisTurn,
   noteDeliberateMemoryWrite,
   notePresentedMemories,
   OWN_MESSAGE_ONLY,
   SENSITIVE_REFUSAL,
+  withdrawMemoryConfirmation,
 } from "../memory.js";
-import { confirmAction, toolOutcome, withdrawConfirmation } from "../receipt.js";
+import { toolOutcome } from "../receipt.js";
 import type { ToolTurn } from "./index.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
@@ -99,13 +100,13 @@ export function handler(input: unknown, turn: ToolTurn): string {
   if (typeof values.new_fact === "string" && isSensitiveMemoryText(values.new_fact)) {
     return SENSITIVE_REFUSAL;
   }
-  const updated = updateMemory(values.id, {
+  const asked = {
     content: typeof values.new_fact === "string" && values.new_fact.trim() ? values.new_fact.trim() : undefined,
     category:
       typeof values.category === "string" && isMemoryCategory(values.category)
         ? values.category
         : undefined,
-    tag: values.tag === "work" || values.tag === "personal" ? values.tag : undefined,
+    tag: values.tag === "work" || values.tag === "personal" ? (values.tag as "work" | "personal") : undefined,
     eventDate:
       values.event_date === ""
         ? null
@@ -113,9 +114,28 @@ export function handler(input: unknown, turn: ToolTurn): string {
             /^\d{4}-\d{2}-\d{2}$/.test(values.event_date)
           ? values.event_date
           : undefined,
-    // His own change through his own turn, like save_memory: whatever wrote the memory before.
-    source: "explicit",
-  });
+  };
+  if (Object.values(asked).every((value) => value === undefined)) {
+    // No value for the memory was given: nothing is written, relabelled or removed.
+    return toolOutcome("no_op", JSON.stringify({
+      id: before.id,
+      updated: false,
+      memory: before.content,
+      hint: "Nothing was changed: no valid new_fact, category, tag or event_date was given. To change the memory, call update_memory again with the new value.",
+    }));
+  }
+  const factChanged =
+    (asked.content !== undefined && asked.content !== before.content) ||
+    (asked.category !== undefined && asked.category !== before.category) ||
+    (asked.tag !== undefined && asked.tag !== before.tag) ||
+    (asked.eventDate !== undefined && asked.eventDate !== before.event_date);
+  // The fact already reads this way, but only the background step had kept it: his own
+  // request, giving the fact itself, makes it explicit. That is a real change (an auto memory
+  // is trusted less), so it is written, kept in history and confirmed. A matching tag,
+  // category or date alone never promotes text he did not give.
+  const sourceOnly = !factChanged && asked.content !== undefined && before.source === "auto";
+  // His own change through his own turn, like save_memory: whatever wrote the memory before.
+  const updated = factChanged || sourceOnly ? updateMemory(values.id, { ...asked, source: "explicit" }) : before;
   if (!updated) {
     throw new Error(`Memory ${values.id} was not found.`);
   }
@@ -123,45 +143,34 @@ export function handler(input: unknown, turn: ToolTurn): string {
   noteDeliberateMemoryWrite(updated.id);
   notePresentedMemories(turn.confirmation, [updated.id]);
   // Only a save from this same turn can be removed; any other id is left alone.
-  const replacedSave = typeof replaces === "number" ? getMemory(replaces) : undefined;
   const removed = typeof replaces === "number" ? dropSavedThisTurn(turn.confirmation, replaces) : false;
-  const kept = memoryHistory(updated.id)[0];
+  if (removed) withdrawMemoryConfirmation(replaces as number);
   const replacedNote = typeof replaces === "number"
     ? removed
       ? { removed_new_save: replaces }
       : { not_removed: `#${replaces} was not saved by save_memory in this turn, so it was left as it is.` }
     : {};
-  const changed =
-    updated.content !== before.content ||
-    updated.category !== before.category ||
-    updated.tag !== before.tag ||
-    updated.event_date !== before.event_date;
-  if (!changed && !removed) {
-    // The memory already read this way: no change to confirm.
-    return toolOutcome("no_op", JSON.stringify({
+  if (!factChanged && !sourceOnly) {
+    // This memory was not written, so it is not confirmed as updated. Removing the turn's
+    // duplicate save is still a completed change (ok), which withdraws that save's line.
+    return toolOutcome(removed ? "ok" : "no_op", JSON.stringify({
       id: updated.id,
       updated: false,
       memory: updated.content,
-      hint: "Nothing changed: the memory already reads exactly this, so he is shown no confirmation. Tell him it was already saved that way.",
+      hint: "This memory already reads exactly this, so he is shown no confirmation. Tell him it was already saved that way.",
       ...replacedNote,
     }));
   }
-  // His confirmation is the stored row, read back after the write. Lines from earlier calls
-  // of this turn about a row this call changed or removed no longer hold.
-  const line = memoryWriteLine("Memory updated", updated);
-  for (const stale of [before, ...(removed && replacedSave ? [replacedSave] : [])]) {
-    for (const kind of ["Saved to memory", "Memory updated"] as const) {
-      const earlier = memoryWriteLine(kind, stale);
-      if (earlier !== line) withdrawConfirmation(earlier);
-    }
-  }
-  confirmAction(line, `memory:${updated.id}`);
+  // His confirmation is the stored row, read back after the write.
+  confirmMemoryWrite(factChanged ? "Memory updated" : "Confirmed in memory", updated);
+  const kept = memoryHistory(updated.id)[0];
   return JSON.stringify({
     id: updated.id,
     updated: true,
     memory: updated.content,
     ...(updated.content !== before.content ? { previous: before.content } : {}),
-    ...(kept && updated.content !== before.content ? { previous_kept_in_history: kept.id } : {}),
+    ...(sourceOnly ? { note: "The text is unchanged. It is now saved as his own request." } : {}),
+    ...(kept ? { previous_kept_in_history: kept.id } : {}),
     ...replacedNote,
   });
 }

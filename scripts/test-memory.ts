@@ -452,7 +452,40 @@ const sharath = createMemory({ content: "Sharath prefers morning calls", categor
     () => ({ text: "" }),
   ]);
   assert(twice.reply === `Memory updated (personal, 5 Jan 2027): "${MARKER} two-step fact, changed".`, `one line, for the final stored state (${twice.reply})`);
+  // No value given, or only a tag it already has: nothing is written or relabelled.
+  const auto = createMemory({ content: `${MARKER} background preference`, category: "preference", tag: "work", source: "auto" });
+  const empty = await turn("the background preference", [
+    () => ({ tools: [{ name: "search_memory", input: { query: `#${auto.id}` } }] }),
+    () => ({ tools: [{ name: "update_memory", input: { id: auto.id, expected_content: auto.content } }] }),
+    () => ({ tools: [{ name: "update_memory", input: { id: auto.id, expected_content: auto.content, tag: "work" } }] }),
+    () => ({ text: "What should it say?" }),
+  ]);
+  assert(empty.reply === "What should it say?" && getMemory(auto.id)?.source === "auto" && memoryHistory(auto.id).length === 0, `an update without the fact changes nothing, its source included (${empty.reply})`);
+  // Source only: the same text, now his own request. It is written, so it is confirmed and kept in history.
+  const promoted = await turn("save the background preference as it is", [
+    () => ({ tools: [{ name: "search_memory", input: { query: `#${auto.id}` } }] }),
+    () => ({ tools: [{ name: "update_memory", input: { id: auto.id, expected_content: auto.content, new_fact: auto.content } }] }),
+    () => ({ text: "" }),
+  ]);
+  assert(promoted.reply === `Confirmed in memory (work): "${auto.content}".`, `a source-only change is confirmed as one, not as an edited fact (${promoted.reply})`);
+  assert(getMemory(auto.id)?.source === "explicit" && memoryHistory(auto.id).length === 1 && memoryHistory(auto.id)[0]?.source === "auto", "it is explicit now, and the auto version is kept in history");
+  deleteMemory(auto.id);
+  // Two memories that come to read the same: withdrawing one's line leaves the other's.
+  const first = createMemory({ content: `${MARKER} twin one`, category: "other", tag: "work", source: "explicit" });
+  const second = createMemory({ content: `${MARKER} twin two`, category: "other", tag: "work", source: "explicit" });
+  const twins = await turn("make both twins the same, then change the second", [
+    () => ({ tools: [first, second].map((memory) => ({ name: "search_memory", input: { query: `#${memory.id}` } })) }),
+    () => ({ tools: [{ name: "update_memory", input: { id: first.id, expected_content: first.content, new_fact: `${MARKER} twin` } }] }),
+    () => ({ tools: [{ name: "update_memory", input: { id: second.id, expected_content: second.content, new_fact: `${MARKER} twin` } }] }),
+    () => ({ tools: [{ name: "update_memory", input: { id: second.id, expected_content: `${MARKER} twin`, new_fact: `${MARKER} twin, changed` } }] }),
+    () => ({ text: "" }),
+  ]);
+  assert(twins.reply === `Memory updated (work): "${MARKER} twin".\nMemory updated (work): "${MARKER} twin, changed".`, `each memory keeps its own final line (${twins.reply})`);
+  assert(twins.results.some((text) => text.includes(`Memory updated (work, #${second.id}): `)), "a line that would read the same carries the memory's id");
+  deleteMemory(first.id);
+  deleteMemory(second.id);
   deleteMemory(fact.id);
+  passed.push("confirmations: a source-only change is written, kept in history and confirmed as such; a line is withdrawn by memory id, not by text");
   passed.push("confirmations: an unchanged memory has none; two updates of one memory show only the final stored state");
 }
 
