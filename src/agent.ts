@@ -1,6 +1,7 @@
 import { attributeDiscardReplies, discardExecutionIds, rememberDiscardTranscript } from "./discard_evidence.js";
 import { config } from "./config.js";
 import type { LlmMessage, LlmTool, ModelRoute, ToolCall } from "./llm.js";
+import { earlierCalls, NO_EARLIER_CALLS, recordableArguments, type EarlierCalls } from "./tool_history.js";
 import { resolveAgentModel, resolveJobModel, type ReasoningTier, type ResolvedAgentModel } from "./models/agent_models.js";
 import type { LocalAgentModel } from "./models/local_agent_models.js";
 import { completeOnLocalModel, LocalModelUnavailable } from "./local_agent_backend.js";
@@ -12,13 +13,16 @@ import { draftBodyFromCall, DRAFT_CARD_ONLY, REACTION_ONLY, shortenDraftReply } 
 import {
   CONVERSATION_SUMMARY_KEY,
   CONVERSATION_SUMMARY_UNTIL_KEY,
+  clearToolArguments,
   executionEvidenceFor,
   getActiveRecentMessages,
   getRecentMessages,
   getSetting,
+  memoryDeletionCount,
   saveMessage, saveDiscardReply, saveToolMessage, type DiscardReplyPart, type ExecutionEvidence, type StoredProvenance,
   setSetting,
   type StoredMessage,
+  toolArgumentsFor,
 } from "./db.js";
 import { complete, promptTokens } from "./llm.js";
 import type { UsageTask } from "./usage.js";
@@ -573,8 +577,9 @@ async function summariseOlderMessages(
 
 /** Earlier conversation for the model: his messages and the replies he was shown, nothing
  *  else. His messages carry the time he sent them (messageTimeTag), so how old a question
- *  or detail is can be read; this turn's own message is added by the caller without one. */
-function storedToLlmMessages(stored: StoredMessage[]): LlmMessage[] {
+ *  or detail is can be read; this turn's own message is added by the caller without one.
+ *  `earlier`: the calls of the turns whose records are whole, when they are kept (tool_history.ts). */
+function storedToLlmMessages(stored: StoredMessage[], earlier: EarlierCalls = NO_EARLIER_CALLS): LlmMessage[] {
   const out: LlmMessage[] = [];
   for (const message of stored) {
     // A stored tool result is the system's record of a call, not Aadi's words. It is never a
@@ -585,6 +590,7 @@ function storedToLlmMessages(stored: StoredMessage[]): LlmMessage[] {
     if (message.role === "user") {
       const tag = messageTimeTag(message.created_at);
       out.push({ role: "user", content: tag ? `${tag} ${message.content}` : message.content });
+      out.push(...(earlier.byMessage.get(message.id) ?? []));
       continue;
     }
     const last = out.at(-1);
@@ -601,11 +607,13 @@ function storedToLlmMessages(stored: StoredMessage[]): LlmMessage[] {
   return out;
 }
 
-async function historyForAgent(skipHistory: boolean): Promise<{
+async function historyForAgent(skipHistory: boolean, keepCalls = false): Promise<{
   summary: string;
   messages: StoredMessage[];
   /** The window's tool calls, as code-written lines for the system context. */
   records: string;
+  /** With keepCalls: the calls themselves, for the turns whose records are whole. */
+  earlier?: EarlierCalls;
 }> {
   if (skipHistory) {
     return { summary: "", messages: [], records: "" };
@@ -638,6 +646,7 @@ async function historyForAgent(skipHistory: boolean): Promise<{
       foldedBlocks += 1;
       setSetting(CONVERSATION_SUMMARY_KEY, summary);
       setSetting(CONVERSATION_SUMMARY_UNTIL_KEY, String(last.id));
+      clearToolArguments(last.id);
       console.log(
         `history fold: count=${block.length} until_id=${last.id}`,
       );
@@ -668,8 +677,15 @@ async function historyForAgent(skipHistory: boolean): Promise<{
       `history attribution: turn=${currentCorrelation() ?? "none"} window=${kept[0]!.id}-${kept.at(-1)!.id} turns=${from.turns} ran=${from.ran} no_call=${from.noCall} not_recorded=${from.notRecorded} no_call_replies=[${from.noCallReplyIds.join(",")}] turn_log_chars=${turnLog.length}`,
     );
   }
+  let earlier: EarlierCalls | undefined;
+  if (keepCalls) {
+    // Not part of the window's own budget: it has its own, so folds come exactly when they did.
+    earlier = earlierCalls(kept, evidence, toolArgumentsFor(kept.map((message) => message.id)), new Set(toolDefinitions.map((tool) => tool.name)));
+    console.log(`earlier tool calls: turn=${currentCorrelation() ?? "none"} turns=${earlier.turns} calls=${earlier.calls} estimated_tokens=${earlier.tokens}`);
+  }
   return {
     summary,
+    ...(earlier ? { earlier } : {}),
     messages: stubLongToolOutputs(kept),
     // From the stored rows: their ids are what the log points to, and a stub has none.
     // Calls on one email draft are grouped under it, with its state on record now.
@@ -906,7 +922,7 @@ async function runAgentLoop(
   });
   // A specialist's own turn gets the same bounded recent window whatever the request
   // says, with earlier tool output as references. Aadi keeps its full folded window.
-  let history: { summary: string; messages: StoredMessage[]; records?: string };
+  let history: { summary: string; messages: StoredMessage[]; records?: string; earlier?: EarlierCalls };
   let historyRefs: string[] = [];
   /** A specialist's bounded window, read before this turn's own message is saved. */
   const specialistWindow = () => {
@@ -926,7 +942,9 @@ async function runAgentLoop(
       report.context = compressed.measure;
     }
   } else {
-    history = await historyForAgent(options.skipHistory === true);
+    // Aadi's own full turn only: a scoped, forwarded or laptop run keeps the plain conversation.
+    history = await historyForAgent(options.skipHistory === true,
+      config.compactToolHistoryEnabled && !specialist && !options.toolNames && !local);
   }
   // Read now, while it matches what Aadi was given: the window a hand-off narrows to.
   const handOffWindow = !specialist && historyLoaded && options.metaTools?.some((tool) => tool.definition.name === HAND_OFF_TOOL)
@@ -968,7 +986,7 @@ async function runAgentLoop(
     dynamic: dynamicContext(history.summary, historyRefs, history.records ?? ""),
   };
 
-  const messages: LlmMessage[] = storedToLlmMessages(history.messages);
+  const messages: LlmMessage[] = storedToLlmMessages(history.messages, history.earlier);
   /** How many of the messages are earlier conversation, before this turn's own message. */
   let historyCount = messages.length;
   messages.push({ role: "user", content: userText });
@@ -1432,6 +1450,7 @@ async function runAgentLoop(
         modelCalled: true,
       };
       const toolResults: AgentToolResult[] = [];
+      const deletionsBefore = memoryDeletionCount();
       if (clientToolCalls.some(call => hasEmailRecovery(call.name))) {
         // An uncertain result must be observed before starting a second
         // write from this same batch. The normal dispatcher still dedupes it.
@@ -1486,7 +1505,14 @@ async function runAgentLoop(
         }
         if (saveAssistantMessage) {
           // A call ending describes the attempt. Effects come from records.
-          saveToolMessage(result.content + toolRowRecord(call.name, call.input, result.content, status), call.name, result.executionId);
+          // Kept for later turns while that is on, never from a forwarded message's scoped run. When
+          // a memory was deleted while these calls ran, only forget_memory's (ids alone) are: the
+          // others may repeat what was just forgotten, and are stored after it was cleared.
+          const keepable = config.compactToolHistoryEnabled && !options.toolNames &&
+            (memoryDeletionCount() === deletionsBefore || call.name === "forget_memory");
+          const argumentsJson = keepable ? recordableArguments(call.name, call.input) : undefined;
+          saveToolMessage(result.content + toolRowRecord(call.name, call.input, result.content, status), call.name, result.executionId,
+            argumentsJson === undefined ? undefined : { argumentsJson, step: iteration });
         }
       }
       messages.push({

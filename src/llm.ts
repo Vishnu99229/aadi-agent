@@ -91,12 +91,16 @@ export type LlmMessage =
        * Other providers ignore it. Opaque: never logged.
        */
       providerItems?: ProviderItems;
+      /** A call of an earlier turn, shown from its record (tool_history.ts). Never sent as a field. */
+      earlier?: true;
     }
   | {
       role: "tool";
       toolCallId: string;
       content: string;
       isError?: boolean;
+      /** The recorded ending of an earlier turn's call. Never sent as a field. */
+      earlier?: true;
     };
 
 export interface ProviderItems {
@@ -216,6 +220,14 @@ export class LlmChainError extends Error {
 
 function unusableOutcome(reason: string): CallOutcome {
   return reason === "circuit open" ? "server" : "auth";
+}
+
+/**
+ * The conversation without the calls kept from earlier turns, as it is when they are off. Each
+ * call goes with its results, so what is left is still a valid request.
+ */
+function withoutEarlierCalls(messages: LlmMessage[]): LlmMessage[] {
+  return messages.filter((message) => message.role === "user" || !message.earlier);
 }
 
 /** Tool sets already listed by name in this process's log. */
@@ -1067,7 +1079,10 @@ function missingKey(provider: string, envName: string): Error {
 /** One call to one model, through its provider's adapter. */
 export async function completeWithModel(spec: ModelSpec, params: CompleteParams): Promise<CompleteResult> {
   // A model's own effort setting wins over what the caller asked for.
-  const call = { ...params, model: spec.modelId, effort: spec.effort ?? params.effort };
+  // Calls from earlier turns go only to DeepSeek with thinking off. The others, and DeepSeek when
+  // it thinks, want back reasoning or signatures of their own that were never stored.
+  const messages = spec.provider === "deepseek" && spec.effort !== "high" ? params.messages : withoutEarlierCalls(params.messages);
+  const call = { ...params, messages, model: spec.modelId, effort: spec.effort ?? params.effort };
   switch (spec.provider) {
     case "anthropic":
       return completeWithClaude(call);
@@ -1276,6 +1291,7 @@ async function completeOnRoute(params: CompleteParams): Promise<CompleteResult> 
   const healthy = usable.filter((spec) => !circuitOpenFor(spec));
   // Every usable model's circuit is open: try the first anyway rather than fail the turn.
   const order = healthy.length > 0 ? healthy : usable.slice(0, 1);
+  let messages = params.messages;
   for (const spec of fitting) {
     checkExecution();
     if (!order.includes(spec)) {
@@ -1290,6 +1306,7 @@ async function completeOnRoute(params: CompleteParams): Promise<CompleteResult> 
           ? routeModelOverride(spec, params)
           : completeWithModel(spec, {
               ...params,
+              messages,
               route: undefined,
               // Forced tool use only goes to a provider that accepts it.
               toolChoice: spec.forcesTools ? params.toolChoice : undefined,
@@ -1309,6 +1326,8 @@ async function completeOnRoute(params: CompleteParams): Promise<CompleteResult> 
       }
       failures.push(`${spec.key}:${reason}`);
       structured.push({ provider: spec.provider, model: spec.key, outcome: classifyFailure(error) });
+      // Whatever the first model failed on, the next one gets the plain conversation.
+      messages = withoutEarlierCalls(messages);
     }
   }
   throw new LlmChainError(`All models for ${route.agentId} failed: [${failures.join("; ")}]`, structured);
