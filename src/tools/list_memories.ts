@@ -1,6 +1,8 @@
 import type { LlmTool } from "../llm.js";
 import { listMemories } from "../db.js";
 import { groupedMemoryText } from "../memory_logic.js";
+import { notePresentedMemories } from "../memory.js";
+import type { ToolTurn } from "./index.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -14,6 +16,8 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   },
 };
 
-export function handler(): string {
-  return groupedMemoryText(listMemories());
+export function handler(_input?: unknown, turn?: ToolTurn): string {
+  const memories = listMemories();
+  notePresentedMemories(turn?.confirmation, memories.map((memory) => memory.id));
+  return groupedMemoryText(memories);
 }

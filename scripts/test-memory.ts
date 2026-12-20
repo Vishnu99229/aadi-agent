@@ -340,7 +340,7 @@ const sharath = createMemory({ content: "Sharath prefers morning calls", categor
     (results) => {
       const saved = JSON.parse(results[0] ?? "{}") as { id: number; similar?: Array<{ id: number; memory: string }> };
       const same = saved.similar?.find((item) => item.memory.startsWith("Sharath"));
-      return { tools: [{ name: "update_memory", input: { id: same?.id, new_fact: "Sharath prefers evening calls", replaces_saved_id: saved.id } }] };
+      return { tools: [{ name: "update_memory", input: { id: same?.id, expected_content: same?.memory, new_fact: "Sharath prefers evening calls", replaces_saved_id: saved.id } }] };
     },
     () => ({ text: "Updated." }),
   ]);
@@ -359,7 +359,8 @@ const sharath = createMemory({ content: "Sharath prefers morning calls", categor
 {
   const auto = createMemory({ content: `${MARKER} background-saved fact`, category: "other", tag: "work", source: "auto" });
   await turn("change the background-saved fact", [
-    () => ({ tools: [{ name: "update_memory", input: { id: auto.id, new_fact: `${MARKER} background-saved fact, changed` } }] }),
+    () => ({ tools: [{ name: "search_memory", input: { query: `#${auto.id}` } }] }),
+    () => ({ tools: [{ name: "update_memory", input: { id: auto.id, expected_content: `${MARKER} background-saved fact`, new_fact: `${MARKER} background-saved fact, changed` } }] }),
     () => ({ text: "Done." }),
   ]);
   assert(getMemory(auto.id)?.content === `${MARKER} background-saved fact, changed`, "the memory was updated");
@@ -367,6 +368,53 @@ const sharath = createMemory({ content: "Sharath prefers morning calls", categor
   assert(memoryHistory(auto.id)[0]?.source === "auto", "the replaced version keeps the source it had");
   deleteMemory(auto.id);
   passed.push("update: update_memory by him makes the memory explicit; the replaced version keeps its earlier source");
+}
+
+// update_memory changes only a memory shown in this turn, read as it is stored.
+{
+  const target = createMemory({ content: `${MARKER} identity target`, category: "other", tag: "work", source: "auto" });
+  const other = createMemory({ content: `${MARKER} identity bystander`, category: "other", tag: "work", source: "explicit" });
+  const unchanged = () => getMemory(other.id)?.content === `${MARKER} identity bystander` && memoryHistory(other.id).length === 0;
+  // An id never shown in this turn is refused, and nothing changes.
+  const unseen = await turn("change the identity target", [
+    () => ({ tools: [{ name: "update_memory", input: { id: other.id, expected_content: `${MARKER} identity bystander`, new_fact: `${MARKER} overwritten` } }] }),
+    () => ({ text: "Done." }),
+  ]);
+  assert(unseen.results[0]?.includes("was not shown to you in this turn") === true, `an unseen id is refused (${unseen.results[0]})`);
+  assert(unchanged(), "and the memory is untouched");
+  // A shown id with text that differs from the stored memory is refused; the stored text is told.
+  const wrong = await turn("change the identity target", [
+    () => ({ tools: [{ name: "search_memory", input: { query: `#${other.id}` } }] }),
+    () => ({ tools: [{ name: "update_memory", input: { id: other.id, expected_content: "Vishnu likes Aadi.", new_fact: `${MARKER} overwritten` } }] }),
+    () => ({ text: "Done." }),
+  ]);
+  assert(wrong.results.some((text) => text.includes("not the expected_content you gave") && text.includes(`${MARKER} identity bystander`)), `a text mismatch is refused (${wrong.results.join(" | ")})`);
+  assert(unchanged(), "and the memory is untouched");
+  // No expected_content at all is refused.
+  const missing = await turn("change the identity target", [
+    () => ({ tools: [{ name: "search_memory", input: { query: `#${other.id}` } }] }),
+    () => ({ tools: [{ name: "update_memory", input: { id: other.id, new_fact: `${MARKER} overwritten` } }] }),
+    () => ({ text: "Done." }),
+  ]);
+  assert(missing.results.some((text) => text.includes("expected_content is required")), `a missing expected_content is refused (${missing.results.join(" | ")})`);
+  assert(unchanged(), "and the memory is untouched");
+  // The shown id with its text as stored (case and spacing set aside) is updated.
+  await turn("change the identity target", [
+    () => ({ tools: [{ name: "search_memory", input: { query: `#${target.id}` } }] }),
+    () => ({ tools: [{ name: "update_memory", input: { id: target.id, expected_content: `  ${MARKER} IDENTITY target.  `, new_fact: `${MARKER} identity target, changed` } }] }),
+    () => ({ text: "Done." }),
+  ]);
+  assert(getMemory(target.id)?.content === `${MARKER} identity target, changed`, "a shown id with its stored text is updated");
+  // An id shown in an earlier turn is not enough.
+  const later = await turn("and change it again", [
+    () => ({ tools: [{ name: "update_memory", input: { id: target.id, expected_content: `${MARKER} identity target, changed`, new_fact: `${MARKER} second change` } }] }),
+    () => ({ text: "Done." }),
+  ]);
+  assert(later.results[0]?.includes("was not shown to you in this turn") === true, `an id from an earlier turn is refused (${later.results[0]})`);
+  assert(getMemory(target.id)?.content === `${MARKER} identity target, changed`, "and the memory is untouched");
+  deleteMemory(target.id);
+  deleteMemory(other.id);
+  passed.push("update: only an id shown in this turn, with its stored text, can be updated; a wrong id, a wrong text, a missing text or an earlier turn's id changes nothing");
 }
 
 // The identical fact (once normalised) is not saved twice.
@@ -385,7 +433,8 @@ const sharath = createMemory({ content: "Sharath prefers morning calls", categor
 {
   const older = createMemory({ content: `${MARKER} an older memory`, category: "other", tag: "work", source: "explicit" });
   await turn("Sharath prefers morning calls on weekdays", [
-    () => ({ tools: [{ name: "update_memory", input: { id: sharath.id, new_fact: "Sharath prefers morning calls on weekdays", replaces_saved_id: older.id } }] }),
+    () => ({ tools: [{ name: "search_memory", input: { query: `#${sharath.id}` } }] }),
+    () => ({ tools: [{ name: "update_memory", input: { id: sharath.id, expected_content: getMemory(sharath.id)!.content, new_fact: "Sharath prefers morning calls on weekdays", replaces_saved_id: older.id } }] }),
     () => ({ text: "Updated." }),
   ]);
   assert(getMemory(older.id) !== undefined, "a memory not saved this turn is never removed");

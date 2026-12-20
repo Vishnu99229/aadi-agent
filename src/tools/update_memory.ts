@@ -1,18 +1,29 @@
 import type { LlmTool } from "../llm.js";
 import { getMemory, memoryHistory, updateMemory } from "../db.js";
-import { isMemoryCategory, isSensitiveMemoryText } from "../memory_logic.js";
-import { dropSavedThisTurn, noteDeliberateMemoryWrite, OWN_MESSAGE_ONLY, SENSITIVE_REFUSAL } from "../memory.js";
+import { isMemoryCategory, isSensitiveMemoryText, normalizedMemoryText } from "../memory_logic.js";
+import {
+  dropSavedThisTurn,
+  memoryPresentedThisTurn,
+  noteDeliberateMemoryWrite,
+  notePresentedMemories,
+  OWN_MESSAGE_ONLY,
+  SENSITIVE_REFUSAL,
+} from "../memory.js";
 import type { ToolTurn } from "./index.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "update_memory",
   description:
-    "Update an existing long-term memory by id, when a saved fact changed (a demo moved, a deal stage changed). You decide this; code never merges memories. The old text is kept in the memory's history.",
+    "Update an existing long-term memory by id, when a saved fact changed (a demo moved, a deal stage changed). You decide this; code never merges memories. The old text is kept in the memory's history. The id must be one shown to you in this turn (the memories in context, search_memory, list_memories or save_memory's similar list), and expected_content must be that memory's current text exactly as shown: if either does not match the stored memory, nothing is changed.",
   inputSchema: {
     type: "object",
     properties: {
       id: { type: "number", description: "The memory to update." },
+      expected_content: {
+        type: "string",
+        description: "The memory's current text exactly as it was shown to you (the line after its #id). Nothing is changed if it differs from what is stored.",
+      },
       new_fact: { type: "string", description: "The fact as it is now, one short sentence." },
       category: {
         type: "string",
@@ -29,7 +40,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
           "When save_memory in this same turn saved the fact as new and you found it changes this memory instead: that new save's id. It is removed, so the fact isn't kept twice.",
       },
     },
-    required: ["id"],
+    required: ["id", "expected_content"],
   },
 };
 
@@ -40,6 +51,7 @@ export function handler(input: unknown, turn: ToolTurn): string {
   }
   const values = input as {
     id?: unknown;
+    expected_content?: unknown;
     new_fact?: unknown;
     category?: unknown;
     tag?: unknown;
@@ -56,6 +68,23 @@ export function handler(input: unknown, turn: ToolTurn): string {
   const before = getMemory(values.id);
   if (!before) {
     throw new Error(`Memory ${values.id} was not found.`);
+  }
+  // Identity checks, by record ids and stored text only. The model chose this id; code
+  // changes the memory only if the model was shown it in this turn and read it as it is.
+  if (!memoryPresentedThisTurn(turn.confirmation, values.id)) {
+    throw new Error(
+      `Memory #${values.id} was not shown to you in this turn, so nothing was changed. Ids can be wrong: open the memory you mean with search_memory (query "#<id>") or find it by meaning, then call update_memory with that id and its text exactly as shown.`,
+    );
+  }
+  if (typeof values.expected_content !== "string" || !values.expected_content.trim()) {
+    throw new Error(
+      `expected_content is required: the text of memory #${values.id} exactly as it was shown to you. Nothing was changed.`,
+    );
+  }
+  if (normalizedMemoryText(values.expected_content) !== normalizedMemoryText(before.content)) {
+    throw new Error(
+      `Memory #${values.id} reads "${before.content}", which is not the expected_content you gave, so nothing was changed. If this is the memory you mean, call update_memory again with this exact text; if not, find the right one with search_memory.`,
+    );
   }
   const replaces = values.replaces_saved_id;
   if (
@@ -90,6 +119,7 @@ export function handler(input: unknown, turn: ToolTurn): string {
   }
   // His own change: an autosave of an earlier message never overwrites it.
   noteDeliberateMemoryWrite(updated.id);
+  notePresentedMemories(turn.confirmation, [updated.id]);
   // Only a save from this same turn can be removed; any other id is left alone.
   const removed = typeof replaces === "number" ? dropSavedThisTurn(turn.confirmation, replaces) : false;
   const kept = memoryHistory(updated.id)[0];

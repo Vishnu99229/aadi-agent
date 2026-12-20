@@ -889,6 +889,7 @@ async function runAgentLoop(
   const memoriesPending = memoryContextBlock(
     userText,
     getActiveRecentMessages(6).filter((message) => !message.tool_name),
+    options.sendConfirmation,
   ).catch((error: unknown) => {
     console.error(`memory-retrieval: failed (${error instanceof Error ? error.name : "UnknownError"}).`);
     return "Memory search failed for this message, so saved memories weren't searched. If he asks about something saved, say memory search is degraded.";

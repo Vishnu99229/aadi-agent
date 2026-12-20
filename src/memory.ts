@@ -171,7 +171,11 @@ const DEGRADED_MEMORY_LIMIT = 8;
  * turns, plus dated items in the next fortnight. When the query can't be embedded the block
  * says so and holds only recent and upcoming memories; it never ranks by shared words.
  */
-export async function memoryContextBlock(userText: string, recent: readonly ConversationTurn[]): Promise<string> {
+export async function memoryContextBlock(
+  userText: string,
+  recent: readonly ConversationTurn[],
+  turn?: { chatId: number; messageId: number },
+): Promise<string> {
   const today = kolkataYmd();
   const upcoming = memoriesWithEventDateBetween(today, addDaysYmd(today, 14));
   const retrieval = await retrieveMemories(memoryQueries(userText, recent), {
@@ -179,13 +183,21 @@ export async function memoryContextBlock(userText: string, recent: readonly Conv
     minScore: MEMORY_CONTEXT_MIN_SCORE,
   });
   if (retrieval.status === "unavailable") {
-    if (retrieval.reason === "empty") return formatMemoryContextBlock([], upcoming, today);
+    if (retrieval.reason === "empty") {
+      notePresentedMemories(turn, upcoming.map((memory) => memory.id));
+      return formatMemoryContextBlock([], upcoming, today);
+    }
     console.log(`memory-retrieval: unavailable (${retrieval.reason})`);
-    return formatMemoryContextBlock(retrieval.recent.slice(0, DEGRADED_MEMORY_LIMIT), upcoming, today, {
+    const shown = retrieval.recent.slice(0, DEGRADED_MEMORY_LIMIT);
+    notePresentedMemories(turn, [...shown, ...upcoming].map((memory) => memory.id));
+    return formatMemoryContextBlock(shown, upcoming, today, {
       kind: "unavailable",
       reason: unavailableReason(retrieval.reason),
     });
   }
+  // Exactly the ids the block prints: this turn's update_memory may name only these, or
+  // ones a memory tool shows later in the turn (notePresentedMemories).
+  notePresentedMemories(turn, [...retrieval.hits.map((hit) => hit.memory), ...upcoming, ...retrieval.unindexed].map((memory) => memory.id));
   return formatMemoryContextBlock(retrieval.hits.map((hit) => hit.memory), upcoming, today, {
     kind: "semantic",
     unindexed: retrieval.unindexed,
@@ -292,6 +304,35 @@ function noteSavedThisTurn(confirmation: { chatId: number; messageId: number }, 
   const entry = savedThisTurn.get(key) ?? { ids: new Set<number>(), at: now };
   entry.ids.add(id);
   savedThisTurn.set(key, entry);
+}
+
+/**
+ * The memory ids shown to the model in each of his turns: in the context block, in the
+ * result of search_memory, list_memories or save_memory. update_memory may change only an
+ * id shown in the same turn, so an id it never saw (a wrong number, or one from an earlier
+ * turn) changes nothing. Record ids only: no reading of words.
+ */
+const PRESENTED_TTL_MS = 10 * 60 * 1000;
+const presentedThisTurn = new Map<string, { ids: Set<number>; at: number }>();
+
+export function notePresentedMemories(
+  confirmation: { chatId: number; messageId: number } | undefined,
+  ids: Iterable<number>,
+): void {
+  if (!confirmation) return;
+  const now = Date.now();
+  for (const [key, entry] of presentedThisTurn) {
+    if (now - entry.at > PRESENTED_TTL_MS) presentedThisTurn.delete(key);
+  }
+  const key = turnKey(confirmation);
+  const entry = presentedThisTurn.get(key) ?? { ids: new Set<number>(), at: now };
+  for (const id of ids) entry.ids.add(id);
+  presentedThisTurn.set(key, entry);
+}
+
+/** True when this memory id was shown to the model in this same turn. */
+export function memoryPresentedThisTurn(confirmation: { chatId: number; messageId: number }, id: number): boolean {
+  return presentedThisTurn.get(turnKey(confirmation))?.ids.has(id) === true;
 }
 
 /** Removes a memory save_memory created in this same turn. False for any other id. */
@@ -977,6 +1018,7 @@ export async function saveMemoryFromTool(input: {
     source: "explicit",
   });
   noteSavedThisTurn(input.confirmation, memory.id);
+  notePresentedMemories(input.confirmation, [memory.id, ...similar.map((item) => item.id)]);
   noteDeliberateMemoryWrite(memory.id);
   // Memory writes are silent: no confirmation line or card is shown to him (no
   // confirmAction). He asked for this one, so the model acknowledges it in its own words.
@@ -989,7 +1031,7 @@ export async function saveMemoryFromTool(input: {
       category: memory.category,
       memory: memory.content,
       similar: similar.map((item) => ({ id: item.id, memory: item.content })),
-      hint: `Saved as new memory #${memory.id}. If one of the similar memories is this same fact, now changed, call update_memory with that memory's id, the new fact as new_fact and replaces_saved_id ${memory.id}; its old text is kept in history. A different person, deal or thing stays new: do nothing more. ${quiet}`,
+      hint: `Saved as new memory #${memory.id}. If one of the similar memories is this same fact, now changed, call update_memory with that memory's id, its text exactly as listed as expected_content, the new fact as new_fact and replaces_saved_id ${memory.id}; its old text is kept in history. A different person, deal or thing stays new: do nothing more. ${quiet}`,
     });
   }
   return JSON.stringify({
