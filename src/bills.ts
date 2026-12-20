@@ -334,14 +334,22 @@ function oneLineReason(text: string): string {
  * Why the owner is the one to pay, or null when the classifier did not establish it. A
  * personal bill needs him as the account holder or subscriber; a company bill needs the mail
  * to assign payment to him, or the company to be on his approved list: the same name or
- * domain once normalized, with company scope (checked here, not taken from the model). Being the recipient or a Cc is never enough, and a missing reason
- * is never made up.
+ * domain once normalized, with company scope (checked here, not taken from the model).
+ * Being the recipient or a Cc is never enough, and a missing reason is never made up. A
+ * verdict that still asks for more content (needs_content) is unresolved and returns null,
+ * so a candidate is tracked only on a reading that settles it.
  */
 export function ownerPaymentReason(
   item: BillClassification,
   approved: readonly string[] = approvedBillOrganizations(),
 ): string | null {
   if (!item.is_bill || item.direction !== "payable") {
+    return null;
+  }
+  // A verdict that asks for more content has not settled anything, however complete the
+  // rest of it reads: contradictory, so unresolved. Only a reading that does not ask for
+  // more can establish responsibility.
+  if (item.needs_content === true) {
     return null;
   }
   const reason = typeof item.reason === "string" ? oneLineReason(item.reason) : "";
@@ -387,7 +395,7 @@ For each message decide whether it asks Vishnu himself to pay. Read the parties 
 - scope: "personal" for his own accounts (his card, phone, subscription, insurance, utilities); "company" for a bill of a business; "unclear" otherwise.
 - basis, for a payable message only: "personal_account" when it is a personal bill and he is the account holder, cardholder or subscriber; "explicitly_assigned" when it is a company bill and the message itself names Vishnu as the person who must pay or arrange payment; "approved_organization" when it is a bill of one of the approved organizations listed below; otherwise "none". A company bill that merely reached his mailbox, or has him on To or Cc, is "none".
 - organization: the company a company bill is for, exactly as the message names it (its name or domain); "" if none. It is matched exactly against the owner's approved list, so do not shorten, expand or guess it.
-- needs_content: true only when the parties and snippet leave open whether he must pay and the message's full text could settle it. false when it is already settled or the text would not help. Ignore it when "content" is given.
+- needs_content: true only when the parties and snippet leave open whether he must pay and the message's full text could settle it; then leave basis "none". false when it is already settled or the text would not help. When "content" is given, answer false: the answer you give then is final.
 - reason: one short plain sentence saying what in the message makes him the payer. Use only what the message shows. Empty if basis is "none".
 Never include card numbers, account numbers, or bank details in output; those are already redacted as [REDACTED].
 Return ONLY a raw JSON array (no markdown fences) with exactly one object for EVERY candidate_id you are given, including non-bills:
@@ -699,8 +707,7 @@ export async function runBillScan(api: Api): Promise<void> {
   // candidate is not tracked.
   const open = toRead.filter((candidate) => {
     const verdict = verdicts.get(candidate);
-    return verdict !== undefined && verdict.is_bill && verdict.needs_content === true &&
-      ownerPaymentReason(verdict) === null;
+    return verdict !== undefined && verdict.is_bill && verdict.needs_content === true;
   }).slice(0, MAX_CONTENT_READS);
   const reread: BillCandidate[] = [];
   const rereadOf: BillCandidate[] = [];
