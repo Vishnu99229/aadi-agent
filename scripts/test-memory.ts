@@ -803,14 +803,14 @@ passed.push("auto-capture: skips an empty message, a forward, a turn that ran a 
   assert(memoriesWith("Shriram pilot kicks off in February").length === 1, "and no second copy");
   deleteMemory(pilot.id);
   deleteMemory(unrelated.id);
-  // The background step never lowers a memory he made himself: the text changes, the source stays.
+  // The background step labels what it writes auto; the version he made stays in history.
   const mine = createMemory({ content: "Shriram pilot kicks off in January", category: "plan", tag: "work", source: "explicit" });
   await captureCalls(message, own, [
     { content: "Shriram pilot kicks off in February", category: "plan", tag: "work", event_date: null, action: "update", update_of_id: mine.id },
   ]);
   assert(getMemory(mine.id)?.content === "Shriram pilot kicks off in February", "the background update replaced his memory's text");
-  assert(getMemory(mine.id)?.source === "explicit", `and kept it explicit (${getMemory(mine.id)?.source})`);
-  assert(memoryHistory(mine.id)[0]?.source === "explicit", "its earlier version is kept in history with its source");
+  assert(getMemory(mine.id)?.source === "auto", `and labelled it auto, not explicit (${getMemory(mine.id)?.source})`);
+  assert(memoryHistory(mine.id)[0]?.source === "explicit" && memoryHistory(mine.id)[0]?.content === "Shriram pilot kicks off in January", "his explicit version is kept in history with its source");
   deleteMemory(mine.id);
   passed.push("auto-capture: update with an id not in the candidates → saved as new; a candidate's update keeps the old text");
 }
