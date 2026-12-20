@@ -7750,17 +7750,33 @@ export interface ScheduledCopyChange {
   body?: string;
   /** Who the greeting addresses, as the model passed them; checked when the email is written. */
   recipientNameClaims?: readonly { email: string; name: string }[];
+  /** A new send time, and how the label says it. */
+  time?: { sendAt: string; when: string };
 }
 
 export type ScheduledCopyResult =
   | { ok: true; changed: boolean }
-  | { ok: false; status: ScheduledSendStatus | "missing" | "unreadable" };
+  | { ok: false; status: ScheduledSendStatus | "missing" | "unreadable" | "task_closed" };
+
+/** The label on the scheduled-emails list and the task, "Send email to <names> — <subject> —
+ *  <time>", with the parts that changed. */
+function scheduledLabel(label: string, change: { subject?: string; when?: string }): string {
+  const parts = label.split(" — ");
+  if (parts.length < 3) {
+    return change.when ? `${label} — ${change.when}` : label;
+  }
+  return [parts[0], change.subject ?? parts.slice(1, -1).join(" — "), change.when ?? parts.at(-1)].join(" — ");
+}
 
 /**
- * One write for every field the worker reads: recipients, subject, and the finalized
- * subject and body. Either all of it lands or none of it does, and
- * only while the row can still change. The worker's claim compares the request text, so
- * any change here makes a copy it already prepared stale.
+ * One write for everything the worker reads: the send time, recipients, subject, and the
+ * finalized subject and body, with the label and the linked task. Either all of it lands or
+ * none of it does, and only while the row can still change. The worker's claim compares the
+ * request text, so any change here makes a copy it already prepared stale.
+ *
+ * A new time moves this same job. Its id, status and who he confirmed stay as they are, and
+ * so does idem_key: it names the command that made the job, so that command repeated still
+ * finds this job instead of making a second one.
  */
 export function writeScheduledCopy(id: number, change: ScheduledCopyChange): ScheduledCopyResult {
   return db.transaction((): ScheduledCopyResult => {
@@ -7771,11 +7787,18 @@ export function writeScheduledCopy(id: number, change: ScheduledCopyChange): Sch
     if (!editableScheduledStatus(row.status)) {
       return { ok: false, status: row.status };
     }
+    // A closed task cancels its schedule at the worker's next check: there is nothing to move.
+    if (change.time && getTask(row.task_id)?.status !== "open") {
+      return { ok: false, status: "task_closed" };
+    }
     let request: Record<string, unknown>;
     try {
       request = JSON.parse(row.request) as Record<string, unknown>;
     } catch {
       return { ok: false, status: "unreadable" };
+    }
+    if (change.time) {
+      request.sendAt = change.time.sendAt;
     }
     // The same people keep the names and choices already stored for them.
     if (change.to && change.to.length > 0 && !sameAddressSet(request.to, change.to)) {
@@ -7820,15 +7843,19 @@ export function writeScheduledCopy(id: number, change: ScheduledCopyChange): Sch
          WHERE id = ? AND status IN ('scheduled', 'held') AND request = ?`,
       )
       .run(next, id, row.request).changes === 1;
-    if (written && subject && subject !== before) {
-      // The task list and the scheduled-emails panel show the subject that will go out.
-      const parts = row.item_text.split(" — ");
-      if (parts.length >= 3) {
-        parts[1] = subject;
-        const itemText = parts.join(" — ");
-        db.prepare("UPDATE scheduled_sends SET item_text = ? WHERE id = ?").run(itemText, id);
-        db.prepare("UPDATE tasks SET text = ? WHERE id = ? AND text = ?").run(itemText, row.task_id, row.item_text);
-      }
+    if (written && change.time) {
+      // A retry was timed from the old send time. At the new one it starts afresh.
+      db.prepare("UPDATE scheduled_sends SET send_at = ?, retry_at = NULL, write_failures = 0 WHERE id = ?").run(change.time.sendAt, id);
+      db.prepare("UPDATE tasks SET due_at = ? WHERE id = ?").run(change.time.sendAt, row.task_id);
+    }
+    // The task list and the scheduled-emails panel show the subject and time it goes out with.
+    const itemText = scheduledLabel(row.item_text, {
+      ...(subject && subject !== before ? { subject } : {}),
+      ...(change.time ? { when: change.time.when } : {}),
+    });
+    if (written && itemText !== row.item_text) {
+      db.prepare("UPDATE scheduled_sends SET item_text = ? WHERE id = ?").run(itemText, id);
+      db.prepare("UPDATE tasks SET text = ? WHERE id = ? AND text = ?").run(itemText, row.task_id, row.item_text);
     }
     return written ? { ok: true, changed: true } : { ok: false, status: getScheduledSend(id)?.status ?? "missing" };
   })();

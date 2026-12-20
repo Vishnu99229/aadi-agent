@@ -3,8 +3,10 @@ import { deliveryApi } from "./telegram_transport.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import type { gmail_v1 } from "googleapis";
 import {
+  dictatedText,
   isAutomatedAddress,
   nameTokens,
+  referencesAttachment,
 } from "./command_logic.js";
 import {
   authorizationWords,
@@ -15,6 +17,7 @@ import {
   rememberBookedMeeting,
   rememberScheduledSend,
   savePendingAction,
+  type PendingAction,
   type ResolvedAttendee,
 } from "./action_context.js";
 import { rememberContactChoice } from "./contacts.js";
@@ -160,6 +163,9 @@ export interface CommandRequest {
    *  goes out as a new conversation, with exactly his subject. */
   subjectEdited?: boolean;
   finalSubject?: string;
+  /** The finished body. It goes out as it is, with no rewrite at send time. Set from the
+   *  draft it was scheduled from, his edit, or a body he dictated word for word. */
+  finalBody?: string;
   /** The thread's subject when a reply was scheduled. */
   threadSubject?: string;
   /** It came straight from his own chat turn (dispatch's mark), not a delegated goal. */
@@ -977,7 +983,7 @@ async function scheduleRequest(
       ...request,
       everScheduled: !held,
       subject,
-      ...(draft ? { finalSubject: subject, finalBody: draft.body } : {}),
+      ...(draft ? { finalSubject: subject, finalBody: draft.body } : request.finalBody ? { finalSubject: subject } : {}),
     }),
     confirmChat: confirmation.chatId,
     confirmMessage: confirmation.messageId,
@@ -1290,6 +1296,24 @@ async function recipientSlots(
 const DEFAULT_SEND_TIME = "10:00";
 const MAX_SCHEDULE_DAYS = 370;
 
+/** A day and time in IST as a send time, or why a scheduled email can't use it. */
+export function istSendTime(date: string, time: string, now: Date): string | { refused: string } {
+  const at = new Date(`${date}T${time.padStart(5, "0")}:00+05:30`);
+  // Date normalizes impossible dates and 24:00. Require the same IST minute back.
+  const local = new Date(at.getTime() + 330 * 60_000);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{1,2}:\d{2}$/.test(time) ||
+      Number.isNaN(at.getTime()) || local.toISOString().slice(0, 16) !== `${date}T${time.padStart(5, "0")}`) {
+    return { refused: "send_on must be YYYY-MM-DD and send_time HH:MM in IST." };
+  }
+  if (at.getTime() <= now.getTime()) {
+    return { refused: "that time has already passed. Ask Vishnu when he means." };
+  }
+  if (at.getTime() > now.getTime() + MAX_SCHEDULE_DAYS * 24 * 60 * 60 * 1000) {
+    return { refused: "that's over a year away. Ask Vishnu to confirm the date." };
+  }
+  return at.toISOString();
+}
+
 /** When a scheduled email goes out: undefined for now, or why it can't be used. */
 function parseSendAt(
   sendOn: unknown,
@@ -1300,22 +1324,22 @@ function parseSendAt(
   if (typeof sendOn !== "string" || !sendOn.trim() || sendTime !== undefined && typeof sendTime !== "string") {
     return { refused: "Not scheduled: provide send_on as YYYY-MM-DD and send_time, if given, as HH:MM in IST." };
   }
-  const date = sendOn.trim();
   const time = typeof sendTime === "string" && sendTime.trim() ? sendTime.trim() : DEFAULT_SEND_TIME;
-  const at = new Date(`${date}T${time.padStart(5, "0")}:00+05:30`);
-  // Date normalizes impossible dates and 24:00. Require the same IST minute back.
-  const local = new Date(at.getTime() + 330 * 60_000);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{1,2}:\d{2}$/.test(time) ||
-      Number.isNaN(at.getTime()) || local.toISOString().slice(0, 16) !== `${date}T${time.padStart(5, "0")}`) {
-    return { refused: "Not scheduled: send_on must be YYYY-MM-DD and send_time HH:MM in IST." };
-  }
-  if (at.getTime() <= now.getTime()) {
-    return { refused: "Not scheduled: that time has already passed. Ask Vishnu when he means." };
-  }
-  if (at.getTime() > now.getTime() + MAX_SCHEDULE_DAYS * 24 * 60 * 60 * 1000) {
-    return { refused: "Not scheduled: that's over a year away. Ask Vishnu to confirm the date." };
-  }
-  return at.toISOString();
+  const at = istSendTime(sendOn.trim(), time, now);
+  return typeof at === "object" ? { refused: `Not scheduled: ${at.refused}` } : at;
+}
+
+/**
+ * The body he dictated, in his own characters: from this message or, when this call finishes
+ * the scheduled email that was kept waiting for its recipient, from the message that asked
+ * for that email. No other earlier message counts. Whether he dictated it is the model's
+ * reading; this only proves the words are his.
+ */
+function dictatedBody(copy: string, ownWords: string, open: PendingAction | undefined): string | undefined {
+  const askedIn = open?.action === "send_email" && open.status === "open" && open.email?.waiting === "recipient"
+    ? open.ownerWords
+    : "";
+  return dictatedText(copy, ownWords) ?? dictatedText(copy, askedIn);
 }
 
 export async function sendEmailFromTool(
@@ -1344,6 +1368,7 @@ export async function sendEmailFromTool(
     send_on?: unknown;
     send_time?: unknown;
     subject?: unknown;
+    exact_body?: unknown;
     draft_id?: unknown;
     photo_address?: unknown;
     new_email_intent?: unknown;
@@ -1355,7 +1380,8 @@ export async function sendEmailFromTool(
   if (values.attachment_requested === true) {
     return "Not sent: I can't attach a file here. Ask whether to send without it or draft the email so Vishnu can add it.";
   }
-  const pendingEmail = getPendingAction(confirmation.chatId, now)?.email;
+  const pending = getPendingAction(confirmation.chatId, now);
+  const pendingEmail = pending?.email;
   const parsedWhen = parseSendAt(values.send_on, values.send_time, now);
   if (typeof parsedWhen === "object") return parsedWhen.refused;
   const when = parsedWhen ?? (typeof values.draft_id === "string" && pendingEmail?.draftId === values.draft_id ? pendingEmail?.sendAt : undefined);
@@ -1380,6 +1406,26 @@ export async function sendEmailFromTool(
   }
   if (!instruction) {
     return "Not sent: I don't know what it should say. Ask him.";
+  }
+  // A body he dictated is fixed now, so nothing rewrites it on the day.
+  const copiedBody = when && typeof values.exact_body === "string" ? values.exact_body.trim() : "";
+  let finalBody: string | undefined;
+  if (copiedBody) {
+    const subject = typeof values.subject === "string" ? values.subject.trim() : "";
+    if (typeof values.draft_id === "string" && values.draft_id.trim()) {
+      return "Not scheduled: a scheduled draft goes out as the draft reads. Pass draft_id without exact_body, or change the draft first.";
+    }
+    // A separate new email never takes its words from the one left open.
+    finalBody = dictatedBody(copiedBody, ownWords, values.new_email_intent === undefined ? pending : undefined);
+    if (!finalBody) {
+      return "Not scheduled: exact_body isn't word for word in this message, or in the one that asked for this same email. Copy it exactly as he wrote it, or omit it: the body is then written from instruction on the day.";
+    }
+    if (!subject && !(typeof values.thread_id === "string" && values.thread_id.trim())) {
+      return "Not scheduled: a new email with exact_body needs its subject too. Pass the one he gave, or a short one that fits.";
+    }
+    if (referencesAttachment(`${subject}\n${finalBody}`)) {
+      return "Not scheduled: the body he dictated mentions an attachment, and a scheduled email can't carry one. Ask Vishnu how he wants to handle the file.";
+    }
   }
   // Only a photo-only recipient needs a Send card because of its source.
   const referencedSlot: RecipientSlot | undefined = referencedEmail
@@ -1452,6 +1498,7 @@ export async function sendEmailFromTool(
       : {}),
     account: values.account === "personal" ? "personal" : "work",
     ...(when ? { sendAt: when } : {}),
+    ...(finalBody ? { finalBody } : {}),
     ...(typeof values.subject === "string" && values.subject.trim()
       ? { subject: values.subject.trim() }
       : {}),

@@ -8,7 +8,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "send_email",
   description:
-    "Write an email and request its delivery (the send decision may need a Send card). Use ONLY when his message, typed or spoken in any language, tells you to send an email or reply to someone. It writes the email and checks who it goes to against this chat's records: pass each person's name or address as you saw it (his message, or an email, event or contact a tool showed in this chat), never a pronoun, and what the email should say, never a body. A photo's address from context goes in both photo_address and to, and gets a Send card. An existing draft is delivered with confirm_send_pending_draft; for \"draft\", \"write\" or \"prepare\" use draft_new_email or draft_reply. If it says to ask Vishnu, ask him; never pick an address yourself.",
+    "Write an email and request its delivery (the send decision may need a Send card). Use ONLY when his message, typed or spoken in any language, tells you to send an email or reply to someone. It writes the email and checks who it goes to against this chat's records: pass each person's name or address as you saw it (his message, or an email, event or contact a tool showed in this chat), never a pronoun, and what the email should say, never a body you wrote (exact_body is only for a body he dictated). A photo's address from context goes in both photo_address and to, and gets a Send card. An existing draft is delivered with confirm_send_pending_draft; for \"draft\", \"write\" or \"prepare\" use draft_new_email or draft_reply. If it says to ask Vishnu, ask him; never pick an address yourself.",
   inputSchema: {
     type: "object",
     properties: {
@@ -50,6 +50,11 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       subject: {
         type: "string",
         description: "With send_on on a new email, a short subject: the email's subject, also shown on his task list.",
+      },
+      exact_body: {
+        type: "string",
+        description:
+          "With send_on, when he gave the body itself, word for word, rather than describing what to say: that text copied exactly as he wrote it in this message (or in the one that asked for this email, when only its recipient was missing), with its greeting and sign-off if he gave them and without quote marks around it. It goes out exactly so; otherwise the body is written from instruction on the day. Pass instruction too, and subject on a new email.",
       },
       draft_id: {
         type: "string",

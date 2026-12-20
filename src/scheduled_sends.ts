@@ -2,6 +2,7 @@ import { InlineKeyboard, type Context } from "grammy";
 import { externalWritesOpen } from "./lifecycle.js";
 import {
   commandApi,
+  istSendTime,
   readThread,
   scheduledAcknowledged,
   scheduledSendVerdict,
@@ -32,6 +33,7 @@ import {
   transitionScheduledSend,
   type ScheduledSendRecord,
   holdScheduledSendForConfirm,
+  writeScheduledCopy,
 } from "./db.js";
 import { formatMailbox, formatMailboxList } from "./draft_recipients.js";
 import type { ParsedMailbox } from "./mail_helpers.js";
@@ -67,6 +69,9 @@ const LATE_AFTER_MS = 10 * 60 * 1000;
 const MAX_HOLD_BUTTONS = 8;
 /** Corrections that land while a copy is being prepared. Past this, the next tick carries on. */
 const MAX_PREPARE_RESTARTS = 3;
+const IST_OFFSET_MS = 330 * 60 * 1000;
+/** For the model, after a move: code shows him no line for it, so his answer is the reply. */
+const TELL_HIM_IT_MOVED = "No confirmation line is shown for this: tell him in your own words, without its #id.";
 
 async function tell(text: string, keyboard?: InlineKeyboard): Promise<void> {
   try {
@@ -196,6 +201,10 @@ function newerVersion(prepared: ScheduledSendRecord): ScheduledSendRecord | unde
   return latest && latest.status === "scheduled" && latest.request !== prepared.request ? latest : undefined;
 }
 
+function isDue(row: ScheduledSendRecord, now: Date): boolean {
+  return new Date(row.send_at).getTime() <= now.getTime();
+}
+
 /** Writes it fresh, then sends. The claim sits right before Gmail and names the exact
  *  version this copy was prepared from, so a cancel by any route up to that moment stops
  *  it, and a correction saved meanwhile throws this copy away for one built from the new
@@ -203,6 +212,12 @@ function newerVersion(prepared: ScheduledSendRecord): ScheduledSendRecord | unde
 export async function fireScheduledSend(due: ScheduledSendRecord, now: Date, restarts = 0): Promise<void> {
   const row = getScheduledSend(due.id);
   if (!row || row.status !== "scheduled") {
+    return;
+  }
+  // He can move it after it was found due, or while a copy was being prepared: it then waits
+  // for its new time like any other.
+  if (!isDue(row, now)) {
+    console.log(`Scheduled send ${row.id}: not due yet, it was moved to ${row.send_at}`);
     return;
   }
   const request = requestOf(row);
@@ -217,6 +232,11 @@ export async function fireScheduledSend(due: ScheduledSendRecord, now: Date, res
   // address waits on his Confirm instead of going out.
   const verdict = await scheduledSendVerdict(request);
   if (verdict.action !== "send") {
+    if (newerVersion(row)) {
+      // Moved or changed during the check: the version checked is not the one that stands.
+      await prepareAgain(row, now, restarts);
+      return;
+    }
     if (holdScheduledSendForConfirm(row.id)) {
       const newAddresses = verdict.action === "card" ? verdict.newAddresses : [];
       // Aadi emailed someone on its To within the last 30 minutes: he confirms another.
@@ -271,6 +291,11 @@ export async function fireScheduledSend(due: ScheduledSendRecord, now: Date, res
       holdOnRecentSend: true,
     },
   );
+  if ((outcome.result === "recent_send" || outcome.result === "write_failed" || outcome.result === "not_sent") && newerVersion(row)) {
+    // Stopped before the claim, and he has moved or changed it since: use the new version.
+    await prepareAgain(row, now, restarts);
+    return;
+  }
   if (outcome.result === "recent_send") {
     // Someone on To was emailed while this was being prepared: he confirms another.
     if (holdScheduledSendForConfirm(row.id)) {
@@ -328,11 +353,6 @@ export async function fireScheduledSend(due: ScheduledSendRecord, now: Date, res
     if (failures === 1) {
       await tell(`Not sent yet: ${row.item_text}\nI couldn't write it (Claude didn't answer). I'll keep trying every 15 minutes, and you can still cancel it.`);
     }
-    return;
-  }
-  if (outcome.result === "not_sent" && newerVersion(row)) {
-    // Refused before the claim, and he has changed it since: check the new version instead.
-    await prepareAgain(row, now, restarts);
     return;
   }
   if (outcome.result === "recipient_unconfirmed") {
@@ -483,18 +503,51 @@ export function cancelScheduledSendFromTool(
 }
 
 /**
- * His change to an email scheduled with no Gmail draft (one bound to a draft changes
- * through update_draft, so the draft and the scheduled copy stay one email). What to change
- * is the model's reading of his message; code decides which email (the one this chat is on,
- * or a unique target match), refuses an address he did not type in this message, and copies
- * the change in one write, or reports it as too late. A new address is still held for his
- * Confirm at send time. Nothing is sent here.
+ * His change to a scheduled email: its send time, or the words and people of one scheduled
+ * with no Gmail draft (one bound to a draft changes those through update_draft, so the draft
+ * and the scheduled copy stay one email). What to change is the model's reading of his
+ * message; code decides which email (the one this chat is on, or a unique target match),
+ * refuses an address he did not type in this message, and copies the change in one write,
+ * or reports it as too late. A new address is still held for his Confirm at send time, and
+ * a new time never confirms anything. Nothing is sent here.
  */
 export async function editScheduledSendFromTool(
   input: ScheduledEditInput,
   turn: Pick<ToolTurn, "confirmation" | "userText">,
 ): Promise<string> {
-  const first = editScheduledSend(input, turn);
+  const effects: ScheduledEditEffects = {};
+  const result = await runScheduledEdit(input, turn, effects);
+  // Its Confirm card said the old time: show him one that says the new time.
+  if (effects.movedWhileHeld !== undefined) await showHeldTime(effects.movedWhileHeld);
+  return result;
+}
+
+interface ScheduledEditEffects {
+  /** The job whose time moved while it waits for his tap. */
+  movedWhileHeld?: number;
+}
+
+/** A Confirm card with the time a held email now has. It confirms exactly what the last one did. */
+async function showHeldTime(id: number): Promise<void> {
+  const row = getScheduledSend(id);
+  if (row?.status !== "held") return;
+  const request = requestOf(row);
+  // Waiting for him to pick an address: that card asks only who, and still stands.
+  if ([...request.to, ...request.cc].some((slot) => slot.options)) return;
+  await tellCard({
+    kind: "schedule_confirm",
+    scheduleId: id,
+    ...peopleOf(request),
+    headline: `Not sent, waiting on your Confirm: ${row.item_text}\nTap Confirm to schedule for ${scheduledWhen(row.send_at)}.`,
+  });
+}
+
+async function runScheduledEdit(
+  input: ScheduledEditInput,
+  turn: Pick<ToolTurn, "confirmation" | "userText">,
+  effects: ScheduledEditEffects,
+): Promise<string> {
+  const first = editScheduledSend(input, turn, effects);
   if (typeof first === "string") return first;
   // The greeting check needs the reply's thread: read once, in that email's own mailbox,
   // then the edit is decided again from the current rows, so nothing is written before it.
@@ -504,12 +557,15 @@ export async function editScheduledSendFromTool(
   } catch (error) {
     console.log(`edit_scheduled_email: thread names unavailable (${error instanceof Error ? error.name : "UnknownError"})`);
   }
-  const second = editScheduledSend(input, turn, names);
+  const second = editScheduledSend(input, turn, effects, names);
   return typeof second === "string" ? second : toolOutcome("failed", "Nothing changed: the scheduled email could not be checked. Try again.");
 }
 
 interface ScheduledEditInput {
   target?: string;
+  /** The new day (YYYY-MM-DD) and time (HH:MM) in IST; the one left out stays as it is. */
+  sendOn?: string;
+  sendTime?: string;
   subject?: string;
   body?: string;
   to?: readonly string[];
@@ -525,14 +581,17 @@ interface ScheduledEditInput {
 function editScheduledSend(
   input: ScheduledEditInput,
   turn: Pick<ToolTurn, "confirmation" | "userText">,
+  effects: ScheduledEditEffects,
   threadNames?: Map<string, string[]>,
 ): string | { account: CommandRequest["account"]; threadId: string } {
   allowOwnerChatCancelScheduledSend(turn.confirmation);
   const chatId = turn.confirmation!.chatId;
-  const subject = input.subject?.trim() || undefined;
+  let subject = input.subject?.trim() || undefined;
   let body = input.body?.trim() ? input.body : undefined;
-  if (!subject && !body && !input.to?.length && !input.cc) {
-    return toolOutcome("refused", "Nothing changed: give subject, body, to or cc.");
+  let { greeting, to: wantedTo, cc: wantedCc } = input;
+  const moving = Boolean(input.sendOn?.trim() || input.sendTime?.trim());
+  if (!moving && !subject && !body && !input.to?.length && !input.cc) {
+    return toolOutcome("refused", "Nothing changed: give send_on or send_time, subject, body, to or cc.");
   }
   if (input.greeting !== undefined && !body) {
     return toolOutcome("refused", "Nothing changed: pass greeting together with body (the body without its greeting).");
@@ -556,11 +615,36 @@ function editScheduledSend(
   }
   const row = matched[0]!;
   const request = requestOf(row) as CommandRequest & { draftId?: string };
+  const emails = (slots: readonly RecipientSlot[] | undefined) => (slots ?? []).flatMap((slot) => slot.mailbox?.email ? [slot.mailbox.email.toLowerCase()] : []);
+  const same = (left: readonly string[], right: readonly string[]) => [...left].sort().join(",") === [...right].sort().join(",");
+  let time: { sendAt: string; when: string } | undefined;
+  if (moving) {
+    const current = new Date(new Date(row.send_at).getTime() + IST_OFFSET_MS).toISOString();
+    const at = istSendTime(input.sendOn?.trim() || current.slice(0, 10), input.sendTime?.trim() || current.slice(11, 16), new Date());
+    if (typeof at === "object") {
+      return toolOutcome("refused", `Nothing changed: ${at.refused}`);
+    }
+    if (at !== row.send_at) time = { sendAt: at, when: scheduledWhen(at) };
+    // A field passed back as it already is, because he wants it kept, is not a change.
+    const spaced = (text: string) => text.replace(/\s+/g, " ").trim();
+    if (subject === request.subject) subject = undefined;
+    if (body && spaced(`${greeting ?? ""} ${body}`) === spaced(request.finalBody || request.instruction)) {
+      body = undefined;
+      greeting = undefined;
+    }
+    if (wantedTo && same(wantedTo.map((value) => addressIn(value) ?? value), emails(request.to))) wantedTo = undefined;
+    if (wantedCc && same(wantedCc.map((value) => addressIn(value) ?? value), emails(request.cc))) wantedCc = undefined;
+    if (!subject && !body && !wantedTo && !wantedCc) {
+      return time
+        ? moveScheduledSend(row, time, chatId, effects)
+        : toolOutcome("no_op", `Nothing changed: it was already set for that time. (${openLine(row)})`);
+    }
+  }
   if (request.draftId) {
-    return toolOutcome("refused", `Nothing changed: this scheduled email is Gmail draft ${request.draftId}. Change it with update_draft on that draft, and the scheduled copy follows.`);
+    return toolOutcome("refused", `Nothing changed: this scheduled email is Gmail draft ${request.draftId}. Change its words or recipients with update_draft on that draft, and the scheduled copy follows.${moving ? " To move its time, call this again with only send_on or send_time." : ""}`);
   }
   if (body && scheduledEmailCopy(row.id)?.complete === false) {
-    return toolOutcome("refused", "Nothing changed: this scheduled email is too long to rewrite whole here without losing part of it. Its subject and recipients can still change; its body can't be changed in chat.");
+    return toolOutcome("refused", "Nothing changed: this scheduled email is too long to rewrite whole here without losing part of it. Its time, subject and recipients can still change; its body can't be changed in chat.");
   }
   // Provenance, not wording: a recipient is an address he typed in this message, exactly.
   const own = new Set([...(turn.userText ?? "").matchAll(TYPED_ADDRESS)].map((match) => match[0].toLowerCase()));
@@ -576,8 +660,8 @@ function editScheduledSend(
     }
     return out;
   };
-  const to = people(input.to);
-  const cc = people(input.cc);
+  const to = people(wantedTo);
+  const cc = people(wantedCc);
   if (typeof to === "string") return toolOutcome("refused", to);
   if (typeof cc === "string") return toolOutcome("refused", cc);
   if (to && to.length === 0) return toolOutcome("refused", "Nothing changed: a scheduled email needs at least one recipient.");
@@ -587,15 +671,13 @@ function editScheduledSend(
   const previous = typeof saved.finalBody === "string" ? saved.finalBody : "";
   const finished = body ?? previous;
   if (finished) {
-    const emails = (slots: readonly RecipientSlot[] | undefined) => (slots ?? []).flatMap((slot) => slot.mailbox?.email ? [slot.mailbox.email.toLowerCase()] : []);
     const beforeTo = emails(request.to);
     const beforeCc = emails(request.cc);
     const nextTo = to ? to.map((person) => person.email) : beforeTo;
     const nextCc = cc ? cc.map((person) => person.email) : beforeCc;
-    const same = (left: readonly string[], right: readonly string[]) => [...left].sort().join(",") === [...right].sort().join(",");
     const recipientsChanged = !same(beforeTo, nextTo) || !same(beforeCc, nextCc);
     const firstLine = (text: string) => text.split(/\r?\n/).find((line) => line.trim())?.trim() ?? "";
-    if (input.greeting !== undefined || recipientsChanged || firstLine(finished) !== firstLine(previous)) {
+    if (greeting !== undefined || recipientsChanged || firstLine(finished) !== firstLine(previous)) {
       if (request.threadId && !threadNames) {
         return { account: request.account, threadId: request.threadId };
       }
@@ -604,7 +686,7 @@ function editScheduledSend(
         slot.mailbox?.email && slot.mailbox.name && !slot.mailbox.name.includes("@") && !isNameFromAddress(slot.mailbox.name, slot.mailbox.email)
           ? [{ email: slot.mailbox.email.toLowerCase(), name: slot.mailbox.name }]
           : []);
-      const composed = composeGreeting(input.greeting, finished, {
+      const composed = composeGreeting(greeting, finished, {
         to: nextTo,
         cc: nextCc,
         ownWords: `${request.ownWords ?? ""}\n${turn.userText ?? ""}`,
@@ -622,6 +704,7 @@ function editScheduledSend(
     body,
     ...(to ? { to } : {}),
     ...(cc ? { cc } : {}),
+    ...(time ? { time } : {}),
     ...(input.recipientNames && input.recipientNames.length > 0 ? { recipientNameClaims: input.recipientNames } : {}),
   });
   if (sync.kind !== "synced") {
@@ -635,17 +718,52 @@ function editScheduledSend(
       email: {
         ...pending.email,
         subject: subject ?? pending.email.subject,
+        ...(time ? { sendAt: time.sendAt } : {}),
         ...(to ? { to: to.map((person) => ({ query: person.email, name: person.email, email: person.email, resolved: true })) } : {}),
       },
     });
   }
-  const changed = [subject ? `subject "${subject}"` : "", body ? "body" : "", to ? `To ${to.map((person) => person.email).join(", ")}` : "", cc ? "Cc" : ""].filter(Boolean).join(", ");
+  const after = getScheduledSend(row.id) ?? row;
+  if (time && after.status === "held") effects.movedWhileHeld = row.id;
+  const changed = [time ? `time ${time.when}` : "", subject ? `subject "${subject}"` : "", body ? "body" : "", to ? `To ${to.map((person) => person.email).join(", ")}` : "", cc ? "Cc" : ""].filter(Boolean).join(", ");
   // A reply whose subject no longer matches its thread goes out as a new conversation.
   const thread = request as CommandRequest & { threadSubject?: unknown };
   const leaves = subject !== undefined && typeof thread.threadId === "string" && typeof thread.threadSubject === "string" && !sameConversation(subject, thread.threadSubject);
-  const updated = `Updated the scheduled email (${changed}). ${getScheduledSend(row.id)?.status === "held" ? "It still waits for your Confirm and won't go out before you tap it" : "It still goes out at the scheduled time"}; nothing was sent now.${leaves ? " It will go out as a new conversation, not as a reply in the original thread." : ""} (${getScheduledSend(row.id)?.item_text ?? row.item_text})`;
+  const updated = `Updated the scheduled email (${changed}). ${after.status === "held" ? "It still waits for your Confirm and won't go out before you tap it" : time ? `It now goes out ${time.when}` : "It still goes out at the scheduled time"}; nothing was sent now.${leaves ? " It will go out as a new conversation, not as a reply in the original thread." : ""} (${after.item_text})`;
+  if (time) return toolOutcome("ok", `${updated} ${TELL_HIM_IT_MOVED}`);
   confirmAction(updated);
   return toolOutcome("ok", updated);
+}
+
+/**
+ * Moves one scheduled email to a new time and nothing else: the same job, words, people and
+ * confirmations, still scheduled or still waiting for his tap. A move that can't land leaves
+ * it as it was, unlike a change of words, which cancels rather than send the older copy.
+ * No line is shown to him for a move: the model tells him in its own words. What ran is in
+ * the call's own record (its result, status and execution id) and the log.
+ */
+function moveScheduledSend(
+  row: ScheduledSendRecord,
+  time: { sendAt: string; when: string },
+  chatId: number,
+  effects: ScheduledEditEffects,
+): string {
+  const result = writeScheduledCopy(row.id, { time });
+  const after = getScheduledSend(row.id);
+  if (!result.ok || !after) {
+    return toolOutcome("failed", !result.ok && result.status === "task_closed"
+      ? `Nothing changed: its task is closed, so it won't go out. (${row.item_text})`
+      : `Nothing changed: its time couldn't be moved. ${scheduleResultLine(after)}`);
+  }
+  console.log(`Scheduled send ${row.id}: moved from ${row.send_at} to ${after.send_at}, status ${after.status}`);
+  const pending = getPendingAction(chatId);
+  if (pending?.email?.scheduledSendId === row.id) {
+    savePendingAction(chatId, { ...pending, email: { ...pending.email, sendAt: after.send_at } });
+  }
+  const held = after.status === "held";
+  if (held) effects.movedWhileHeld = row.id;
+  return toolOutcome("ok",
+    `Moved scheduled email #${row.id} from ${scheduledWhen(row.send_at)} to ${time.when}. Its recipients, subject and body are unchanged${held ? ", and it still waits for his Confirm" : ""}. (${after.item_text}) ${TELL_HIM_IT_MOVED}`);
 }
 
 /** Why a cancel changed nothing, from the row's status now: it lost the race to delivery. */
@@ -804,8 +922,13 @@ export async function handleScheduledSendCallback(ctx: Context): Promise<void> {
     await ctx.editMessageText("That's already been handled.", { reply_markup: undefined }).catch(() => undefined);
     return;
   }
-  await ctx.editMessageText(`Picked ${formatMailbox(picked)}.`, { reply_markup: undefined }).catch(() => undefined);
   const released = getScheduledSend(row.id)!;
+  if (!isDue(released, new Date())) {
+    // He moved it while it waited for this choice: it goes out at its new time, not now.
+    await ctx.editMessageText(`Picked ${formatMailbox(picked)}.\n${scheduleResultLine(released)}`, { reply_markup: undefined }).catch(() => undefined);
+    return;
+  }
+  await ctx.editMessageText(`Picked ${formatMailbox(picked)}.`, { reply_markup: undefined }).catch(() => undefined);
   try {
     await fireScheduledSend(released, new Date());
   } catch (error) {
