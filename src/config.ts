@@ -597,7 +597,7 @@ export const config = {
   voiceRepliesEnabled: parseBool(process.env.VOICE_REPLIES_ENABLED, false),
   /** Shadow-only Ollama fold summaries, on the local role's model. Never used for replies or tools. */
   localModelEnabled: parseBool(process.env.LOCAL_MODEL_ENABLED, false),
-  /** Earlier turns keep their real tool calls in Aadi's history (tool_history.ts). Off by default. */
+  /** Earlier turns keep their real memory-tool calls in Aadi's history (tool_history.ts). Off by default. */
   compactToolHistoryEnabled: parseBool(process.env.COMPACT_TOOL_HISTORY_ENABLED, false),
   localModelUrl:
     process.env.LOCAL_MODEL_URL?.trim() || "http://100.107.110.118:11434",

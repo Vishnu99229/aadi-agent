@@ -934,6 +934,7 @@ async function runAgentLoop(
       executionEvidenceFor(recent.map((message) => message.id)));
   };
   const historyLoaded = !options.delegation && options.skipHistory !== true;
+  const deletionsAtStart = memoryDeletionCount();
   if (specialist && historyLoaded) {
     const compressed = specialistWindow();
     history = { summary: compressed.summary, messages: compressed.messages, records: compressed.records };
@@ -1450,7 +1451,6 @@ async function runAgentLoop(
         modelCalled: true,
       };
       const toolResults: AgentToolResult[] = [];
-      const deletionsBefore = memoryDeletionCount();
       if (clientToolCalls.some(call => hasEmailRecovery(call.name))) {
         // An uncertain result must be observed before starting a second
         // write from this same batch. The normal dispatcher still dedupes it.
@@ -1505,11 +1505,11 @@ async function runAgentLoop(
         }
         if (saveAssistantMessage) {
           // A call ending describes the attempt. Effects come from records.
-          // Kept for later turns while that is on, never from a forwarded message's scoped run. When
-          // a memory was deleted while these calls ran, only forget_memory's (ids alone) are: the
-          // others may repeat what was just forgotten, and are stored after it was cleared.
+          // Kept for later turns while that is on, never from a forwarded message's scoped run. Once
+          // a memory is deleted in this turn, only forget_memory's (ids alone) are: the model still
+          // has the forgotten text in this turn, and any other call may repeat it.
           const keepable = config.compactToolHistoryEnabled && !options.toolNames &&
-            (memoryDeletionCount() === deletionsBefore || call.name === "forget_memory");
+            (memoryDeletionCount() === deletionsAtStart || call.name === "forget_memory");
           const argumentsJson = keepable ? recordableArguments(call.name, call.input) : undefined;
           saveToolMessage(result.content + toolRowRecord(call.name, call.input, result.content, status), call.name, result.executionId,
             argumentsJson === undefined ? undefined : { argumentsJson, step: iteration });
