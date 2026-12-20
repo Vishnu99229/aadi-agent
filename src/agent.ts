@@ -66,6 +66,7 @@ import {
 import {
   SUMMARISE_SYSTEM,
   buildSummarizerInput,
+  historyAttribution,
   historyLimits,
   messageTimeTag,
   planHistoryWindow,
@@ -658,12 +659,21 @@ async function historyForAgent(skipHistory: boolean): Promise<{
     .slice(0, foldedBlocks)
     .reduce((count, block) => count + block.length, 0);
   const kept = all.filter((message) => message.id > storedUntil).slice(dropped);
+  const turnLog = turnRecordsContext(kept, evidence);
+  if (kept.length > 0) {
+    // Diagnostic only: counts and message ids, never any text. A no-call turn is usually plain
+    // conversation; the ids are there to look a reply up in the records, not a judgement of it.
+    const from = historyAttribution(kept, evidence);
+    console.log(
+      `history attribution: turn=${currentCorrelation() ?? "none"} window=${kept[0]!.id}-${kept.at(-1)!.id} turns=${from.turns} ran=${from.ran} no_call=${from.noCall} not_recorded=${from.notRecorded} no_call_replies=[${from.noCallReplyIds.join(",")}] turn_log_chars=${turnLog.length}`,
+    );
+  }
   return {
     summary,
     messages: stubLongToolOutputs(kept),
     // From the stored rows: their ids are what the log points to, and a stub has none.
     // Calls on one email draft are grouped under it, with its state on record now.
-    records: [toolRecordsContext(kept, draftOnRecord), turnRecordsContext(kept, evidence)].filter(Boolean).join("\n"),
+    records: [toolRecordsContext(kept, draftOnRecord), turnLog].filter(Boolean).join("\n"),
   };
 }
 
@@ -1392,7 +1402,7 @@ async function runAgentLoop(
     const cacheReadTokens = response.usage.cacheReadInputTokens ?? 0;
 
     console.log(
-      `Agent iteration ${iteration}: agent=${turnContext.actor}, backend=${response.servedBy ?? primaryKey}, tools=[${calledTools.join(", ")}], input_tokens=${response.usage.inputTokens}, output_tokens=${response.usage.outputTokens}, cache_creation_input_tokens=${cacheCreationTokens}, cache_read_input_tokens=${cacheReadTokens}, estimated_cost_usd=${response.usage.estimatedCostUsd.toFixed(6)}`,
+      `Agent iteration ${iteration}: agent=${turnContext.actor}, backend=${response.servedBy ?? primaryKey}, tools_offered=${iterationTools.length}, tools=[${calledTools.join(", ")}], input_tokens=${response.usage.inputTokens}, output_tokens=${response.usage.outputTokens}, cache_creation_input_tokens=${cacheCreationTokens}, cache_read_input_tokens=${cacheReadTokens}, estimated_cost_usd=${response.usage.estimatedCostUsd.toFixed(6)}`,
     );
 
     if (response.stopReason === "tool_use") {

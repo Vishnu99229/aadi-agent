@@ -2,14 +2,12 @@ import type { LlmTool } from "../llm.js";
 import { getMemory, memoryHistory, updateMemory } from "../db.js";
 import { isMemoryCategory, isSensitiveMemoryText, normalizedMemoryText } from "../memory_logic.js";
 import {
-  confirmMemoryWrite,
   dropSavedThisTurn,
   memoryPresentedThisTurn,
   noteDeliberateMemoryWrite,
   notePresentedMemories,
   OWN_MESSAGE_ONLY,
   SENSITIVE_REFUSAL,
-  withdrawMemoryConfirmation,
 } from "../memory.js";
 import { toolOutcome } from "../receipt.js";
 import type { ToolTurn } from "./index.js";
@@ -131,7 +129,7 @@ export function handler(input: unknown, turn: ToolTurn): string {
     (asked.eventDate !== undefined && asked.eventDate !== before.event_date);
   // The fact already reads this way, but only the background step had kept it: his own
   // request, giving the fact itself, makes it explicit. That is a real change (an auto memory
-  // is trusted less), so it is written, kept in history and confirmed. A matching tag,
+  // is trusted less), so it is written and the auto version kept in history. A matching tag,
   // category or date alone never promotes text he did not give.
   const sourceOnly = !factChanged && asked.content !== undefined && before.source === "auto";
   // His own change through his own turn, like save_memory: whatever wrote the memory before.
@@ -144,25 +142,21 @@ export function handler(input: unknown, turn: ToolTurn): string {
   notePresentedMemories(turn.confirmation, [updated.id]);
   // Only a save from this same turn can be removed; any other id is left alone.
   const removed = typeof replaces === "number" ? dropSavedThisTurn(turn.confirmation, replaces) : false;
-  if (removed) withdrawMemoryConfirmation(replaces as number);
   const replacedNote = typeof replaces === "number"
     ? removed
       ? { removed_new_save: replaces }
       : { not_removed: `#${replaces} was not saved by save_memory in this turn, so it was left as it is.` }
     : {};
   if (!factChanged && !sourceOnly) {
-    // This memory was not written, so it is not confirmed as updated. Removing the turn's
-    // duplicate save is still a completed change (ok), which withdraws that save's line.
+    // This memory was not written. Removing the turn's duplicate save is still a completed change.
     return toolOutcome(removed ? "ok" : "no_op", JSON.stringify({
       id: updated.id,
       updated: false,
       memory: updated.content,
-      hint: "This memory already reads exactly this, so he is shown no confirmation. Tell him it was already saved that way.",
+      hint: "This memory already reads exactly this. Tell him it was already saved that way.",
       ...replacedNote,
     }));
   }
-  // His confirmation is the stored row, read back after the write.
-  confirmMemoryWrite(factChanged ? "Memory updated" : "Confirmed in memory", updated);
   const kept = memoryHistory(updated.id)[0];
   return JSON.stringify({
     id: updated.id,

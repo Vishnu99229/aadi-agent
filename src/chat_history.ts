@@ -645,6 +645,39 @@ export function turnRecordsContext(messages: readonly StoredMessage[], evidence:
   return lines.length > 0 ? [TURN_LOG_HEADER, ...lines.map(({ tags, what }) => `- ${tags.join(", ")}: ${what}`)].join("\n") : "";
 }
 
+/** Where each reply in a window came from, as counts and message ids. See historyAttribution. */
+export interface HistoryAttribution {
+  turns: number;
+  /** Turns with a recorded call or outcome. */
+  ran: number;
+  /** Turns confirmed to have made no call: ordinary conversation included. */
+  noCall: number;
+  /** Turns with no evidence either way. */
+  notRecorded: number;
+  /** The replies of the noCall turns, by message id. Whether one claims an action is not judged here. */
+  noCallReplyIds: number[];
+}
+
+/**
+ * What the model's history window is made of, for the log: counts and stored message ids from
+ * the same records as turnRecordsContext. No message text, tool input or result is read or returned.
+ */
+export function historyAttribution(messages: readonly StoredMessage[], evidence: ExecutionEvidence): HistoryAttribution {
+  const out: HistoryAttribution = { turns: 0, ran: 0, noCall: 0, notRecorded: 0, noCallReplyIds: [] };
+  for (const turn of turnsOf(messages, evidence)) {
+    out.turns += 1;
+    if (confirmedNoCalls(turn, evidence)) {
+      out.noCall += 1;
+      out.noCallReplyIds.push(...turn.replies.map((message) => message.id));
+    } else if (turnItems(turn, evidence).length > 0 || turn.replies.some((message) => (evidence.replies.get(message.id)?.toolCalls ?? 0) > 0)) {
+      out.ran += 1;
+    } else {
+      out.notRecorded += 1;
+    }
+  }
+  return out;
+}
+
 /**
  * The rows with each tool row's content replaced by its call line: the tool, when it ran,
  * the time tag of the message of his it came after, how it ended when recorded, and the
