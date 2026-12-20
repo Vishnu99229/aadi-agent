@@ -52,6 +52,11 @@ export function allowInboundCommands(
 export const FORWARDED_START = "<<<FORWARDED_CONTENT_7f3a>>>";
 export const FORWARDED_END = "<<<END_FORWARDED_CONTENT_7f3a>>>";
 
+/** Whether a stored message holds forwarded text, which is never his own words. */
+export function holdsForwardedContent(content: string): boolean {
+  return content.includes(FORWARDED_START);
+}
+
 /** Label forwarded text so later history and search never read it as an instruction. */
 export function wrapForwardedContent(content: string): string {
   const stripped = content.split(FORWARDED_START).join("").split(FORWARDED_END).join("");

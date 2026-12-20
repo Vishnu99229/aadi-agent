@@ -25,6 +25,24 @@ export function referencesAttachment(text: string): boolean {
   return /\battach(?:ed|es|ing|ments?)?\b|\benclos(?:ed|es|ing|ure)\b|\bherewith\b/i.test(text);
 }
 
+/**
+ * The stretch of his own message that a dictated text was copied from, or undefined when it
+ * isn't there word for word. The copy may differ in line breaks, spacing and the style of its
+ * quote marks or dashes. What is returned is always his text, never the copy.
+ */
+export function dictatedText(copy: string, said: string): string | undefined {
+  const words = copy.trim().split(/\s+/).filter(Boolean).map((word) =>
+    word
+      .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      .replace(/['‘’]/g, "['‘’]")
+      .replace(/["“”]/g, '["“”]')
+      .replace(/[-–—]/g, "[-–—]"));
+  if (words.length === 0) {
+    return undefined;
+  }
+  return new RegExp(`(?<![\\p{L}\\p{N}])${words.join("\\s+")}(?![\\p{L}\\p{N}])`, "u").exec(said)?.[0];
+}
+
 export function addressIn(text: string): string | undefined {
   return ADDRESS.exec(text)?.[0]?.toLowerCase();
 }

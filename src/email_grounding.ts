@@ -420,6 +420,56 @@ function recipientsOf(evidence: GreetingEvidence): { recipients: VerifiedRecipie
 const SALUTATION = /^(hi|hello|hey|dear|greetings|good\s+(?:morning|afternoon|evening))\b[\s,]*(.*)$/i;
 const NO_NAME = new Set(["all", "everyone", "everybody", "team", "there", "folks", "both", "sir", "madam", "sir or madam", "sir/madam", "colleagues"]);
 
+// A name as a greeting writes it: one to four capitalised words ("Rahul", "R. K. Rao", "Jan van Dyke").
+const CAPITALISED = "[\\p{Lu}\\p{Lt}\\p{Lo}][\\p{L}\\p{M}.'’-]*";
+const WRITTEN_NAME = `${CAPITALISED}(?:\\s+(?:(?:van|von|der|den|de|da|di|del|bin|ibn|al|el)\\s+)*${CAPITALISED}){0,3}(?:\\s+[Tt]eam)?`;
+const WHOLE_NAME = new RegExp(`^${WRITTEN_NAME}$`, "u");
+const OPENING_NAMES = new RegExp(`^${WRITTEN_NAME}(?:\\s+(?:and|&)\\s+${WRITTEN_NAME})*(?=\\s|$)`, "u");
+/** What can end a name in a greeting. Not the full stop of a title or an initial ("Dr. Rao"). */
+const GREETING_BREAK = /[,!?:;]|(?<!(?:^|[^\p{L}])(?:dr|mr|mrs|ms|prof|sr|jr|st|\p{L}))\.(?=\s|$)|(?:^|\s)[–—-]+(?=\s)/iu;
+
+/** Whether this part of a greeting is only names. `anyCase`: a single lowercase word counts too. */
+function onlyNames(part: string, anyCase: boolean): boolean {
+  return part.split(/\s*(?:&|\band\b)\s*/i).filter(Boolean).every((name) =>
+    NO_NAME.has(folded(name)) || WHOLE_NAME.test(name) || (anyCase && /^\S+$/.test(name)));
+}
+
+/**
+ * A body's first line, split where its greeting ends. A line that is all greeting
+ * ("Hi Rahul, Priya,") is greeting whole. When the email runs on in the same line
+ * ("Hi Rahul, this is a test"), the greeting is the salutation and the names after it, every
+ * one of them, and the rest is the email's own text: never read as a name, never replaced.
+ */
+function splitGreeting(line: string): { greeting: string; text: string } {
+  const opening = SALUTATION.exec(line)?.[2];
+  if (!opening || line.endsWith(",")) {
+    return { greeting: line, text: "" };
+  }
+  const cut = (at: number) => ({ greeting: line.slice(0, at).trim(), text: line.slice(at).trim() });
+  const start = line.length - opening.length;
+  let at = start;
+  let anyCase = true;
+  while (at < line.length) {
+    const rest = line.slice(at);
+    const stop = GREETING_BREAK.exec(rest);
+    const part = rest.slice(0, stop?.index).trim();
+    if (!onlyNames(part, anyCase)) {
+      if (at > start) return cut(at);
+      // "Hi, this is a test": the greeting closed before any name.
+      if (line.slice(0, start).includes(",")) return cut(start);
+      // "Hi Rahul this is a test", with nothing between the name and the text.
+      const names = OPENING_NAMES.exec(part)?.[0];
+      if (names) return cut(at + names.length);
+      // Lowercase names ("hi rahul sharma, ..."): up to the comma, or else the first word.
+      if (stop?.[0] !== ",") return cut(at + part.search(/\s|$/));
+    }
+    if (at === start) anyCase = /^\p{Ll}/u.test(part) && !NO_NAME.has(folded(part));
+    at += stop ? stop.index + stop[0].length : rest.length;
+    if (stop?.[0] !== ",") break;
+  }
+  return cut(at);
+}
+
 function joinNames(names: readonly string[]): string {
   return names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
 }
@@ -443,10 +493,11 @@ export function suggestedGreeting(evidence: GreetingEvidence): { name?: string; 
 
 export type GreetingCheck =
   | { ok: true; rejected: string[] }
-  | { ok: false; line: string; unverified: string[]; replacement: string; rejected: string[] };
+  /** line: the greeting itself. text: what the email says after it in the same line, if anything. */
+  | { ok: false; line: string; text: string; unverified: string[]; replacement: string; rejected: string[] };
 
 /**
- * Checks the email's own first line, the text that goes out: a greeting may name only
+ * Checks the greeting of the email's own first line, the text that goes out: it may name only
  * recipients verified for these addresses (or the company of a team address). A body with
  * no greeting, a nameless one ("Hi all,") or the greeting he asked for word for word passes.
  */
@@ -459,18 +510,20 @@ export function checkGreeting(body: string, evidence: GreetingEvidence): Greetin
  * opens with a salutation; a greeting passed on its own (structured true) is a greeting by
  * construction, so a bare name ("Priya,") is checked as one, and nothing in the body is read.
  */
-function checkLine(current: string, evidence: GreetingEvidence, structured: boolean): GreetingCheck {
+function checkLine(line: string, evidence: GreetingEvidence, structured: boolean): GreetingCheck {
   const { recipients, rejected } = recipientsOf(evidence);
+  const { greeting: current, text } = structured ? { greeting: line, text: "" } : splitGreeting(line);
   const salutation = SALUTATION.exec(current);
   if (!current || (!salutation && !structured)) {
     return { ok: true, rejected };
   }
   const requested = evidence.requestedGreeting?.trim();
-  const plain = (text: string) => folded(text).replace(/[,.!:;\s]+$/g, "");
-  if (requested && folded(evidence.ownWords).includes(folded(requested)) && plain(current) === plain(requested)) {
+  const plain = (value: string) => folded(value).replace(/[,.!:;\s]+$/g, "");
+  if (requested && folded(evidence.ownWords).includes(folded(requested)) &&
+      [line, current].some((value) => plain(value) === plain(requested))) {
     return { ok: true, rejected };
   }
-  const rest = (salutation ? salutation[2]! : current).replace(/[,.!:;\s]+$/g, "").trim();
+  const rest = (salutation ? salutation[2]! : current).replace(/[,.!?:;\s–—-]+$/g, "").trim();
   if (!rest) {
     return { ok: true, rejected };
   }
@@ -492,13 +545,13 @@ function checkLine(current: string, evidence: GreetingEvidence, structured: bool
   if (unverified.length === 0) {
     return { ok: true, rejected };
   }
-  return { ok: false, line: current, unverified, replacement: greetingFor(evidence.to, recipients).line, rejected };
+  return { ok: false, line: current, text, unverified, replacement: greetingFor(evidence.to, recipients).line, rejected };
 }
 
 /** The names a greeting line uses, kept as verified while its recipients don't change. */
 export function greetingNames(body: string): string[] {
-  const current = body.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim() ?? "";
-  const rest = SALUTATION.exec(current)?.[2]?.replace(/[,.!:;\s]+$/g, "").trim() ?? "";
+  const current = splitGreeting(body.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim() ?? "").greeting;
+  const rest = SALUTATION.exec(current)?.[2]?.replace(/[,.!?:;\s–—-]+$/g, "").trim() ?? "";
   return rest ? rest.split(/\s*(?:,|&|\band\b)\s*/i).filter(Boolean) : [];
 }
 
@@ -511,7 +564,7 @@ export function enforceGreeting(body: string, evidence: GreetingEvidence): { bod
   }
   const lines = body.split(/\r?\n/);
   const index = lines.findIndex((line) => line.trim().length > 0);
-  lines[index] = check.replacement;
+  lines[index] = check.text ? `${check.replacement} ${check.text}` : check.replacement;
   return {
     body: lines.join("\n"),
     note: `Greeting changed from "${check.line}" to "${check.replacement}": ${check.unverified.join(", ")} isn't verified as a recipient of this email.${rejectedNote}`,
