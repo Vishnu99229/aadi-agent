@@ -355,6 +355,20 @@ const sharath = createMemory({ content: "Sharath prefers morning calls", categor
   passed.push("update: the model calls update_memory on the right id → replaced, previous text kept in history and restorable");
 }
 
+// His own update through update_memory is an explicit change, whatever wrote the memory before.
+{
+  const auto = createMemory({ content: `${MARKER} background-saved fact`, category: "other", tag: "work", source: "auto" });
+  await turn("change the background-saved fact", [
+    () => ({ tools: [{ name: "update_memory", input: { id: auto.id, new_fact: `${MARKER} background-saved fact, changed` } }] }),
+    () => ({ text: "Done." }),
+  ]);
+  assert(getMemory(auto.id)?.content === `${MARKER} background-saved fact, changed`, "the memory was updated");
+  assert(getMemory(auto.id)?.source === "explicit", `his own update is stored as explicit (${getMemory(auto.id)?.source})`);
+  assert(memoryHistory(auto.id)[0]?.source === "auto", "the replaced version keeps the source it had");
+  deleteMemory(auto.id);
+  passed.push("update: update_memory by him makes the memory explicit; the replaced version keeps its earlier source");
+}
+
 // The identical fact (once normalised) is not saved twice.
 {
   const before = countMemories();
@@ -789,6 +803,15 @@ passed.push("auto-capture: skips an empty message, a forward, a turn that ran a 
   assert(memoriesWith("Shriram pilot kicks off in February").length === 1, "and no second copy");
   deleteMemory(pilot.id);
   deleteMemory(unrelated.id);
+  // The background step never lowers a memory he made himself: the text changes, the source stays.
+  const mine = createMemory({ content: "Shriram pilot kicks off in January", category: "plan", tag: "work", source: "explicit" });
+  await captureCalls(message, own, [
+    { content: "Shriram pilot kicks off in February", category: "plan", tag: "work", event_date: null, action: "update", update_of_id: mine.id },
+  ]);
+  assert(getMemory(mine.id)?.content === "Shriram pilot kicks off in February", "the background update replaced his memory's text");
+  assert(getMemory(mine.id)?.source === "explicit", `and kept it explicit (${getMemory(mine.id)?.source})`);
+  assert(memoryHistory(mine.id)[0]?.source === "explicit", "its earlier version is kept in history with its source");
+  deleteMemory(mine.id);
   passed.push("auto-capture: update with an id not in the candidates → saved as new; a candidate's update keeps the old text");
 }
 

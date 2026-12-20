@@ -82,6 +82,8 @@ export function handler(input: unknown, turn: ToolTurn): string {
             /^\d{4}-\d{2}-\d{2}$/.test(values.event_date)
           ? values.event_date
           : undefined,
+    // His own change through his own turn, like save_memory: whatever wrote the memory before.
+    source: "explicit",
   });
   if (!updated) {
     throw new Error(`Memory ${values.id} was not found.`);

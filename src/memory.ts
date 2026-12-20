@@ -235,7 +235,9 @@ type Persisted =
  * Writes one fact. Code never merges on its own: it updates only the memory id it
  * is handed (the model's choice, already checked against what it was shown), and
  * otherwise saves the fact as new, unless the identical text is already saved.
- * An update keeps the old version in memory_history (db.ts updateMemory).
+ * An update keeps the old version in memory_history (db.ts updateMemory). A background
+ * (auto) update never lowers the source of a memory he made or confirmed himself: the
+ * memory stays his, and its earlier text stays in history.
  */
 function persistFact(
   fact: ExtractedFact,
@@ -249,7 +251,7 @@ function persistFact(
       category: fact.category,
       tag: fact.tag,
       eventDate: fact.event_date,
-      source,
+      source: source === "auto" ? target.source : source,
     })!;
     return { outcome: "updated", memory };
   }
@@ -550,7 +552,12 @@ async function captureFacts(userText: string, recent: readonly StoredMessage[], 
     }
     const saved = persistFact(fact, "auto", target);
     if (saved.outcome !== "duplicate") lastWrittenBy.set(saved.memory.id, order);
-    console.log(`Memory ${saved.memory.id}: auto-${saved.outcome}`);
+    // Said in the log when the background step edited a memory he made himself, so such an
+    // edit is never mistaken for one of his own memory operations.
+    const keptSource = saved.outcome === "updated" && current && current.source !== "auto"
+      ? ` (his ${current.source} memory; source kept)`
+      : "";
+    console.log(`Memory ${saved.memory.id}: auto-${saved.outcome}${keptSource}`);
   }
 }
 
