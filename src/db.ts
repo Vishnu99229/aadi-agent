@@ -4688,7 +4688,7 @@ export function countMemories(): number {
 }
 
 /** Changes a memory. The version it replaces goes into memory_history first, in the
- *  same transaction, so no update loses the old fact. */
+ *  same transaction, so no update loses the old fact or the source it had. */
 export function updateMemory(
   id: number,
   update: {
@@ -4715,7 +4715,8 @@ export function updateMemory(
       next.content !== current.content ||
       next.category !== current.category ||
       next.tag !== current.tag ||
-      next.eventDate !== current.event_date
+      next.eventDate !== current.event_date ||
+      next.source !== current.source
     ) {
       db.prepare(
         `INSERT INTO memory_history (memory_id, content, category, tag, event_date, source)

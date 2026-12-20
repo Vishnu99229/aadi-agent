@@ -261,7 +261,7 @@ async function turn(
   text: string,
   steps: Array<(toolResults: string[]) => ModelStep>,
   source: "own" | "forwarded" | "background" = "own",
-): Promise<{ called: Array<{ name: string; input: unknown }>; results: string[] }> {
+): Promise<{ called: Array<{ name: string; input: unknown }>; results: string[]; reply: string }> {
   const called: Array<{ name: string; input: unknown }> = [];
   const results: string[] = [];
   let index = 0;
@@ -287,7 +287,7 @@ async function turn(
     return modelReply(out);
   });
   const wrapped = source === "forwarded" ? wrapForwardedContent(text) : text;
-  await runAgent(wrapped, {
+  const reply = await runAgent(wrapped, {
     skipHistory: true,
     saveAssistantMessage: false,
     guardText: wrapped,
@@ -295,7 +295,7 @@ async function turn(
     ...(source === "forwarded" ? { toolNames: FORWARDED_TOOLS } : {}),
   });
   setCompleteForTests(undefined);
-  return { called, results };
+  return { called, results, reply };
 }
 
 const idsIn = (text: string): number[] => [...text.matchAll(/#(\d+)/g)].map((match) => Number(match[1]));
@@ -305,7 +305,7 @@ const memoriesWith = (word: string) => listMemories().filter((memory) => memory.
 {
   const said = await turn("keep in mind Sharath prefers mornings", [
     () => ({ tools: [{ name: "save_memory", input: { fact: "Sharath prefers mornings for calls", category: "person" } }] }),
-    () => ({ text: "Noted." }),
+    () => ({ text: "Mornings it is." }),
   ]);
   assert(said.called.map((call) => call.name).join(",") === "save_memory", `save_memory was called (${said.called.map((c) => c.name).join(",")})`);
   const saved = memoriesWith("Sharath prefers mornings");
@@ -313,8 +313,10 @@ const memoriesWith = (word: string) => listMemories().filter((memory) => memory.
   // A keyword rule would have filed "prefers" under preference; the model's choice stands.
   assert(saved[0]!.category === "person", `the model's category is kept (${saved[0]!.category})`);
   assert(saved[0]!.source === "explicit", "saved as an explicit memory");
-  const result = JSON.parse(said.results[0] ?? "{}") as { memory?: string; hint?: string };
-  assert(result.memory === "Sharath prefers mornings for calls" && /nothing was shown/i.test(result.hint ?? "") && !(said.results[0] ?? "").includes("Noted:"), `the save is silent: no confirmation line (${said.results[0]})`);
+  const result = JSON.parse((said.results[0] ?? "{}").split("\n\nAlready shown to Vishnu")[0]!) as { memory?: string; hint?: string };
+  assert(result.memory === "Sharath prefers mornings for calls" && result.hint === undefined, `no acknowledgement coaching in the result (${said.results[0]})`);
+  assert(said.results[0]?.includes("Already shown to Vishnu") === true, "the model is told code shows the confirmation");
+  assert(said.reply === 'Saved to memory (work): "Sharath prefers mornings for calls".\n\nMornings it is.', `the stored memory is confirmed above the model's own words (${said.reply})`);
   passed.push("save: \"keep in mind Sharath prefers mornings\" → save_memory with the model's category (person)");
   deleteMemory(saved[0]!.id);
 }
@@ -326,7 +328,7 @@ const sharath = createMemory({ content: "Sharath prefers morning calls", categor
     () => ({ tools: [{ name: "save_memory", input: { fact: "Sendhil prefers morning flights", category: "person" } }] }),
     () => ({ text: "Noted." }),
   ]);
-  const result = JSON.parse(said.results[0] ?? "{}") as { saved_as?: string; similar?: Array<{ id: number; memory: string }> };
+  const result = JSON.parse((said.results[0] ?? "{}").split("\n\nAlready shown to Vishnu")[0]!) as { saved_as?: string; similar?: Array<{ id: number; memory: string }> };
   assert(getMemory(sharath.id)?.content === "Sharath prefers morning calls" && memoryHistory(sharath.id).length === 0, "Sharath's memory is untouched");
   assert(memoriesWith("Sendhil prefers morning flights").length === 1 && result.saved_as === "new", "Sendhil's fact is saved as new");
   assert(result.similar?.some((item) => item.id === sharath.id) === true, `Sharath's memory comes back as a candidate with its id (${said.results[0]})`);
@@ -338,7 +340,7 @@ const sharath = createMemory({ content: "Sharath prefers morning calls", categor
   const said = await turn("Sharath prefers evening calls now", [
     () => ({ tools: [{ name: "save_memory", input: { fact: "Sharath prefers evening calls", category: "person" } }] }),
     (results) => {
-      const saved = JSON.parse(results[0] ?? "{}") as { id: number; similar?: Array<{ id: number; memory: string }> };
+      const saved = JSON.parse((results[0] ?? "{}").split("\n\nAlready shown to Vishnu")[0]!) as { id: number; similar?: Array<{ id: number; memory: string }> };
       const same = saved.similar?.find((item) => item.memory.startsWith("Sharath"));
       return { tools: [{ name: "update_memory", input: { id: same?.id, expected_content: same?.memory, new_fact: "Sharath prefers evening calls", replaces_saved_id: saved.id } }] };
     },
@@ -349,6 +351,7 @@ const sharath = createMemory({ content: "Sharath prefers morning calls", categor
   assert(memoryHistory(sharath.id)[0]?.content === "Sharath prefers morning calls", "its previous text is kept in history");
   assert(memoriesWith("Sharath prefers evening calls").length === 1, "and the fact isn't kept twice: the new save is removed");
   assert(said.results[1]?.includes('"previous":"Sharath prefers morning calls"') === true, `the model is told what it replaced (${said.results[1]})`);
+  assert(said.reply === 'Memory updated (work): "Sharath prefers evening calls".\n\nUpdated.', `only the final state is confirmed: the merged save's line is withdrawn (${said.reply})`);
   const restored = restoreMemoryVersion(memoryHistory(sharath.id)[0]!.id);
   assert(restored?.content === "Sharath prefers morning calls", "the old text can be restored");
   assert(memoryHistory(sharath.id)[0]?.content === "Sharath prefers evening calls", "and restoring keeps the text it replaced");
@@ -381,6 +384,7 @@ const sharath = createMemory({ content: "Sharath prefers morning calls", categor
     () => ({ text: "Done." }),
   ]);
   assert(unseen.results[0]?.includes("was not shown to you in this turn") === true, `an unseen id is refused (${unseen.results[0]})`);
+  assert(!unseen.reply.includes("Memory updated") && unseen.reply.includes("An attempt to update that memory didn't go through."), `a failed update is never confirmed (${unseen.reply})`);
   assert(unseen.results[0]?.includes("Find the memory he means by meaning") === true && unseen.results[0]?.includes("do not retry it") === true, "and the model is told to find the memory by meaning, not to retry the id");
   assert(unchanged(), "and the memory is untouched");
   // A shown id with text that differs from the stored memory is refused; the stored text is told.
@@ -428,7 +432,69 @@ const sharath = createMemory({ content: "Sharath prefers morning calls", categor
   ]);
   assert(countMemories() === before, "no duplicate");
   assert(said.results[0]?.includes(`"already_saved":${sharath.id}`) === true, `it says it's already saved (${said.results[0]})`);
-  passed.push("save: an identical fact is not duplicated");
+  assert(said.reply === "Already saved.", `nothing was written, so no confirmation and no failure line (${said.reply})`);
+  passed.push("save: an identical fact is not duplicated, and is not confirmed as a save");
+}
+
+// An update that changes nothing is not confirmed; two updates of one memory confirm the last state.
+{
+  const fact = createMemory({ content: `${MARKER} two-step fact`, category: "other", tag: "work", source: "explicit" });
+  const same = await turn("set the two-step fact to what it is", [
+    () => ({ tools: [{ name: "search_memory", input: { query: `#${fact.id}` } }] }),
+    () => ({ tools: [{ name: "update_memory", input: { id: fact.id, expected_content: fact.content, new_fact: fact.content } }] }),
+    () => ({ text: "It already says that." }),
+  ]);
+  assert(same.reply === "It already says that." && memoryHistory(fact.id).length === 0, `an unchanged memory is not confirmed as updated (${same.reply})`);
+  const twice = await turn("change the two-step fact, and it is personal from 5 January", [
+    () => ({ tools: [{ name: "search_memory", input: { query: `#${fact.id}` } }] }),
+    () => ({ tools: [{ name: "update_memory", input: { id: fact.id, expected_content: fact.content, new_fact: `${MARKER} two-step fact, changed` } }] }),
+    () => ({ tools: [{ name: "update_memory", input: { id: fact.id, expected_content: `${MARKER} two-step fact, changed`, tag: "personal", event_date: "2027-01-05" } }] }),
+    () => ({ text: "" }),
+  ]);
+  assert(twice.reply === `Memory updated (personal, 5 Jan 2027): "${MARKER} two-step fact, changed".`, `one line, for the final stored state (${twice.reply})`);
+  // No value given, or only a tag it already has: nothing is written or relabelled.
+  const auto = createMemory({ content: `${MARKER} background preference`, category: "preference", tag: "work", source: "auto" });
+  const empty = await turn("the background preference", [
+    () => ({ tools: [{ name: "search_memory", input: { query: `#${auto.id}` } }] }),
+    () => ({ tools: [{ name: "update_memory", input: { id: auto.id, expected_content: auto.content } }] }),
+    () => ({ tools: [{ name: "update_memory", input: { id: auto.id, expected_content: auto.content, tag: "work" } }] }),
+    () => ({ text: "What should it say?" }),
+  ]);
+  assert(empty.reply === "What should it say?" && getMemory(auto.id)?.source === "auto" && memoryHistory(auto.id).length === 0, `an update without the fact changes nothing, its source included (${empty.reply})`);
+  // Source only: the same text, now his own request. It is written, so it is confirmed and kept in history.
+  const promoted = await turn("save the background preference as it is", [
+    () => ({ tools: [{ name: "search_memory", input: { query: `#${auto.id}` } }] }),
+    () => ({ tools: [{ name: "update_memory", input: { id: auto.id, expected_content: auto.content, new_fact: auto.content } }] }),
+    () => ({ text: "" }),
+  ]);
+  assert(promoted.reply === `Confirmed in memory (work): "${auto.content}".`, `a source-only change is confirmed as one, not as an edited fact (${promoted.reply})`);
+  assert(getMemory(auto.id)?.source === "explicit" && memoryHistory(auto.id).length === 1 && memoryHistory(auto.id)[0]?.source === "auto", "it is explicit now, and the auto version is kept in history");
+  deleteMemory(auto.id);
+  // Two memories that come to read the same: withdrawing one's line leaves the other's.
+  const first = createMemory({ content: `${MARKER} twin one`, category: "other", tag: "work", source: "explicit" });
+  const second = createMemory({ content: `${MARKER} twin two`, category: "other", tag: "work", source: "explicit" });
+  const twins = await turn("make both twins the same, then change the second", [
+    () => ({ tools: [first, second].map((memory) => ({ name: "search_memory", input: { query: `#${memory.id}` } })) }),
+    () => ({ tools: [{ name: "update_memory", input: { id: first.id, expected_content: first.content, new_fact: `${MARKER} twin` } }] }),
+    () => ({ tools: [{ name: "update_memory", input: { id: second.id, expected_content: second.content, new_fact: `${MARKER} twin` } }] }),
+    () => ({ tools: [{ name: "update_memory", input: { id: second.id, expected_content: `${MARKER} twin`, new_fact: `${MARKER} twin, changed` } }] }),
+    () => ({ text: "" }),
+  ]);
+  assert(twins.reply === `Memory updated (work): "${MARKER} twin".\nMemory updated (work): "${MARKER} twin, changed".`, `each memory keeps its own final line (${twins.reply})`);
+  assert(twins.results.some((text) => text.includes(`Memory updated (work, #${second.id}): `)), "a line that would read the same carries the memory's id");
+  deleteMemory(first.id);
+  deleteMemory(second.id);
+  deleteMemory(fact.id);
+  passed.push("confirmations: a source-only change is written, kept in history and confirmed as such; a line is withdrawn by memory id, not by text");
+  passed.push("confirmations: an unchanged memory has none; two updates of one memory show only the final stored state");
+}
+
+// A reply that claims a save no tool made carries no confirmation.
+{
+  const before = countMemories();
+  const said = await turn(`remember ${MARKER} claimed fact`, [() => ({ text: "Got it. Saved." })]);
+  assert(countMemories() === before && said.reply === "Got it. Saved.", `no tool ran, so no code-written confirmation (${said.reply})`);
+  passed.push("confirmations: a claimed save with no tool call has no confirmation line");
 }
 
 // replaces_saved_id can only remove a save from the same turn.
