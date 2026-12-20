@@ -15,7 +15,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "update_memory",
   description:
-    "Update an existing long-term memory by id, when a saved fact changed (a demo moved, a deal stage changed). You decide this; code never merges memories. The old text is kept in the memory's history. The id must be one shown to you in this turn (the memories in context, search_memory, list_memories or save_memory's similar list), and expected_content must be that memory's current text exactly as shown: if either does not match the stored memory, nothing is changed.",
+    "Update an existing long-term memory by id, when a saved fact changed (a demo moved, a deal stage changed). You decide this; code never merges memories. The old text is kept in the memory's history. The id must be one shown to you in this turn (the memories in context, search_memory, list_memories or save_memory's similar list), and expected_content must be that memory's current text exactly as shown: if either does not match the stored memory, nothing is changed and you find the intended memory again by meaning with search_memory, not by retrying the id.",
   inputSchema: {
     type: "object",
     properties: {
@@ -73,17 +73,17 @@ export function handler(input: unknown, turn: ToolTurn): string {
   // changes the memory only if the model was shown it in this turn and read it as it is.
   if (!memoryPresentedThisTurn(turn.confirmation, values.id)) {
     throw new Error(
-      `Memory #${values.id} was not shown to you in this turn, so nothing was changed. Ids can be wrong: open the memory you mean with search_memory (query "#<id>") or find it by meaning, then call update_memory with that id and its text exactly as shown.`,
+      `Memory #${values.id} was not shown to you in this turn, so nothing was changed. That id may be wrong: do not retry it or open it just to get past this. Find the memory he means by meaning: call search_memory with a standalone description of the fact he wants changed (his words and the subject), choose the memory whose text is that fact, then call update_memory with the id and text shown there. If none matches, tell him you couldn't find it.`,
     );
   }
   if (typeof values.expected_content !== "string" || !values.expected_content.trim()) {
     throw new Error(
-      `expected_content is required: the text of memory #${values.id} exactly as it was shown to you. Nothing was changed.`,
+      `expected_content is required: the text of memory #${values.id} exactly as it was shown to you in this turn. Nothing was changed.`,
     );
   }
   if (normalizedMemoryText(values.expected_content) !== normalizedMemoryText(before.content)) {
     throw new Error(
-      `Memory #${values.id} reads "${before.content}", which is not the expected_content you gave, so nothing was changed. If this is the memory you mean, call update_memory again with this exact text; if not, find the right one with search_memory.`,
+      `Memory #${values.id} reads "${before.content}", which is not the expected_content you gave, so nothing was changed. Do not just copy that text back: first check it is the fact he wants changed. If it is, call update_memory again with this exact text; if it is a different fact, find the right one by meaning with search_memory (a standalone description of what he wants changed) and use the id and text shown there.`,
     );
   }
   const replaces = values.replaces_saved_id;

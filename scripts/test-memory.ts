@@ -381,6 +381,7 @@ const sharath = createMemory({ content: "Sharath prefers morning calls", categor
     () => ({ text: "Done." }),
   ]);
   assert(unseen.results[0]?.includes("was not shown to you in this turn") === true, `an unseen id is refused (${unseen.results[0]})`);
+  assert(unseen.results[0]?.includes("Find the memory he means by meaning") === true && unseen.results[0]?.includes("do not retry it") === true, "and the model is told to find the memory by meaning, not to retry the id");
   assert(unchanged(), "and the memory is untouched");
   // A shown id with text that differs from the stored memory is refused; the stored text is told.
   const wrong = await turn("change the identity target", [
@@ -389,6 +390,7 @@ const sharath = createMemory({ content: "Sharath prefers morning calls", categor
     () => ({ text: "Done." }),
   ]);
   assert(wrong.results.some((text) => text.includes("not the expected_content you gave") && text.includes(`${MARKER} identity bystander`)), `a text mismatch is refused (${wrong.results.join(" | ")})`);
+  assert(wrong.results.some((text) => text.includes("find the right one by meaning")), "and the model is pointed to a search by meaning for a different fact");
   assert(unchanged(), "and the memory is untouched");
   // No expected_content at all is refused.
   const missing = await turn("change the identity target", [
