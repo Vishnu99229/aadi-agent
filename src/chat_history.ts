@@ -484,6 +484,8 @@ export function toolRecordsContext(
 
 /** One message of his with what followed it, up to his next. */
 interface Turn {
+  /** The row id of his message. */
+  messageId: number;
   tag: string;
   calls: CallEntry[];
   replies: StoredMessage[];
@@ -496,7 +498,7 @@ const UNPROMPTED: ReadonlySet<string> = new Set(["outbound", "brief"]);
 function turnsOf(messages: readonly StoredMessage[], evidence: ExecutionEvidence): Turn[] {
   const turns: Turn[] = [];
   for (const { message, entry } of callEntries(messages)) {
-    if (message.role === "user") turns.push({ tag: messageTimeTag(message.created_at), calls: [], replies: [] });
+    if (message.role === "user") turns.push({ messageId: message.id, tag: messageTimeTag(message.created_at), calls: [], replies: [] });
     else if (entry) turns.at(-1)?.calls.push(entry);
     else if (!UNPROMPTED.has(evidence.replies.get(message.id)?.source ?? "")) turns.at(-1)?.replies.push(message);
   }
@@ -618,6 +620,39 @@ function turnItems(turn: Turn, evidence: ExecutionEvidence): string[] {
   const counts = new Map<string, number>();
   for (const item of items) counts.set(item, (counts.get(item) ?? 0) + 1);
   return [...counts].map(([item, count]) => (count > 1 ? `${item} x${count}` : item));
+}
+
+/** How a call ended when nothing about it is left open. */
+const SETTLED: ReadonlySet<string> = new Set(["ok", "no_op", "refused", "failed", "cancelled", "expired"]);
+
+/** A turn whose calls are all on record, in the order they were made, each with how it ended. */
+export interface RecordedTurn {
+  messageId: number;
+  calls: Array<{ messageId: number; tool: string; outcome: string }>;
+}
+
+/**
+ * The window's turns with nothing missing or in doubt about their calls: one finished reply,
+ * which counted exactly the calls that are stored; an execution of its own for every call; a
+ * recorded ending for each; and no outcome that belongs to none of them. Any other turn is left
+ * out whole. The outcome is in the words of turnRecordsContext, from the same records.
+ */
+export function recordedTurns(messages: readonly StoredMessage[], evidence: ExecutionEvidence): RecordedTurn[] {
+  return turnsOf(messages, evidence).flatMap((turn): RecordedTurn[] => {
+    const answers = turn.replies.flatMap((message) => evidence.replies.get(message.id) ?? []).filter(({ source }) => source === "agent");
+    const executions = new Set(turn.calls.flatMap(({ messageId }) => evidence.calls.get(messageId) ?? []));
+    if (turn.calls.length === 0 || answers.length !== 1 || answers[0]!.toolCalls !== turn.calls.length || executions.size !== turn.calls.length) return [];
+    const outcomes = turn.replies.flatMap((message) => outcomeSpans(evidence.replies.get(message.id)));
+    if (outcomes.some(({ execution }) => execution.executionId === null || !executions.has(execution.executionId))) return [];
+    const calls: RecordedTurn["calls"] = [];
+    for (const entry of turn.calls) {
+      const own = outcomesOf(entry, turn, outcomes, evidence);
+      const agrees = own.every(({ kind }) => (entry.ending === "ok" ? kind === "receipt" : kind === "failed"));
+      if (!entry.ending || !SETTLED.has(entry.ending) || !agrees) return [];
+      calls.push({ messageId: entry.messageId, tool: entry.tool, outcome: (entry.ending === "ok" && outcomeWords(own)) || endingWords(entry) });
+    }
+    return [{ messageId: turn.messageId, calls }];
+  });
 }
 
 const TURN_LOG_HEADER =

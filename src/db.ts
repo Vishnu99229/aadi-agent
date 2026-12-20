@@ -1838,6 +1838,26 @@ db.exec(`
 if (!tableHasColumn("reply_provenance", "tool_calls")) {
   db.exec("ALTER TABLE reply_provenance ADD COLUMN tool_calls INTEGER");
 }
+// A call's own arguments and the loop step it was made in, for compact tool records
+// (tool_history.ts). Written only while that is on, emptied once the turn is summarised.
+if (!tableHasColumn("tool_call_provenance", "arguments_json")) {
+  db.exec("ALTER TABLE tool_call_provenance ADD COLUMN arguments_json TEXT");
+}
+if (!tableHasColumn("tool_call_provenance", "step")) {
+  db.exec("ALTER TABLE tool_call_provenance ADD COLUMN step INTEGER");
+}
+// Arguments can repeat what he asked to have forgotten. Deleting any memory, by any path,
+// empties all of them; rewriting a tool row (forgotten draft content) empties that row's.
+// Triggers, so it also holds while an older release runs on this database.
+db.exec(`
+  CREATE TRIGGER IF NOT EXISTS tool_arguments_memory_ad AFTER DELETE ON memories BEGIN
+    UPDATE tool_call_provenance SET arguments_json = NULL WHERE arguments_json IS NOT NULL;
+  END;
+  CREATE TRIGGER IF NOT EXISTS tool_arguments_message_au AFTER UPDATE OF content ON messages
+  WHEN old.role = 'tool' BEGIN
+    UPDATE tool_call_provenance SET arguments_json = NULL WHERE message_id = old.id;
+  END;
+`);
 
 const insertMessage = db.prepare(
   "INSERT INTO messages (role, content, tool_name) VALUES (?, ?, ?)",
@@ -1847,7 +1867,7 @@ const insertReplyProvenance = db.prepare(
    VALUES (?, ?, ?, ?, ?, ?, ?)`,
 );
 const insertToolCallProvenance = db.prepare(
-  "INSERT INTO tool_call_provenance (message_id, execution_id) VALUES (?, ?)",
+  "INSERT INTO tool_call_provenance (message_id, execution_id, arguments_json, step) VALUES (?, ?, ?, ?)",
 );
 
 /** Who wrote each part of a stored assistant reply (provenance.ts). */
@@ -1888,13 +1908,20 @@ function insertAssistantRow(content: string, provenance: StoredProvenance | unde
   return row.lastInsertRowid;
 }
 
+/** A call's arguments as the model gave them, and the loop step it was made in. */
+export interface StoredToolArguments {
+  argumentsJson: string;
+  step: number;
+}
+
 /** Stores a tool row with the execution id of its call, in one transaction. As with a reply,
- *  the row is kept without it if the id cannot be written. The id is never put in the content. */
-export function saveToolMessage(content: string, toolName: string, executionId?: string): void {
+ *  the row is kept without it if the id cannot be written. The id is never put in the content,
+ *  nor are the arguments, which are given only for compact tool records. */
+export function saveToolMessage(content: string, toolName: string, executionId?: string, call?: StoredToolArguments): void {
   try {
     db.transaction(() => {
       const row = insertMessage.run("tool", content, toolName);
-      insertToolCallProvenance.run(row.lastInsertRowid, executionId ?? null);
+      insertToolCallProvenance.run(row.lastInsertRowid, executionId ?? null, call?.argumentsJson ?? null, call?.step ?? null);
     })();
   } catch {
     console.error("Tool call provenance could not be saved.");
@@ -1929,6 +1956,29 @@ export function executionEvidenceFor(ids: readonly number[]): ExecutionEvidence 
   } catch {
     console.error("Execution evidence could not be read.");
     return { replies: new Map(), calls: new Map() };
+  }
+}
+
+/** The stored arguments of these tool rows. A row without them is left out; a read failure gives none. */
+export function toolArgumentsFor(ids: readonly number[]): ReadonlyMap<number, StoredToolArguments> {
+  try {
+    const rows = db.prepare(
+      `SELECT message_id, arguments_json, step FROM tool_call_provenance
+       WHERE message_id IN (SELECT value FROM json_each(?)) AND arguments_json IS NOT NULL AND step IS NOT NULL`,
+    ).all(JSON.stringify(ids)) as Array<{ message_id: number; arguments_json: string; step: number }>;
+    return new Map(rows.map((row) => [row.message_id, { argumentsJson: row.arguments_json, step: row.step }]));
+  } catch {
+    console.error("Stored tool arguments could not be read.");
+    return new Map();
+  }
+}
+
+/** Empties the stored arguments of rows up to `untilId`: summarised turns never show them again. */
+export function clearToolArguments(untilId: number): void {
+  try {
+    db.prepare("UPDATE tool_call_provenance SET arguments_json = NULL WHERE arguments_json IS NOT NULL AND message_id <= ?").run(untilId);
+  } catch {
+    console.error("Stored tool arguments could not be cleared.");
   }
 }
 
@@ -4772,7 +4822,16 @@ export function restoreMemoryVersion(historyId: number): MemoryRecord | undefine
   });
 }
 
+let memoryDeletions = 0;
+
+/** How often memories were deleted since start: tells a caller that something was forgotten
+ *  while it was working. */
+export function memoryDeletionCount(): number {
+  return memoryDeletions;
+}
+
 export function deleteMemory(id: number): boolean {
+  memoryDeletions += 1;
   const result = db.transaction(() => {
     db.prepare(`DELETE FROM memory_history WHERE memory_id = ?`).run(id);
     return db.prepare(`DELETE FROM memories WHERE id = ?`).run(id);
@@ -4784,6 +4843,7 @@ export function deleteMemory(id: number): boolean {
 }
 
 export function deleteAllMemories(): number {
+  memoryDeletions += 1;
   const result = db.transaction(() => {
     db.prepare(`DELETE FROM memory_embeddings`).run();
     db.prepare(`DELETE FROM memory_history`).run();

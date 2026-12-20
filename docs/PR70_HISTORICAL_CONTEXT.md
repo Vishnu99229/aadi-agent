@@ -11,6 +11,8 @@ During Phase 5 manual Test 3 (9 Dec 2026, 21:47 IST), Vishnu said "Make it 20k."
 - **The source:** message #2458 is a stored `update_memory` result from 19:30 IST: `{"id":59,"updated":true,"text":"Updated: … (personal)"}`. It was inside the history window.
 - **The cause:** `storedToLlmMessages` (`src/agent.ts`) turned every non-user row into assistant text, stored tool results included. The model saw "itself" write raw JSON and copied the format.
 
+**Exception (PR #92, off by default).** The table below rules out rebuilt tool calls because the stored rows had no arguments to rebuild them from. With `COMPACT_TOOL_HISTORY_ENABLED` on, a memory call's own arguments are stored when it runs, and earlier turns that used only memory tools and whose records are whole keep those calls (`src/tool_history.ts`). Nothing is rebuilt: a call without stored arguments is never shown, and a tool's output never is. It goes to DeepSeek with thinking off only, so the signature and reasoning limits below still hold for every other provider. Forgetting any memory empties the stored arguments in the live database and drops them from a turn already running. It does not reach backups made while it was on.
+
 ## Security review
 
 ### The first version (4b38295) put outside text in the system context
