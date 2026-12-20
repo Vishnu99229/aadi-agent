@@ -1,4 +1,5 @@
 import type { LlmTool } from "../llm.js";
+import { memoryWriteLine } from "../confirm_text.js";
 import { getMemory, memoryHistory, updateMemory } from "../db.js";
 import { isMemoryCategory, isSensitiveMemoryText, normalizedMemoryText } from "../memory_logic.js";
 import {
@@ -9,6 +10,7 @@ import {
   OWN_MESSAGE_ONLY,
   SENSITIVE_REFUSAL,
 } from "../memory.js";
+import { confirmAction, toolOutcome, withdrawConfirmation } from "../receipt.js";
 import type { ToolTurn } from "./index.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
@@ -121,20 +123,45 @@ export function handler(input: unknown, turn: ToolTurn): string {
   noteDeliberateMemoryWrite(updated.id);
   notePresentedMemories(turn.confirmation, [updated.id]);
   // Only a save from this same turn can be removed; any other id is left alone.
+  const replacedSave = typeof replaces === "number" ? getMemory(replaces) : undefined;
   const removed = typeof replaces === "number" ? dropSavedThisTurn(turn.confirmation, replaces) : false;
   const kept = memoryHistory(updated.id)[0];
-  // Memory writes are silent: no confirmation line is shown to him (no confirmAction).
+  const replacedNote = typeof replaces === "number"
+    ? removed
+      ? { removed_new_save: replaces }
+      : { not_removed: `#${replaces} was not saved by save_memory in this turn, so it was left as it is.` }
+    : {};
+  const changed =
+    updated.content !== before.content ||
+    updated.category !== before.category ||
+    updated.tag !== before.tag ||
+    updated.event_date !== before.event_date;
+  if (!changed && !removed) {
+    // The memory already read this way: no change to confirm.
+    return toolOutcome("no_op", JSON.stringify({
+      id: updated.id,
+      updated: false,
+      memory: updated.content,
+      hint: "Nothing changed: the memory already reads exactly this, so he is shown no confirmation. Tell him it was already saved that way.",
+      ...replacedNote,
+    }));
+  }
+  // His confirmation is the stored row, read back after the write. Lines from earlier calls
+  // of this turn about a row this call changed or removed no longer hold.
+  const line = memoryWriteLine("Memory updated", updated);
+  for (const stale of [before, ...(removed && replacedSave ? [replacedSave] : [])]) {
+    for (const kind of ["Saved to memory", "Memory updated"] as const) {
+      const earlier = memoryWriteLine(kind, stale);
+      if (earlier !== line) withdrawConfirmation(earlier);
+    }
+  }
+  confirmAction(line, `memory:${updated.id}`);
   return JSON.stringify({
     id: updated.id,
     updated: true,
     memory: updated.content,
-    hint: "Updated quietly: nothing was shown to him. If he asked for this change, acknowledge it in a few natural words; don't quote the saved text, its tag or its id.",
     ...(updated.content !== before.content ? { previous: before.content } : {}),
     ...(kept && updated.content !== before.content ? { previous_kept_in_history: kept.id } : {}),
-    ...(typeof replaces === "number"
-      ? removed
-        ? { removed_new_save: replaces }
-        : { not_removed: `#${replaces} was not saved by save_memory in this turn, so it was left as it is.` }
-      : {}),
+    ...replacedNote,
   });
 }

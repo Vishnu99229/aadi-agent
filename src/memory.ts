@@ -1,6 +1,6 @@
 import { deliveryApi } from "./telegram_transport.js";
-import { confirmAction } from "./receipt.js";
-import { quoted } from "./confirm_text.js";
+import { confirmAction, toolOutcome } from "./receipt.js";
+import { memoryWriteLine, quoted } from "./confirm_text.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import { getRoleModel, JOB } from "./model_settings.js";
 import { config } from "./config.js";
@@ -683,7 +683,7 @@ export async function handleMemoryConfirmCallback(
   // The card he said Yes to named the memory it updates, if any; nothing else is merged.
   const saved = persistFact(fact, "confirmed", pending.update_of_id ?? undefined);
   if (saved.outcome !== "duplicate") noteDeliberateMemoryWrite(saved.memory.id);
-  // Memory writes are silent: his tap is answered on the button itself, with no message.
+  // Silent in the chat: his tap is answered on the button itself, with no message.
   await ctx.answerCallbackQuery(saved.outcome === "duplicate" ? "Already saved" : "Saved");
 }
 
@@ -988,6 +988,8 @@ export async function offerForgetEverything(chatId: number): Promise<string> {
  * saved as new, never merged: the closest saved memories come back with their
  * ids, and the model decides whether it was really an update (update_memory with
  * replaces_saved_id). Only the identical text is refused as already saved.
+ * A completed save is confirmed to him by code from the stored row (confirmAction). An
+ * already-saved fact is a no-op: nothing was written, so no confirmation is recorded.
  */
 export async function saveMemoryFromTool(input: {
   content: string;
@@ -1002,11 +1004,11 @@ export async function saveMemoryFromTool(input: {
   }
   const same = identicalMemory(content);
   if (same) {
-    return JSON.stringify({
+    return toolOutcome("no_op", JSON.stringify({
       already_saved: same.id,
       memory: same.content,
-      hint: "Nothing new was saved: it was already kept. Nothing was shown to him. Say in a few natural words that you already have it.",
-    });
+      hint: "Nothing new was saved: this was already in memory, so he is shown no confirmation. Tell him you already had it.",
+    }));
   }
   // Found before the save, so the new memory is never its own candidate.
   const { memories: similar, checked } = await memoryCandidates(content);
@@ -1020,9 +1022,9 @@ export async function saveMemoryFromTool(input: {
   noteSavedThisTurn(input.confirmation, memory.id);
   notePresentedMemories(input.confirmation, [memory.id, ...similar.map((item) => item.id)]);
   noteDeliberateMemoryWrite(memory.id);
-  // Memory writes are silent: no confirmation line or card is shown to him (no
-  // confirmAction). He asked for this one, so the model acknowledges it in its own words.
-  const quiet = "Saved quietly: nothing was shown to him. He asked you to keep it, so a few natural words are enough (\"Got it.\"); don't quote the saved text, its tag or its id.";
+  // He asked for this one: its confirmation is the stored row, read back after the write. If
+  // the model then merges it into a similar memory, update_memory withdraws this line.
+  confirmAction(memoryWriteLine("Saved to memory", memory), `memory:${memory.id}`);
   if (similar.length > 0) {
     return JSON.stringify({
       id: memory.id,
@@ -1031,7 +1033,7 @@ export async function saveMemoryFromTool(input: {
       category: memory.category,
       memory: memory.content,
       similar: similar.map((item) => ({ id: item.id, memory: item.content })),
-      hint: `Saved as new memory #${memory.id}. If one of the similar memories is this same fact, now changed, call update_memory with that memory's id, its text exactly as listed as expected_content, the new fact as new_fact and replaces_saved_id ${memory.id}; its old text is kept in history. A different person, deal or thing stays new: do nothing more. ${quiet}`,
+      hint: `Saved as new memory #${memory.id}. If one of the similar memories is this same fact, now changed, call update_memory with that memory's id, its text exactly as listed as expected_content, the new fact as new_fact and replaces_saved_id ${memory.id}; its old text is kept in history. A different person, deal or thing stays new: do nothing more.`,
     });
   }
   return JSON.stringify({
@@ -1041,6 +1043,5 @@ export async function saveMemoryFromTool(input: {
     category: memory.category,
     memory: memory.content,
     ...(checked ? {} : { similar_check: "skipped: memory search by meaning is unavailable, so an older version of this fact may still be saved" }),
-    hint: quiet,
   });
 }

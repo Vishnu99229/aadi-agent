@@ -43,7 +43,7 @@ All of this happens in the existing `memory_autosave` call, still one model call
     - he changed any memory while its model call was deciding, since the model couldn't weigh that change and a memory he created then was never a candidate;
     - it is a new fact and he deliberately forgot something after the message.
   - All of this uses record ids and order numbers only, with no await between the check and the write (`supersededBy` in `src/memory.ts`). The fact is skipped; there is no further model call.
-- **Silence:** saves and updates are silent.
+- **Silence:** saves and updates are silent. (Changed in PR #90: `save_memory` and `update_memory` again confirm a completed write with `confirmAction`, from the stored row. Background saves are still silent. Scenarios 7 and 8 below now show that line.)
   - `save_memory` and `update_memory` no longer call `confirmAction`. Their results tell the model nothing was shown, so it acknowledges an explicit request in a few natural words.
   - A Yes on a "Remember this?" card answers on the button only.
   - Dated memories no longer get a "Set a reminder" card. Existing cards still work.

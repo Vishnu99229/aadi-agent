@@ -41,3 +41,22 @@ export function dateLabel(record: { person: string; type: string; month_day: str
   const kind = record.type === "other" ? "date" : record.type;
   return `${record.person}'s ${kind} on ${when}`;
 }
+
+/** A long memory is cut only well past one sentence, so the part that changed stays visible. */
+const MEMORY_TEXT_MAX = 300;
+
+/**
+ * 'Saved to memory (work): "Ravi prefers calls after 2 pm".' from a stored memory, with its
+ * date when it has one ("(work, 5 Jan 2027)"). It depends on the stored row alone, so a later
+ * call of the turn that changes or removes that row can name this exact line to withdraw it.
+ */
+export function memoryWriteLine(
+  kind: "Saved to memory" | "Memory updated",
+  memory: { content: string; tag: string; event_date: string | null },
+): string {
+  const day = memory.event_date ? new Date(`${memory.event_date}T00:00:00Z`) : undefined;
+  const when = day && Number.isFinite(day.getTime())
+    ? new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }).format(day)
+    : memory.event_date;
+  return `${kind} (${[memory.tag, when].filter(Boolean).join(", ")}): ${quoted(memory.content, MEMORY_TEXT_MAX)}.`;
+}
