@@ -54,7 +54,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       exact_body: {
         type: "string",
         description:
-          "With send_on, when he gave the body itself, word for word, rather than describing what to say: that text copied exactly as he wrote it, with its greeting and sign-off if he gave them and without quote marks around it. It goes out exactly so; otherwise the body is written from instruction on the day. Pass instruction too, and subject on a new email.",
+          "With send_on, when he gave the body itself, word for word, rather than describing what to say: that text copied exactly as he wrote it in this message (or in the one that asked for this email, when only its recipient was missing), with its greeting and sign-off if he gave them and without quote marks around it. It goes out exactly so; otherwise the body is written from instruction on the day. Pass instruction too, and subject on a new email.",
       },
       draft_id: {
         type: "string",

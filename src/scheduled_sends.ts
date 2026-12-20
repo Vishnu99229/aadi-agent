@@ -70,6 +70,8 @@ const MAX_HOLD_BUTTONS = 8;
 /** Corrections that land while a copy is being prepared. Past this, the next tick carries on. */
 const MAX_PREPARE_RESTARTS = 3;
 const IST_OFFSET_MS = 330 * 60 * 1000;
+/** For the model, after a move: code shows him no line for it, so his answer is the reply. */
+const TELL_HIM_IT_MOVED = "No confirmation line is shown for this: tell him in your own words, without its #id.";
 
 async function tell(text: string, keyboard?: InlineKeyboard): Promise<void> {
   try {
@@ -728,6 +730,7 @@ function editScheduledSend(
   const thread = request as CommandRequest & { threadSubject?: unknown };
   const leaves = subject !== undefined && typeof thread.threadId === "string" && typeof thread.threadSubject === "string" && !sameConversation(subject, thread.threadSubject);
   const updated = `Updated the scheduled email (${changed}). ${after.status === "held" ? "It still waits for your Confirm and won't go out before you tap it" : time ? `It now goes out ${time.when}` : "It still goes out at the scheduled time"}; nothing was sent now.${leaves ? " It will go out as a new conversation, not as a reply in the original thread." : ""} (${after.item_text})`;
+  if (time) return toolOutcome("ok", `${updated} ${TELL_HIM_IT_MOVED}`);
   confirmAction(updated);
   return toolOutcome("ok", updated);
 }
@@ -736,6 +739,8 @@ function editScheduledSend(
  * Moves one scheduled email to a new time and nothing else: the same job, words, people and
  * confirmations, still scheduled or still waiting for his tap. A move that can't land leaves
  * it as it was, unlike a change of words, which cancels rather than send the older copy.
+ * No line is shown to him for a move: the model tells him in its own words. What ran is in
+ * the call's own record (its result, status and execution id) and the log.
  */
 function moveScheduledSend(
   row: ScheduledSendRecord,
@@ -757,9 +762,8 @@ function moveScheduledSend(
   }
   const held = after.status === "held";
   if (held) effects.movedWhileHeld = row.id;
-  const moved = `Moved the scheduled email to ${time.when}. Its recipients, subject and body are unchanged.${held ? " It still waits for your Confirm." : ""} (${after.item_text})`;
-  confirmAction(moved, `scheduled_send:${row.id}`);
-  return toolOutcome("ok", moved);
+  return toolOutcome("ok",
+    `Moved scheduled email #${row.id} from ${scheduledWhen(row.send_at)} to ${time.when}. Its recipients, subject and body are unchanged${held ? ", and it still waits for his Confirm" : ""}. (${after.item_text}) ${TELL_HIM_IT_MOVED}`);
 }
 
 /** Why a cancel changed nothing, from the row's status now: it lost the race to delivery. */

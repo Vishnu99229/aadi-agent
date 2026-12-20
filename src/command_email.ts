@@ -17,6 +17,7 @@ import {
   rememberBookedMeeting,
   rememberScheduledSend,
   savePendingAction,
+  type PendingAction,
   type ResolvedAttendee,
 } from "./action_context.js";
 import { rememberContactChoice } from "./contacts.js";
@@ -25,8 +26,6 @@ import { writeCommandEmail } from "./command_writer.js";
 import { knownRecipients, markRecipientsKnown } from "./known_recipients.js";
 import { cardReason, decideSendAction, recentSendLine, type RecentSend, type SendVerdict } from "./security/send_decision.js";
 import { choiceCardKey, postConfirmCard } from "./confirm_cards.js";
-import { withoutQuotedContext } from "./reply_context.js";
-import { holdsForwardedContent } from "./security/owner_lock.js";
 import { recordSequenceSend } from "./sequences.js";
 import { mailDomainRefusal, parseRecipientNameClaims, type RecipientNameClaim } from "./email_grounding.js";
 import { config } from "./config.js";
@@ -51,7 +50,6 @@ import {
   latestDraftAction,
   scheduledSendByKey,
   cardRecipientsForMessage,
-  getActiveRecentMessages,
   type RecentSendAcknowledgements,
 } from "./db.js";
 import { formatMailbox, formatMailboxList } from "./draft_recipients.js";
@@ -1331,24 +1329,17 @@ function parseSendAt(
   return typeof at === "object" ? { refused: `Not scheduled: ${at.refused}` } : at;
 }
 
-/** How far back a body he dictated before giving the time can be. */
-const DICTATION_MESSAGES = 20;
-
 /**
- * The body he dictated, in his own characters: from this message, or from an earlier one of
- * this conversation when he gave the time or person afterwards. Whether he dictated it is the
- * model's reading; this only proves the words are his. A forwarded or quoted message isn't.
+ * The body he dictated, in his own characters: from this message or, when this call finishes
+ * the scheduled email that was kept waiting for its recipient, from the message that asked
+ * for that email. No other earlier message counts. Whether he dictated it is the model's
+ * reading; this only proves the words are his.
  */
-function dictatedBody(copy: string, ownWords: string): string | undefined {
-  const earlier = getActiveRecentMessages(DICTATION_MESSAGES)
-    .filter((message) => message.role === "user" && !holdsForwardedContent(message.content))
-    .map((message) => withoutQuotedContext(message.content))
-    .reverse();
-  for (const said of [ownWords, ...earlier]) {
-    const found = dictatedText(copy, said);
-    if (found) return found;
-  }
-  return undefined;
+function dictatedBody(copy: string, ownWords: string, open: PendingAction | undefined): string | undefined {
+  const askedIn = open?.action === "send_email" && open.status === "open" && open.email?.waiting === "recipient"
+    ? open.ownerWords
+    : "";
+  return dictatedText(copy, ownWords) ?? dictatedText(copy, askedIn);
 }
 
 export async function sendEmailFromTool(
@@ -1389,7 +1380,8 @@ export async function sendEmailFromTool(
   if (values.attachment_requested === true) {
     return "Not sent: I can't attach a file here. Ask whether to send without it or draft the email so Vishnu can add it.";
   }
-  const pendingEmail = getPendingAction(confirmation.chatId, now)?.email;
+  const pending = getPendingAction(confirmation.chatId, now);
+  const pendingEmail = pending?.email;
   const parsedWhen = parseSendAt(values.send_on, values.send_time, now);
   if (typeof parsedWhen === "object") return parsedWhen.refused;
   const when = parsedWhen ?? (typeof values.draft_id === "string" && pendingEmail?.draftId === values.draft_id ? pendingEmail?.sendAt : undefined);
@@ -1423,9 +1415,10 @@ export async function sendEmailFromTool(
     if (typeof values.draft_id === "string" && values.draft_id.trim()) {
       return "Not scheduled: a scheduled draft goes out as the draft reads. Pass draft_id without exact_body, or change the draft first.";
     }
-    finalBody = dictatedBody(copiedBody, ownWords);
+    // A separate new email never takes its words from the one left open.
+    finalBody = dictatedBody(copiedBody, ownWords, values.new_email_intent === undefined ? pending : undefined);
     if (!finalBody) {
-      return "Not scheduled: exact_body isn't in his own message word for word. Copy it exactly as he wrote it, or omit it when he only described what to say.";
+      return "Not scheduled: exact_body isn't word for word in this message, or in the one that asked for this same email. Copy it exactly as he wrote it, or omit it: the body is then written from instruction on the day.";
     }
     if (!subject && !(typeof values.thread_id === "string" && values.thread_id.trim())) {
       return "Not scheduled: a new email with exact_body needs its subject too. Pass the one he gave, or a short one that fits.";
