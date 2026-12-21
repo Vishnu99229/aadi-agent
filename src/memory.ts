@@ -1,6 +1,5 @@
 import { deliveryApi } from "./telegram_transport.js";
-import { confirmAction, toolOutcome } from "./receipt.js";
-import { quoted } from "./confirm_text.js";
+import { NOT_SHOWN_TO_HIM, toolOutcome } from "./receipt.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import { getRoleModel, JOB } from "./model_settings.js";
 import { config } from "./config.js";
@@ -913,7 +912,9 @@ async function showForgetCards(chatId: number, memories: readonly MemoryRecord[]
 
 /**
  * forget_memory, after the dispatcher has checked the turn is his own message.
- * The model passes the ids it means. One memory is deleted and confirmed. Several
+ * The model passes the ids it means. One memory is deleted, and the model tells him in its
+ * own words: code shows no line for it, and the result carries ids only, so the forgotten
+ * text is not written back into the history. Several
  * are deleted together only when every one was on the forget card just shown in
  * this chat (his answer to that list); otherwise they go on cards with a Forget
  * button each and nothing is deleted.
@@ -939,11 +940,11 @@ export async function forgetMemoriesFromTool(input: {
     if (removed.length === 0) {
       return "Not deleted: those memories were already gone. Nothing was changed.";
     }
-    confirmAction(`Forgotten: ${found.filter((memory) => removed.includes(memory.id)).map((memory) => quoted(memory.content)).join(" and ")}.`);
     return JSON.stringify({
       forgotten: removed,
       ...(missing.length > 0 ? { already_gone: missing } : {}),
       text: `Forgotten ${removed.map((id) => `#${id}`).join(" and ")}.`,
+      hint: NOT_SHOWN_TO_HIM,
     });
   }
   const shownCards = await showForgetCards(input.chatId, found);
