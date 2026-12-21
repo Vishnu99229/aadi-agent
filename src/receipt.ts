@@ -73,6 +73,12 @@ export function confirmAction(line: string, resource?: string): void {
 }
 
 /**
+ * For the model, in a tool's result: code showed him no line for this change, so its
+ * acknowledgement is the reply's. What ran stays in the call's own records.
+ */
+export const NOT_SHOWN_TO_HIM = "No confirmation line is shown for this: tell him in your own words, without its #id.";
+
+/**
  * Records, for the tool call running now, that a confirmation an earlier call in the turn
  * recorded no longer holds, because this call undid that change from its record (a memory
  * saved moments ago, merged into an update and removed). The line is the earlier call's,

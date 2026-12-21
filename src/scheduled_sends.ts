@@ -52,7 +52,7 @@ import type { ToolTurn } from "./tools/index.js";
 import { noteEmailNotice, oneLine, recordEmailOutcome, scheduleLineKind, scheduleResultLine } from "./email_outcomes.js";
 import { receiptText, textWithReceipt, wholeSpan, type ComposedText, type ExecutionRef } from "./provenance.js";
 import { editPresented, present } from "./receipt_delivery.js";
-import { confirmAction, toolOutcome } from "./receipt.js";
+import { NOT_SHOWN_TO_HIM, toolOutcome } from "./receipt.js";
 import { applyToSchedule, getPendingAction, savePendingAction, scheduledEmailCopy, scheduleSyncNotice } from "./action_context.js";
 import { addressIn } from "./command_logic.js";
 
@@ -70,8 +70,6 @@ const MAX_HOLD_BUTTONS = 8;
 /** Corrections that land while a copy is being prepared. Past this, the next tick carries on. */
 const MAX_PREPARE_RESTARTS = 3;
 const IST_OFFSET_MS = 330 * 60 * 1000;
-/** For the model, after a move: code shows him no line for it, so his answer is the reply. */
-const TELL_HIM_IT_MOVED = "No confirmation line is shown for this: tell him in your own words, without its #id.";
 
 async function tell(text: string, keyboard?: InlineKeyboard): Promise<void> {
   try {
@@ -483,8 +481,9 @@ export function cancelScheduledSendFromTool(
   const missed = inProgress.map(scheduleResultLine);
   for (const row of matched) {
     // Retain the change if cleanup or a later cancellation fails.
+    // Recorded for the turn's evidence, not shown: the model tells him.
     if (cancelRow(row, () => {
-      recordEmailOutcome(`cancel_schedule:${row.id}`, `Cancelled: ${oneLine(row.item_text)}`, undefined, row.id);
+      recordEmailOutcome(`cancel_schedule:${row.id}`, `Cancelled: ${oneLine(row.item_text)}`, undefined, row.id, { shown: false });
     })) {
       cancelled.push(row);
     } else {
@@ -494,7 +493,7 @@ export function cancelScheduledSendFromTool(
   if (cancelled.length > 0) {
     const partial = missed.length ? `Other requests I couldn't cancel:\n${missed.join("\n")}` : "";
     if (partial) noteEmailNotice(partial);
-    return toolOutcome("ok", [`Cancelled:\n${list(cancelled)}`, partial].filter(Boolean).join("\n"));
+    return toolOutcome("ok", [`Cancelled:\n${list(cancelled)}`, partial, NOT_SHOWN_TO_HIM].filter(Boolean).join("\n"));
   }
   if (matched.length === 1 && !inProgress.length) return tooLateToCancel(matched[0]!);
   const line = `Nothing cancelled.\n${missed.join("\n")}`;
@@ -730,17 +729,15 @@ function editScheduledSend(
   const thread = request as CommandRequest & { threadSubject?: unknown };
   const leaves = subject !== undefined && typeof thread.threadId === "string" && typeof thread.threadSubject === "string" && !sameConversation(subject, thread.threadSubject);
   const updated = `Updated the scheduled email (${changed}). ${after.status === "held" ? "It still waits for your Confirm and won't go out before you tap it" : time ? `It now goes out ${time.when}` : "It still goes out at the scheduled time"}; nothing was sent now.${leaves ? " It will go out as a new conversation, not as a reply in the original thread." : ""} (${after.item_text})`;
-  if (time) return toolOutcome("ok", `${updated} ${TELL_HIM_IT_MOVED}`);
-  confirmAction(updated);
-  return toolOutcome("ok", updated);
+  return toolOutcome("ok", `${updated} ${NOT_SHOWN_TO_HIM}`);
 }
 
 /**
  * Moves one scheduled email to a new time and nothing else: the same job, words, people and
  * confirmations, still scheduled or still waiting for his tap. A move that can't land leaves
  * it as it was, unlike a change of words, which cancels rather than send the older copy.
- * No line is shown to him for a move: the model tells him in its own words. What ran is in
- * the call's own record (its result, status and execution id) and the log.
+ * No line is shown to him for a move, or for any edit: the model tells him in its own words.
+ * What ran is in the call's own record (its result, status and execution id) and the log.
  */
 function moveScheduledSend(
   row: ScheduledSendRecord,
@@ -763,7 +760,7 @@ function moveScheduledSend(
   const held = after.status === "held";
   if (held) effects.movedWhileHeld = row.id;
   return toolOutcome("ok",
-    `Moved scheduled email #${row.id} from ${scheduledWhen(row.send_at)} to ${time.when}. Its recipients, subject and body are unchanged${held ? ", and it still waits for his Confirm" : ""}. (${after.item_text}) ${TELL_HIM_IT_MOVED}`);
+    `Moved scheduled email #${row.id} from ${scheduledWhen(row.send_at)} to ${time.when}. Its recipients, subject and body are unchanged${held ? ", and it still waits for his Confirm" : ""}. (${after.item_text}) ${NOT_SHOWN_TO_HIM}`);
 }
 
 /** Why a cancel changed nothing, from the row's status now: it lost the race to delivery. */

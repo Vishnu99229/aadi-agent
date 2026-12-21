@@ -33,6 +33,8 @@ export interface EmailOutcome {
   execution?: ExecutionRef;
   /** A card Telegram accepted that waits for his tap: what it asks for has not happened. */
   card?: true;
+  /** Evidence only: code shows him no line for it, and the model acknowledges it. */
+  unshown?: true;
 }
 
 /**
@@ -155,10 +157,12 @@ function executionForOutcome(resource: string): ExecutionRef {
   return { executionId: null, operation: resource.split(":")[0] || "unrecorded", resource, source: "turn", origin: currentCorrelation() ?? null };
 }
 
-export function recordEmailOutcome(id: string, line: string, draft?: DraftOutcomeRef, scheduleId?: number): void {
+export function recordEmailOutcome(
+  id: string, line: string, draft?: DraftOutcomeRef, scheduleId?: number, options: { shown?: false } = {},
+): void {
   const outcome: EmailOutcome = {
     id, line, recordedAt: Date.now(), ...(scheduleId !== undefined ? { scheduleId } : {}), ...(draft ? { draft } : {}),
-    execution: executionForOutcome(id),
+    execution: executionForOutcome(id), ...(options.shown === false ? { unshown: true as const } : {}),
   };
   operations.getStore()?.writes.push(outcome);
   addEmailOutcomes([outcome]);
@@ -215,9 +219,14 @@ export function emailCardAcknowledgement(
   };
 }
 
+/** The turn's recorded outcomes that code shows him a line or card for. */
+function shownWrites(journal: EmailTurnOutcomes): EmailOutcome[] {
+  return [...journal.writes.values()].filter((write) => !write.unshown);
+}
+
 /** Code-written lines for this turn: deliveries, cards, notices and recoveries. */
 export function hasEmailOutcomeLines(journal: EmailTurnOutcomes): boolean {
-  return journal.writes.size > 0 || journal.confirmations.size > 0 || journal.notices.size > 0 || journal.recoveries.size > 0;
+  return shownWrites(journal).length > 0 || journal.confirmations.size > 0 || journal.notices.size > 0 || journal.recoveries.size > 0;
 }
 
 /** Something this turn may have changed: a recorded write, a write tool that went through, or one still in doubt. */
@@ -279,7 +288,8 @@ function presentedOutcomes(outcomes: Iterable<EmailOutcome>): EmailOutcome[] {
  * the card, anything else as its line. Successful outcomes only; failures stay the
  * model's to explain.
  */
-export function ownerVisibleOutcomes(outcomes: readonly EmailOutcome[]): string[] {
+export function ownerVisibleOutcomes(all: readonly EmailOutcome[]): string[] {
+  const outcomes = all.filter((outcome) => !outcome.unshown);
   const cards = outcomes.flatMap((outcome) => outcomeShownByCard(outcome) && outcome.draft
     ? [`the approval card for draft_id=${outcome.draft.draftId} (it shows the To, Cc, subject and body, and waits for his Send tap)`]
     : []);
@@ -353,7 +363,7 @@ function recoveryKind(journal: EmailTurnOutcomes, operation: string, recovery: E
 
 /** The report lines renderEmailOutcomes has always produced, in the same order. */
 function outcomeLines(journal: EmailTurnOutcomes): OutcomeLine[] {
-  const writes = [...journal.writes.values()];
+  const writes = shownWrites(journal);
   const lines: OutcomeLine[] = presentedOutcomes(writes.filter(write => write.scheduleId === undefined))
     .map((outcome) => ({ text: outcome.line, kind: outcome.card ? "pending" : "receipt", execution: outcome.execution }));
   const schedules = new Set<number>();
@@ -371,6 +381,8 @@ function outcomeLines(journal: EmailTurnOutcomes): OutcomeLine[] {
     // conditional update. No lookup per row when cancelling a batch.
     const cancellation = journal.writes.get(`cancel_schedule:${id}`);
     if (cancellation) {
+      // A cancellation by a tool call is the model's to tell him.
+      if (cancellation.unshown) return;
       lines.push({ text: cancellation.line, kind: "receipt", execution: cancellation.execution && { ...cancellation.execution, resource, state: "cancelled" } });
       return;
     }
