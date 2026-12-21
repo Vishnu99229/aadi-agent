@@ -493,7 +493,7 @@ export function emailRecoveryFor(
   else if (reason === "provider_read_failed" && (tool === "draft_reply" || tool === "start_sequence") && sourceMessageId) next = { tool: "read_email", arguments: { id: sourceMessageId, account } };
   else if ((reason === "provider_read_failed" || reason === "provider_rejected" || reason === "body_not_read") && draftId && status !== "superseded" && status !== "discarded") next = readDraft;
   else if (reason === "refused" || reason === "excluded" || reason === "already_handled") {
-    next = { owner_input: reason === "excluded" ? "A different eligible thread in work Sent mail is required."
+    next = { owner_input: reason === "excluded" ? "Give Vishnu this reason. Only he names another person or email: never suggest or try one yourself."
       : reason === "already_handled" ? "No further confirmation is needed for this command." : detail };
   } else next = search;
   return {

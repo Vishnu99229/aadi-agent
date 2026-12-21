@@ -18,6 +18,7 @@ export type PitchExclusion =
   | "bounced"
   | "other_sender"
   | "other_recipient_in_thread"
+  | "recipient_mismatch"
   | "followups_used_up"
   | "in_sequence"
   | "prospect_in_sequence"
@@ -38,6 +39,7 @@ export const EXCLUSION_LABELS: Record<PitchExclusion, string> = {
   bounced: "that thread has a delivery failure",
   other_sender: "someone else has written on that thread",
   other_recipient_in_thread: "others were on earlier emails in that thread",
+  recipient_mismatch: "your latest email on that thread went to someone else",
   followups_used_up: "you've already sent all 4 follow-ups yourself",
   in_sequence: "that thread already had a sequence",
   prospect_in_sequence: "that person already has an open sequence",

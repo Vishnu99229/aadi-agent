@@ -4,6 +4,7 @@ import { JOB } from "./model_settings.js";
 import type { gmail_v1 } from "googleapis";
 import { accountMatchesEmail } from "./account_logic.js";
 import { decodedAccounts } from "./accounts.js";
+import { addressIn, mailboxMatches, nameTokens } from "./command_logic.js";
 import { config } from "./config.js";
 import {
   activateSalesSequence,
@@ -63,11 +64,13 @@ import {
 import {
   companyFromDomain,
   countManualFollowups,
+  domainInSet,
   domainOf,
   EXCLUSION_LABELS,
   evaluatePitchExclusion,
   firstStepAt,
   hasOriginalOutreach,
+  OWN_DOMAIN,
   ownTeamCc,
   prospectDisplay,
   parsePitchClassification,
@@ -90,7 +93,8 @@ const TIME_ZONE = "Asia/Kolkata";
 const DETECT_INTERVAL_MS = 30 * 60 * 1000;
 const DETECT_LOOKBACK_DAYS = 3;
 const EXPLICIT_LOOKBACK_DAYS = 60;
-const EXPLICIT_THREAD_LIMIT = 10;
+const SENT_SEARCH_LIMIT = 100;
+const SENT_READ_BATCH = 10;
 
 const telegram = deliveryApi(config.telegramBotToken);
 
@@ -659,8 +663,9 @@ async function enrolProposed(id: number, settings: EnrolSettings = {}): Promise<
     console.error(`Sequence ${id}: start check failed (${errorType})`);
     return { ok: false, reason: "check_failed" };
   }
-  if (!assessed || assessed.exclusion) {
-    const reason = assessed?.exclusion ?? "calendar_or_automated";
+  const live = assessed?.prospect;
+  if (!assessed || assessed.exclusion || !live || prospectKey(live.email) !== row.prospect_key) {
+    const reason = !assessed ? "calendar_or_automated" : assessed.exclusion ?? "recipient_mismatch";
     stopProposedSalesSequence(id, `excluded:${reason}`);
     return { ok: false, reason: "excluded", exclusion: reason };
   }
@@ -873,54 +878,60 @@ export function recordSequenceSend(confirmation: NonNullable<CommandTurn["confir
   turnSends.set(commandKeyOf({ confirmation })!, { send, at: now });
 }
 
-/** His newest email to the person he named. More than one person: ask which. */
-async function newestThreadFor(
+function noSentEmailTo(who: string): string {
+  return `Not started: I found no email to "${who}" in your work Sent mail from the last ${EXPLICIT_LOOKBACK_DAYS} days.`;
+}
+
+function whichPerson(asked: string, people: readonly Mailbox[]): string {
+  const options = people.map((person) => `- ${prospectDisplay(person.name, person.email)}`);
+  return `Not started: more than one person matches "${asked}". Which one?\n${options.join("\n")}`;
+}
+
+/** His sent emails whose own To line has someone this accepts, newest first. Gmail's to:
+ *  search also returns mail a person was only copied on, so a search result never says who
+ *  an email went to: only its To header does. */
+async function sentAddressedTo(
   gmail: gmail_v1.Gmail,
-  target: string,
-  selfAddresses: ReadonlySet<string>,
-  ownAddress: string,
-): Promise<ThreadAssessment | string> {
-  const safeTarget = target.replaceAll('"', "").replaceAll("\\", "").replaceAll("\n", " ").replaceAll("\r", " ").trim();
-  if (!safeTarget) return WHO;
+  who: string,
+  accepts: (mailbox: ParsedMailbox) => boolean,
+  newestOnly = false,
+): Promise<Array<{ threadId: string; at: number; matched: ParsedMailbox[] }>> {
+  const search = who.replace(/["\\\s]+/g, " ").trim();
+  if (!search) return [];
   const listed = await gmail.users.messages.list({
     userId: "me",
-    q: `in:sent newer_than:${EXPLICIT_LOOKBACK_DAYS}d to:"${safeTarget}"`,
-    maxResults: 25,
+    q: `in:sent newer_than:${EXPLICIT_LOOKBACK_DAYS}d to:"${search}"`,
+    maxResults: SENT_SEARCH_LIMIT,
   });
-  const threadIds = [
-    ...new Set(
-      (listed.data.messages ?? [])
-        .map((message) => message.threadId)
-        .filter((id): id is string => Boolean(id)),
-    ),
-  ].slice(0, EXPLICIT_THREAD_LIMIT);
-  const assessedThreads: ThreadAssessment[] = [];
-  for (const threadId of threadIds) {
-    const assessed = await assessLive(gmail, threadId, selfAddresses, ownAddress, {
-      ignoreSequence: (row) => row.thread_id === threadId && revivable(row),
-    });
-    if (assessed) {
-      assessedThreads.push(assessed);
+  const ids = (listed.data.messages ?? []).map((message) => message.id).filter((id): id is string => Boolean(id));
+  const found: Array<{ threadId: string; at: number; matched: ParsedMailbox[] }> = [];
+  // Gmail lists newest first, so the newest match is in the first batch that has one.
+  for (let from = 0; from < ids.length && !(newestOnly && found.length > 0); from += SENT_READ_BATCH) {
+    const batch = await Promise.all(ids.slice(from, from + SENT_READ_BATCH).map((id) =>
+      gmail.users.messages.get({ userId: "me", id, format: "metadata", metadataHeaders: ["To"] })));
+    for (const { data: message } of batch) {
+      const matched = parseAddressList(messageHeader(message, "To")).filter(accepts);
+      if (matched.length > 0 && message.threadId && message.labelIds?.includes("SENT")) {
+        found.push({ threadId: message.threadId, at: Number(message.internalDate ?? 0), matched });
+      }
     }
   }
-  assessedThreads.sort((left, right) => right.sentAt.getTime() - left.sentAt.getTime());
-  if (assessedThreads.length === 0) {
-    return `Not started: I found no email to "${target}" in your work Sent mail from the last ${EXPLICIT_LOOKBACK_DAYS} days.`;
-  }
-  const people = new Map<string, ThreadAssessment>();
-  for (const item of assessedThreads) {
-    if (item.prospect && !people.has(item.prospect.email)) {
-      people.set(item.prospect.email, item);
-    }
-  }
-  if (people.size > 1) {
-    const options = [...people.values()].map(
-      (item) => `- ${prospectDisplay(item.prospect!.name, item.prospect!.email)} ('${item.subject}')`,
-    );
-    return `Not started: more than one person matches "${target}". Which one?\n${options.join("\n")}`;
-  }
-  // The newest email decides. If it can't be followed up, say why: never an older one.
-  return assessedThreads[0]!;
+  return found.sort((left, right) => right.at - left.at);
+}
+
+/** The thread of his newest email to exactly this address. That email decides: if it can't
+ *  be followed up, the caller says why, never an older one and never someone else's. */
+async function newestThreadTo(
+  gmail: gmail_v1.Gmail,
+  address: string,
+  selfAddresses: ReadonlySet<string>,
+  ownAddress: string,
+): Promise<ThreadAssessment | undefined> {
+  const [newest] = await sentAddressedTo(gmail, address, (mailbox) => mailbox.email === address, true);
+  if (!newest) return undefined;
+  return assessLive(gmail, newest.threadId, selfAddresses, ownAddress, {
+    ignoreSequence: (row) => row.thread_id === newest.threadId && revivable(row),
+  });
 }
 
 /** The Gmail message an Aadi message was about: a draft card that went out, or a
@@ -971,19 +982,48 @@ interface CarryContext {
   commandKey?: string;
 }
 
-/** Resolve a named prospect with chat records, then fall back to the Sent mailbox. */
+/** The address he gave, exactly as given; for a name, the one person chat records show.
+ *  A name they don't know comes back as it is. */
 async function namedProspect(person: string, turn: CommandTurn): Promise<string | { reply: string }> {
+  const typed = new Map(parseAddressList(person).map((mailbox) => [mailbox.email, mailbox]));
+  if (typed.size > 1) {
+    const options = [...typed.values()].map(({ name, email }) => `- ${prospectDisplay(name, email)}`);
+    return { reply: `Not started: a sequence is for one person. Which one?\n${options.join("\n")}` };
+  }
+  const [address] = typed.keys();
+  if (address) return address;
   const confirmation = turn.confirmation;
   if (!confirmation || turn.ownTurn !== true) return person;
   const match = await resolvePersonFromFacts(person, {
     chatId: confirmation.chatId, messageId: confirmation.messageId, ownerText: turn.userText ?? "",
   });
   if (match.kind === "one") return match.mailbox.email;
-  if (match.kind === "many") {
-    const options = match.options.map(option => `- ${prospectDisplay(option.name, option.email)}`);
-    return { reply: `Not started: more than one person matches "${person}". Which one?\n${options.join("\n")}` };
+  return match.kind === "many" ? { reply: whichPerson(person, match.options) } : person;
+}
+
+/** The one address a request is for. A name no record knows must match, word for word, the
+ *  name or address on the To line of something he sent. Nobody else is ever returned. */
+async function prospectAddress(
+  gmail: gmail_v1.Gmail,
+  person: string,
+  turn: CommandTurn,
+  selfAddresses: ReadonlySet<string>,
+): Promise<string | { reply: string }> {
+  const named = await namedProspect(person, turn);
+  if (typeof named !== "string") return named;
+  const address = addressIn(named);
+  if (address) return address;
+  const tokens = nameTokens(named);
+  const people = new Map<string, ParsedMailbox>();
+  for (const { matched } of await sentAddressedTo(gmail, named, (mailbox) =>
+    !selfAddresses.has(mailbox.email) && !isSelfEmail(mailbox.email) && mailboxMatches(mailbox, tokens))) {
+    for (const mailbox of matched) {
+      if (!people.has(mailbox.email)) people.set(mailbox.email, mailbox);
+    }
   }
-  return person;
+  const [only, ...others] = people.values();
+  if (!only) return { reply: noSentEmailTo(named) };
+  return others.length > 0 ? { reply: whichPerson(named, [only, ...others]) } : only.email;
 }
 
 /** Aadi's own record of its newest email to this address, when Gmail search hasn't
@@ -1015,7 +1055,14 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
   if (carry.email && carry.email.account !== "work") {
     return "Not started: follow-ups only run from your work mailbox.";
   }
+  const refused = (who: string, why: string, thread?: { threadId: string; subject?: string }): string =>
+    noteEmailFailure(new EmailOperationError(
+      `Not started for ${who}${thread?.subject ? ` ('${thread.subject}')` : ""}: ${why}.`, "excluded",
+      { account: "work", threadId: thread?.threadId, recipient: who },
+    ));
   let chosen: ThreadAssessment | undefined;
+  /** Who the email this rests on was addressed to. Nobody else can be enrolled from it. */
+  let addressees: string[];
   let account: LoadedGoogleAccount;
   try {
     const work = await workGmail();
@@ -1024,25 +1071,34 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
     const ownAddress = await ownAddressOf(gmail);
     const selfAddresses = await loadFollowupSelfAddresses();
     if (decision.via === "prospect") {
-      const target = await namedProspect(decision.person!, turn);
+      const target = await prospectAddress(gmail, decision.person!, turn, selfAddresses);
       if (typeof target !== "string") {
         return target.reply;
       }
-      const found = await newestThreadFor(gmail, target, selfAddresses, ownAddress);
-      if (typeof found === "string") {
-        const recorded = target.includes("@") ? await recordedThreadFor(gmail, target, selfAddresses, ownAddress) : undefined;
-        if (!recorded) {
-          return found;
-        }
-        chosen = recorded;
-      } else {
-        chosen = found;
+      if (selfAddresses.has(target) || isSelfEmail(target) || domainInSet(domainOf(target), new Set([OWN_DOMAIN]))) {
+        return refused(target, `follow-up sequences only go to people outside ${OWN_DOMAIN}`);
+      }
+      addressees = [target];
+      chosen = (await newestThreadTo(gmail, target, selfAddresses, ownAddress)) ??
+        (await recordedThreadFor(gmail, target, selfAddresses, ownAddress));
+      if (!chosen) {
+        return noSentEmailTo(target);
       }
     } else {
-      const message = await gmail.users.messages.get({ userId: "me", id: carry.email!.sentMessageId, format: "minimal" });
+      const message = await gmail.users.messages.get({
+        userId: "me", id: carry.email!.sentMessageId, format: "metadata", metadataHeaders: ["To"],
+      });
       const threadId = message.data.threadId;
-      if (!threadId) {
+      const sentTo = parseAddressList(messageHeader(message.data, "To"));
+      addressees = sentTo.map(({ email }) => email);
+      if (!threadId || addressees.length === 0) {
         return UNKNOWN_EMAIL;
+      }
+      // He named someone this email never went to. Not checked after a Send tap: he may have
+      // changed To on the draft since asking, and the Start card shows who it went to.
+      const named = turn.confirmation ? addressIn(decision.person ?? "") : undefined;
+      if (named && !addressees.includes(named)) {
+        return refused(named, `that email went to ${sentTo.map(({ name, email }) => prospectDisplay(name, email)).join(", ")}`, { threadId });
       }
       chosen = await assessLive(gmail, threadId, selfAddresses, ownAddress, {
         ignoreSequence: (row) => row.thread_id === threadId && revivable(row),
@@ -1059,6 +1115,12 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
       { account: "work", messageId: carry.email?.sentMessageId ?? undefined, recipient: decision.person ?? undefined },
     ));
   }
+  // Follow-ups go to whoever the thread's latest email went to, so that has to be the same
+  // person. Without this, a thread they were once on would enrol someone he never named.
+  const latestTo = chosen.prospect ? [chosen.prospect.email] : chosen.facts.to.map(({ email }) => email);
+  if (!latestTo.some((email) => addressees.includes(email))) {
+    return refused(addressees.join(", "), EXCLUSION_LABELS.recipient_mismatch, chosen);
+  }
   // The same message already enrolled this thread: report it, enrol nothing more.
   const already = getSalesSequenceByThread(chosen.threadId);
   if (commandKey && already?.status === "active" && already.command_key === commandKey) {
@@ -1067,11 +1129,8 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
     return commandStartedText(already);
   }
   if (chosen.exclusion || !chosen.prospect) {
-    const who = chosen.prospect?.email ?? chosen.recipientDomain;
-    return noteEmailFailure(new EmailOperationError(
-      `Not started for ${who} ('${chosen.subject}'): ${EXCLUSION_LABELS[chosen.exclusion ?? "no_external_recipient"]}.`,
-      "excluded", { account: "work", threadId: chosen.threadId, recipient: who },
-    ));
+    return refused(chosen.prospect?.email ?? addressees.join(", "),
+      EXCLUSION_LABELS[chosen.exclusion ?? "no_external_recipient"], chosen);
   }
   const remaining = salesSequenceStepCap() - chosen.facts.manualFollowups;
   if (remaining < 1) return "Not started: this thread has already reached its follow-up limit.";
@@ -1084,6 +1143,10 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
   requireWritableEmailTurn();
   const domain = domainOf(prospect.email);
   const existing = getSalesSequenceByThread(chosen.threadId);
+  // The thread's own row is reused below, and it keeps the person it was made for.
+  if (existing && existing.prospect_key !== prospectKey(prospect.email)) {
+    return refused(prospect.email, "an earlier follow-up card on that thread is for someone else", chosen);
+  }
   const row = !existing
     ? createProposedSalesSequence({
         threadId: chosen.threadId,
@@ -1164,12 +1227,14 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
 
 async function runSequenceRequest(request: SequenceRequest, carry: CarryContext, recipient?: Mailbox): Promise<string> {
   const reasons: string[] = [];
+  let person = request.prospect || null;
   if (request.preview) reasons.push("confirmation required");
   if (carry.turn.ownTurn !== true || carry.turn.modelCalled !== true) {
     reasons.push("this did not come directly from your chat turn");
   }
   if (request.source !== "prospect" && request.prospect) {
     const named = await namedProspect(request.prospect, carry.turn);
+    if (typeof named === "string") person = named;
     const recipientNames = recipient ? [recipient.email, recipient.name].map(name => name.trim().toLowerCase()) : [];
     if (typeof named !== "string" || !recipientNames.includes(named.toLowerCase())) {
       reasons.push(recipient ? `the email went to ${prospectDisplay(recipient.name, recipient.email)}` : "the recipient could not be verified");
@@ -1178,7 +1243,7 @@ async function runSequenceRequest(request: SequenceRequest, carry: CarryContext,
   const result = await carryOutSequenceDecision({
     action: reasons.length ? "card" : "enroll",
     via: request.source,
-    person: request.prospect || null,
+    person,
     settings: request.settings,
     reasons,
   }, carry);
