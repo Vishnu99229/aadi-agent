@@ -757,6 +757,11 @@ export interface SequenceArguments {
   cc_first_only?: unknown;
 }
 
+/** What a draft card keeps until its Send tap: the settings, and who he asked to send it to. */
+interface DeferredSequence extends SequenceArguments {
+  authorized_to: string[];
+}
+
 interface CommandSettings {
   followups: number;
   gapDays: number | null;
@@ -864,7 +869,8 @@ interface SequenceSend {
   sentMessageId?: string;
   cardActionId?: number;
   account: string;
-  recipient?: Mailbox;
+  /** Everyone he asked, in this turn, to send it to: the only people its follow-ups are for. */
+  to: readonly ParsedMailbox[];
 }
 
 const turnSends = new Map<string, { send: SequenceSend; at: number }>();
@@ -958,17 +964,6 @@ function emailForTelegramMessage(
   return { state: "unknown" };
 }
 
-async function recipientOf(sentMessageId: string): Promise<Mailbox | undefined> {
-  try {
-    const { gmail } = await workGmail();
-    const message = await gmail.users.messages.get({ userId: "me", id: sentMessageId, format: "metadata", metadataHeaders: ["To"] });
-    const first = parseAddressList(messageHeader(message.data, "To"))[0];
-    return first ? { name: first.name, email: first.email } : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 async function sendCommandCard(api: Api, row: SalesSequenceRecord, settings: CommandSettings): ReturnType<typeof sendPitchCard> {
   const gap = settings.gapDays ?? config.sequenceStepDays;
   return sendPitchCard(api, row, `Start follow-ups to ${prospectLabel(row)}? ${settingsLine(settings.followups, gap, settings.cta)}. Cc: ${settings.ccFirstOnly ? "first follow-up only" : "eligible teammates on each follow-up"}.`);
@@ -979,6 +974,9 @@ interface CarryContext {
   api: Api;
   /** The email the follow-ups are for, when the email (not a name) decides. */
   email?: { sentMessageId: string; account: string };
+  /** Who he asked to send that email to, when its card could be edited before it went out. If
+   *  it went to anyone else, follow-ups need a new request. */
+  authorizedTo?: readonly string[];
   commandKey?: string;
 }
 
@@ -1026,6 +1024,40 @@ async function prospectAddress(
   return others.length > 0 ? { reply: whichPerson(named, [only, ...others]) } : only.email;
 }
 
+function refusedFor(who: string, why: string, thread?: { threadId: string; subject?: string }): string {
+  return noteEmailFailure(new EmailOperationError(
+    `Not started for ${who}${thread?.subject ? ` ('${thread.subject}')` : ""}: ${why}.`, "excluded",
+    { account: "work", threadId: thread?.threadId, recipient: who },
+  ));
+}
+
+function mailboxList(people: readonly Mailbox[]): string {
+  return people.map(({ name, email }) => prospectDisplay(name, email)).join(", ");
+}
+
+function sameAddresses(left: readonly string[], right: readonly string[]): boolean {
+  const wanted = new Set(left);
+  return wanted.size === new Set(right).size && right.every((email) => wanted.has(email));
+}
+
+/** For follow-ups on one particular email: whoever he named has to be one person it is
+ *  addressed to. A name no record knows is matched, word for word, against its To line only.
+ *  Several matches, none, or someone else: nothing starts and no card is offered. */
+async function namedAddressee(
+  person: string,
+  sentTo: readonly ParsedMailbox[],
+  turn: CommandTurn,
+): Promise<string | { reply: string }> {
+  const named = await namedProspect(person, turn);
+  if (typeof named !== "string") return named;
+  const address = addressIn(named);
+  const tokens = nameTokens(named);
+  const [only, ...others] = sentTo.filter((mailbox) =>
+    address ? mailbox.email === address : mailboxMatches(mailbox, tokens));
+  if (!only) return { reply: refusedFor(named, `that email is to ${mailboxList(sentTo)}`) };
+  return others.length > 0 ? { reply: whichPerson(named, [only, ...others]) } : only.email;
+}
+
 /** Aadi's own record of its newest email to this address, when Gmail search hasn't
  *  caught up with it yet. */
 async function recordedThreadFor(
@@ -1055,11 +1087,6 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
   if (carry.email && carry.email.account !== "work") {
     return "Not started: follow-ups only run from your work mailbox.";
   }
-  const refused = (who: string, why: string, thread?: { threadId: string; subject?: string }): string =>
-    noteEmailFailure(new EmailOperationError(
-      `Not started for ${who}${thread?.subject ? ` ('${thread.subject}')` : ""}: ${why}.`, "excluded",
-      { account: "work", threadId: thread?.threadId, recipient: who },
-    ));
   let chosen: ThreadAssessment | undefined;
   /** Who the email this rests on was addressed to. Nobody else can be enrolled from it. */
   let addressees: string[];
@@ -1076,7 +1103,7 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
         return target.reply;
       }
       if (selfAddresses.has(target) || isSelfEmail(target) || domainInSet(domainOf(target), new Set([OWN_DOMAIN]))) {
-        return refused(target, `follow-up sequences only go to people outside ${OWN_DOMAIN}`);
+        return refusedFor(target, `follow-up sequences only go to people outside ${OWN_DOMAIN}`);
       }
       addressees = [target];
       chosen = (await newestThreadTo(gmail, target, selfAddresses, ownAddress)) ??
@@ -1094,11 +1121,16 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
       if (!threadId || addressees.length === 0) {
         return UNKNOWN_EMAIL;
       }
-      // He named someone this email never went to. Not checked after a Send tap: he may have
-      // changed To on the draft since asking, and the Start card shows who it went to.
-      const named = turn.confirmation ? addressIn(decision.person ?? "") : undefined;
-      if (named && !addressees.includes(named)) {
-        return refused(named, `that email went to ${sentTo.map(({ name, email }) => prospectDisplay(name, email)).join(", ")}`, { threadId });
+      if (carry.authorizedTo && !sameAddresses(carry.authorizedTo, addressees)) {
+        return refusedFor(carry.authorizedTo.join(", "),
+          `that email went to ${mailboxList(sentTo)} instead. Ask for follow-ups again to start them for that recipient`, { threadId });
+      }
+      if (decision.person) {
+        const named = await namedAddressee(decision.person, sentTo, turn);
+        if (typeof named !== "string") {
+          return named.reply;
+        }
+        addressees = [named];
       }
       chosen = await assessLive(gmail, threadId, selfAddresses, ownAddress, {
         ignoreSequence: (row) => row.thread_id === threadId && revivable(row),
@@ -1119,7 +1151,7 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
   // person. Without this, a thread they were once on would enrol someone he never named.
   const latestTo = chosen.prospect ? [chosen.prospect.email] : chosen.facts.to.map(({ email }) => email);
   if (!latestTo.some((email) => addressees.includes(email))) {
-    return refused(addressees.join(", "), EXCLUSION_LABELS.recipient_mismatch, chosen);
+    return refusedFor(addressees.join(", "), EXCLUSION_LABELS.recipient_mismatch, chosen);
   }
   // The same message already enrolled this thread: report it, enrol nothing more.
   const already = getSalesSequenceByThread(chosen.threadId);
@@ -1129,7 +1161,7 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
     return commandStartedText(already);
   }
   if (chosen.exclusion || !chosen.prospect) {
-    return refused(chosen.prospect?.email ?? addressees.join(", "),
+    return refusedFor(chosen.prospect?.email ?? addressees.join(", "),
       EXCLUSION_LABELS[chosen.exclusion ?? "no_external_recipient"], chosen);
   }
   const remaining = salesSequenceStepCap() - chosen.facts.manualFollowups;
@@ -1145,7 +1177,7 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
   const existing = getSalesSequenceByThread(chosen.threadId);
   // The thread's own row is reused below, and it keeps the person it was made for.
   if (existing && existing.prospect_key !== prospectKey(prospect.email)) {
-    return refused(prospect.email, "an earlier follow-up card on that thread is for someone else", chosen);
+    return refusedFor(prospect.email, "an earlier follow-up card on that thread is for someone else", chosen);
   }
   const row = !existing
     ? createProposedSalesSequence({
@@ -1225,25 +1257,16 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
   return `Start card sent for ${prospectLabel(carded)}: ${decision.reasons.join("; ")}. Tap Start for ${settingsLine(settings.followups, gap, settings.cta)}. Nothing is enrolled until you tap Start.${threadLimit ? ` ${threadLimit}` : ""}`;
 }
 
-async function runSequenceRequest(request: SequenceRequest, carry: CarryContext, recipient?: Mailbox): Promise<string> {
+async function runSequenceRequest(request: SequenceRequest, carry: CarryContext): Promise<string> {
   const reasons: string[] = [];
-  let person = request.prospect || null;
   if (request.preview) reasons.push("confirmation required");
   if (carry.turn.ownTurn !== true || carry.turn.modelCalled !== true) {
     reasons.push("this did not come directly from your chat turn");
   }
-  if (request.source !== "prospect" && request.prospect) {
-    const named = await namedProspect(request.prospect, carry.turn);
-    if (typeof named === "string") person = named;
-    const recipientNames = recipient ? [recipient.email, recipient.name].map(name => name.trim().toLowerCase()) : [];
-    if (typeof named !== "string" || !recipientNames.includes(named.toLowerCase())) {
-      reasons.push(recipient ? `the email went to ${prospectDisplay(recipient.name, recipient.email)}` : "the recipient could not be verified");
-    }
-  }
   const result = await carryOutSequenceDecision({
     action: reasons.length ? "card" : "enroll",
     via: request.source,
-    person,
+    person: request.prospect || null,
     settings: request.settings,
     reasons,
   }, carry);
@@ -1275,7 +1298,7 @@ export async function startSequenceFromTool(
       return UNKNOWN_EMAIL;
     }
     carry.email = found;
-    return runSequenceRequest(request, carry, await recipientOf(found.sentMessageId));
+    return runSequenceRequest(request, carry);
   }
 
   const key = commandKeyOf(turn);
@@ -1283,17 +1306,21 @@ export async function startSequenceFromTool(
   const sent = entry && Date.now() - entry.at <= TURN_STATE_TTL_MS ? entry.send : undefined;
   if (sent?.state === "sent" && sent.sentMessageId) {
     carry.email = { sentMessageId: sent.sentMessageId, account: sent.account };
-    return runSequenceRequest(request, carry, sent.recipient);
+    return runSequenceRequest(request, carry);
   }
   if (sent?.state === "pending" && key && sent.cardActionId !== undefined) {
     const card = getPendingAction(sent.cardActionId);
     if (card?.status === "sent" && card.sent_message_id) {
       carry.email = { sentMessageId: card.sent_message_id, account: card.google_account };
-      return runSequenceRequest({ ...request, preview: true }, carry, sent.recipient);
+      carry.authorizedTo = sent.to.map(({ email }) => email);
+      return runSequenceRequest({ ...request, preview: true }, carry);
     }
+    // Whoever he named is checked now, while this chat's records can tell who that is.
+    const named = request.prospect ? await namedAddressee(request.prospect, sent.to, turn) : "";
+    if (typeof named !== "string") return named.reply;
     // Store the validated settings so the Send tap can offer the same sequence.
-    const deferred: SequenceArguments = {
-      prospect: request.prospect, source: request.source,
+    const deferred: DeferredSequence = {
+      prospect: named, authorized_to: sent.to.map(({ email }) => email), source: request.source,
       total_steps: request.settings.followups, step_days: request.settings.gapDays ?? undefined,
       cta: request.settings.cta ?? undefined, cc_first_only: request.settings.ccFirstOnly,
     };
@@ -1308,21 +1335,27 @@ export async function startSequenceFromTool(
 
 export async function offerFollowupsAfterCardSend(
   stored: { settings: string; key: string },
-  send: { sentMessageId: string; account: string; recipient?: Mailbox },
+  send: { sentMessageId: string; account: string },
 ): Promise<string> {
   let values: SequenceArguments;
+  let authorizedTo: string[];
   try {
     const parsed: unknown = JSON.parse(stored.settings);
     if (typeof parsed !== "object" || parsed === null || !("source" in parsed) || parsed.source !== "current_send") {
       return "Ask for follow-ups again to choose the settings for the email you just sent.";
     }
     values = parsed;
+    const to = "authorized_to" in parsed && Array.isArray(parsed.authorized_to) ? parsed.authorized_to : [];
+    authorizedTo = to.filter((email): email is string => typeof email === "string");
+    if (authorizedTo.length === 0) {
+      return "Ask for follow-ups again: I have no record of who you wanted them for when you asked.";
+    }
   } catch {
     return "Ask for follow-ups again to choose the settings for the email you just sent.";
   }
   const request = sequenceRequest(values);
   if (typeof request === "string") return request;
-  return runSequenceRequest({ ...request, preview: true }, { turn: {}, api: cardApi(), email: send, commandKey: stored.key }, send.recipient);
+  return runSequenceRequest({ ...request, preview: true }, { turn: {}, api: cardApi(), email: send, authorizedTo, commandKey: stored.key });
 }
 
 export function registerSequenceDetection(api: Api): IntervalJob | undefined {
