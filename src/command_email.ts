@@ -1518,7 +1518,6 @@ export async function sendEmailFromTool(
     turn.onRecovery?.(outcome.text);
   }
   if (outcome.repeat || turn.ownTurn !== true) return asToolResult(outcome);
-  const first = request.to[0]?.mailbox;
   recordSequenceSend(confirmation, {
     state: outcome.result === "sent" && outcome.messageId ? "sent"
       : outcome.result === "unknown" ? "unconfirmed"
@@ -1528,7 +1527,7 @@ export async function sendEmailFromTool(
     sentMessageId: outcome.messageId,
     cardActionId: outcome.cardActionId,
     account: request.account,
-    recipient: first,
+    to: request.to.flatMap(({ mailbox }) => mailbox ? [mailbox] : []),
   });
   return asToolResult(outcome);
 }
@@ -1543,7 +1542,7 @@ export function recordDraftSendForSequence(
     state: delivered?.sent_message_id ? "sent" : result.failure === "uncertain" ? "unconfirmed" : "failed",
     sentMessageId: delivered?.sent_message_id ?? undefined,
     account: delivered?.google_account ?? "work",
-    recipient: parseAddressList(delivered?.to_header ?? "")[0],
+    to: parseAddressList(delivered?.to_header ?? ""),
   });
 }
 

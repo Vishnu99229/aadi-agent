@@ -1405,10 +1405,7 @@ async function followupsAfterCardSend(action: PendingAction, sentMessageId: stri
   const followups = pendingActionFollowups(action.id);
   if (!followups || !sentMessageId) return;
   try {
-    const first = parseAddressList(action.to_header ?? "")[0];
-    const result = await offerFollowupsAfterCardSend(followups, {
-      sentMessageId, account: action.google_account, recipient: first,
-    });
+    const result = await offerFollowupsAfterCardSend(followups, { sentMessageId, account: action.google_account });
     if (result) await telegram.sendMessage(config.ownerTelegramId, result);
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
