@@ -115,14 +115,16 @@ function collect(nowIso: string): UnresolvedWrite[] {
 
   // A step is claimed only from 'planned'; one left 'sending' is never picked up again.
   const steps = db
-    .prepare("SELECT sequence_id, step_no, claimed_at FROM sales_sequence_steps WHERE status = 'sending'")
-    .all() as Array<{ sequence_id: number; step_no: number; claimed_at: string | null }>;
+    .prepare(`SELECT s.sequence_id, s.step_no, s.claimed_at, COALESCE(q.revision, 0) AS revision
+      FROM sales_sequence_steps s LEFT JOIN sales_sequences q ON q.id = s.sequence_id WHERE s.status = 'sending'`)
+    .all() as Array<{ sequence_id: number; step_no: number; claimed_at: string | null; revision: number }>;
   for (const row of steps) {
     found.push({
       table: "sales_sequence_steps",
       ref: `sequence ${row.sequence_id} step ${row.step_no}`,
       at: row.claimed_at,
-      refusedBy: probe(() => claimSalesStepSending(row.sequence_id, row.step_no, nowIso)) ? "" : "its step claim cannot be taken again",
+      // With the sequence's own revision, as a send would pass it: still refused.
+      refusedBy: probe(() => claimSalesStepSending(row.sequence_id, row.step_no, nowIso, row.revision)) ? "" : "its step claim cannot be taken again",
     });
   }
 

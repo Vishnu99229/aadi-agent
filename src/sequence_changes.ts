@@ -22,7 +22,7 @@ import {
   settingsOf, teamOf, type SequenceSettings, type SettingsInput,
 } from "./sequence_plan.js";
 import { matchSequencesForStop } from "./sequence_rules.js";
-import { nextSendLabel, recordSequenceChange, sequenceList } from "./sequence_runner.js";
+import { followupInFlight, inFlightNote, nextSendLabel, recordSequenceChange, sequenceList } from "./sequence_runner.js";
 import { postSequenceCard, reofferSequence } from "./sequences.js";
 import type { ToolTurn } from "./tools/index.js";
 
@@ -72,15 +72,22 @@ export async function changeSequenceFromTool(values: ChangeArguments, turn: Chan
 
 function pause(rows: readonly SalesSequenceRecord[]): string {
   const at = new Date().toISOString();
+  // Read before the pause: an email already taken for sending goes out regardless.
+  const sending = new Set(rows.filter(followupInFlight).map((row) => row.id));
   const paused = rows.filter((row) => pauseSalesSequence(row.id, at));
+  const inFlight = paused.filter((row) => sending.has(row.id));
   const other = rows.filter((row) => !paused.includes(row));
-  for (const row of paused) recordSequenceChange(row, `paused:${at}`, `Paused follow-ups to ${label(row)}.`);
+  for (const row of paused) {
+    recordSequenceChange(row, `paused:${at}`,
+      `Paused follow-ups to ${label(row)}.${sending.has(row.id) ? " One was already being sent and may have gone out." : ""}`);
+  }
   const waiting = other.filter((row) => row.status === "proposed");
   const already = other.filter((row) => row.status !== "proposed");
   return toolOutcome(paused.length > 0 ? "ok" : "no_op", [
     paused.length > 0
-      ? `Paused. No follow-up goes out until he resumes, and a reply still ends it:\n${sequenceList(paused)}`
+      ? `Paused. ${inFlight.length > 0 ? "Apart from what is already on its way, no" : "No"} follow-up goes out until he resumes, and a reply still ends it:\n${sequenceList(paused)}`
       : "Nothing paused.",
+    inFlightNote(inFlight, "paused"),
     already.length > 0 ? `Already paused or ended:\n${sequenceList(already)}` : "",
     waiting.length > 0 ? `Not begun, so there is nothing to pause (stop_sequence cancels it):\n${sequenceList(waiting)}` : "",
     paused.length > 0 ? NOT_SHOWN_TO_HIM : "",

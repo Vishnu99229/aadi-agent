@@ -6838,18 +6838,21 @@ export function setSalesSequenceOriginalAsk(
 
 /** The written follow-up. The step stays planned until it is sent. False when his
  *  settings changed while it was being written: that text is dropped. */
+/** Stores the written email, only while the sequence still has the revision it was
+ *  written for. */
 export function setSalesStepPrepared(
   sequenceId: number,
   stepNo: number,
   draftText: string,
-  revision?: number,
+  revision: number,
 ): boolean {
+  if (!Number.isInteger(revision)) return false;
   return db.prepare(
     `UPDATE sales_sequence_steps
      SET draft_text = ?, reason = NULL
      WHERE sequence_id = ? AND step_no = ? AND status = 'planned'
-       AND (? IS NULL OR EXISTS (SELECT 1 FROM sales_sequences WHERE id = ? AND revision = ?))`,
-  ).run(draftText, sequenceId, stepNo, revision ?? null, sequenceId, revision ?? null).changes > 0;
+       AND EXISTS (SELECT 1 FROM sales_sequences WHERE id = ? AND revision = ?)`,
+  ).run(draftText, sequenceId, stepNo, sequenceId, revision).changes > 0;
 }
 
 function advanceSalesSequenceAfterSend(
@@ -7082,9 +7085,10 @@ export function claimSalesStepSending(
   sequenceId: number,
   stepNo: number,
   claimedAt: string,
-  /** The settings the email was written for. Changed since: no claim. */
-  revision?: number,
+  /** The revision the email was written for. Changed since: no claim. */
+  revision: number,
 ): boolean {
+  if (!Number.isInteger(revision)) return false;
   return (
     db
       .prepare(
@@ -7095,10 +7099,10 @@ export function claimSalesStepSending(
            AND EXISTS (
              SELECT 1 FROM sales_sequences
              WHERE id = ? AND status = 'active' AND current_step = ? AND paused_at IS NULL
-               AND (? IS NULL OR revision = ?)
+               AND revision = ?
            )`,
       )
-      .run(claimedAt, sequenceId, stepNo, sequenceId, stepNo, revision ?? null, revision ?? null).changes > 0
+      .run(claimedAt, sequenceId, stepNo, sequenceId, stepNo, revision).changes > 0
   );
 }
 

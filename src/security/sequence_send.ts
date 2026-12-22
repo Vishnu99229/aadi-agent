@@ -28,6 +28,7 @@ import { inSendWindow, istDayStart } from "../sequence_rules.js";
 const HOLD_REASONS = new Set([
   "disabled",
   "paused",
+  "revision_changed",
   "daily_cap",
   "spacing",
   "outside_window",
@@ -88,8 +89,12 @@ export interface SequenceSendGateInput {
         paused_at?: string | null;
         /** He approved this partner address on a Start card. */
         partner_ok?: number;
+        /** Goes up with every change he makes to the sequence. */
+        revision: number;
       }
     | undefined;
+  /** The sequence's revision when this email was written. Changed since: no send. */
+  revision: number;
   /** The open sequence for this person, which must be this one. */
   openSequenceId: number | undefined;
   stepNo: number;
@@ -183,6 +188,9 @@ export function evaluateSequenceSendGate(
   if (sequence.paused_at) {
     return refuse("paused");
   }
+  if (!Number.isInteger(input.revision) || sequence.revision !== input.revision) {
+    return refuse("revision_changed");
+  }
   if (input.threadId !== input.sequenceThreadId) {
     return refuse("wrong_thread");
   }
@@ -261,6 +269,8 @@ export interface SendSequenceStepParams {
   inReplyTo: string;
   references: string;
   body: string;
+  /** The revision `body` was written for, from prepareSequenceStep. */
+  revision: number;
   signatureHtml?: string;
   selfAddresses: ReadonlySet<string>;
   now?: Date;
@@ -296,6 +306,7 @@ export async function sendSequenceStep(
       ? getOpenSalesSequenceForKey(sequence.prospect_key)?.id
       : undefined,
     stepNo: params.stepNo,
+    revision: params.revision,
     step,
     to: params.to,
     cc: params.cc,
@@ -339,7 +350,8 @@ export async function sendSequenceStep(
   ) {
     throw new SequenceSendRefusedError("cc_not_allowed");
   }
-  if (!claimSalesStepSending(params.sequenceId, params.stepNo, now.toISOString(), sequence?.revision)) {
+  // The claim checks the same revision again, in the database, as it takes the step.
+  if (!claimSalesStepSending(params.sequenceId, params.stepNo, now.toISOString(), params.revision)) {
     throw new SequenceSendRefusedError("step_not_ready");
   }
   const tag = `Sequence ${params.sequenceId} step ${params.stepNo}: provider=gmail`;

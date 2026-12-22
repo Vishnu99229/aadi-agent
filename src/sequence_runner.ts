@@ -595,6 +595,7 @@ export async function runSequenceTick(
         inReplyTo: live.inReplyTo,
         references: live.references,
         body: prepared.body,
+        revision: prepared.revision,
         signatureHtml: await signatureHtmlFor(account),
         selfAddresses,
         now,
@@ -666,6 +667,20 @@ export function progress(row: SalesSequenceRecord): string {
   return `${row.manual_followups + row.steps_sent} of ${totalSteps(row)} follow-ups sent`;
 }
 
+/** A follow-up taken for sending whose outcome isn't recorded yet. A pause or stop can't
+ *  call it back: it may already be in their inbox. */
+export function followupInFlight(row: SalesSequenceRecord): boolean {
+  return row.status === "active" && listSalesSequenceSteps(row.id).some((step) => step.status === "sending");
+}
+
+/** What he has to be told about those, after a pause or a stop. */
+export function inFlightNote(rows: readonly SalesSequenceRecord[], done: "paused" | "stopped"): string {
+  if (rows.length === 0) return "";
+  const who = rows.map((row) => listLine(row)).join(", ");
+  const after = done === "paused" ? "Nothing after it goes out until he resumes." : "Nothing after it will be sent.";
+  return `Already on its way: ${rows.length === 1 ? "a follow-up" : "follow-ups"} to ${who} ${rows.length === 1 ? "was" : "were"} being sent when this was ${done}, so ${rows.length === 1 ? "it" : "they"} may have gone out. ${after}`;
+}
+
 /** One line per sequence, for a result that names several. */
 export function sequenceList(rows: readonly SalesSequenceRecord[]): string {
   return rows.map((row) => `- ${listLine(row)} (${progress(row)})`).join("\n");
@@ -696,17 +711,20 @@ export async function stopSequenceFromTool(
     return toolOutcome("refused", `Nothing stopped yet: "${target}" matches more than one sequence. Ask Vishnu which:\n${options(match.rows)}`);
   }
   const stopped: SalesSequenceRecord[] = [];
+  const inFlight: SalesSequenceRecord[] = [];
   for (const row of match.rows) {
+    const sending = followupInFlight(row);
     if (await stopSequence(row, "owner_stop")) {
       stopped.push(row);
-      recordSequenceChange(row, "stopped", `Stopped follow-ups to ${listLine(row)}.`);
+      if (sending) inFlight.push(row);
+      recordSequenceChange(row, "stopped", `Stopped follow-ups to ${listLine(row)}.${sending ? " One was already being sent and may have gone out." : ""}`);
     }
   }
   if (stopped.length === 0) {
     return toolOutcome("no_op", "Nothing stopped: that sequence had already ended.");
   }
-  const line = `Stopped ${stopped.length === 1 ? "this sequence" : `these ${stopped.length} sequences`}. No more automatic emails will go to:\n${options(stopped)}`;
-  return toolOutcome("ok", `${line}\n${NOT_SHOWN_TO_HIM}`);
+  const line = `Stopped ${stopped.length === 1 ? "this sequence" : `these ${stopped.length} sequences`}. No ${inFlight.length > 0 ? "further" : "more"} automatic emails will go to:\n${options(stopped)}`;
+  return toolOutcome("ok", [line, inFlightNote(inFlight, "stopped"), NOT_SHOWN_TO_HIM].filter(Boolean).join("\n"));
 }
 
 function clockText(at: Date, timeZone: string, withDay: boolean): string {
@@ -787,11 +805,15 @@ export async function handleSequenceStopCallback(ctx: Context): Promise<void> {
   await ctx.answerCallbackQuery().catch(() => undefined);
   const match = /^seq:stop:(\d+)$/.exec(ctx.callbackQuery?.data ?? "");
   const row = match ? getSalesSequence(Number(match[1])) : undefined;
+  const sending = row ? followupInFlight(row) : false;
   const stopped = row?.status === "active" || row?.status === "proposed" ? await stopSequence(row, "owner_stop") : false;
+  if (stopped && row) {
+    recordSequenceChange(row, "stopped", `Stopped follow-ups to ${listLine(row)}.${sending ? " One was already being sent and may have gone out." : ""}`);
+  }
   const panel = sequencesPanel();
   const heading = row
     ? stopped
-      ? `Stopped: ${listLine(row)} (${progress(row)}).`
+      ? `Stopped: ${listLine(row)} (${progress(row)}).${sending ? " A follow-up was already being sent, so it may have gone out; nothing after it will." : ""}`
       : `Already ended: ${listLine(row)}.`
     : "That sequence no longer exists.";
   const text = `${heading}\n\n${panel.text}`;
