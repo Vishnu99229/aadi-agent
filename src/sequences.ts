@@ -53,7 +53,9 @@ import {
 } from "./mail_helpers.js";
 import { getGoogleAccount, isGoogleNotFound, type LoadedGoogleAccount } from "./google/auth.js";
 import { messageHeader } from "./gmail_attachments.js";
-import { gmailClient, GmailDraftNotFoundError, plainTextBody, resolveGmailDraft } from "./google/mail.js";
+import {
+  gmailClient, GmailDraftNotFoundError, plainTextBody, resolveGmailDraft, signatureHtmlFor, signaturePlainText,
+} from "./google/mail.js";
 import { completeBackground } from "./llm.js";
 import { blockedAutoSendDomains, PERSONAL_DOMAINS } from "./meeting_book.js";
 import { isSelfEmail } from "./mom_logic.js";
@@ -918,6 +920,7 @@ interface DraftSighting {
   threadId: string;
   at: string;
   subject: string;
+  /** His words in the draft (hisWords): their length and SHA-256. */
   bodyLength: number;
   bodyHash: string;
 }
@@ -938,17 +941,69 @@ function plainWords(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
-function bodyWords(message: gmail_v1.Schema$Message): string {
-  return plainWords(message.payload ? plainTextBody(message.payload) : "");
-}
-
 function digest(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
-function sightingOf(message: gmail_v1.Schema$Message | undefined, at: Date): DraftSighting | null {
+/** Gmail's line above the quoted thread of a reply: "On <date>, <who> <address> wrote:". */
+const QUOTE_ATTRIBUTION = /^On\s[\s\S]*<[^<>\s]+@[^<>\s]+>[\s\S]*\swrote:$/;
+
+/** The lines above the quoted thread Gmail puts at the end of a reply. It is recognised only
+ *  by its shape: the attribution line, which Gmail may wrap over up to three lines, then
+ *  nothing but quoted (">") and blank lines to the end. */
+function withoutQuotedReply(lines: readonly string[]): string[] | undefined {
+  let start = lines.length;
+  while (start > 0 && (lines[start - 1]!.trim() === "" || lines[start - 1]!.trimStart().startsWith(">"))) start -= 1;
+  if (!lines.slice(start).some((line) => line.trimStart().startsWith(">"))) return undefined;
+  for (let top = start - 1; top >= Math.max(0, start - 3) && lines[top]!.trim() !== ""; top -= 1) {
+    // Gmail may break the line inside the address, just after "<".
+    const attribution = lines.slice(top, start).map((line) => line.trim()).join(" ").replace(/<\s+/g, "<").replace(/\s+>/g, ">");
+    if (QUOTE_ATTRIBUTION.test(attribution)) return lines.slice(0, top);
+  }
+  return undefined;
+}
+
+/** The lines above his own Gmail signature at the end, and above its "-- " line if it has one.
+ *  Only that exact signature: other text at the end stays. */
+function withoutSignature(lines: readonly string[], signature: string): string[] | undefined {
+  const wanted = plainWords(signature);
+  if (!wanted) return undefined;
+  let end = lines.length;
+  while (end > 0 && lines[end - 1]!.trim() === "") end -= 1;
+  for (let start = end - 1; start >= 0; start -= 1) {
+    const tail = plainWords(lines.slice(start, end).join(" "));
+    if (tail.length > wanted.length) return undefined;
+    if (tail !== wanted) continue;
+    let cut = start;
+    while (cut > 0 && lines[cut - 1]!.trim() === "") cut -= 1;
+    if (cut > 0 && lines[cut - 1]!.trim() === "--") cut -= 1;
+    return lines.slice(0, cut);
+  }
+  return undefined;
+}
+
+/** His words in an email: its text with only what Gmail reliably adds at the end taken off,
+ *  the quoted thread and his own signature, in either order. Anything else he or anyone wrote
+ *  stays, so a draft and its sent email match only when his words are the same. */
+function hisWords(message: gmail_v1.Schema$Message, signature: string | null): string {
+  let lines = (message.payload ? plainTextBody(message.payload) : "").replace(/\r\n?/g, "\n").split("\n");
+  for (let pass = 0; pass < 4; pass += 1) {
+    const next = withoutQuotedReply(lines) ?? (signature ? withoutSignature(lines, signature) : undefined);
+    if (!next) break;
+    lines = next;
+  }
+  return plainWords(lines.join("\n"));
+}
+
+/** His work signature as text, as Gmail adds it. None known: only the quoted thread comes off. */
+async function workSignature(): Promise<string | null> {
+  const html = await signatureHtmlFor((await workGmail()).account);
+  return html ? signaturePlainText(html) || null : null;
+}
+
+function sightingOf(message: gmail_v1.Schema$Message | undefined, at: Date, signature: string | null): DraftSighting | null {
   if (!message?.id || !message.threadId) return null;
-  const body = bodyWords(message);
+  const body = hisWords(message, signature);
   return {
     messageId: message.id, threadId: message.threadId, at: at.toISOString(),
     subject: plainWords(messageHeader(message, "Subject")).toLowerCase(), bodyLength: body.length, bodyHash: digest(body),
@@ -968,13 +1023,12 @@ function sightingIn(row: SalesSequenceRecord): DraftSighting | null {
   }
 }
 
-/** Same subject, and its text begins with the draft's whole text: what Gmail adds below it,
- *  such as a signature or the quoted thread, doesn't matter; any change to his words does. */
-function isDraftAsSeen(message: gmail_v1.Schema$Message, seen: DraftSighting): boolean {
-  const body = bodyWords(message);
-  return seen.bodyLength > 0 && body.length >= seen.bodyLength &&
-    plainWords(messageHeader(message, "Subject")).toLowerCase() === seen.subject &&
-    digest(body.slice(0, seen.bodyLength)) === seen.bodyHash;
+/** Same subject and exactly the same words of his. Gmail's quoted thread and his signature
+ *  may be added; any other text, added or changed, means it isn't surely the draft. */
+function isDraftAsSeen(message: gmail_v1.Schema$Message, seen: DraftSighting, signature: string | null): boolean {
+  if (seen.bodyLength === 0 || plainWords(messageHeader(message, "Subject")).toLowerCase() !== seen.subject) return false;
+  const body = hisWords(message, signature);
+  return body.length === seen.bodyLength && digest(body) === seen.bodyHash;
 }
 
 /** The email a draft he sent from Gmail became, recognised only by its identity. */
@@ -1001,7 +1055,8 @@ async function sentFromGmail(gmail: gmail_v1.Gmail, seen: DraftSighting | null, 
     Number(message.internalDate ?? 0) >= since &&
     parseAddressList(messageHeader(message, "To")).some(({ email }) => email === prospect));
   if (sent.length === 0) return { state: "missing" };
-  const same = sent.filter((message) => isDraftAsSeen(message, seen));
+  const signature = await workSignature();
+  const same = sent.filter((message) => isDraftAsSeen(message, seen, signature));
   if (same.length === 1) return { state: "sent", messageId: same[0]!.id! };
   return {
     state: "unconfirmed",
@@ -1028,7 +1083,7 @@ async function locateDraft(
     const header = (name: string): string => draft.message ? messageHeader(draft.message, name) : "";
     return {
       state: "unsent", to: header("To"), cc: header("Cc"), subject: header("Subject").trim() || "(no subject)",
-      seen: sightingOf(draft.message, new Date()),
+      seen: sightingOf(draft.message, new Date(), await workSignature()),
     };
   } catch (error) {
     if (!(error instanceof GmailDraftNotFoundError)) throw error;
