@@ -526,6 +526,7 @@ function enrol(options: {
     classifierReason: "pitch",
   })!;
   activateSalesSequence(row.id, {
+    revision: row.revision,
     nextStepAt: new Date(clock.getTime() - MIN).toISOString(),
     enrolledAt: new Date(clock.getTime() - DAY).toISOString(),
     manualFollowups: manual,

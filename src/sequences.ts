@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { deliveryApi } from "./telegram_transport.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import { JOB } from "./model_settings.js";
@@ -27,6 +28,7 @@ import {
   latestDraftAction,
   latestRecordedSendTo,
   listDraftSalesSequences,
+  noteSalesSequenceDraftSeen,
   listPendingWorkDrafts,
   listSalesSequenceSteps,
   getPendingAction,
@@ -49,7 +51,7 @@ import {
   isCalendarMessage,
   loadFollowupSelfAddresses,
 } from "./mail_helpers.js";
-import { getGoogleAccount, type LoadedGoogleAccount } from "./google/auth.js";
+import { getGoogleAccount, isGoogleNotFound, type LoadedGoogleAccount } from "./google/auth.js";
 import { messageHeader } from "./gmail_attachments.js";
 import { gmailClient, GmailDraftNotFoundError, plainTextBody, resolveGmailDraft } from "./google/mail.js";
 import { completeBackground } from "./llm.js";
@@ -719,13 +721,19 @@ export async function handleSequenceCallback(ctx: Context): Promise<void> {
       await ctx.reply("I couldn't find that draft in Gmail, so nothing started. Tap Start again.");
       return;
     }
+    if (settled.state === "changed") {
+      await finish(OUT_OF_DATE(row));
+      return;
+    }
     if (settled.state === "closed") {
       await finish(`Not started for ${prospectLabel(row)}: ${settled.why}.`);
       return;
     }
     if (settled.state === "unsent") {
       if (!approveWaitingSalesSequence(id, row.revision, new Date().toISOString())) {
-        await ctx.editMessageReplyMarkup().catch(() => undefined);
+        const now = getSalesSequence(id);
+        if (now?.status === "proposed" && now.revision !== row.revision) await finish(OUT_OF_DATE(row));
+        else await ctx.editMessageReplyMarkup().catch(() => undefined);
         return;
       }
       console.log(`Sequence ${id}: approved, waiting for its draft`);
@@ -735,9 +743,14 @@ export async function handleSequenceCallback(ctx: Context): Promise<void> {
       return;
     }
   }
-  // A command card enrols exactly what it showed; a detection card, the standard 4.
-  const outcome = await enrolProposed(id, enrolPlanOf(getSalesSequence(id)!));
+  // A command card enrols exactly what it showed; a detection card, the standard 4. Both at
+  // the revision this card was checked against above, or not at all.
+  const outcome = await enrolProposed(id, enrolPlanOf(row));
   if (!outcome.ok) {
+    if (outcome.reason === "changed") {
+      await finish(OUT_OF_DATE(row));
+      return;
+    }
     if (outcome.reason === "check_failed") {
       await ctx.reply("I couldn't check that thread, so nothing started. Tap Start again.");
       return;
@@ -756,16 +769,27 @@ export async function handleSequenceCallback(ctx: Context): Promise<void> {
   );
 }
 
-/** What his request set. A detection card's Start sets none of it: 4 steps, the default gap
- *  and the ask in his email. */
+function OUT_OF_DATE(row: SalesSequenceRecord): string {
+  return `This card is out of date: the follow-ups to ${prospectLabel(row)} were changed while I was checking. Tap Start on the newest card.`;
+}
+
+/** What is being enrolled, and the revision that was approved. A detection card's Start sets
+ *  no settings: 4 steps, the default gap and the ask in his email. */
 interface EnrolPlan {
+  /** The card's revision for a tap, the row's when his command started. */
+  revision: number;
+  /** Approved earlier on a draft: the approval has to stand when it activates. */
+  requireApproval?: boolean;
   settings?: SequenceSettings;
   commandKey?: string | null;
 }
 
-/** What a card's Start enrols: exactly what the card showed. */
+/** What a card's Start enrols: exactly what the card showed, at that revision. */
 function enrolPlanOf(row: SalesSequenceRecord): EnrolPlan {
-  return row.command_key !== null || row.plan !== null ? { settings: settingsOf(row), commandKey: row.command_key } : {};
+  return {
+    revision: row.revision,
+    ...(row.command_key !== null || row.plan !== null ? { settings: settingsOf(row), commandKey: row.command_key } : {}),
+  };
 }
 
 type EnrolOutcome =
@@ -776,15 +800,19 @@ type EnrolOutcome =
       manualFollowups: number;
       zone?: { zone: string; source: string };
     }
-  | { ok: false; reason: "check_failed" | "not_proposed" | "too_many" }
+  | { ok: false; reason: "check_failed" | "not_proposed" | "too_many" | "changed" }
   | { ok: false; reason: "excluded"; exclusion: PitchExclusion };
 
-/** The one way a proposed row becomes active, for the Start tap and for a command
- *  alike: the live thread is read again and every exclusion checked, right now. */
-async function enrolProposed(id: number, { settings, commandKey }: EnrolPlan = {}): Promise<EnrolOutcome> {
+/** The one way a proposed row becomes active, for the Start tap, a command and an approved
+ *  draft alike: the live thread is read again and every exclusion checked, right now. Only the
+ *  approved revision activates, in the same write that activates it. */
+async function enrolProposed(id: number, { revision, requireApproval = false, settings, commandKey }: EnrolPlan): Promise<EnrolOutcome> {
   const row = getSalesSequence(id);
-  if (!row || row.status !== "proposed") {
+  if (!row || row.status !== "proposed" || waitsForDraft(row)) {
     return { ok: false, reason: "not_proposed" };
+  }
+  if (row.revision !== revision || (requireApproval && !row.approved_at)) {
+    return { ok: false, reason: "changed" };
   }
   let assessed: ThreadAssessment | undefined;
   let account: LoadedGoogleAccount;
@@ -809,7 +837,8 @@ async function enrolProposed(id: number, { settings, commandKey }: EnrolPlan = {
   const live = assessed?.prospect;
   if (!assessed || assessed.exclusion || !live || prospectKey(live.email) !== row.prospect_key) {
     const reason = !assessed ? "calendar_or_automated" : assessed.exclusion ?? "recipient_mismatch";
-    stopProposedSalesSequence(id, `excluded:${reason}`);
+    // Closed only as it was checked: if he changed it meanwhile, his newer card stands.
+    if (!stopProposedSalesSequence(id, `excluded:${reason}`, revision)) return { ok: false, reason: "changed" };
     return { ok: false, reason: "excluded", exclusion: reason };
   }
   const now = new Date();
@@ -834,6 +863,8 @@ async function enrolProposed(id: number, { settings, commandKey }: EnrolPlan = {
   let activated: boolean;
   try {
     activated = activateSalesSequence(id, {
+      revision,
+      requireApproval,
       nextStepAt: firstAt.toISOString(),
       enrolledAt: enrolledAt.toISOString(),
       manualFollowups,
@@ -855,9 +886,9 @@ async function enrolProposed(id: number, { settings, commandKey }: EnrolPlan = {
     return { ok: false, reason: "too_many" };
   }
   if (!activated) {
-    return { ok: false, reason: "not_proposed" };
+    return { ok: false, reason: getSalesSequence(id)?.status === "proposed" ? "changed" : "not_proposed" };
   }
-  console.log(`Sequence ${id}: status -> active`);
+  console.log(`Sequence ${id}: status -> active revision=${revision}`);
   const activatedRow = getSalesSequence(id)!;
   recordEmailOutcome(`sequence:enrolled:${id}:${activatedRow.enrolled_at ?? enrolledAt.toISOString()}`,
     `Started ${activatedRow.total_steps - activatedRow.manual_followups} follow-ups to ${oneLine(prospectLabel(activatedRow))}.`,
@@ -879,19 +910,113 @@ async function enrolProposed(id: number, { settings, commandKey }: EnrolPlan = {
   };
 }
 
+/** The draft as last seen unsent. It is how the email the draft became is recognised when he
+ *  sends it from Gmail himself: its own message, or the one email on its thread sent since
+ *  then that is still the draft as seen. Never a subject or the newest email alone. */
+interface DraftSighting {
+  messageId: string;
+  threadId: string;
+  at: string;
+  subject: string;
+  bodyLength: number;
+  bodyHash: string;
+}
+
 /** Where the email a sequence waits for is now. */
 type DraftLocation =
-  | { state: "unsent"; to: string; cc: string; subject: string }
+  | { state: "unsent"; to: string; cc: string; subject: string; seen: DraftSighting | null }
   | { state: "sent"; messageId: string }
   | { state: "discarded" }
-  | { state: "missing" };
+  | { state: "missing" }
+  /** Something went out, but not anything that is surely that draft. */
+  | { state: "unconfirmed"; why: string };
+
+/** Gmail's clock and the phone's can differ a little. */
+const CLOCK_MARGIN_MS = 2 * 60 * 1000;
+
+function plainWords(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function bodyWords(message: gmail_v1.Schema$Message): string {
+  return plainWords(message.payload ? plainTextBody(message.payload) : "");
+}
+
+function digest(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+function sightingOf(message: gmail_v1.Schema$Message | undefined, at: Date): DraftSighting | null {
+  if (!message?.id || !message.threadId) return null;
+  const body = bodyWords(message);
+  return {
+    messageId: message.id, threadId: message.threadId, at: at.toISOString(),
+    subject: plainWords(messageHeader(message, "Subject")).toLowerCase(), bodyLength: body.length, bodyHash: digest(body),
+  };
+}
+
+function sightingIn(row: SalesSequenceRecord): DraftSighting | null {
+  if (!row.draft_seen) return null;
+  try {
+    const seen = JSON.parse(row.draft_seen) as Partial<DraftSighting>;
+    return typeof seen.messageId === "string" && typeof seen.threadId === "string" && typeof seen.at === "string" &&
+      typeof seen.subject === "string" && typeof seen.bodyLength === "number" && typeof seen.bodyHash === "string"
+      ? seen as DraftSighting
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Same subject, and its text begins with the draft's whole text: what Gmail adds below it,
+ *  such as a signature or the quoted thread, doesn't matter; any change to his words does. */
+function isDraftAsSeen(message: gmail_v1.Schema$Message, seen: DraftSighting): boolean {
+  const body = bodyWords(message);
+  return seen.bodyLength > 0 && body.length >= seen.bodyLength &&
+    plainWords(messageHeader(message, "Subject")).toLowerCase() === seen.subject &&
+    digest(body.slice(0, seen.bodyLength)) === seen.bodyHash;
+}
+
+/** The email a draft he sent from Gmail became, recognised only by its identity. */
+async function sentFromGmail(gmail: gmail_v1.Gmail, seen: DraftSighting | null, prospect: string): Promise<DraftLocation> {
+  if (!seen) return { state: "missing" };
+  // The draft's own message, now sent.
+  try {
+    const { data } = await gmail.users.messages.get({ userId: "me", id: seen.messageId, format: "minimal" });
+    if (data.labelIds?.includes("SENT") && !data.labelIds.includes("DRAFT")) return { state: "sent", messageId: seen.messageId };
+  } catch (error) {
+    if (!isGoogleNotFound(error)) throw error;
+  }
+  // Else its thread: what he sent the prospect there since the draft was last seen unsent.
+  let thread: gmail_v1.Schema$Thread;
+  try {
+    thread = (await gmail.users.threads.get({ userId: "me", id: seen.threadId, format: "full" })).data;
+  } catch (error) {
+    if (isGoogleNotFound(error)) return { state: "missing" };
+    throw error;
+  }
+  const since = new Date(seen.at).getTime() - CLOCK_MARGIN_MS;
+  const sent = (thread.messages ?? []).filter((message) =>
+    message.id && message.labelIds?.includes("SENT") && !message.labelIds.includes("DRAFT") &&
+    Number(message.internalDate ?? 0) >= since &&
+    parseAddressList(messageHeader(message, "To")).some(({ email }) => email === prospect));
+  if (sent.length === 0) return { state: "missing" };
+  const same = sent.filter((message) => isDraftAsSeen(message, seen));
+  if (same.length === 1) return { state: "sent", messageId: same[0]!.id! };
+  return {
+    state: "unconfirmed",
+    why: same.length > 1
+      ? "more than one email you sent on that thread matches the draft, so I can't tell which one they are for"
+      : "the email you sent on that thread isn't the draft as I last saw it, so I can't be sure it's the one you approved them for",
+  };
+}
 
 /** Reads only. Aadi's own record of the send comes first, then the draft in Gmail, then, for
- *  one he sent from Gmail himself, the same subject to the same address in his Sent mail. */
+ *  one he sent from Gmail himself, the email it became, recognised by its identity. */
 async function locateDraft(
   gmail: gmail_v1.Gmail,
   draftId: string,
-  sentByHand?: { address: string; subject: string; since: number },
+  sentByHand?: { seen: DraftSighting | null; prospect: string },
 ): Promise<DraftLocation> {
   const action = latestDraftAction(draftId, "work");
   const recorded = action?.status === "sent"
@@ -901,55 +1026,55 @@ async function locateDraft(
   try {
     const { draft } = await resolveGmailDraft(draftId, "work");
     const header = (name: string): string => draft.message ? messageHeader(draft.message, name) : "";
-    return { state: "unsent", to: header("To"), cc: header("Cc"), subject: header("Subject").trim() || "(no subject)" };
+    return {
+      state: "unsent", to: header("To"), cc: header("Cc"), subject: header("Subject").trim() || "(no subject)",
+      seen: sightingOf(draft.message, new Date()),
+    };
   } catch (error) {
     if (!(error instanceof GmailDraftNotFoundError)) throw error;
   }
   if (action?.status === "discarded") return { state: "discarded" };
-  if (sentByHand) {
-    const same = (subject: string): string => subject.trim().toLowerCase();
-    const sent = (await sentAddressedTo(gmail, sentByHand.address, (mailbox) => mailbox.email === sentByHand.address))
-      .find((email) => email.at >= sentByHand.since && same(email.subject) === same(sentByHand.subject));
-    if (sent) return { state: "sent", messageId: sent.id };
-  }
-  return { state: "missing" };
+  return sentByHand ? sentFromGmail(gmail, sentByHand.seen, sentByHand.prospect) : { state: "missing" };
 }
 
-type DraftSettlement = { state: "unsent" | "sent" | "missing" } | { state: "closed"; why: string };
+type DraftSettlement = { state: "unsent" | "sent" | "missing" | "changed" } | { state: "closed"; why: string };
 
-/** Brings a sequence attached to a draft up to date with it. Once the email is out, the
+/** Brings a sequence attached to a draft up to date with it, at the revision read: if he
+ *  changed it meanwhile, nothing is written and it is read again. Once the email is out, the
  *  sequence follows that email; if it now goes to someone else, the sequence closes. */
 async function settleDraft(gmail: gmail_v1.Gmail, row: SalesSequenceRecord): Promise<DraftSettlement> {
   if (!waitsForDraft(row)) return { state: "sent" };
   const close = (reason: string, why: string): DraftSettlement => {
-    stopProposedSalesSequence(row.id, reason);
+    if (!stopProposedSalesSequence(row.id, reason, row.revision)) return { state: "changed" };
     console.log(`Sequence ${row.id}: closed reason=${reason}`);
     return { state: "closed", why };
   };
   const selfAddresses = await loadFollowupSelfAddresses();
   const stillTheirs = (toHeader: string): boolean =>
     soleProspect({ to: parseAddressList(toHeader) }, { selfAddresses })?.email === row.prospect_email;
-  const found = await locateDraft(gmail, row.draft_id!, {
-    address: row.prospect_email, subject: row.subject, since: utcTime(row.created_at),
-  });
+  const found = await locateDraft(gmail, row.draft_id!, { seen: sightingIn(row), prospect: row.prospect_email });
   if (found.state === "missing") return { state: "missing" };
   if (found.state === "discarded") return close("draft_discarded", "the draft was discarded");
+  if (found.state === "unconfirmed") return close("draft_unconfirmed", found.why);
   if (found.state === "unsent") {
-    return !found.to.trim() || stillTheirs(found.to)
-      ? { state: "unsent" }
-      : close("draft_recipient_changed", "the draft is addressed to someone else now");
+    if (found.to.trim() && !stillTheirs(found.to)) {
+      return close("draft_recipient_changed", "the draft is addressed to someone else now");
+    }
+    if (found.seen) noteSalesSequenceDraftSeen(row.id, row.draft_id!, JSON.stringify(found.seen));
+    return { state: "unsent" };
   }
   const { data: message } = await gmail.users.messages.get({ userId: "me", id: found.messageId, format: "metadata" });
   if (!message.threadId || !stillTheirs(messageHeader(message, "To"))) {
     return close("draft_recipient_changed", "the email went to someone else");
   }
-  return bindSalesSequenceToSentEmail(row.id, {
+  const bound = bindSalesSequenceToSentEmail(row.id, {
+    draftId: row.draft_id!, revision: row.revision,
     threadId: message.threadId, messageId: found.messageId,
     sentAt: new Date(Number(message.internalDate ?? 0)).toISOString(),
     subject: messageHeader(message, "Subject").trim() || "(no subject)",
-  })
-    ? { state: "sent" }
-    : close("thread_in_sequence", EXCLUSION_LABELS.in_sequence);
+  });
+  if (bound === "changed") return { state: "changed" };
+  return bound === "bound" ? { state: "sent" } : close("thread_in_sequence", EXCLUSION_LABELS.in_sequence);
 }
 
 /** SQLite's CURRENT_TIMESTAMP is UTC with no zone on it. */
@@ -970,6 +1095,8 @@ export async function startSentDraftSequences(gmail: gmail_v1.Gmail, now: Date):
     try {
       const settled = await settleDraft(gmail, row);
       if (settled.state !== "missing") draftMissingSince.delete(row.id);
+      // He changed it while it was being read: the next tick reads it again.
+      if (settled.state === "changed") continue;
       if (settled.state === "closed") {
         wontStart(settled.why);
         continue;
@@ -979,23 +1106,26 @@ export async function startSentDraftSequences(gmail: gmail_v1.Gmail, now: Date):
         draftMissingSince.set(row.id, since);
         if (now.getTime() - since >= DRAFT_MISSING_MS) {
           draftMissingSince.delete(row.id);
-          stopProposedSalesSequence(row.id, "draft_missing");
-          wontStart(`the draft '${row.subject}' is gone and I can't find that email in Sent`);
+          if (stopProposedSalesSequence(row.id, "draft_missing", row.revision)) {
+            wontStart(`the draft '${row.subject}' is gone, and I found no sent email I can be sure it became`);
+          }
         }
         continue;
       }
       if (settled.state === "unsent") {
         const since = row.approved_at ? new Date(row.approved_at).getTime() : utcTime(row.created_at);
-        if (now.getTime() - since >= DRAFT_WAIT_DAYS * DAY_MS) {
-          stopProposedSalesSequence(row.id, "draft_unsent");
+        if (now.getTime() - since >= DRAFT_WAIT_DAYS * DAY_MS && stopProposedSalesSequence(row.id, "draft_unsent", row.revision)) {
           wontStart(`the draft '${row.subject}' was still unsent after ${DRAFT_WAIT_DAYS} days`);
         }
         continue;
       }
-      if (!row.approved_at) continue;
-      const outcome = await enrolProposed(row.id, enrolPlanOf(getSalesSequence(row.id)!));
-      if (outcome.ok || outcome.reason === "check_failed" || outcome.reason === "not_proposed") continue;
-      if (outcome.reason === "too_many") stopProposedSalesSequence(row.id, "too_many");
+      // Only what his Start tap approved, at the revision it approved, and only while that
+      // approval stands: a change after it needs a new tap.
+      const approved = getSalesSequence(row.id);
+      if (!approved?.approved_at) continue;
+      const outcome = await enrolProposed(row.id, { ...enrolPlanOf(approved), requireApproval: true });
+      if (outcome.ok || outcome.reason === "check_failed" || outcome.reason === "not_proposed" || outcome.reason === "changed") continue;
+      if (outcome.reason === "too_many" && !stopProposedSalesSequence(row.id, "too_many", approved.revision)) continue;
       wontStart(outcome.reason === "excluded" ? EXCLUSION_LABELS[outcome.exclusion] : "that thread has reached its follow-up limit");
     } catch (error) {
       const errorType = error instanceof Error ? error.name : "UnknownError";
@@ -1538,6 +1668,7 @@ async function offerForDraft(decision: SequenceDecision, carry: CarryContext): P
     manualFollowups: 0, classifierConfidence: null, classifierReason: null,
   });
   if ("reply" in proposed) return proposed.reply;
+  if (found.seen) noteSalesSequenceDraftSeen(proposed.row.id, draftId, JSON.stringify(found.seen));
   return offerCard(proposed.row, {
     settings: decision.settings, manualFollowups: 0, commandKey: carry.commandKey ?? commandKeyOf(carry.turn) ?? null,
     reasons: [...decision.reasons, "the email is still a draft"], partner: knownParty(prospect.email) !== undefined,
@@ -1670,7 +1801,8 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
   ].filter(Boolean);
   if (decision.action === "enroll" && toCheck.length === 0) {
     allowOwnTurnSequenceEnrollment(turn);
-    const outcome = await enrolProposed(row.id, { settings, commandKey });
+    // The row as his command found it: a card changed meanwhile is not overwritten.
+    const outcome = await enrolProposed(row.id, { revision: row.revision, settings, commandKey });
     if (outcome.ok) {
       console.log(`Sequence ${row.id}: enrolled by command steps=${outcome.row.total_steps}`);
       return toolOutcome("ok", [commandStartedText(outcome.row), threadLimit, NOT_SHOWN_TO_HIM].filter(Boolean).join(" "));
@@ -1683,6 +1815,9 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
     }
     if (outcome.reason === "too_many") {
       return "Not started: the thread reached its follow-up limit while I was checking it.";
+    }
+    if (outcome.reason === "changed") {
+      return "Not started: the follow-up settings for that thread changed while I was checking it. Nothing was enrolled; ask again if you still want them.";
     }
     return outcome.reason === "check_failed"
       ? noteEmailFailure(new EmailOperationError(

@@ -56,6 +56,7 @@ for (const pitch of [DEMO_PITCH, PARTNERSHIP_PITCH, MEETING_PITCH]) {
     classifierReason: null,
   })!;
   activateSalesSequence(row.id, {
+    revision: row.revision,
     nextStepAt: new Date().toISOString(),
     enrolledAt: new Date().toISOString(),
     manualFollowups: 0,

@@ -143,7 +143,8 @@ const SALES_SEQUENCES_BODY = `
     paused_at TEXT,
     due_at TEXT,
     partner_ok INTEGER NOT NULL DEFAULT 0 CHECK (partner_ok IN (0, 1)),
-    revision INTEGER NOT NULL DEFAULT 0
+    revision INTEGER NOT NULL DEFAULT 0,
+    draft_seen TEXT
 `;
 
 const SALES_SEQUENCE_STEPS_BODY = `
@@ -1135,6 +1136,7 @@ for (const [column, type] of [
   ["due_at", "TEXT"],
   ["partner_ok", "INTEGER NOT NULL DEFAULT 0 CHECK (partner_ok IN (0, 1))"],
   ["revision", "INTEGER NOT NULL DEFAULT 0"],
+  ["draft_seen", "TEXT"],
 ] as const) {
   if (!tableHasColumn("sales_sequences", column)) {
     db.exec(`ALTER TABLE sales_sequences ADD COLUMN ${column} ${type}`);
@@ -6376,6 +6378,9 @@ export interface SalesSequenceRecord {
   /** Goes up whenever its settings change, so an email written or a card posted for the
    *  earlier settings is never used. */
   revision: number;
+  /** The draft as last seen unsent (JSON, sequences.ts): how its sent email is recognised
+   *  when he sends it from Gmail himself. */
+  draft_seen: string | null;
 }
 
 /** When the next follow-up is due, whichever column holds it. */
@@ -6571,10 +6576,15 @@ export function reproposeDeclinedSalesSequence(
 }
 
 /** The only way a sequence becomes active, and only ever from a proposed row
- *  when Vishnu taps Start. */
+ *  when Vishnu taps Start. It activates the revision he approved or nothing: settings
+ *  changed while the thread was being checked leave the row as it is. */
 export function activateSalesSequence(
   id: number,
   input: {
+    /** The revision that was approved: the card's, or the row's when his command started. */
+    revision: number;
+    /** Approved earlier, on a draft: the approval must still stand. */
+    requireApproval?: boolean;
     nextStepAt: string;
     enrolledAt: string;
     manualFollowups: number;
@@ -6605,6 +6615,7 @@ export function activateSalesSequence(
   if (!Number.isInteger(total) || total < 1 || total > salesSequenceStepCap()) {
     throw new Error(`A sequence can't have ${total} steps here.`);
   }
+  if (!Number.isInteger(input.revision)) return false;
   return db.transaction(() => {
     const updated = db
       .prepare(
@@ -6616,7 +6627,9 @@ export function activateSalesSequence(
              paused_at = NULL, current_step = ?, manual_followups = ?,
              total_steps = ?, step_days = ?, cc_first_only = ?, cta = ?, objective = ?, command_key = ?,
              updated_at = CURRENT_TIMESTAMP
-         WHERE id = ? AND status = 'proposed'`,
+         WHERE id = ? AND status = 'proposed' AND revision = ?
+           AND (? = 0 OR approved_at IS NOT NULL)
+           AND (draft_id IS NULL OR thread_id <> 'draft:' || draft_id)`,
       )
       .run(
         input.enrolledAt,
@@ -6637,6 +6650,8 @@ export function activateSalesSequence(
         input.objective ?? null,
         input.commandKey ?? null,
         id,
+        input.revision,
+        input.requireApproval ? 1 : 0,
       );
     if (updated.changes === 0) {
       return false;
@@ -6743,32 +6758,47 @@ export function listPendingWorkDrafts(): PendingAction[] {
 
 /** The draft went out: the sequence now follows that sent email. False when another open
  *  sequence already holds the thread. */
+/** The draft it waits for went out as this email. Only while the row still waits for that
+ *  draft, at the revision that was read: "changed" when it moved on, "taken" when that
+ *  thread already has an open sequence. */
 export function bindSalesSequenceToSentEmail(
   id: number,
-  sent: { threadId: string; messageId: string; sentAt: string; subject: string },
-): boolean {
+  sent: { draftId: string; revision: number; threadId: string; messageId: string; sentAt: string; subject: string },
+): "bound" | "changed" | "taken" {
   try {
     return db.prepare(
       `UPDATE sales_sequences
        SET thread_id = ?, original_message_id = ?, original_sent_at = ?, subject = ?, updated_at = CURRENT_TIMESTAMP
-       WHERE id = ? AND status = 'proposed'`,
-    ).run(sent.threadId, sent.messageId, sent.sentAt, sent.subject, id).changes > 0;
+       WHERE id = ? AND status = 'proposed' AND draft_id = ? AND thread_id = 'draft:' || draft_id AND revision = ?`,
+    ).run(sent.threadId, sent.messageId, sent.sentAt, sent.subject, id, sent.draftId, sent.revision).changes > 0
+      ? "bound"
+      : "changed";
   } catch (error) {
-    if (error instanceof Error && "code" in error && String(error.code).startsWith("SQLITE_CONSTRAINT")) return false;
+    if (error instanceof Error && "code" in error && String(error.code).startsWith("SQLITE_CONSTRAINT")) return "taken";
     throw error;
   }
 }
 
-export function stopProposedSalesSequence(id: number, reason: string): boolean {
+/** What the draft looked like unsent, while the row still waits for that draft. */
+export function noteSalesSequenceDraftSeen(id: number, draftId: string, seen: string): boolean {
+  return db.prepare(
+    `UPDATE sales_sequences SET draft_seen = ?
+     WHERE id = ? AND status = 'proposed' AND draft_id = ? AND thread_id = 'draft:' || draft_id`,
+  ).run(seen, id, draftId).changes > 0;
+}
+
+/** Closes a card or a sequence waiting to begin. With a revision, only if it is still at it:
+ *  a decision made on what it was doesn't close what it has become. */
+export function stopProposedSalesSequence(id: number, reason: string, revision?: number): boolean {
   return (
     db
       .prepare(
         `UPDATE sales_sequences
          SET status = 'stopped', stop_reason = ?, next_step_at = NULL, due_at = NULL,
              updated_at = CURRENT_TIMESTAMP
-         WHERE id = ? AND status = 'proposed'`,
+         WHERE id = ? AND status = 'proposed' AND (? IS NULL OR revision = ?)`,
       )
-      .run(reason, id).changes > 0
+      .run(reason, id, revision ?? null, revision ?? null).changes > 0
   );
 }
 

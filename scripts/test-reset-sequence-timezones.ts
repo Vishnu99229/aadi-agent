@@ -61,6 +61,7 @@ function enrol(input: {
   if (input.status !== "proposed") {
     assert(
       activateSalesSequence(row.id, {
+        revision: row.revision,
         nextStepAt: new Date().toISOString(),
         enrolledAt: new Date().toISOString(),
         manualFollowups: 0,
