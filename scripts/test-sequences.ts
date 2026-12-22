@@ -350,6 +350,11 @@ const gmailStub = {
       },
     },
     drafts: {
+      get: async ({ id }: { id: string }) => ({
+        data: { id, message: { id: `m-${id}`, payload: { headers: [
+          { name: "To", value: "Uma Rao <uma@uh.example>" }, { name: "Subject", value: "Draft pitch" },
+        ] } } },
+      }),
       send: async () => {
         mailCalls.push("drafts.send");
         return { data: { id: "never" } };
@@ -1156,8 +1161,8 @@ function tableSql(handle: Database.Database, name: string): string {
   assert(handle.pragma("foreign_keys", { simple: true }) === 1, "foreign keys are back on");
   assert(
     (handle.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_sales_%' ORDER BY name").all() as Array<{ name: string }>)
-      .map((row) => row.name).join(",") === "idx_sales_sequence_steps_sent_message,idx_sales_sequences_open_prospect",
-    "both indexes are back",
+      .map((row) => row.name).join(",") === "idx_sales_sequence_steps_sent_message,idx_sales_sequences_open_prospect,idx_sales_sequences_open_thread",
+    "the indexes are back, with one open sequence per thread",
   );
   let blocked = false;
   try {
@@ -1414,8 +1419,8 @@ assert(salesSequenceStepCap() === 9, "a fresh database allows 9 steps");
   pitch("t-cmd-old", "Rayyan <rayyan@rho2.example>", "Old pitch", 10);
   pitch("t-cmd-new", "Rayyan <rayyan@rho2.example>", "New pitch", 1, "Rajiv <rajiv@rho2.example>");
   const newest = await startSequenceFromTool("Rayyan", owner("start follow-ups for Rayyan"), api);
-  assert(newest === `Not started for rayyan@rho2.example ('New pitch'): ${EXCLUSION_LABELS.external_cc}.`, newest);
-  assert(!getSalesSequenceByThread("t-cmd-old") && !getSalesSequenceByThread("t-cmd-new"), "no thread was enrolled");
+  assert(newest.startsWith("Start card sent for Rayyan (rayyan@rho2.example)") && newest.includes("rajiv@rho2.example on Cc won't be copied"), newest);
+  assert(!getSalesSequenceByThread("t-cmd-old") && getSalesSequenceByThread("t-cmd-new")?.status === "proposed", "an outsider on Cc is left out, on a Start card only");
   for (const [threadId, to, label] of [
     ["t-cmd-partner", "Siobhan <siobhan@pinnacle.in>", "partner_or_self_domain"],
     ["t-cmd-colleague", "Tomasz <tomasz@tau2.example>, Sam <sam@epicode.in>", "colleague_on_email"],
@@ -1454,10 +1459,9 @@ assert(salesSequenceStepCap() === 9, "a fresh database allows 9 steps");
   setPendingActionTelegramMessage(draftCard.id, 7001);
   const unsentTurn = owner("put this email in a follow up sequence");
   bindRepliedMessageForTurn(1, unsentTurn.confirmation.messageId, 7001);
-  assert(
-    (await startSequenceFromTool("", unsentTurn, api, { source: "replied_email" })) === "Not started: that draft has not been sent.",
-    "an unsent draft enrols nothing",
-  );
+  const onDraft = await startSequenceFromTool("", unsentTurn, api, { source: "replied_email" });
+  assert(onDraft.startsWith("Start card sent for Uma Rao (uma@uh.example)"), onDraft);
+  assert(getSalesSequenceByThread("draft:d-unsent")?.status === "proposed", "an unsent draft gets a Start card and enrols nothing");
   pitch("t-sent-cmd", "Umaima <umaima@upsilon.example>", "Hello Umaima", 0);
   claimCommandSend({ key: "msg:1:150:umaima@upsilon.example", account: "work", threadId: null });
   recordCommandSendSent("msg:1:150:umaima@upsilon.example", "t-sent-cmd-m1");

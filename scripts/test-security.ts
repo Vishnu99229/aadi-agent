@@ -767,13 +767,14 @@ assert(
   for (const entry of [
     "export async function startSequenceFromTool(",
     "export async function offerFollowupsAfterCardSend(",
-    "export async function handleSequenceCommand(",
   ]) {
     const body = bodyOf(entry);
     assert(body.includes("runSequenceRequest(") || body.includes("carryOutSequenceDecision("), `${entry} uses the sequence executor`);
     assert(!body.includes("enrolProposed(") && !body.includes("activateSalesSequence("), `${entry} never enrols itself`);
   }
-  assert((sequencesSrc.match(/enrolProposed\(/g) ?? []).length === 3, "enrolProposed: defined, the Start tap, the executor");
+  assert((sequencesSrc.match(/enrolProposed\(/g) ?? []).length === 4, "enrolProposed: defined, the Start tap, the executor, an approved draft that went out");
+  assert(bodyOf("export async function startSentDraftSequences(").indexOf("if (!row.approved_at) continue;") <
+    bodyOf("export async function startSentDraftSequences(").indexOf("enrolProposed("), "a sent draft enrols only what his Start tap approved");
   assert(bodyOf("export async function handleSequenceCallback(").includes("enrolProposed("), "the Start tap enrols");
   assert(!/export\s+(?:async\s+)?function\s+enrolProposed/.test(sequencesSrc), "enrolProposed is not exported");
   assert((sequencesSrc.match(/activateSalesSequence\(/g) ?? []).length === 1, "sequences.ts activates in one place");

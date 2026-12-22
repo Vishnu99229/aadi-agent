@@ -27,6 +27,7 @@ import { inSendWindow, istDayStart } from "../sequence_rules.js";
 /** Refusals that say nothing about this prospect. The step just waits. */
 const HOLD_REASONS = new Set([
   "disabled",
+  "paused",
   "daily_cap",
   "spacing",
   "outside_window",
@@ -84,6 +85,9 @@ export interface SequenceSendGateInput {
         /** Every step row, his own included. Missing means the original 4. */
         total_steps?: number;
         cc_first_only?: number;
+        paused_at?: string | null;
+        /** He approved this partner address on a Start card. */
+        partner_ok?: number;
       }
     | undefined;
   /** The open sequence for this person, which must be this one. */
@@ -94,7 +98,7 @@ export interface SequenceSendGateInput {
         status: string;
         draft_text: string | null;
         sent_message_id: string | null;
-        /** Own-team Cc stored at Start. Only step 1 ever has one. */
+        /** Own-team Cc stored at Start, or by his later change. */
         cc?: string | null;
       }
     | undefined;
@@ -127,7 +131,7 @@ function sameAddresses(left: string[], right: string[]): boolean {
   return a.length === b.length && a.every((item, index) => item === b[index]);
 }
 
-/** Follow-up 1 may Cc exactly the own-team addresses stored at Start: epicode.in
+/** Aadi's first follow-up may Cc exactly the own-team addresses stored for it: epicode.in
  *  colleagues and his own addresses. Later steps require an explicit persisted
  *  setting and the same per-step stored addresses. */
 function ccAllowed(input: SequenceSendGateInput, enrolled: string): boolean {
@@ -138,7 +142,7 @@ function ccAllowed(input: SequenceSendGateInput, enrolled: string): boolean {
   }
   const addresses = addressesIn(given);
   if (
-    (input.stepNo !== 1 && input.sequence?.cc_first_only !== 0) ||
+    (input.stepNo !== (input.sequence?.manual_followups ?? 0) + 1 && input.sequence?.cc_first_only !== 0) ||
     addresses.length === 0 ||
     !sameAddresses(addresses, addressesIn(stored))
   ) {
@@ -176,6 +180,9 @@ export function evaluateSequenceSendGate(
   if (!sequence || sequence.account !== "work" || sequence.status !== "active") {
     return refuse("sequence_not_active");
   }
+  if (sequence.paused_at) {
+    return refuse("paused");
+  }
   if (input.threadId !== input.sequenceThreadId) {
     return refuse("wrong_thread");
   }
@@ -193,10 +200,12 @@ export function evaluateSequenceSendGate(
   if (recipients.length !== 1 || recipients[0] !== enrolled) {
     return refuse("recipient_mismatch");
   }
+  // His own colleagues never; a partner only when he approved that address on a Start card.
   if (
     isSelfEmail(enrolled) ||
     input.selfAddresses.has(enrolled) ||
-    domainInSet(domainOf(enrolled), input.blockedDomains)
+    domainInSet(domainOf(enrolled), new Set([OWN_DOMAIN])) ||
+    (domainInSet(domainOf(enrolled), input.blockedDomains) && sequence.partner_ok !== 1)
   ) {
     return refuse("blocked_recipient");
   }
@@ -330,7 +339,7 @@ export async function sendSequenceStep(
   ) {
     throw new SequenceSendRefusedError("cc_not_allowed");
   }
-  if (!claimSalesStepSending(params.sequenceId, params.stepNo, now.toISOString())) {
+  if (!claimSalesStepSending(params.sequenceId, params.stepNo, now.toISOString(), sequence?.revision)) {
     throw new SequenceSendRefusedError("step_not_ready");
   }
   const tag = `Sequence ${params.sequenceId} step ${params.stepNo}: provider=gmail`;

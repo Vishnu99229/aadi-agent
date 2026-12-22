@@ -820,7 +820,7 @@ assert(
   "quoted text can't mark do-not-contact",
 );
 assert(
-  classifyInbound(inbound({ body: "Our newsletter. Click to unsubscribe.", listUnsubscribe: true })) === "reply",
+  classifyInbound(inbound({ body: "Our newsletter. Click to unsubscribe.", listUnsubscribe: true })) === "bulk",
   "a bulk footer doesn't mark do-not-contact",
 );
 assert(topReplyText("New text\n\nOn Mon, X wrote:\n> old").trim() === "New text", "the top of a reply is kept");

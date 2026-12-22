@@ -200,6 +200,7 @@ export function emailCardAcknowledgement(
   line: string,
   draft?: DraftOutcomeRef,
   schedule?: { id: number; status: "held" | "scheduled" },
+  options: { shown?: false } = {},
 ): (messageId: number) => void {
   const journal = currentEmailTurn();
   const observation = operations.getStore();
@@ -212,7 +213,7 @@ export function emailCardAcknowledgement(
       ...(draft ? { draft } : {}),
       ...(schedule ? { scheduleId: schedule.id, scheduleCard: schedule.status } : {}),
       execution: scope ? { ...scope, resource: id } : executionForOutcome(id),
-      card: true,
+      card: true, ...(options.shown === false ? { unshown: true as const } : {}),
     };
     observation?.writes.push(outcome);
     if (journal) withEmailTurn(journal, () => addEmailOutcomes([outcome]));

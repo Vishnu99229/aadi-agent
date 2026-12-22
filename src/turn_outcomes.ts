@@ -91,6 +91,7 @@ const ACTION_WORDS: Readonly<Record<string, string>> = {
   add_sales_fact: "save the sales fact",
   remove_sales_fact: "remove the sales fact",
   start_sequence: "start the sequence",
+  change_sequence: "change the sequence",
   stop_sequence: "stop the sequence",
   set_sequence_timezone: "set the sequence time zone",
   prepare_build: "prepare the build",

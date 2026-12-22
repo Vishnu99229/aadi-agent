@@ -134,7 +134,16 @@ const SALES_SEQUENCES_BODY = `
     cc_first_only INTEGER NOT NULL DEFAULT 1 CHECK (cc_first_only IN (0, 1)),
     cta TEXT,
     command_key TEXT,
-    UNIQUE (account, thread_id)
+    plan_version INTEGER NOT NULL DEFAULT 1,
+    plan TEXT,
+    objective TEXT,
+    draft_id TEXT,
+    approved_at TEXT,
+    baseline_at TEXT,
+    paused_at TEXT,
+    due_at TEXT,
+    partner_ok INTEGER NOT NULL DEFAULT 0 CHECK (partner_ok IN (0, 1)),
+    revision INTEGER NOT NULL DEFAULT 0
 `;
 
 const SALES_SEQUENCE_STEPS_BODY = `
@@ -154,6 +163,9 @@ const SALES_SEQUENCE_STEPS_BODY = `
     waiting_ping_at TEXT,
     slot_lines TEXT,
     cc TEXT,
+    gap_days INTEGER,
+    brief TEXT,
+    fixed_text TEXT,
     PRIMARY KEY (sequence_id, step_no)
 `;
 
@@ -1110,9 +1122,31 @@ for (const [column, type] of [
   ["cc_first_only", "INTEGER NOT NULL DEFAULT 1 CHECK (cc_first_only IN (0, 1))"],
   ["cta", "TEXT"],
   ["command_key", "TEXT"],
+  // Campaigns (PR #96). plan_version 2 marks a row an older release can't carry out as he
+  // approved it: its due time is kept in due_at and next_step_at stays NULL, which every
+  // older release reads as paused, so after a rollback it waits instead of sending.
+  ["plan_version", "INTEGER NOT NULL DEFAULT 1"],
+  ["plan", "TEXT"],
+  ["objective", "TEXT"],
+  ["draft_id", "TEXT"],
+  ["approved_at", "TEXT"],
+  ["baseline_at", "TEXT"],
+  ["paused_at", "TEXT"],
+  ["due_at", "TEXT"],
+  ["partner_ok", "INTEGER NOT NULL DEFAULT 0 CHECK (partner_ok IN (0, 1))"],
+  ["revision", "INTEGER NOT NULL DEFAULT 0"],
 ] as const) {
   if (!tableHasColumn("sales_sequences", column)) {
     db.exec(`ALTER TABLE sales_sequences ADD COLUMN ${column} ${type}`);
+  }
+}
+for (const [column, type] of [
+  ["gap_days", "INTEGER"],
+  ["brief", "TEXT"],
+  ["fixed_text", "TEXT"],
+] as const) {
+  if (!tableHasColumn("sales_sequence_steps", column)) {
+    db.exec(`ALTER TABLE sales_sequence_steps ADD COLUMN ${column} ${type}`);
   }
 }
 // Which sent email an Aadi message was about, so "put this email in a follow-up
@@ -1124,6 +1158,8 @@ if (!tableHasColumn("command_sends", "telegram_message_id")) {
 
 const WIDE_SEQUENCES = "current_step BETWEEN 1 AND 9";
 const WIDE_STEPS = "step_no BETWEEN 1 AND 9";
+/** The old rule that a thread could hold one sequence ever. Now it holds one open one. */
+const THREAD_ONCE = "UNIQUE (account, thread_id)";
 
 function tableSqlOf(handle: Database.Database, name: string): string {
   return (
@@ -1140,10 +1176,10 @@ function columnsOf(handle: Database.Database, table: string): string[] {
 }
 
 /**
- * SQLite can't widen a CHECK, so an old database gets both sequence tables rebuilt
- * once, from the same definitions a new database uses. It runs in one transaction
+ * SQLite can't widen a CHECK or drop a UNIQUE, so an old database gets both sequence
+ * tables rebuilt once, from the same definitions a new database uses. It runs in one transaction
  * and checks counts and foreign keys before it commits. On any failure it rolls
- * back, logs one line and leaves the old tables, which cap a sequence at 4 steps.
+ * back, logs one line and leaves the old tables, with their old limits.
  * Startup never stops on it.
  */
 export function migrateSalesSequenceLimits(
@@ -1151,7 +1187,8 @@ export function migrateSalesSequenceLimits(
 ): "skipped" | "rebuilt" | "failed" {
   const sequencesSql = tableSqlOf(handle, "sales_sequences");
   const stepsSql = tableSqlOf(handle, "sales_sequence_steps");
-  if (!sequencesSql || !stepsSql || (sequencesSql.includes(WIDE_SEQUENCES) && stepsSql.includes(WIDE_STEPS))) {
+  const wide = sequencesSql.includes(WIDE_SEQUENCES) && stepsSql.includes(WIDE_STEPS);
+  if (!sequencesSql || !stepsSql || (wide && !sequencesSql.includes(THREAD_ONCE))) {
     return "skipped";
   }
   const foreignKeys = handle.pragma("foreign_keys", { simple: true }) as number;
@@ -1187,6 +1224,9 @@ export function migrateSalesSequenceLimits(
         CREATE UNIQUE INDEX idx_sales_sequences_open_prospect
           ON sales_sequences (prospect_key)
           WHERE status IN ('proposed', 'active');
+        CREATE UNIQUE INDEX idx_sales_sequences_open_thread
+          ON sales_sequences (account, thread_id)
+          WHERE status IN ('proposed', 'active');
         CREATE INDEX idx_sales_sequence_steps_sent_message
           ON sales_sequence_steps (sent_message_id);
       `);
@@ -1195,13 +1235,13 @@ export function migrateSalesSequenceLimits(
         throw new Error(`${broken.length} rows fail the foreign key check`);
       }
     })();
-    console.log("Sales sequences: tables rebuilt; up to 6 follow-ups allowed.");
+    console.log("Sales sequences: tables rebuilt; up to 6 follow-ups allowed, and a thread can be used again.");
     return "rebuilt";
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     const detail = error instanceof Error ? error.message.replace(/\s+/g, " ").slice(0, 160) : "";
     console.error(
-      `Sales sequence rebuild failed (${errorType}: ${detail}); rolled back, running on the old tables with follow-ups capped at 4.`,
+      `Sales sequence rebuild failed (${errorType}: ${detail}); rolled back, running on the old tables ${wide ? "where a thread can hold one sequence only" : "with follow-ups capped at 4"}.`,
     );
     return "failed";
   } finally {
@@ -1210,6 +1250,11 @@ export function migrateSalesSequenceLimits(
 }
 
 migrateSalesSequenceLimits();
+db.exec(`
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_sequences_open_thread
+    ON sales_sequences (account, thread_id)
+    WHERE status IN ('proposed', 'active');
+`);
 
 let stepCapForTests: number | undefined;
 
@@ -6311,6 +6356,31 @@ export interface SalesSequenceRecord {
   /** The owner message that enrolled it by command, so a second run of the same
    *  command reports it instead of enrolling again. */
   command_key: string | null;
+  /** 2: it uses something an older release can't carry out, so its due time is in due_at
+   *  and next_step_at stays NULL, which an older release reads as paused. */
+  plan_version: number;
+  /** What he approved beyond the columns above, as JSON (sequence_plan.ts). */
+  plan: string | null;
+  /** What the campaign is for, in his words. */
+  objective: string | null;
+  /** The unsent Gmail draft it was attached to. */
+  draft_id: string | null;
+  /** He tapped Start while that draft was unsent: it begins when the draft goes out. */
+  approved_at: string | null;
+  /** When the outreach it follows was sent. Replies are looked for from here on. */
+  baseline_at: string | null;
+  paused_at: string | null;
+  due_at: string | null;
+  /** He approved this partner address on a Start card. */
+  partner_ok: number;
+  /** Goes up whenever its settings change, so an email written or a card posted for the
+   *  earlier settings is never used. */
+  revision: number;
+}
+
+/** When the next follow-up is due, whichever column holds it. */
+export function salesSequenceDueAt(row: Pick<SalesSequenceRecord, "next_step_at" | "due_at">): string | null {
+  return row.next_step_at ?? row.due_at ?? null;
 }
 
 export interface SalesSequenceStepRecord {
@@ -6328,8 +6398,22 @@ export interface SalesSequenceStepRecord {
   blocked_at: string | null;
   waiting_ping_at: string | null;
   slot_lines: string | null;
-  /** Own-team Cc set at Start, on step 1 only. */
+  /** Own-team Cc for this follow-up, set at Start or by his later change. */
   cc: string | null;
+  /** Days after the email before it. Null uses the sequence's own gap. */
+  gap_days: number | null;
+  /** What he wants this follow-up to say. It is still written on the day. */
+  brief: string | null;
+  /** His exact wording, approved on the Start card and sent as it is. */
+  fixed_text: string | null;
+}
+
+/** One of Aadi's follow-ups as it is to be stored when a sequence starts. */
+export interface SalesStepPlan {
+  gapDays: number | null;
+  brief: string | null;
+  text: string | null;
+  cc: readonly string[];
 }
 
 export interface SalesPitchScanRecord {
@@ -6358,11 +6442,13 @@ export function getSalesSequenceByCommandKey(
     .get(key) as SalesSequenceRecord | undefined;
 }
 
+/** The thread's open sequence, else its newest ended one. */
 export function getSalesSequenceByThread(
   threadId: string,
 ): SalesSequenceRecord | undefined {
   return db
-    .prepare(`SELECT * FROM sales_sequences WHERE account = 'work' AND thread_id = ?`)
+    .prepare(`SELECT * FROM sales_sequences WHERE account = 'work' AND thread_id = ?
+              ORDER BY status IN ('proposed', 'active') DESC, id DESC LIMIT 1`)
     .get(threadId) as SalesSequenceRecord | undefined;
 }
 
@@ -6388,8 +6474,9 @@ export function listSalesSequenceSteps(
     .all(sequenceId) as SalesSequenceStepRecord[];
 }
 
-/** The partial unique index makes a second open row for a person, or any second
- *  row for a thread, a no-op: the caller gets undefined and sends no card. */
+/** The partial unique indexes make a second open row for a person or a thread a no-op:
+ *  the caller gets undefined and sends no card. A card he never tapped gives way to his
+ *  new request for the same person; anything he approved never does. */
 export function createProposedSalesSequence(input: {
   threadId: string;
   prospectEmail: string;
@@ -6403,32 +6490,55 @@ export function createProposedSalesSequence(input: {
   manualFollowups: number;
   classifierConfidence: number | null;
   classifierReason: string | null;
+  /** The unsent draft it waits for. */
+  draftId?: string;
+  /** He asked for this himself, so an earlier untapped card for the same person closes. */
+  replaceUntapped?: boolean;
 }): SalesSequenceRecord | undefined {
-  const result = db
-    .prepare(
-      `INSERT OR IGNORE INTO sales_sequences (
-         thread_id, prospect_email, prospect_domain, prospect_key, prospect_name,
-         prospect_company, subject, original_message_id, original_sent_at,
-         manual_followups, status, classifier_confidence, classifier_reason
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'proposed', ?, ?)`,
-    )
-    .run(
-      input.threadId,
-      input.prospectEmail.trim().toLowerCase(),
-      input.prospectDomain.trim().toLowerCase(),
-      input.prospectKey.trim().toLowerCase(),
-      input.prospectName,
-      input.prospectCompany,
-      input.subject,
-      input.originalMessageId,
-      input.originalSentAt,
-      input.manualFollowups,
-      input.classifierConfidence,
-      input.classifierReason,
-    );
-  return result.changes > 0
-    ? getSalesSequence(Number(result.lastInsertRowid))
-    : undefined;
+  const create = (): SalesSequenceRecord | undefined => {
+    const result = db
+      .prepare(
+        `INSERT OR IGNORE INTO sales_sequences (
+           thread_id, prospect_email, prospect_domain, prospect_key, prospect_name,
+           prospect_company, subject, original_message_id, original_sent_at,
+           manual_followups, status, classifier_confidence, classifier_reason, draft_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'proposed', ?, ?, ?)`,
+      )
+      .run(
+        input.threadId,
+        input.prospectEmail.trim().toLowerCase(),
+        input.prospectDomain.trim().toLowerCase(),
+        input.prospectKey.trim().toLowerCase(),
+        input.prospectName,
+        input.prospectCompany,
+        input.subject,
+        input.originalMessageId,
+        input.originalSentAt,
+        input.manualFollowups,
+        input.classifierConfidence,
+        input.classifierReason,
+        input.draftId ?? null,
+      );
+    return result.changes > 0 ? getSalesSequence(Number(result.lastInsertRowid)) : undefined;
+  };
+  if (!input.replaceUntapped) return create();
+  // Both or neither: the earlier card stays if the new row can't be made.
+  let created: SalesSequenceRecord | undefined;
+  const notCreated = new Error("not created");
+  try {
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE sales_sequences
+         SET status = 'stopped', stop_reason = 'replaced', updated_at = CURRENT_TIMESTAMP
+         WHERE prospect_key = ? AND status = 'proposed' AND approved_at IS NULL`,
+      ).run(input.prospectKey.trim().toLowerCase());
+      created = create();
+      if (!created) throw notCreated;
+    })();
+  } catch (error) {
+    if (error !== notCreated) throw error;
+  }
+  return created;
 }
 
 export function setSalesSequenceCardMessage(id: number, messageId: number): void {
@@ -6468,10 +6578,16 @@ export function activateSalesSequence(
     nextStepAt: string;
     enrolledAt: string;
     manualFollowups: number;
-    /** His own team from the pitch's Cc. Kept on step 1 only when step 1 is a
-     *  sequence send; every later step has no Cc. */
+    /** His own team from the pitch's Cc, for step 1. Ignored when steps is given. */
     stepOneCc?: readonly string[];
+    /** Aadi's follow-ups in order, with their own gap, content and Cc. */
+    steps?: readonly SalesStepPlan[];
+    planVersion?: 1 | 2;
+    plan?: string | null;
+    /** The outreach it follows, as read from the live thread at this moment. */
+    baseline?: { messageId: string; sentAt: string; subject: string };
     ccFirstOnly?: boolean;
+    objective?: string | null;
     /** Follow-ups Aadi sends, on top of the ones he sent himself. Omitted for a
      *  Start tap, which keeps 4 steps in all. */
     followups?: number;
@@ -6494,20 +6610,31 @@ export function activateSalesSequence(
       .prepare(
         `UPDATE sales_sequences
          SET status = 'active', stop_reason = NULL, enrolled_at = ?,
-             next_step_at = ?, current_step = ?, manual_followups = ?,
-             total_steps = ?, step_days = ?, cc_first_only = ?, cta = ?, command_key = ?,
+             next_step_at = ?, due_at = ?, plan_version = ?, plan = COALESCE(?, plan),
+             baseline_at = ?, original_message_id = COALESCE(?, original_message_id),
+             original_sent_at = COALESCE(?, original_sent_at), subject = COALESCE(?, subject),
+             paused_at = NULL, current_step = ?, manual_followups = ?,
+             total_steps = ?, step_days = ?, cc_first_only = ?, cta = ?, objective = ?, command_key = ?,
              updated_at = CURRENT_TIMESTAMP
          WHERE id = ? AND status = 'proposed'`,
       )
       .run(
         input.enrolledAt,
-        input.nextStepAt,
+        input.planVersion === 2 ? null : input.nextStepAt,
+        input.planVersion === 2 ? input.nextStepAt : null,
+        input.planVersion ?? 1,
+        input.plan ?? null,
+        input.baseline?.sentAt ?? null,
+        input.baseline?.messageId ?? null,
+        input.baseline?.sentAt ?? null,
+        input.baseline?.subject ?? null,
         input.manualFollowups + 1,
         input.manualFollowups,
         total,
         input.stepDays ?? null,
         input.ccFirstOnly === false ? 0 : 1,
         input.cta ?? null,
+        input.objective ?? null,
         input.commandKey ?? null,
         id,
       );
@@ -6515,19 +6642,27 @@ export function activateSalesSequence(
       return false;
     }
     const insertStep = db.prepare(
-      `INSERT INTO sales_sequence_steps (sequence_id, step_no, scheduled_at, status, reason, cc)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO sales_sequence_steps
+         (sequence_id, step_no, scheduled_at, status, reason, cc, gap_days, brief, fixed_text)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const stepOneCc = (input.stepOneCc ?? []).join(", ");
     for (let step = 1; step <= total; step += 1) {
       const manual = step <= input.manualFollowups;
+      const planned = manual ? undefined : input.steps?.[step - input.manualFollowups - 1];
+      const cc = input.steps
+        ? (planned?.cc ?? []).join(", ")
+        : !manual && (step === 1 || input.ccFirstOnly === false) ? stepOneCc : "";
       insertStep.run(
         id,
         step,
         step === input.manualFollowups + 1 ? input.nextStepAt : null,
         manual ? "skipped" : "planned",
         manual ? "manual_followup" : null,
-        !manual && (step === 1 || input.ccFirstOnly === false) && stepOneCc ? stepOneCc : null,
+        cc || null,
+        planned?.gapDays ?? null,
+        planned?.brief ?? null,
+        planned?.text ?? null,
       );
     }
     return true;
@@ -6546,6 +6681,12 @@ export function setProposedSalesSequenceSettings(
     /** The follow-ups he has sent himself as of this card, so total minus this is
      *  exactly the number the card offered. Omitted: leave as stored. */
     manualFollowups?: number;
+    planVersion?: 1 | 2;
+    plan?: string | null;
+    objective?: string | null;
+    partnerOk?: boolean;
+    /** The draft it waits for, or null for an email already sent. */
+    draftId?: string | null;
   },
 ): boolean {
   return (
@@ -6553,11 +6694,69 @@ export function setProposedSalesSequenceSettings(
       .prepare(
         `UPDATE sales_sequences
          SET total_steps = ?, step_days = ?, cc_first_only = ?, cta = ?, command_key = ?,
-             manual_followups = COALESCE(?, manual_followups), updated_at = CURRENT_TIMESTAMP
+             manual_followups = COALESCE(?, manual_followups), plan_version = ?, plan = ?,
+             objective = ?, partner_ok = ?, draft_id = ?, approved_at = NULL,
+             revision = revision + 1, updated_at = CURRENT_TIMESTAMP
          WHERE id = ? AND status = 'proposed'`,
       )
-      .run(input.totalSteps, input.stepDays, input.ccFirstOnly === false ? 0 : 1, input.cta, input.commandKey, input.manualFollowups ?? null, id).changes > 0
+      .run(
+        input.totalSteps, input.stepDays, input.ccFirstOnly === false ? 0 : 1, input.cta, input.commandKey,
+        input.manualFollowups ?? null, input.planVersion ?? 1, input.plan ?? null, input.objective ?? null,
+        input.partnerOk ? 1 : 0, input.draftId ?? null, id,
+      ).changes > 0
   );
+}
+
+/** His Start tap while the draft is unsent. The revision is the card's, so an older card
+ *  can't approve newer settings. */
+export function approveWaitingSalesSequence(id: number, revision: number, approvedAt: string): boolean {
+  return db.prepare(
+    `UPDATE sales_sequences SET approved_at = ?, updated_at = CURRENT_TIMESTAMP
+     WHERE id = ? AND status = 'proposed' AND draft_id IS NOT NULL AND approved_at IS NULL AND revision = ?`,
+  ).run(approvedAt, id, revision).changes > 0;
+}
+
+/** A sequence attached to a draft holds this in place of a thread until the email goes out. */
+export function draftThreadId(draftId: string): string {
+  return `draft:${draftId}`;
+}
+
+/** Sequences attached to a draft: those whose email hasn't been seen to go out, and those he
+ *  approved that haven't begun. */
+export function listDraftSalesSequences(): SalesSequenceRecord[] {
+  return db.prepare(
+    `SELECT * FROM sales_sequences
+     WHERE status = 'proposed' AND draft_id IS NOT NULL
+       AND (approved_at IS NOT NULL OR thread_id = 'draft:' || draft_id)
+     ORDER BY id`,
+  ).all() as SalesSequenceRecord[];
+}
+
+/** His work drafts still waiting on a Send card, newest first. */
+export function listPendingWorkDrafts(): PendingAction[] {
+  return db.prepare(
+    `SELECT ${PENDING_ACTION_COLUMNS} FROM pending_actions
+     WHERE type = 'send_draft' AND status = 'pending' AND google_account = 'work' AND draft_id IS NOT NULL
+     ORDER BY id DESC`,
+  ).all() as PendingAction[];
+}
+
+/** The draft went out: the sequence now follows that sent email. False when another open
+ *  sequence already holds the thread. */
+export function bindSalesSequenceToSentEmail(
+  id: number,
+  sent: { threadId: string; messageId: string; sentAt: string; subject: string },
+): boolean {
+  try {
+    return db.prepare(
+      `UPDATE sales_sequences
+       SET thread_id = ?, original_message_id = ?, original_sent_at = ?, subject = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND status = 'proposed'`,
+    ).run(sent.threadId, sent.messageId, sent.sentAt, sent.subject, id).changes > 0;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && String(error.code).startsWith("SQLITE_CONSTRAINT")) return false;
+    throw error;
+  }
 }
 
 export function stopProposedSalesSequence(id: number, reason: string): boolean {
@@ -6565,7 +6764,7 @@ export function stopProposedSalesSequence(id: number, reason: string): boolean {
     db
       .prepare(
         `UPDATE sales_sequences
-         SET status = 'stopped', stop_reason = ?, next_step_at = NULL,
+         SET status = 'stopped', stop_reason = ?, next_step_at = NULL, due_at = NULL,
              updated_at = CURRENT_TIMESTAMP
          WHERE id = ? AND status = 'proposed'`,
       )
@@ -6637,17 +6836,20 @@ export function setSalesSequenceOriginalAsk(
   ).run(ask, id);
 }
 
-/** The written follow-up. The step stays planned until it is sent. */
+/** The written follow-up. The step stays planned until it is sent. False when his
+ *  settings changed while it was being written: that text is dropped. */
 export function setSalesStepPrepared(
   sequenceId: number,
   stepNo: number,
   draftText: string,
-): void {
-  db.prepare(
+  revision?: number,
+): boolean {
+  return db.prepare(
     `UPDATE sales_sequence_steps
      SET draft_text = ?, reason = NULL
-     WHERE sequence_id = ? AND step_no = ? AND status = 'planned'`,
-  ).run(draftText, sequenceId, stepNo);
+     WHERE sequence_id = ? AND step_no = ? AND status = 'planned'
+       AND (? IS NULL OR EXISTS (SELECT 1 FROM sales_sequences WHERE id = ? AND revision = ?))`,
+  ).run(draftText, sequenceId, stepNo, revision ?? null, sequenceId, revision ?? null).changes > 0;
 }
 
 function advanceSalesSequenceAfterSend(
@@ -6664,35 +6866,45 @@ function advanceSalesSequenceAfterSend(
   if (sequence?.status !== "active") {
     return;
   }
-  // His own gap, when he set one by command.
-  const gapDays = sequence.step_days ?? stepDays;
   const next = db
     .prepare(
-      `SELECT step_no FROM sales_sequence_steps
+      `SELECT step_no, gap_days FROM sales_sequence_steps
        WHERE sequence_id = ? AND status = 'planned'
        ORDER BY step_no LIMIT 1`,
     )
-    .get(sequenceId) as { step_no: number } | undefined;
+    .get(sequenceId) as { step_no: number; gap_days: number | null } | undefined;
   if (!next) {
     db.prepare(
       `UPDATE sales_sequences
-       SET status = 'completed', next_step_at = NULL, updated_at = CURRENT_TIMESTAMP
+       SET status = 'completed', next_step_at = NULL, due_at = NULL, updated_at = CURRENT_TIMESTAMP
        WHERE id = ?`,
     ).run(sequenceId);
     return;
   }
+  // This follow-up's own gap, else the one he set for the sequence.
+  const gapDays = next.gap_days ?? sequence.step_days ?? stepDays;
   const nextAt = new Date(
     new Date(sentAt).getTime() + gapDays * 24 * 60 * 60 * 1000,
   ).toISOString();
   db.prepare(
-    `UPDATE sales_sequence_steps SET scheduled_at = ?
-     WHERE sequence_id = ? AND step_no = ?`,
-  ).run(nextAt, sequenceId, next.step_no);
+    `UPDATE sales_sequences SET current_step = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+  ).run(next.step_no, sequenceId);
+  setSalesSequenceDue(sequenceId, nextAt);
+}
+
+/** Sets when the current step is due, in the column its plan version uses. */
+function setSalesSequenceDue(sequenceId: number, at: string): void {
   db.prepare(
     `UPDATE sales_sequences
-     SET current_step = ?, next_step_at = ?, updated_at = CURRENT_TIMESTAMP
+     SET next_step_at = CASE WHEN plan_version = 2 THEN NULL ELSE ? END,
+         due_at = CASE WHEN plan_version = 2 THEN ? ELSE NULL END,
+         updated_at = CURRENT_TIMESTAMP
      WHERE id = ?`,
-  ).run(next.step_no, nextAt, sequenceId);
+  ).run(at, at, sequenceId);
+  db.prepare(
+    `UPDATE sales_sequence_steps SET scheduled_at = ?
+     WHERE sequence_id = ? AND step_no = (SELECT current_step FROM sales_sequences WHERE id = ?)`,
+  ).run(at, sequenceId, sequenceId);
 }
 
 /** Records one sent step and moves the sequence on. */
@@ -6717,9 +6929,107 @@ export function listActiveSalesSequences(): SalesSequenceRecord[] {
   return db
     .prepare(
       `SELECT * FROM sales_sequences WHERE status = 'active'
-       ORDER BY next_step_at IS NULL, next_step_at, id`,
+       ORDER BY COALESCE(next_step_at, due_at) IS NULL, COALESCE(next_step_at, due_at), id`,
     )
     .all() as SalesSequenceRecord[];
+}
+
+/** Every sequence he can still change or cancel: running, paused, waiting for its draft,
+ *  or on a Start card he hasn't tapped. */
+export function listOpenSalesSequences(): SalesSequenceRecord[] {
+  return db.prepare(
+    `SELECT * FROM sales_sequences WHERE status IN ('active', 'proposed') ORDER BY status, id`,
+  ).all() as SalesSequenceRecord[];
+}
+
+/** Nothing goes out until he resumes it. The due time moves to due_at, so an older release
+ *  holds it as well. */
+export function pauseSalesSequence(id: number, pausedAt: string): boolean {
+  return db.prepare(
+    `UPDATE sales_sequences
+     SET paused_at = ?, plan_version = 2, due_at = COALESCE(next_step_at, due_at), next_step_at = NULL,
+         updated_at = CURRENT_TIMESTAMP
+     WHERE id = ? AND status = 'active' AND paused_at IS NULL`,
+  ).run(pausedAt, id).changes > 0;
+}
+
+/** Carries on from the same step. A step that came due meanwhile is due now. */
+export function resumeSalesSequence(id: number, now: string): boolean {
+  return db.transaction(() => {
+    const resumed = db.prepare(
+      `UPDATE sales_sequences SET paused_at = NULL, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND status = 'active' AND paused_at IS NOT NULL`,
+    ).run(id).changes > 0;
+    const row = resumed ? getSalesSequence(id) : undefined;
+    const due = row ? salesSequenceDueAt(row) : null;
+    if (row && (!due || due < now)) setSalesSequenceDue(id, now);
+    return resumed;
+  })();
+}
+
+/** His tap on the card showing new exact wording: it may go out, and the sequence carries
+ *  on. The revision is the card's, so an older card can't approve newer wording. */
+export function approveSalesSequenceWording(id: number, revision: number, plan: string, now: string): boolean {
+  return db.transaction(() => {
+    const approved = db.prepare(
+      `UPDATE sales_sequences SET plan = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND status = 'active' AND revision = ?`,
+    ).run(plan, id, revision).changes > 0;
+    if (approved) resumeSalesSequence(id, now);
+    return approved;
+  })();
+}
+
+/** His change to a running sequence, applied to follow-ups that haven't gone out. Refused
+ *  (false) when a step is being sent or the sequence changed since it was read. */
+export function changeActiveSalesSequence(
+  id: number,
+  input: {
+    revision: number;
+    /** Every follow-up still to come, by step number. Later planned steps are dropped. */
+    steps: ReadonlyMap<number, SalesStepPlan>;
+    stepDays: number | null;
+    cta: string | null;
+    objective: string | null;
+    ccFirstOnly: boolean;
+    plan: string;
+    /** New due time of the current step, when its gap changed. */
+    dueAt?: string;
+    /** Set when the change waits for his tap: nothing goes out until then. */
+    pausedAt?: string;
+  },
+): boolean {
+  const last = Math.max(...input.steps.keys());
+  if (!Number.isInteger(last) || last > salesSequenceStepCap()) return false;
+  return db.transaction(() => {
+    const updated = db.prepare(
+      `UPDATE sales_sequences
+       SET total_steps = ?, step_days = ?, cta = ?, objective = ?, cc_first_only = ?, plan = ?, plan_version = 2,
+           due_at = COALESCE(next_step_at, due_at), next_step_at = NULL,
+           paused_at = COALESCE(paused_at, ?), revision = revision + 1, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND status = 'active' AND revision = ?
+         AND NOT EXISTS (SELECT 1 FROM sales_sequence_steps WHERE sequence_id = ? AND status = 'sending')`,
+    ).run(last, input.stepDays, input.cta, input.objective, input.ccFirstOnly ? 1 : 0, input.plan, input.pausedAt ?? null, id, input.revision, id);
+    if (updated.changes === 0) return false;
+    // Dropped rows stay, as the record of what he removed.
+    db.prepare(
+      `UPDATE sales_sequence_steps SET status = 'skipped', reason = 'owner_change', scheduled_at = NULL, draft_text = NULL
+       WHERE sequence_id = ? AND status = 'planned' AND step_no > ?`,
+    ).run(id, last);
+    const store = db.prepare(
+      `INSERT INTO sales_sequence_steps (sequence_id, step_no, status, cc, gap_days, brief, fixed_text)
+       VALUES (?, ?, 'planned', ?, ?, ?, ?)
+       ON CONFLICT(sequence_id, step_no) DO UPDATE SET
+         status = 'planned', reason = NULL, draft_text = NULL,
+         cc = excluded.cc, gap_days = excluded.gap_days, brief = excluded.brief, fixed_text = excluded.fixed_text
+       WHERE status = 'planned' OR reason = 'owner_change'`,
+    );
+    for (const [stepNo, step] of input.steps) {
+      store.run(id, stepNo, step.cc.join(", ") || null, step.gapDays, step.brief, step.text);
+    }
+    if (input.dueAt) setSalesSequenceDue(id, input.dueAt);
+    return true;
+  })();
 }
 
 export function setSalesSequenceTimezone(id: number, timezone: string, source: string): void {
@@ -6772,6 +7082,8 @@ export function claimSalesStepSending(
   sequenceId: number,
   stepNo: number,
   claimedAt: string,
+  /** The settings the email was written for. Changed since: no claim. */
+  revision?: number,
 ): boolean {
   return (
     db
@@ -6782,10 +7094,11 @@ export function claimSalesStepSending(
            AND sent_message_id IS NULL
            AND EXISTS (
              SELECT 1 FROM sales_sequences
-             WHERE id = ? AND status = 'active' AND current_step = ?
+             WHERE id = ? AND status = 'active' AND current_step = ? AND paused_at IS NULL
+               AND (? IS NULL OR revision = ?)
            )`,
       )
-      .run(claimedAt, sequenceId, stepNo, sequenceId, stepNo).changes > 0
+      .run(claimedAt, sequenceId, stepNo, sequenceId, stepNo, revision ?? null, revision ?? null).changes > 0
   );
 }
 
@@ -6804,7 +7117,7 @@ export function stopActiveSalesSequence(id: number, reason: string): boolean {
     db
       .prepare(
         `UPDATE sales_sequences
-         SET status = 'stopped', stop_reason = ?, next_step_at = NULL,
+         SET status = 'stopped', stop_reason = ?, next_step_at = NULL, due_at = NULL,
              updated_at = CURRENT_TIMESTAMP
          WHERE id = ? AND status = 'active'`,
       )
@@ -6839,24 +7152,11 @@ export function recoverSalesStepSent(input: {
 /** Moves the next step later, never earlier. A paused sequence stays paused. */
 export function postponeSalesSequence(id: number, nextAt: string): boolean {
   return db.transaction(() => {
-    const moved =
-      db
-        .prepare(
-          `UPDATE sales_sequences
-           SET next_step_at = ?, updated_at = CURRENT_TIMESTAMP
-           WHERE id = ? AND status = 'active' AND next_step_at IS NOT NULL
-             AND next_step_at < ?`,
-        )
-        .run(nextAt, id, nextAt).changes > 0;
-    if (moved) {
-      db.prepare(
-        `UPDATE sales_sequence_steps SET scheduled_at = ?
-         WHERE sequence_id = ? AND step_no = (
-           SELECT current_step FROM sales_sequences WHERE id = ?
-         )`,
-      ).run(nextAt, id, id);
-    }
-    return moved;
+    const row = getSalesSequence(id);
+    const due = row?.status === "active" ? salesSequenceDueAt(row) : null;
+    if (!due || due >= nextAt) return false;
+    setSalesSequenceDue(id, nextAt);
+    return true;
   })();
 }
 

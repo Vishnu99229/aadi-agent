@@ -125,7 +125,7 @@ function openItemsFor(account: AccountRecord): OpenItemLine[] {
       const who = sequence.prospect_name.trim() || sequence.prospect_email;
       items.push({
         kind: "sequence",
-        text: `${who} <${sequence.prospect_email}>, step ${sequence.current_step} of 4 ('${sequence.subject}')`,
+        text: `${who} <${sequence.prospect_email}>, step ${sequence.current_step} of ${sequence.total_steps} ('${sequence.subject}')`,
       });
     }
   }

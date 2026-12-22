@@ -14,11 +14,15 @@ import {
   isSalesSequenceSentMessage,
   lastSalesSendAt,
   listActiveSalesSequences,
+  listDraftSalesSequences,
+  listOpenSalesSequences,
   listSalesSequenceSteps,
   postponeSalesSequence,
   recoverSalesStepSent,
+  salesSequenceDueAt,
   setSalesSequenceTimezone,
   stopActiveSalesSequence,
+  stopProposedSalesSequence,
   type SalesSequenceRecord,
 } from "./db.js";
 import { parseAddressList } from "./mail_helpers.js";
@@ -72,10 +76,12 @@ import {
   zoneLabel,
 } from "./sequence_timezone.js";
 import { prepareSequenceStep } from "./sequence_writer.js";
-import { ownAddressOf, workGmail } from "./sequences.js";
+import { planFacts } from "./sequence_plan.js";
+import { inboundFactOf, ownAddressOf, startSentDraftSequences, workGmail } from "./sequences.js";
 import { assertTestSeam } from "./test_seam.js";
 import type { ToolTurn } from "./tools/index.js";
-import { confirmAction, toolOutcome } from "./receipt.js";
+import { recordEmailOutcome } from "./email_outcomes.js";
+import { NOT_SHOWN_TO_HIM, toolOutcome } from "./receipt.js";
 
 const TICK_INTERVAL_MS = 5 * 60 * 1000;
 const TICK_TIMEOUT_MS = 10 * 60 * 1000;
@@ -100,7 +106,7 @@ export function setSequenceRunnerTestHooks(hooks: {
   calendarEventsHook = hooks.calendarEvents;
 }
 
-function displayName(row: { prospect_name: string; prospect_email: string }): string {
+export function displayName(row: { prospect_name: string; prospect_email: string }): string {
   return row.prospect_name.trim() || row.prospect_email;
 }
 
@@ -116,7 +122,9 @@ function zoneLine(row: SalesSequenceRecord): string {
 }
 
 async function stopSequence(row: SalesSequenceRecord, reason: string): Promise<boolean> {
-  const stopped = stopActiveSalesSequence(row.id, reason);
+  const stopped = row.status === "proposed"
+    ? stopProposedSalesSequence(row.id, reason)
+    : stopActiveSalesSequence(row.id, reason);
   if (stopped) {
     console.log(`Sequence ${row.id}: status -> stopped reason=${reason}`);
   }
@@ -155,30 +163,16 @@ async function inboundSince(
       format: "full",
     });
     const labels = message.labelIds ?? [];
-    const at = Number(message.internalDate ?? 0);
-    const from = senderOf(message);
+    const fact = inboundFactOf(message, message.payload ? plainTextBody(message.payload) : "");
     if (
       labels.includes("DRAFT") ||
       labels.includes("SENT") ||
-      at < sinceMs ||
-      !matchesProspect(from, row.prospect_email, PERSONAL_DOMAINS)
+      fact.at < sinceMs ||
+      !matchesProspect(fact.from, row.prospect_email, PERSONAL_DOMAINS)
     ) {
       continue;
     }
-    facts.push({
-      id,
-      threadId: message.threadId ?? "",
-      from,
-      subject: messageHeader(message, "Subject"),
-      autoSubmitted: messageHeader(message, "Auto-Submitted"),
-      autoReplyHeader:
-        messageHeader(message, "X-Autoreply") !== "" ||
-        messageHeader(message, "X-Autorespond") !== "",
-      precedence: messageHeader(message, "Precedence"),
-      listUnsubscribe: messageHeader(message, "List-Unsubscribe") !== "",
-      body: message.payload ? plainTextBody(message.payload) : "",
-      at,
-    });
+    facts.push({ ...fact, id });
   }
   return facts;
 }
@@ -206,8 +200,9 @@ async function bouncedSince(
   return false;
 }
 
-/** His own mail to them since enrolment. A message recorded against a step, even
- *  one he approved from a blocked card, is the sequence's and doesn't count. */
+/** His own mail to them since enrolment, or to their company on this thread. Another email
+ *  to a colleague of theirs leaves this sequence alone. A message recorded against a step,
+ *  even one he approved from a blocked card, is the sequence's and doesn't count. */
 async function ownSendsSince(
   gmail: gmail_v1.Gmail,
   row: SalesSequenceRecord,
@@ -235,11 +230,9 @@ async function ownSendsSince(
     const recipients = ["To", "Cc", "Bcc"].flatMap((name) =>
       parseAddressList(messageHeader(message, name)).map((item) => item.email),
     );
-    if (
-      message.labelIds?.includes("DRAFT") ||
-      at < sinceMs ||
-      !recipients.some((email) => matchesProspect(email, row.prospect_email, PERSONAL_DOMAINS))
-    ) {
+    const theirs = recipients.includes(row.prospect_email) || (message.threadId === row.thread_id &&
+      recipients.some((email) => matchesProspect(email, row.prospect_email, PERSONAL_DOMAINS)));
+    if (message.labelIds?.includes("DRAFT") || at < sinceMs || !theirs) {
       continue;
     }
     facts.push({ id, threadId: message.threadId ?? "", at });
@@ -301,7 +294,14 @@ async function calendarHasProspect(
   );
 }
 
+/** A partner or an account, unless he approved that very address on a Start card. */
 function isBlockedParty(row: SalesSequenceRecord): boolean {
+  if (domainInSet(row.prospect_domain, new Set([OWN_DOMAIN]))) {
+    return true;
+  }
+  if (row.partner_ok === 1) {
+    return false;
+  }
   if (domainInSet(row.prospect_domain, blockedAutoSendDomains())) {
     return true;
   }
@@ -320,11 +320,13 @@ export async function gatherStopFacts(
   now: Date,
 ): Promise<StopFacts> {
   const sinceMs = new Date(row.enrolled_at ?? row.original_sent_at).getTime();
+  // What they do counts from the email it follows, not from when follow-ups began.
+  const theirsSinceMs = row.baseline_at ? new Date(row.baseline_at).getTime() : sinceMs;
   const steps = listSalesSequenceSteps(row.id);
   const claimed = steps.find((step) => step.status === "sending");
   const [inbound, bounced, ownSends, colleagueOnThread, onCalendar] = [
-    await inboundSince(gmail, row, sinceMs),
-    await bouncedSince(gmail, row, sinceMs),
+    await inboundSince(gmail, row, theirsSinceMs),
+    await bouncedSince(gmail, row, theirsSinceMs),
     await ownSendsSince(gmail, row, sinceMs),
     await colleagueWroteOnThread(gmail, row, sinceMs),
     await calendarHasProspect(account, row.prospect_email, new Date(sinceMs).toISOString()),
@@ -454,6 +456,11 @@ export async function liveThreadFacts(
   };
 }
 
+/** Still running, with the settings its next email was written for. */
+function sameToSend(row: SalesSequenceRecord | undefined, revision: number): boolean {
+  return row?.status === "active" && !row.paused_at && row.revision === revision;
+}
+
 function capOrSpacingHolds(now: Date): boolean {
   if (countSalesSendsSince(istDayStart(now).toISOString()) >= config.sequenceDailySendCap) {
     return true;
@@ -485,6 +492,9 @@ export async function runSequenceTick(
   }
   const { account, gmail } = await workGmail();
   const fromAddress = await ownAddressOf(gmail);
+  for (const notice of await startSentDraftSequences(gmail, now)) {
+    await tellOwner(api, notice);
+  }
 
   const failedScan = new Set<number>();
   for (const row of listActiveSalesSequences()) {
@@ -512,10 +522,12 @@ export async function runSequenceTick(
     if (prepares >= MAX_PREPARES_PER_TICK || !externalWritesOpen()) {
       break;
     }
+    const due = salesSequenceDueAt(listed);
     if (
       failedScan.has(listed.id) ||
-      !listed.next_step_at ||
-      new Date(listed.next_step_at).getTime() > now.getTime()
+      listed.paused_at ||
+      !due ||
+      new Date(due).getTime() > now.getTime()
     ) {
       continue;
     }
@@ -549,7 +561,7 @@ export async function runSequenceTick(
     }
     try {
       const fresh = getSalesSequence(row.id);
-      if (!fresh || fresh.status !== "active") {
+      if (!fresh || !sameToSend(fresh, prepared.revision)) {
         continue;
       }
       const check = await applyStopRules(api, gmail, account, fresh, now);
@@ -592,6 +604,11 @@ export async function runSequenceTick(
     } catch (error) {
       if (error instanceof SequenceSendRefusedError) {
         console.log(`Sequence ${row.id}: send refused reason=${error.reason}`);
+        // He paused, changed or stopped it while the email was being checked: his word
+        // stands, and the next tick reads it afresh.
+        if (!sameToSend(getSalesSequence(row.id), prepared.revision)) {
+          continue;
+        }
         if (error.hold) {
           break;
         }
@@ -642,23 +659,36 @@ function totalSteps(row: SalesSequenceRecord): number {
   return row.total_steps ?? SEQUENCE_STEPS;
 }
 
-function progress(row: SalesSequenceRecord): string {
+export function progress(row: SalesSequenceRecord): string {
+  if (row.status === "proposed") {
+    return row.approved_at ? "approved, waiting for its draft to go out" : "not started, on a Start card";
+  }
   return `${row.manual_followups + row.steps_sent} of ${totalSteps(row)} follow-ups sent`;
 }
 
-/** The owner's stop, typed or spoken. The tool result is exactly what was stopped. */
+/** One line per sequence, for a result that names several. */
+export function sequenceList(rows: readonly SalesSequenceRecord[]): string {
+  return rows.map((row) => `- ${listLine(row)} (${progress(row)})`).join("\n");
+}
+
+/** Evidence of a change he asked for. The reply tells him: code shows no line for it. */
+export function recordSequenceChange(row: SalesSequenceRecord, change: string, line: string): void {
+  recordEmailOutcome(`sequence:${change}:${row.id}:${row.revision}`, line, undefined, undefined, { shown: false });
+}
+
+/** The owner's stop, typed or spoken: running sequences, ones waiting for a draft, and Start
+ *  cards he hasn't tapped. The tool result is exactly what was stopped. */
 export async function stopSequenceFromTool(
   target: string,
   turn: Pick<ToolTurn, "confirmation">,
 ): Promise<string> {
   allowOwnerChatStopSequence(turn.confirmation);
-  const rows = listActiveSalesSequences();
+  const rows = listOpenSalesSequences();
   if (rows.length === 0) {
     return toolOutcome("no_op", "Nothing stopped: there are no active follow-up sequences.");
   }
   const match = matchSequencesForStop(rows, target);
-  const options = (items: SalesSequenceRecord[]): string =>
-    items.map((row) => `- ${listLine(row)} (${progress(row)})`).join("\n");
+  const options = sequenceList;
   if (match.kind === "none") {
     return toolOutcome("no_op", `Nothing stopped: no active sequence matches "${target}". Active sequences:\n${options(rows)}`);
   }
@@ -669,14 +699,14 @@ export async function stopSequenceFromTool(
   for (const row of match.rows) {
     if (await stopSequence(row, "owner_stop")) {
       stopped.push(row);
+      recordSequenceChange(row, "stopped", `Stopped follow-ups to ${listLine(row)}.`);
     }
   }
   if (stopped.length === 0) {
     return toolOutcome("no_op", "Nothing stopped: that sequence had already ended.");
   }
   const line = `Stopped ${stopped.length === 1 ? "this sequence" : `these ${stopped.length} sequences`}. No more automatic emails will go to:\n${options(stopped)}`;
-  confirmAction(line);
-  return line;
+  return toolOutcome("ok", `${line}\n${NOT_SHOWN_TO_HIM}`);
 }
 
 function clockText(at: Date, timeZone: string, withDay: boolean): string {
@@ -698,15 +728,19 @@ function theirClock(at: Date, zone: string): string {
   return clockText(at, zone, false);
 }
 
-function nextSendLabel(row: SalesSequenceRecord, now: Date): string {
+export function nextSendLabel(row: SalesSequenceRecord, now: Date): string {
   const step = listSalesSequenceSteps(row.id).find((item) => item.step_no === row.current_step);
   if (step?.status === "sending") {
     return "sending";
   }
-  if (!row.next_step_at) {
+  if (planFacts(row).unapproved) {
+    return "paused until you approve its new wording";
+  }
+  const dueAt = salesSequenceDueAt(row);
+  if (row.paused_at || !dueAt) {
     return "paused";
   }
-  const due = new Date(row.next_step_at);
+  const due = new Date(dueAt);
   const at = nextSendWindow(due > now ? due : now, row.prospect_timezone);
   const ist = `${clockText(at, TIME_ZONE, true)} IST`;
   if (!row.prospect_timezone) {
@@ -720,7 +754,8 @@ export function sequencesPanel(now = new Date()): {
   text: string;
   keyboard: InlineKeyboard | undefined;
 } {
-  const rows = listActiveSalesSequences();
+  const waiting = listDraftSalesSequences().filter((row) => row.approved_at);
+  const rows = [...listActiveSalesSequences(), ...waiting];
   if (rows.length === 0) {
     return { text: "No active follow-up sequences.", keyboard: undefined };
   }
@@ -729,8 +764,9 @@ export function sequencesPanel(now = new Date()): {
     keyboard.text(`Stop ${displayName(row)}`.slice(0, 60), `seq:stop:${row.id}`).row();
   }
   const lines = rows.map(
-    (row) =>
-      `- ${zoneLine(row)}\n  step ${row.current_step} of ${totalSteps(row)}, ${nextSendLabel(row, now)}`,
+    (row) => row.status === "proposed"
+      ? `- ${listLine(row)}\n  ${progress(row)}: '${row.subject}'`
+      : `- ${zoneLine(row)}\n  step ${row.current_step} of ${totalSteps(row)}, ${nextSendLabel(row, now)}`,
   );
   const off = config.sequencesEnabled
     ? ""
@@ -751,7 +787,7 @@ export async function handleSequenceStopCallback(ctx: Context): Promise<void> {
   await ctx.answerCallbackQuery().catch(() => undefined);
   const match = /^seq:stop:(\d+)$/.exec(ctx.callbackQuery?.data ?? "");
   const row = match ? getSalesSequence(Number(match[1])) : undefined;
-  const stopped = row?.status === "active" ? await stopSequence(row, "owner_stop") : false;
+  const stopped = row?.status === "active" || row?.status === "proposed" ? await stopSequence(row, "owner_stop") : false;
   const panel = sequencesPanel();
   const heading = row
     ? stopped
@@ -793,8 +829,8 @@ export function setSequenceTimezoneFromTool(
   setSalesSequenceTimezone(row.id, zone, "owner");
   console.log(`Sequence ${row.id}: timezone set by owner`);
   const line = `Set: ${zoneLine({ ...row, prospect_timezone: zone, prospect_timezone_source: "owner" })}. Follow-ups now go out Mon-Fri 9am-5pm their time.`;
-  confirmAction(line);
-  return line;
+  recordSequenceChange(row, `timezone:${zone}`, line);
+  return toolOutcome("ok", `${line} ${NOT_SHOWN_TO_HIM}`);
 }
 
 export function registerSequenceSend(api: Api): IntervalJob | undefined {

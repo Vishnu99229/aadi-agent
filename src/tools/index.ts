@@ -71,6 +71,7 @@ import * as searchNotes from "./search_notes.js";
 import * as sendEmail from "./send_email.js";
 import * as setReminder from "./set_reminder.js";
 import * as setSequenceTimezone from "./set_sequence_timezone.js";
+import * as changeSequence from "./change_sequence.js";
 import * as startSequence from "./start_sequence.js";
 import * as stopSequence from "./stop_sequence.js";
 import * as updateAccount from "./update_account.js";
@@ -185,6 +186,7 @@ const modules = {
   send_email: sendEmail,
   set_reminder: setReminder,
   set_sequence_timezone: setSequenceTimezone,
+  change_sequence: changeSequence,
   start_sequence: startSequence,
   stop_sequence: stopSequence,
   update_account: updateAccount,
@@ -280,6 +282,8 @@ export const TOOL_ORDER = [
   "propose_meeting_slots",
   // A schedule-only email's edits, once read from his words by the removed pre-route.
   "edit_scheduled_email",
+  // Appended, so the cached prefix before it is unchanged.
+  "change_sequence",
 ] as const;
 
 /**
