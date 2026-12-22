@@ -1,7 +1,7 @@
 /**
  * Startup migration clears cached Asia/Jerusalem for NiCE sequences so the
  * runner calls chooseProspectZone on the next tick. A global company with no
- * person-level place is US Pacific. Other companies and other zones stay.
+ * person-level place gets the fallback zone. Other companies and other zones stay.
  * Runs only against the in-memory database.
  */
 import "dotenv/config";
@@ -17,6 +17,7 @@ import {
   STALE_NICE_JERUSALEM_TZ_KEY,
   stopActiveSalesSequence,
 } from "../src/db.ts";
+import { config } from "../src/config.ts";
 import { chooseProspectZone } from "../src/sequence_timezone.ts";
 
 function assert(condition: boolean, message: string): void {
@@ -39,9 +40,9 @@ assert(
     zone: "Asia/Jerusalem",
     basis: "company",
     market: "global",
-  });
-  assert(direct.zone === "America/Los_Angeles", "an empty cache for a global company is US Pacific");
-  assert(direct.source === "company", "and the source stays company");
+  }, config.sequenceFallbackTimezone);
+  assert(direct.zone === config.sequenceFallbackTimezone, "an empty cache for a global company is the fallback zone");
+  assert(direct.source === "fallback", "and says it is the fallback");
 }
 
 let thread = 0;

@@ -535,7 +535,10 @@ export async function runSequenceTick(
     if (needsTimezoneRefresh(row.prospect_timezone, row.prospect_timezone_source)) {
       try {
         const found = await resolveProspectTimezone(gmail, row);
-        setSalesSequenceTimezone(row.id, found.zone, found.source);
+        if (!setSalesSequenceTimezone(row.id, found.zone, found.source)) {
+          // He set the zone while the lookup ran: his stands, and the next tick uses it.
+          continue;
+        }
         row = { ...row, prospect_timezone: found.zone, prospect_timezone_source: found.source };
       } catch (error) {
         const errorType = error instanceof Error ? error.name : "UnknownError";

@@ -7084,12 +7084,14 @@ export function changeActiveSalesSequence(
   })();
 }
 
-export function setSalesSequenceTimezone(id: number, timezone: string, source: string): void {
-  db.prepare(
+/** Stores the zone a lookup found or he gave. His own correction stays: only he replaces
+ *  it, so a lookup that finishes after he corrected the zone changes nothing. */
+export function setSalesSequenceTimezone(id: number, timezone: string, source: string): boolean {
+  return db.prepare(
     `UPDATE sales_sequences
      SET prospect_timezone = ?, prospect_timezone_source = ?, updated_at = CURRENT_TIMESTAMP
-     WHERE id = ?`,
-  ).run(timezone, source, id);
+     WHERE id = ? AND (? = 'owner' OR COALESCE(prospect_timezone_source, '') <> 'owner')`,
+  ).run(timezone, source, id, source).changes > 0;
 }
 
 export function clearSalesSequenceTimezone(id: number): void {
