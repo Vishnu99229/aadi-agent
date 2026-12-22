@@ -19,11 +19,11 @@ import {
   setSalesSequenceTimezone,
   type SalesSequenceRecord,
 } from "../src/db.ts";
+import { config } from "../src/config.ts";
 import { workGmail } from "../src/sequences.ts";
 import {
   chooseProspectZone,
   resolveProspectTimezone,
-  US_PACIFIC_ZONE,
   type TimezoneSource,
 } from "../src/sequence_timezone.ts";
 
@@ -69,12 +69,13 @@ export function nullNiceTimezoneCaches(): number {
     .run().changes;
 }
 
+/** A global company with no place of theirs is no evidence, so this is the fallback zone. */
 export function classifyNiceTimezone(): { zone: string; source: TimezoneSource } {
   return chooseProspectZone(undefined, {
     zone: "Asia/Jerusalem",
     basis: "company",
     market: "global",
-  });
+  }, config.sequenceFallbackTimezone);
 }
 
 export async function resetNiceSequenceTimezones(options?: {
@@ -129,16 +130,16 @@ if (runningAsScript()) {
       } catch (error) {
         const errorType = error instanceof Error ? error.name : "UnknownError";
         console.log(
-          `${row.prospect_name}: classifier failed (${errorType}); storing ${US_PACIFIC_ZONE} (default)`,
+          `${row.prospect_name}: classifier failed (${errorType}); storing ${config.sequenceFallbackTimezone} (fallback)`,
         );
-        return { zone: US_PACIFIC_ZONE, source: "default" };
+        return { zone: config.sequenceFallbackTimezone, source: "fallback" };
       }
     },
   });
-  const pacific = results.filter((row) => row.timezone === US_PACIFIC_ZONE).length;
+  const fallback = results.filter((row) => row.timezone === config.sequenceFallbackTimezone).length;
   console.log(
     results.length === 0
       ? "No active NiCE/Jeff/Dorothy sequences to reset."
-      : `Resolved ${results.length}; ${pacific} stored as ${US_PACIFIC_ZONE}.`,
+      : `Resolved ${results.length}; ${fallback} stored as the fallback zone ${config.sequenceFallbackTimezone}.`,
   );
 }

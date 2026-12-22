@@ -4,13 +4,17 @@ import { parseAddressList } from "./mail_helpers.js";
 import { messageHeader } from "./gmail_attachments.js";
 import { plainTextBody } from "./google/mail.js";
 import { completeBackground } from "./llm.js";
+import { config } from "./config.js";
 
 /** A sequence's zone is an IANA name (DST-aware) or a fixed "+HH:MM" offset. */
 export const IST_ZONE = "Asia/Kolkata";
-/** US fallback when the city or state is not clear. Send window is still 09:00-17:00 in this zone. */
+/** For a prospect known to be in the US when the city or state is not clear. */
 export const US_PACIFIC_ZONE = "America/Los_Angeles";
 
-/** How the zone was found, shown in the sequences panel. */
+/** How the zone was found, shown with it. "owner" is his own correction (verified); "email",
+ *  "signature" and "thread" are inferred from their own mail; "company" and "company_non_us"
+ *  from their company; "fallback" means nothing placed them, so SEQUENCE_FALLBACK_TIMEZONE is
+ *  used. "default" is only on rows from before the fallback, when unknown meant US Pacific. */
 export type TimezoneSource =
   | "email"
   | "signature"
@@ -18,6 +22,7 @@ export type TimezoneSource =
   | "company"
   | "company_non_us"
   | "owner"
+  | "fallback"
   | "default";
 
 const FIXED_OFFSET = /^([+-])(\d{2}):(\d{2})$/;
@@ -237,7 +242,9 @@ function isIndiaDefault(zone: string | null | undefined): boolean {
 
 /** Company HQ outside the US is not a person-level zone: look up again so a
  *  US contact at a global company (NiCE in Israel) is not stuck on HQ time.
- *  An old IST default is the same: that was "nothing to go on", not India. */
+ *  An old IST default is the same: that was "nothing to go on", not India.
+ *  His correction and the fallback are kept: a lookup already found nothing,
+ *  and looking again on every tick would only repeat the model call. */
 export function needsTimezoneRefresh(
   zone: string | null | undefined,
   source: string | null | undefined,
@@ -245,50 +252,61 @@ export function needsTimezoneRefresh(
   if (!zone) {
     return true;
   }
+  if (source === "owner" || source === "fallback") {
+    return false;
+  }
   if (source === "default" && isIndiaDefault(zone)) {
     return true;
   }
   return source === "company" && !isUsZone(zone);
 }
 
-/** The lookup order: their Date header, then a place in their signature or the
- *  thread, then a US or global company's location as Pacific, then Pacific
- *  when nothing is known. IST only when they are explicitly in India. A US
- *  Date header or US signature always beats a non-US HQ (NiCE in Israel does
- *  not place a US contact in Asia/Jerusalem). Unspecified US is Pacific. A
- *  +0000 header is often a mail server's clock, so a place they name wins. */
+/** The lookup order, their own evidence before their company's: their Date header,
+ *  then a place in their signature or the thread, then a company that is clearly
+ *  US-only (Pacific when the city is unclear) or clearly outside the US, then the
+ *  fallback zone (SEQUENCE_FALLBACK_TIMEZONE, his own zone unless set). A global
+ *  company says nothing about where this person works, so it counts as no evidence
+ *  (NiCE in Israel does not place a contact in Asia/Jerusalem, nor in Pacific).
+ *  Only their own signature or thread overrides their Date header; a company guess
+ *  never does. IST only when they are explicitly in India, or as the fallback. A
+ *  +0000 header is often a mail server's clock, so a place that is evidence wins. */
 export function chooseProspectZone(
   header: HeaderOffset | undefined,
   location: LocationGuess | undefined,
+  fallbackZone: string,
 ): { zone: string; source: TimezoneSource } {
-  if (header && !(header.offset === "+00:00" && location)) {
+  const place = location && !(location.basis === "company" && location.market === "global")
+    ? location
+    : undefined;
+  const personal = place && (place.basis === "signature" || place.basis === "thread") ? place : undefined;
+  if (header && !(header.offset === "+00:00" && place)) {
     const headerZone = zoneForHeaderOffset(header.offset, header.at);
     const offset = fixedOffsetMinutes(header.offset);
     if (isUsZone(headerZone)) {
-      if (location && isUsZone(location.zone) && zoneOffsetMinutes(location.zone, header.at) === offset) {
-        return { zone: location.zone, source: "email" };
+      if (place && isUsZone(place.zone) && zoneOffsetMinutes(place.zone, header.at) === offset) {
+        return { zone: place.zone, source: "email" };
       }
       return { zone: headerZone, source: "email" };
     }
-    if (location && isUsZone(location.zone)) {
-      return { zone: location.zone, source: location.basis };
+    if (personal && isUsZone(personal.zone)) {
+      return { zone: personal.zone, source: personal.basis };
     }
-    if (location && zoneOffsetMinutes(location.zone, header.at) === offset) {
-      return { zone: location.zone, source: "email" };
+    if (place && zoneOffsetMinutes(place.zone, header.at) === offset) {
+      return { zone: place.zone, source: "email" };
     }
     return { zone: headerZone, source: "email" };
   }
-  if (location) {
-    if (location.basis === "signature" || location.basis === "thread") {
-      return { zone: location.zone, source: location.basis };
-    }
-    const market = location.market ?? (isUsZone(location.zone) ? "us" : "non_us");
-    if (market === "us" || market === "global") {
+  if (personal) {
+    return { zone: personal.zone, source: personal.basis };
+  }
+  if (place) {
+    const market = place.market ?? (isUsZone(place.zone) ? "us" : "non_us");
+    if (market === "us") {
       return { zone: US_PACIFIC_ZONE, source: "company" };
     }
-    return { zone: location.zone, source: "company_non_us" };
+    return { zone: place.zone, source: "company_non_us" };
   }
-  return { zone: US_PACIFIC_ZONE, source: "default" };
+  return { zone: validZone(fallbackZone) ?? IST_ZONE, source: "fallback" };
 }
 
 interface ProspectMessage {
@@ -398,10 +416,13 @@ export function parseLocationGuess(text: string): LocationGuess | undefined {
         : undefined;
     const basisOk = basis === "signature" || basis === "thread" || basis === "company";
     if (/^global$/i.test(rawZone) || (!rawZone && (market === "global" || market === "us"))) {
+      // No zone was named. In the US, Pacific stands for the unknown city; "global"
+      // names no place of theirs, so it is the company's market, never their own.
+      const us = market === "us";
       return {
         zone: US_PACIFIC_ZONE,
-        basis: basisOk ? basis : "company",
-        market: market === "us" ? "us" : "global",
+        basis: us && basisOk ? basis : "company",
+        market: us ? "us" : "global",
       };
     }
     if (/^unknown$/i.test(rawZone)) {
@@ -458,7 +479,8 @@ async function threadText(gmail: gmail_v1.Gmail, threadId: string): Promise<stri
 }
 
 /** Reads Gmail and one model call, and writes nothing. Throws when a lookup
- *  fails, so a missing answer is never stored as IST. */
+ *  fails, so a failed lookup is never stored as the fallback: the runner tries
+ *  again before the first send. Nothing found is the fallback zone. */
 export async function resolveProspectTimezone(
   gmail: gmail_v1.Gmail,
   row: {
@@ -478,20 +500,24 @@ export async function resolveProspectTimezone(
     threadText: await threadText(gmail, row.thread_id),
     dateHeader: messages[0]?.dateHeader ?? "",
   });
-  return chooseProspectZone(header, location);
+  return chooseProspectZone(header, location, config.sequenceFallbackTimezone);
 }
 
+/** After the zone's name, how sure it is: verified (he set it), inferred (from their own
+ *  mail, or from their company), or the fallback when nothing placed them. */
 const SOURCE_NOTES: Record<TimezoneSource, string> = {
-  email: "",
-  signature: "",
-  thread: "",
-  owner: "",
-  company: " (from company HQ)",
-  company_non_us: " (from company location)",
-  default: " (default)",
+  owner: " (verified: set by you)",
+  email: " (inferred from the time zone on their emails)",
+  signature: " (inferred from their signature)",
+  thread: " (inferred from the email thread)",
+  company: " (inferred from company HQ)",
+  company_non_us: " (inferred from company location)",
+  fallback: " (fallback: no location found for them)",
+  default: " (old default: no location found)",
 };
 
-/** "US Pacific", "US Pacific (from company HQ)" or "US Pacific (default)". */
+/** "US Pacific (inferred from their signature)", "India (fallback: no location found for them)"
+ *  or "US Eastern (verified: set by you)". */
 export function zoneDisplay(zone: string | null | undefined, source: string | null | undefined): string {
   if (!zone) {
     return "time zone not checked yet";

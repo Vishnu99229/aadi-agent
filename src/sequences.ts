@@ -110,7 +110,7 @@ import {
 } from "./sequence_plan.js";
 import { NOT_SHOWN_TO_HIM, toolOutcome } from "./receipt.js";
 import { isAnswer, nextSendWindow, type InboundFact } from "./sequence_rules.js";
-import { resolveProspectTimezone, zoneDisplay } from "./sequence_timezone.js";
+import { resolveProspectTimezone, zoneDisplay, zoneLabel } from "./sequence_timezone.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 const DETECT_INTERVAL_MS = 30 * 60 * 1000;
@@ -683,10 +683,15 @@ function startedText(
     manualFollowups > 0
       ? `Started follow-ups for ${prospectLabel(row)} ('${row.subject}'): up to ${SEQUENCE_STEPS - manualFollowups} more.`
       : `Started a 4-step sequence for ${prospectLabel(row)} ('${row.subject}').`;
-  const where = zone
-    ? ` Their time zone: ${zoneDisplay(zone.zone, zone.source)}. If that's wrong, tell me, e.g. "${row.prospect_name.trim().split(/\s+/)[0] || row.prospect_email} is in New York".`
-    : "";
-  return `${scope} First follow-up goes out Mon-Fri 9am-5pm their time, from ${formatFirstStep(firstAt)} IST.${where}${switchedOffNote()}`;
+  const name = row.prospect_name.trim().split(/\s+/)[0] || row.prospect_email;
+  const fallback = zone?.source === "fallback";
+  const where = !zone
+    ? ""
+    : fallback
+      ? ` Time zone: ${zoneDisplay(zone.zone, zone.source)}. If you know where they are, tell me, e.g. "${name} is in New York".`
+      : ` Their time zone: ${zoneDisplay(zone.zone, zone.source)}. If that's wrong, tell me, e.g. "${name} is in New York".`;
+  const hours = fallback ? `${zoneLabel(zone.zone)} time` : "their time";
+  return `${scope} First follow-up goes out Mon-Fri 9am-5pm ${hours}, from ${formatFirstStep(firstAt)} IST.${where}${switchedOffNote()}`;
 }
 
 export async function handleSequenceCallback(ctx: Context): Promise<void> {
@@ -928,7 +933,9 @@ async function enrolProposed(id: number, { revision, requireApproval = false, se
   let zone: { zone: string; source: string } | undefined;
   try {
     zone = await resolveProspectTimezone(liveGmail, row);
-    setSalesSequenceTimezone(id, zone.zone, zone.source);
+    if (!setSalesSequenceTimezone(id, zone.zone, zone.source)) {
+      zone = undefined; // he set it meanwhile: the row holds his zone, not this one
+    }
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Sequence ${id}: timezone lookup failed (${errorType}); retried before the first send`);
@@ -1314,7 +1321,7 @@ function commandStartedText(row: SalesSequenceRecord): string {
   const own = row.manual_followups > 0 ? ` (you've sent ${row.manual_followups} yourself)` : "";
   const first = nextSendWindow(new Date(salesSequenceDueAt(row) ?? Date.now()), row.prospect_timezone);
   const when = row.prospect_timezone
-    ? `${dayAndTime(first, row.prospect_timezone)} their time`
+    ? `${dayAndTime(first, row.prospect_timezone)} ${zoneDisplay(row.prospect_timezone, row.prospect_timezone_source)}`
     : `${dayAndTime(first, TIME_ZONE)} IST, once their time zone is checked`;
   const plan = describeSettings(
     `Started ${followupCount(settings.followups, row.manual_followups > 0)} to ${prospectLabel(row)}${own}`,

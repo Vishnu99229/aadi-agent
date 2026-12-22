@@ -231,6 +231,48 @@ if (
 }
 const meetingTimezone =
   process.env.MEETING_TIMEZONE?.trim() || "Asia/Kolkata";
+
+/** A time zone name as Intl names it, or undefined when it isn't one. */
+function timeZoneName(raw: string | undefined): string | undefined {
+  const value = raw?.trim();
+  if (!value) {
+    return undefined;
+  }
+  try {
+    return new Intl.DateTimeFormat("en-US", { timeZone: value }).resolvedOptions().timeZone;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The zone a sequence uses for a prospect when nothing places them: SEQUENCE_FALLBACK_TIMEZONE,
+ *  else his own MEETING_TIMEZONE, else IST. A value that is not a time zone is passed over with
+ *  one log line; it never stops Aadi. */
+export function sequenceFallbackZone(
+  fallback: string | undefined,
+  meeting: string | undefined,
+  log: (line: string) => void = console.error,
+): string {
+  const named = timeZoneName(fallback);
+  if (named) {
+    return named;
+  }
+  if (fallback?.trim()) {
+    log("SEQUENCE_FALLBACK_TIMEZONE is not a time zone name; using MEETING_TIMEZONE instead.");
+  }
+  const own = timeZoneName(meeting);
+  if (own) {
+    return own;
+  }
+  if (meeting?.trim()) {
+    log("MEETING_TIMEZONE is not a time zone name; sequences fall back to Asia/Kolkata.");
+  }
+  return "Asia/Kolkata";
+}
+const sequenceFallbackTimezone = sequenceFallbackZone(
+  process.env.SEQUENCE_FALLBACK_TIMEZONE,
+  meetingTimezone,
+);
 const meetingHoldsOnPropose = parseBool(
   process.env.MEETING_HOLDS_ON_PROPOSE,
   false,
@@ -629,6 +671,7 @@ export const config = {
   sequencesEnabled,
   sequenceDetectionEnabled,
   sequenceStepDays,
+  sequenceFallbackTimezone,
   sequencePitchMinConfidence,
   sequenceDailySendCap,
   sequenceMinSpacingMinutes,

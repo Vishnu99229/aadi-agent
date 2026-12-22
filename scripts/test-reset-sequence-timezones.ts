@@ -1,5 +1,6 @@
 /**
- * NiCE / Jeff / Dorothy timezone caches null and resolve to US Pacific.
+ * NiCE / Jeff / Dorothy timezone caches null and resolve to the fallback zone,
+ * since a global company is no evidence of where they work.
  * Other companies and owner corrections stay. Runs only in :memory:.
  */
 import "dotenv/config";
@@ -11,7 +12,7 @@ import {
   setSalesSequenceTimezone,
   stopActiveSalesSequence,
 } from "../src/db.ts";
-import { US_PACIFIC_ZONE } from "../src/sequence_timezone.ts";
+import { config } from "../src/config.ts";
 import {
   classifyNiceTimezone,
   listNiceTimezoneResetTargets,
@@ -76,7 +77,7 @@ function enrol(input: {
 }
 
 assert(db.name === ":memory:" || process.env.AADI_DB_PATH === ":memory:", "the script uses the db.ts connection");
-assert(classifyNiceTimezone().zone === US_PACIFIC_ZONE, "the NiCE classifier result is US Pacific");
+assert(classifyNiceTimezone().zone === config.sequenceFallbackTimezone, "the NiCE classifier result is the fallback zone");
 
 const dorothy = enrol({
   email: "dorothy.copeland@nice.com",
@@ -148,14 +149,14 @@ const applied = await resetNiceSequenceTimezones({
 
 for (const id of [dorothy, jeff, byName]) {
   const row = getSalesSequence(id)!;
-  assert(row.prospect_timezone === US_PACIFIC_ZONE, `${row.prospect_name} is America/Los_Angeles, got ${row.prospect_timezone}`);
+  assert(row.prospect_timezone === config.sequenceFallbackTimezone, `${row.prospect_name} is the fallback zone, got ${row.prospect_timezone}`);
 }
 assert(
-  applied.filter((row) => row.action === "reset").every((row) => row.timezone === US_PACIFIC_ZONE),
-  "every reset row stores Pacific",
+  applied.filter((row) => row.action === "reset").every((row) => row.timezone === config.sequenceFallbackTimezone),
+  "every reset row stores the fallback zone",
 );
-assert(lines.some((line) => line.includes("Jeff Comstock") && line.includes("America/Los_Angeles")), "Jeff's line names the new zone");
-assert(lines.some((line) => line.includes("Dorothy Copeland") && line.includes("America/Los_Angeles")), "Dorothy's line names the new zone");
+assert(lines.some((line) => line.includes("Jeff Comstock") && line.includes(config.sequenceFallbackTimezone)), "Jeff's line names the new zone");
+assert(lines.some((line) => line.includes("Dorothy Copeland") && line.includes(config.sequenceFallbackTimezone)), "Dorothy's line names the new zone");
 assert(getSalesSequence(munil)!.prospect_timezone === "Asia/Jerusalem", "Munil stays");
 assert(getSalesSequence(ownerJeff)!.prospect_timezone === "America/Chicago", "owner stays");
 assert(!lines.some((line) => line.includes("Would you be open") || line.includes("Partnership")), "logs do not include message text");
