@@ -750,6 +750,16 @@ assert(
     "the own-turn mark is set in dispatch from the turn context, never taken from the caller",
   );
   const sequencesSrc = await readFile(join(root, "src/sequences.ts"), "utf8");
+  {
+    const keyboard = sequencesSrc.slice(sequencesSrc.indexOf("function pitchCardKeyboard("), sequencesSrc.indexOf("function declineIsCurrent("));
+    assert(keyboard.includes("`seq:${action}:${id}:${version}`") && !keyboard.includes("`seq:no:${id}`") && !keyboard.includes("`seq:never:${id}`"),
+      "No and Never carry the card's version, as Start does");
+    const handler = sequencesSrc.slice(sequencesSrc.indexOf('if (action === "no" || action === "never")'), sequencesSrc.indexOf("// Each Start is bound to its own card"));
+    assert(handler.indexOf("declineIsCurrent(") > 0 && handler.indexOf("declineIsCurrent(") < handler.indexOf("declineProposedSalesSequence("),
+      "No and Never are checked against the card before anything is written");
+    assert(handler.includes("revision: row.revision") && !sequencesSrc.includes("addSalesDoNotContact("),
+      "the decline is bound to the revision checked, and do-not-contact is written only with it");
+  }
   const bodyOf = (signature: string): string => {
     const at = sequencesSrc.indexOf(signature);
     assert(at !== -1, `sequences.ts has ${signature}`);

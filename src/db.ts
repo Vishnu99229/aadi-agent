@@ -6711,6 +6711,7 @@ export function setProposedSalesSequenceSettings(
          SET total_steps = ?, step_days = ?, cc_first_only = ?, cta = ?, command_key = ?,
              manual_followups = COALESCE(?, manual_followups), plan_version = ?, plan = ?,
              objective = ?, partner_ok = ?, draft_id = ?, approved_at = NULL,
+             card_message_id = NULL,
              revision = revision + 1, updated_at = CURRENT_TIMESTAMP
          WHERE id = ? AND status = 'proposed'`,
       )
@@ -6785,6 +6786,20 @@ export function noteSalesSequenceDraftSeen(id: number, draftId: string, seen: st
     `UPDATE sales_sequences SET draft_seen = ?
      WHERE id = ? AND status = 'proposed' AND draft_id = ? AND thread_id = 'draft:' || draft_id`,
   ).run(seen, id, draftId).changes > 0;
+}
+
+/** His No or Never on a card, at the revision that card showed. Never also marks the person
+ *  do-not-contact, in the same transaction: a card that is out of date changes neither. */
+export function declineProposedSalesSequence(
+  id: number,
+  input: { revision: number; reason: string; doNotContact?: { email: string; reason: string } },
+): boolean {
+  if (!Number.isInteger(input.revision)) return false;
+  return db.transaction((): boolean => {
+    if (!stopProposedSalesSequence(id, input.reason, input.revision)) return false;
+    if (input.doNotContact) addSalesDoNotContact(input.doNotContact.email, input.doNotContact.reason);
+    return true;
+  })();
 }
 
 /** Closes a card or a sequence waiting to begin. With a revision, only if it is still at it:
