@@ -9,10 +9,10 @@ import { addressIn, mailboxMatches, nameTokens } from "./command_logic.js";
 import { config } from "./config.js";
 import {
   activateSalesSequence,
-  addSalesDoNotContact,
   approveWaitingSalesSequence,
   bindSalesSequenceToSentEmail,
   createProposedSalesSequence,
+  declineProposedSalesSequence,
   deleteProposedSalesSequence,
   draftThreadId,
   getCommandSendByKey,
@@ -506,12 +506,25 @@ export function waitsForDraft(row: SalesSequenceRecord): boolean {
   return row.draft_id !== null && row.thread_id === draftThreadId(row.draft_id);
 }
 
+/** Every button carries the card's version, so No and Never, like Start, act only on the
+ *  settings this card shows. */
 function pitchCardKeyboard(id: number, version?: string): InlineKeyboard {
+  const button = (action: "start" | "no" | "never"): string => version ? `seq:${action}:${id}:${version}` : `seq:${action}:${id}`;
   return new InlineKeyboard()
-    .text("Start", version ? `seq:start:${id}:${version}` : `seq:start:${id}`)
-    .text("No", `seq:no:${id}`)
+    .text("Start", button("start"))
+    .text("No", button("no"))
     .row()
-    .text("Never for this person", `seq:never:${id}`);
+    .text("Never for this person", button("never"));
+}
+
+/** Whether a No or Never tap came from the card that shows the row as it is now: its version
+ *  is the row's, as for Start. A card posted before those buttons carried one has none: it is
+ *  current only for a row that has no version (a detection card never changed), or when it
+ *  is the card on record, the one posted last. Changing the settings clears that record. */
+function declineIsCurrent(row: SalesSequenceRecord, version: string | undefined, cardMessageId: number | undefined): boolean {
+  const expected = cardVersion(row);
+  if (version !== undefined || expected === undefined) return version === expected;
+  return cardMessageId !== undefined && cardMessageId === row.card_message_id;
 }
 
 type CardResult = "posted" | "refused" | "unconfirmed";
@@ -543,9 +556,14 @@ export async function postSequenceCard(
     const acknowledged = emailCardAcknowledgement(`sequence:${row.id}`,
       `${name[0]!.toUpperCase()}${name.slice(1)} posted for ${oneLine(prospectLabel(row))}. Waiting for your tap.`,
       undefined, undefined, { shown: false });
+    // The card shows the row at this revision. It may be posted later, after a voice note,
+    // or after a slow send: by then a newer card may be on record, and keeps its place.
+    const revision = row.revision;
     const onPosted = (messageId: number): void => {
       acknowledged(messageId);
-      setSalesSequenceCardMessage(row.id, messageId);
+      if (!setSalesSequenceCardMessage(row.id, messageId, revision)) {
+        console.log(`Sequence ${row.id}: card ${messageId} posted for revision ${revision}, since replaced; not recorded`);
+      }
     };
     if (
       holdForVoiceNote({
@@ -691,15 +709,27 @@ export async function handleSequenceCallback(ctx: Context): Promise<void> {
     });
   };
 
-  if (action === "no") {
-    stopProposedSalesSequence(id, SALES_SEQUENCE_DECLINED);
-    await finish(`No sequence for ${prospectLabel(row)}.`);
-    return;
-  }
-  if (action === "never") {
-    addSalesDoNotContact(row.prospect_email, "owner_card");
-    stopProposedSalesSequence(id, "do_not_contact");
-    await finish(`Never again: ${prospectLabel(row)} is marked do-not-contact.`);
+  if (action === "no" || action === "never") {
+    // An older card declines nothing: neither the settings that replaced it nor the person.
+    // The decline is written at the revision checked here, or not at all.
+    const outOfDate = `This card is out of date: a newer card for ${prospectLabel(row)} replaced it, so nothing was changed. Use the newest card.`;
+    if (!declineIsCurrent(row, match[3], ctx.callbackQuery?.message?.message_id)) {
+      console.log(`Sequence ${id}: ${action} from an out-of-date card refused`);
+      await finish(outOfDate);
+      return;
+    }
+    const declined = declineProposedSalesSequence(id, action === "no"
+      ? { revision: row.revision, reason: SALES_SEQUENCE_DECLINED }
+      : { revision: row.revision, reason: "do_not_contact", doNotContact: { email: row.prospect_email, reason: "owner_card" } });
+    if (!declined) {
+      const now = getSalesSequence(id);
+      if (now?.status === "proposed") await finish(outOfDate);
+      else await ctx.editMessageReplyMarkup().catch(() => undefined);
+      return;
+    }
+    await finish(action === "no"
+      ? `No sequence for ${prospectLabel(row)}.`
+      : `Never again: ${prospectLabel(row)} is marked do-not-contact.`);
     return;
   }
 
