@@ -556,9 +556,14 @@ export async function postSequenceCard(
     const acknowledged = emailCardAcknowledgement(`sequence:${row.id}`,
       `${name[0]!.toUpperCase()}${name.slice(1)} posted for ${oneLine(prospectLabel(row))}. Waiting for your tap.`,
       undefined, undefined, { shown: false });
+    // The card shows the row at this revision. It may be posted later, after a voice note,
+    // or after a slow send: by then a newer card may be on record, and keeps its place.
+    const revision = row.revision;
     const onPosted = (messageId: number): void => {
       acknowledged(messageId);
-      setSalesSequenceCardMessage(row.id, messageId);
+      if (!setSalesSequenceCardMessage(row.id, messageId, revision)) {
+        console.log(`Sequence ${row.id}: card ${messageId} posted for revision ${revision}, since replaced; not recorded`);
+      }
     };
     if (
       holdForVoiceNote({

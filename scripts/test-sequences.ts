@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Api, Context } from "grammy";
+import { InlineKeyboard, type Api, type Context } from "grammy";
 import type { gmail_v1 } from "googleapis";
 import { fakeTelegramApi, type TelegramLog } from "./fakes.ts";
 import { config } from "../src/config.ts";
@@ -57,11 +57,13 @@ import {
 import {
   detectPitches,
   handleSequenceCallback,
+  postSequenceCard,
   registerSequenceDetection,
   runSequenceDetection,
   startSequenceFromTool,
 } from "../src/sequences.ts";
 import { FORWARDED_TOOLS, TOOL_ORDER, tools } from "../src/tools/index.ts";
+import { collectVoiceCards, postCard } from "../src/voice_cards.ts";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) {
@@ -616,7 +618,7 @@ modelCalls = 0;
   // A card from his command: its settings, then the Telegram message it was posted as.
   const carded = (id: number, commandMessage: number, cardMessage?: number): string => {
     setProposedSalesSequenceSettings(id, { totalSteps: 3, stepDays: 3, cta: null, commandKey: `msg:1:${commandMessage}`, planVersion: 2, plan: "{}" });
-    if (cardMessage) setSalesSequenceCardMessage(id, cardMessage);
+    if (cardMessage) setSalesSequenceCardMessage(id, cardMessage, getSalesSequence(id)!.revision);
     return `${commandMessage}:${getSalesSequence(id)!.revision}`;
   };
   const tap = async (data: string, cardMessage?: number): Promise<string> => {
@@ -667,6 +669,32 @@ modelCalls = 0;
   assert(!declineProposedSalesSequence(d, { revision: revision - 1, reason: "do_not_contact", doNotContact: { email: "sid.d@stale-d.example", reason: "owner_card" } }),
     "a decline at an older revision is refused");
   assert(untouched(d, revision) && !isSalesDoNotContact("sid.d@stale-d.example"), "and writes neither the stop nor do-not-contact");
+
+  // A card posted late, after a slow send or a voice note, never replaces a newer card's record.
+  const e = proposed("t-stale-e", "sid.e@stale-e.example");
+  carded(e, 7401, 990401);
+  const first = getSalesSequence(e)!;
+  carded(e, 7402, 990402);
+  const keyboard = new InlineKeyboard().text("Start", `seq:start:${e}`);
+  assert(!setSalesSequenceCardMessage(e, 990401, first.revision), "a card for an older revision isn't recorded");
+  assert(getSalesSequence(e)!.card_message_id === 990402, "the newer card stays on record");
+  assert((await postSequenceCard(first, { text: "Late card", keyboard, name: "Start card" }, api)) === "posted",
+    "a late card still posts");
+  assert(getSalesSequence(e)!.card_message_id === 990402, "a slow send for an older revision doesn't take the newer card's place");
+  const voice = collectVoiceCards();
+  await voice.run(() => postSequenceCard(getSalesSequence(e)!, { text: "Held card", keyboard, name: "Start card" }, api));
+  const [held] = voice.close();
+  assert(held !== undefined, "a spoken turn holds the card for its voice note");
+  carded(e, 7403, 990403);
+  await postCard(api, config.ownerTelegramId, held!);
+  assert(held!.posted === true && getSalesSequence(e)!.card_message_id === 990403,
+    "a held card posted after a change doesn't take the newer card's place");
+  const voiceNow = collectVoiceCards();
+  await voiceNow.run(() => postSequenceCard(getSalesSequence(e)!, { text: "Held current card", keyboard, name: "Start card" }, api));
+  const [current] = voiceNow.close();
+  await postCard(api, config.ownerTelegramId, current!);
+  const recorded = getSalesSequence(e)!.card_message_id;
+  assert(recorded !== null && recorded !== 990403, "a held card for the current revision is recorded once posted");
 }
 
 // ---- Start re-checks the live thread ----

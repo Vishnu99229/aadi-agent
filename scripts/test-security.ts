@@ -759,6 +759,12 @@ assert(
       "No and Never are checked against the card before anything is written");
     assert(handler.includes("revision: row.revision") && !sequencesSrc.includes("addSalesDoNotContact("),
       "the decline is bound to the revision checked, and do-not-contact is written only with it");
+    const posting = sequencesSrc.slice(sequencesSrc.indexOf("export async function postSequenceCard("), sequencesSrc.indexOf("export async function runSequenceDetection("));
+    assert(posting.includes("const revision = row.revision;") && posting.includes("setSalesSequenceCardMessage(row.id, messageId, revision)"),
+      "a card is recorded at the revision it shows, also when it is posted late");
+    const dbText = await readFile(join(root, "src/db.ts"), "utf8");
+    const writer = dbText.slice(dbText.indexOf("export function setSalesSequenceCardMessage("), dbText.indexOf("export function deleteProposedSalesSequence("));
+    assert(/WHERE id = \? AND revision = \?/.test(writer), "the card record is written only at the card's revision");
   }
   const bodyOf = (signature: string): string => {
     const at = sequencesSrc.indexOf(signature);

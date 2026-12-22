@@ -6546,12 +6546,16 @@ export function createProposedSalesSequence(input: {
   return created;
 }
 
-export function setSalesSequenceCardMessage(id: number, messageId: number): void {
-  db.prepare(
+/** Records the Telegram message a card was posted as, only while the row is still at the
+ *  revision that card shows. A card posted late, after a voice note or a slow send, never
+ *  takes the place of a newer card's record. */
+export function setSalesSequenceCardMessage(id: number, messageId: number, revision: number): boolean {
+  if (!Number.isInteger(revision)) return false;
+  return db.prepare(
     `UPDATE sales_sequences
      SET card_message_id = ?, updated_at = CURRENT_TIMESTAMP
-     WHERE id = ?`,
-  ).run(messageId, id);
+     WHERE id = ? AND revision = ?`,
+  ).run(messageId, id, revision).changes > 0;
 }
 
 export function deleteProposedSalesSequence(id: number): void {
