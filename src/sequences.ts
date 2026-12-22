@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { deliveryApi } from "./telegram_transport.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
 import { JOB } from "./model_settings.js";
@@ -9,8 +10,12 @@ import { config } from "./config.js";
 import {
   activateSalesSequence,
   addSalesDoNotContact,
+  approveWaitingSalesSequence,
+  bindSalesSequenceToSentEmail,
   createProposedSalesSequence,
   deleteProposedSalesSequence,
+  draftThreadId,
+  getCommandSendByKey,
   getMeetingThread,
   getOpenMeetingProposalByThread,
   getOpenSalesSequenceForKey,
@@ -20,12 +25,18 @@ import {
   getSalesSequence,
   getSalesSequenceByThread,
   isSalesDoNotContact,
+  latestDraftAction,
   latestRecordedSendTo,
+  listDraftSalesSequences,
+  noteSalesSequenceDraftSeen,
+  listPendingWorkDrafts,
+  listSalesSequenceSteps,
   getPendingAction,
   setPendingActionFollowups,
   recordSalesPitchScan,
   reproposeDeclinedSalesSequence,
   SALES_SEQUENCE_DECLINED,
+  salesSequenceDueAt,
   salesSequenceStepCap,
   setSalesSequenceCardMessage,
   setProposedSalesSequenceSettings,
@@ -40,9 +51,11 @@ import {
   isCalendarMessage,
   loadFollowupSelfAddresses,
 } from "./mail_helpers.js";
-import { getGoogleAccount, type LoadedGoogleAccount } from "./google/auth.js";
+import { getGoogleAccount, isGoogleNotFound, type LoadedGoogleAccount } from "./google/auth.js";
 import { messageHeader } from "./gmail_attachments.js";
-import { gmailClient, plainTextBody } from "./google/mail.js";
+import {
+  gmailClient, GmailDraftNotFoundError, plainTextBody, resolveGmailDraft, signatureHtmlFor, signaturePlainText,
+} from "./google/mail.js";
 import { completeBackground } from "./llm.js";
 import { blockedAutoSendDomains, PERSONAL_DOMAINS } from "./meeting_book.js";
 import { isSelfEmail } from "./mom_logic.js";
@@ -70,7 +83,10 @@ import {
   evaluatePitchExclusion,
   firstStepAt,
   hasOriginalOutreach,
+  isBounceSender,
+  matchesProspect,
   OWN_DOMAIN,
+  outsideCc,
   ownTeamCc,
   prospectDisplay,
   parsePitchClassification,
@@ -83,10 +99,17 @@ import {
   soleProspect,
   UNCLASSIFIABLE_EXCLUSIONS,
   type PitchClassification,
+  type PitchEnvironment,
   type PitchExclusion,
   type PitchFacts,
 } from "./sequence_logic.js";
-import { nextSendWindow } from "./sequence_rules.js";
+import {
+  ccForFollowup, describeCc, describeSettings, followupCount, gapOf, hasFixedWording, limitFollowups, needsThisRelease,
+  planFacts, planJson, readSettings, settingsInput, settingsOf, startSettings,
+  type SequenceSettings, type SettingsInput,
+} from "./sequence_plan.js";
+import { NOT_SHOWN_TO_HIM, toolOutcome } from "./receipt.js";
+import { isAnswer, nextSendWindow, type InboundFact } from "./sequence_rules.js";
 import { resolveProspectTimezone, zoneDisplay } from "./sequence_timezone.js";
 
 const TIME_ZONE = "Asia/Kolkata";
@@ -95,6 +118,13 @@ const DETECT_LOOKBACK_DAYS = 3;
 const EXPLICIT_LOOKBACK_DAYS = 60;
 const SENT_SEARCH_LIMIT = 100;
 const SENT_READ_BATCH = 10;
+const REPLY_SCAN_RESULTS = 20;
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** An approved sequence whose draft is still unsent after this long is closed. */
+const DRAFT_WAIT_DAYS = 14;
+/** A sent email can take a while to show in Gmail search, so a draft that is gone gets this
+ *  long before it counts as deleted. */
+const DRAFT_MISSING_MS = 30 * 60 * 1000;
 
 const telegram = deliveryApi(config.telegramBotToken);
 
@@ -159,12 +189,50 @@ function sentMessagesOldestFirst(
     .sort((left, right) => Number(left.internalDate ?? 0) - Number(right.internalDate ?? 0));
 }
 
+interface AssessOptions {
+  ignoreSequence?: (row: SalesSequenceRecord) => boolean;
+  /** He asked for this person himself: a thread he has answered or used before is fine, and
+   *  a Start card he never tapped gives way. */
+  requested?: boolean;
+  /** He gave this partner's or account's exact address. */
+  partnerNamed?: boolean;
+}
+
+function isOpen(row: SalesSequenceRecord): boolean {
+  return row.status === "active" || row.status === "proposed";
+}
+
+function pitchEnvironment(threadId: string, selfAddresses: ReadonlySet<string>, options: AssessOptions): PitchEnvironment {
+  const existing = getSalesSequenceByThread(threadId);
+  const accounts = decodedAccounts();
+  const ignored = (row: SalesSequenceRecord): boolean => options.ignoreSequence?.(row) ?? false;
+  return {
+    selfAddresses,
+    blockedDomains: blockedAutoSendDomains(),
+    personalDomains: PERSONAL_DOMAINS,
+    isAccountEmail: (email) => accounts.some((account) => accountMatchesEmail(account, email)),
+    isDoNotContact: isSalesDoNotContact,
+    // A sequence that has ended is history to him; detection still offers a thread once only.
+    threadHasSequence: existing !== undefined && (!options.requested || isOpen(existing)) && !ignored(existing),
+    prospectHasOpenSequence: (email) => {
+      const open = getOpenSalesSequenceForKey(prospectKey(email));
+      return open !== undefined && !ignored(open) &&
+        !(options.requested && open.status === "proposed" && !open.approved_at);
+    },
+    threadInMeetingFlow:
+      getMeetingThread(threadId) !== undefined ||
+      getOpenMeetingProposalByThread(threadId) !== undefined,
+    requested: options.requested,
+    partnerNamed: options.partnerNamed,
+  };
+}
+
 function assessThread(
   thread: gmail_v1.Schema$Thread,
   threadId: string,
   selfAddresses: ReadonlySet<string>,
   ownAddress: string,
-  options: { ignoreSequence?: (row: SalesSequenceRecord) => boolean },
+  options: AssessOptions,
 ): ThreadAssessment | undefined {
   const sent = sentMessagesOldestFirst(thread);
   const latest = sent[sent.length - 1];
@@ -179,10 +247,16 @@ function assessThread(
   const to = parseAddressList(toHeader);
   const cc = parseAddressList(ccHeader);
 
+  // For his own request his latest email is the baseline: what came before it, he has
+  // answered. A delivery failure anywhere on the thread still counts.
+  const answered = (message: gmail_v1.Schema$Message): boolean =>
+    options.requested === true && Number(message.internalDate ?? 0) <= Number(latest.internalDate ?? 0);
   const threadSenders = (thread.messages ?? [])
     .filter((message) => !message.labelIds?.includes("DRAFT"))
     .flatMap((message) =>
-      parseAddressList(messageHeader(message, "From")).map((item) => item.email),
+      parseAddressList(messageHeader(message, "From"))
+        .map((item) => item.email)
+        .filter((email) => !answered(message) || isBounceSender(email)),
     )
     .filter(notSelf);
   const earlier = (header: "To" | "Cc"): string[] =>
@@ -224,25 +298,7 @@ function assessThread(
       selfAddresses,
     ),
   };
-  const existing = getSalesSequenceByThread(threadId);
-  const accounts = decodedAccounts();
-  const exclusion = evaluatePitchExclusion(facts, {
-    selfAddresses,
-    blockedDomains: blockedAutoSendDomains(),
-    personalDomains: PERSONAL_DOMAINS,
-    isAccountEmail: (email) =>
-      accounts.some((account) => accountMatchesEmail(account, email)),
-    isDoNotContact: isSalesDoNotContact,
-    threadHasSequence:
-      existing !== undefined && !(options.ignoreSequence?.(existing) ?? false),
-    prospectHasOpenSequence: (email) => {
-      const open = getOpenSalesSequenceForKey(prospectKey(email));
-      return open !== undefined && !(options.ignoreSequence?.(open) ?? false);
-    },
-    threadInMeetingFlow:
-      getMeetingThread(threadId) !== undefined ||
-      getOpenMeetingProposalByThread(threadId) !== undefined,
-  });
+  const exclusion = evaluatePitchExclusion(facts, pitchEnvironment(threadId, selfAddresses, options));
   return {
     threadId,
     latestSentId: latest.id,
@@ -255,10 +311,32 @@ function assessThread(
   };
 }
 
-/** Stop rules only look after enrolment, so a prospect who has already written
- *  to Vishnu on another thread since this email has to be caught here. */
+/** One of their emails as the stop rules read it. */
+export function inboundFactOf(message: gmail_v1.Schema$Message, body = ""): InboundFact {
+  return {
+    id: message.id ?? "",
+    threadId: message.threadId ?? "",
+    from: parseAddressList(messageHeader(message, "From"))[0]?.email ?? "",
+    subject: messageHeader(message, "Subject"),
+    autoSubmitted: messageHeader(message, "Auto-Submitted"),
+    autoReplyHeader:
+      messageHeader(message, "X-Autoreply") !== "" ||
+      messageHeader(message, "X-Autorespond") !== "",
+    precedence: messageHeader(message, "Precedence"),
+    listUnsubscribe: messageHeader(message, "List-Unsubscribe") !== "",
+    answersEmail:
+      messageHeader(message, "In-Reply-To") !== "" || messageHeader(message, "References") !== "",
+    body,
+    at: Number(message.internalDate ?? 0),
+  };
+}
+
+/** Stop rules only look after his email, so a prospect who has already written
+ *  to Vishnu on another thread since then has to be caught here. Their company's
+ *  newsletters and automatic replies are not them writing. */
 async function hasWrittenSince(
   gmail: gmail_v1.Gmail,
+  threadId: string,
   prospectEmail: string,
   since: Date,
 ): Promise<boolean> {
@@ -267,9 +345,22 @@ async function hasWrittenSince(
   const listed = await gmail.users.messages.list({
     userId: "me",
     q: `from:${from} after:${Math.floor(since.getTime() / 1000)}`,
-    maxResults: 1,
+    maxResults: REPLY_SCAN_RESULTS,
   });
-  return (listed.data.messages ?? []).length > 0;
+  for (const { id } of listed.data.messages ?? []) {
+    if (!id) continue;
+    const { data: message } = await gmail.users.messages.get({ userId: "me", id, format: "metadata" });
+    const fact = inboundFactOf(message);
+    if (
+      !message.labelIds?.includes("DRAFT") &&
+      fact.at >= since.getTime() &&
+      matchesProspect(fact.from, prospectEmail, PERSONAL_DOMAINS) &&
+      isAnswer(fact, threadId)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 async function assessLive(
@@ -277,7 +368,7 @@ async function assessLive(
   threadId: string,
   selfAddresses: ReadonlySet<string>,
   ownAddress: string,
-  options: { ignoreSequence?: (row: SalesSequenceRecord) => boolean } = {},
+  options: AssessOptions = {},
 ): Promise<ThreadAssessment | undefined> {
   const thread = await getSentThreadMetadata(gmail, threadId);
   const assessed = assessThread(thread, threadId, selfAddresses, ownAddress, options);
@@ -285,7 +376,7 @@ async function assessLive(
     assessed &&
     !assessed.exclusion &&
     assessed.prospect &&
-    (await hasWrittenSince(gmail, assessed.prospect.email, assessed.sentAt))
+    (await hasWrittenSince(gmail, threadId, assessed.prospect.email, assessed.sentAt))
   ) {
     assessed.exclusion = "replied_elsewhere";
   }
@@ -402,9 +493,17 @@ export async function detectPitches(options: {
 }
 
 /** Which command a card shows: the message that set its settings. A detection card
- *  has none. Start enrols only while the row still holds that card's settings. */
+ *  has none. Start enrols only while the row still holds that card's settings.
+ *  A card changed since, or one an older release would enrol without all it shows, carries
+ *  the row's revision too: that release doesn't know such a button and ignores the tap. */
 function cardVersion(row: SalesSequenceRecord): string | undefined {
-  return row.command_key ? /^msg:-?\d+:(\d+)$/.exec(row.command_key)?.[1] ?? row.command_key : undefined;
+  const message = row.command_key ? /^msg:-?\d+:(\d+)$/.exec(row.command_key)?.[1] ?? row.command_key : undefined;
+  return row.revision > 1 || row.plan_version === 2 ? `${message ?? "0"}:${row.revision}` : message;
+}
+
+/** Attached to a draft that hasn't been seen to go out. */
+export function waitsForDraft(row: SalesSequenceRecord): boolean {
+  return row.draft_id !== null && row.thread_id === draftThreadId(row.draft_id);
 }
 
 function pitchCardKeyboard(id: number, version?: string): InlineKeyboard {
@@ -415,22 +514,35 @@ function pitchCardKeyboard(id: number, version?: string): InlineKeyboard {
     .text("Never for this person", `seq:never:${id}`);
 }
 
-async function sendPitchCard(api: Api, row: SalesSequenceRecord, cardText?: string): Promise<"posted" | "refused" | "unconfirmed"> {
-  if (!hasOriginalOutreach(row.original_message_id)) {
+type CardResult = "posted" | "refused" | "unconfirmed";
+
+async function sendPitchCard(api: Api, row: SalesSequenceRecord, cardText?: string): Promise<CardResult> {
+  if (!waitsForDraft(row) && !hasOriginalOutreach(row.original_message_id)) {
     console.log(`Sequence ${row.id}: no original sent message; card not sent`);
     return "refused";
   }
+  const text = cardText ?? pitchCardText({
+    name: row.prospect_name,
+    email: row.prospect_email,
+    company: row.prospect_company,
+    subject: row.subject,
+    manualFollowups: row.manual_followups,
+  });
+  return postSequenceCard(row, { text, keyboard: pitchCardKeyboard(row.id, cardVersion(row)), name: "Start card" }, api);
+}
+
+/** One of a sequence's cards. The card is its own announcement, so code adds no line for it. */
+export async function postSequenceCard(
+  row: SalesSequenceRecord,
+  card: { text: string; keyboard: InlineKeyboard; name: "Start card" | "approval card" },
+  explicitApi?: Api,
+): Promise<CardResult> {
+  const api = cardApi(explicitApi);
+  const { text, keyboard, name } = card;
   try {
-    const text = cardText ?? pitchCardText({
-      name: row.prospect_name,
-      email: row.prospect_email,
-      company: row.prospect_company,
-      subject: row.subject,
-      manualFollowups: row.manual_followups,
-    });
-    const keyboard = pitchCardKeyboard(row.id, cardVersion(row));
     const acknowledged = emailCardAcknowledgement(`sequence:${row.id}`,
-      `Start card posted for ${oneLine(prospectLabel(row))}. Waiting for your Start tap.`);
+      `${name[0]!.toUpperCase()}${name.slice(1)} posted for ${oneLine(prospectLabel(row))}. Waiting for your tap.`,
+      undefined, undefined, { shown: false });
     const onPosted = (messageId: number): void => {
       acknowledged(messageId);
       setSalesSequenceCardMessage(row.id, messageId);
@@ -446,12 +558,12 @@ async function sendPitchCard(api: Api, row: SalesSequenceRecord, cardText?: stri
     ) {
       return "posted";
     }
-    const card = await emailProviderWrite(() => api.sendMessage(config.ownerTelegramId, text, { reply_markup: keyboard }), {
-      rejected: "Telegram rejected the Start card. No sequence was enrolled.",
-      unconfirmed: "Telegram didn't confirm the Start card. Check Telegram before requesting another card.",
+    const message = await emailProviderWrite(() => api.sendMessage(config.ownerTelegramId, text, { reply_markup: keyboard }), {
+      rejected: `Telegram rejected the ${name}. ${name === "Start card" ? "No sequence was enrolled." : "The sequence stays paused."}`,
+      unconfirmed: `Telegram didn't confirm the ${name}. Check Telegram before requesting another card.`,
       evidence: { account: "work", sequenceId: row.id, threadId: row.thread_id, recipient: row.prospect_email },
     });
-    onPosted(card.message_id);
+    onPosted(message.message_id);
     return "posted";
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
@@ -560,7 +672,7 @@ function startedText(
 }
 
 export async function handleSequenceCallback(ctx: Context): Promise<void> {
-  const match = /^seq:(start|no|never):(\d+)(?::(\d+))?$/.exec(ctx.callbackQuery?.data ?? "");
+  const match = /^seq:(start|no|never):(\d+)(?::(\d+(?::\d+)?))?$/.exec(ctx.callbackQuery?.data ?? "");
   if (!match) {
     await ctx.answerCallbackQuery().catch(() => undefined);
     return;
@@ -597,9 +709,50 @@ export async function handleSequenceCallback(ctx: Context): Promise<void> {
     await finish(`This card is out of date: a newer card for ${prospectLabel(row)} replaced it. Tap Start on the newest card.`);
     return;
   }
-  // A command card enrols exactly what it showed; a detection card, the standard 4.
-  const outcome = await enrolProposed(id, settingsOfRow(row));
+  // Follow-ups on a draft: his tap approves them, and they begin once he has sent it.
+  if (row.draft_id !== null) {
+    let settled: DraftSettlement;
+    try {
+      settled = await settleDraft((await workGmail()).gmail, row);
+    } catch (error) {
+      const errorType = error instanceof Error ? error.name : "UnknownError";
+      console.error(`Sequence ${id}: draft check failed (${errorType})`);
+      settled = { state: "missing" };
+    }
+    if (settled.state === "missing") {
+      await ctx.reply("I couldn't find that draft in Gmail, so nothing started. Tap Start again.");
+      return;
+    }
+    if (settled.state === "changed") {
+      await finish(OUT_OF_DATE(row));
+      return;
+    }
+    if (settled.state === "closed") {
+      await finish(`Not started for ${prospectLabel(row)}: ${settled.why}.`);
+      return;
+    }
+    if (settled.state === "unsent") {
+      if (!approveWaitingSalesSequence(id, row.revision, new Date().toISOString())) {
+        const now = getSalesSequence(id);
+        if (now?.status === "proposed" && now.revision !== row.revision) await finish(OUT_OF_DATE(row));
+        else await ctx.editMessageReplyMarkup().catch(() => undefined);
+        return;
+      }
+      console.log(`Sequence ${id}: approved, waiting for its draft`);
+      await finish(
+        `Approved: ${followupCount(row.total_steps - row.manual_followups)} to ${prospectLabel(row)}. They begin once you send '${row.subject}'. That email still needs its own Send tap.${switchedOffNote()}`,
+      );
+      return;
+    }
+  }
+  // A command card enrols exactly what it showed; a detection card, the standard 4. Both at
+  // the revision this card was checked against above, or not at all.
+  const outcome = await enrolProposed(id, enrolPlanOf(row));
   if (!outcome.ok) {
+    if (outcome.reason === "changed") {
+      await finish(OUT_OF_DATE(row));
+      return;
+    }
     if (outcome.reason === "check_failed") {
       await ctx.reply("I couldn't check that thread, so nothing started. Tap Start again.");
       return;
@@ -612,20 +765,33 @@ export async function handleSequenceCallback(ctx: Context): Promise<void> {
     return;
   }
   await finish(
-    row.command_key
+    row.command_key !== null || row.plan !== null
       ? commandStartedText(outcome.row)
       : startedText(row, outcome.firstAt, outcome.manualFollowups, outcome.zone),
   );
 }
 
-/** What a command sets. A Start tap sets none of it: 4 steps, the default gap and
- *  the ask in his email. */
-interface EnrolSettings {
-  followups?: number;
-  stepDays?: number | null;
-  cta?: string | null;
-  ccFirstOnly?: boolean;
+function OUT_OF_DATE(row: SalesSequenceRecord): string {
+  return `This card is out of date: the follow-ups to ${prospectLabel(row)} were changed while I was checking. Tap Start on the newest card.`;
+}
+
+/** What is being enrolled, and the revision that was approved. A detection card's Start sets
+ *  no settings: 4 steps, the default gap and the ask in his email. */
+interface EnrolPlan {
+  /** The card's revision for a tap, the row's when his command started. */
+  revision: number;
+  /** Approved earlier on a draft: the approval has to stand when it activates. */
+  requireApproval?: boolean;
+  settings?: SequenceSettings;
   commandKey?: string | null;
+}
+
+/** What a card's Start enrols: exactly what the card showed, at that revision. */
+function enrolPlanOf(row: SalesSequenceRecord): EnrolPlan {
+  return {
+    revision: row.revision,
+    ...(row.command_key !== null || row.plan !== null ? { settings: settingsOf(row), commandKey: row.command_key } : {}),
+  };
 }
 
 type EnrolOutcome =
@@ -636,15 +802,19 @@ type EnrolOutcome =
       manualFollowups: number;
       zone?: { zone: string; source: string };
     }
-  | { ok: false; reason: "check_failed" | "not_proposed" | "too_many" }
+  | { ok: false; reason: "check_failed" | "not_proposed" | "too_many" | "changed" }
   | { ok: false; reason: "excluded"; exclusion: PitchExclusion };
 
-/** The one way a proposed row becomes active, for the Start tap and for a command
- *  alike: the live thread is read again and every exclusion checked, right now. */
-async function enrolProposed(id: number, settings: EnrolSettings = {}): Promise<EnrolOutcome> {
+/** The one way a proposed row becomes active, for the Start tap, a command and an approved
+ *  draft alike: the live thread is read again and every exclusion checked, right now. Only the
+ *  approved revision activates, in the same write that activates it. */
+async function enrolProposed(id: number, { revision, requireApproval = false, settings, commandKey }: EnrolPlan): Promise<EnrolOutcome> {
   const row = getSalesSequence(id);
-  if (!row || row.status !== "proposed") {
+  if (!row || row.status !== "proposed" || waitsForDraft(row)) {
     return { ok: false, reason: "not_proposed" };
+  }
+  if (row.revision !== revision || (requireApproval && !row.approved_at)) {
+    return { ok: false, reason: "changed" };
   }
   let assessed: ThreadAssessment | undefined;
   let account: LoadedGoogleAccount;
@@ -657,6 +827,9 @@ async function enrolProposed(id: number, settings: EnrolSettings = {}): Promise<
     selfAddresses = await loadFollowupSelfAddresses();
     assessed = await assessLive(liveGmail, row.thread_id, selfAddresses, ownAddress, {
       ignoreSequence: (other) => other.id === id,
+      requested: settings !== undefined,
+      // Only a Start card that named the partner sets this.
+      partnerNamed: row.partner_ok === 1,
     });
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
@@ -666,14 +839,24 @@ async function enrolProposed(id: number, settings: EnrolSettings = {}): Promise<
   const live = assessed?.prospect;
   if (!assessed || assessed.exclusion || !live || prospectKey(live.email) !== row.prospect_key) {
     const reason = !assessed ? "calendar_or_automated" : assessed.exclusion ?? "recipient_mismatch";
-    stopProposedSalesSequence(id, `excluded:${reason}`);
+    // Closed only as it was checked: if he changed it meanwhile, his newer card stands.
+    if (!stopProposedSalesSequence(id, `excluded:${reason}`, revision)) return { ok: false, reason: "changed" };
     return { ok: false, reason: "excluded", exclusion: reason };
   }
   const now = new Date();
   // Never before the email it follows, so his own email never reads as a later send.
   const enrolledAt = new Date(Math.max(now.getTime(), assessed.sentAt.getTime() + 1000));
-  const firstAt = firstStepAt(assessed.sentAt, settings.stepDays ?? config.sequenceStepDays, now);
-  const stepOneCc = ownTeamCc(assessed.facts.cc, selfAddresses, ownAddress);
+  const manualFollowups = assessed.facts.manualFollowups;
+  const firstAt = firstStepAt(assessed.sentAt, settings ? gapOf(settings, 1, config.sequenceStepDays) : config.sequenceStepDays, now);
+  const team = ownTeamCc(assessed.facts.cc, selfAddresses, ownAddress);
+  const steps = settings?.steps.map((step, index) => ({
+    gapDays: step.days, brief: step.brief, text: step.text, cc: ccForFollowup(settings, index + 1, team),
+  }));
+  const stepOneCc = steps ? steps[0]!.cc : team;
+  // An older release would drop his content, refuse the partner, or refuse a Cc on any step
+  // but the first, so it must hold these instead.
+  const planVersion = settings && (needsThisRelease(settings) || row.partner_ok === 1 ||
+    (settings.cc === "first" && manualFollowups > 0 && stepOneCc.length > 0)) ? 2 : 1;
   requireWritableEmailTurn();
   noteEmailTarget("start_sequence", {
     account: account.id, to: [row.prospect_email], cc: stepOneCc, thread_id: row.thread_id,
@@ -682,15 +865,22 @@ async function enrolProposed(id: number, settings: EnrolSettings = {}): Promise<
   let activated: boolean;
   try {
     activated = activateSalesSequence(id, {
+      revision,
+      requireApproval,
       nextStepAt: firstAt.toISOString(),
       enrolledAt: enrolledAt.toISOString(),
-      manualFollowups: assessed.facts.manualFollowups,
+      manualFollowups,
       stepOneCc,
-      ccFirstOnly: settings.ccFirstOnly,
-      followups: settings.followups,
-      stepDays: settings.stepDays ?? null,
-      cta: settings.cta ?? null,
-      commandKey: settings.commandKey ?? null,
+      steps,
+      planVersion,
+      plan: settings ? planJson(settings, { ...planFacts(row), team }) : null,
+      baseline: { messageId: assessed.latestSentId, sentAt: assessed.sentAt.toISOString(), subject: assessed.subject },
+      ccFirstOnly: settings ? settings.cc !== "all" : undefined,
+      followups: settings?.followups,
+      stepDays: settings?.gapDays ?? null,
+      cta: settings?.cta ?? null,
+      objective: settings?.objective ?? null,
+      commandKey: commandKey ?? null,
     });
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
@@ -698,12 +888,13 @@ async function enrolProposed(id: number, settings: EnrolSettings = {}): Promise<
     return { ok: false, reason: "too_many" };
   }
   if (!activated) {
-    return { ok: false, reason: "not_proposed" };
+    return { ok: false, reason: getSalesSequence(id)?.status === "proposed" ? "changed" : "not_proposed" };
   }
-  console.log(`Sequence ${id}: status -> active`);
+  console.log(`Sequence ${id}: status -> active revision=${revision}`);
   const activatedRow = getSalesSequence(id)!;
   recordEmailOutcome(`sequence:enrolled:${id}:${activatedRow.enrolled_at ?? enrolledAt.toISOString()}`,
-    `Started ${activatedRow.total_steps - activatedRow.manual_followups} follow-ups to ${oneLine(prospectLabel(activatedRow))}.`);
+    `Started ${activatedRow.total_steps - activatedRow.manual_followups} follow-ups to ${oneLine(prospectLabel(activatedRow))}.`,
+    undefined, undefined, { shown: false });
   let zone: { zone: string; source: string } | undefined;
   try {
     zone = await resolveProspectTimezone(liveGmail, row);
@@ -716,9 +907,287 @@ async function enrolProposed(id: number, settings: EnrolSettings = {}): Promise<
     ok: true,
     row: getSalesSequence(id)!,
     firstAt,
-    manualFollowups: assessed.facts.manualFollowups,
+    manualFollowups,
     zone,
   };
+}
+
+/** The draft as last seen unsent. It is how the email the draft became is recognised when he
+ *  sends it from Gmail himself: its own message, or the one email on its thread sent since
+ *  then that is still the draft as seen. Never a subject or the newest email alone. */
+interface DraftSighting {
+  messageId: string;
+  threadId: string;
+  at: string;
+  subject: string;
+  /** His words in the draft (hisWords): their length and SHA-256. */
+  bodyLength: number;
+  bodyHash: string;
+}
+
+/** Where the email a sequence waits for is now. */
+type DraftLocation =
+  | { state: "unsent"; to: string; cc: string; subject: string; seen: DraftSighting | null }
+  | { state: "sent"; messageId: string }
+  | { state: "discarded" }
+  | { state: "missing" }
+  /** Something went out, but not anything that is surely that draft. */
+  | { state: "unconfirmed"; why: string };
+
+/** Gmail's clock and the phone's can differ a little. */
+const CLOCK_MARGIN_MS = 2 * 60 * 1000;
+
+function plainWords(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function digest(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+/** Gmail's line above the quoted thread of a reply: "On <date>, <who> <address> wrote:". */
+const QUOTE_ATTRIBUTION = /^On\s[\s\S]*<[^<>\s]+@[^<>\s]+>[\s\S]*\swrote:$/;
+
+/** The lines above the quoted thread Gmail puts at the end of a reply. It is recognised only
+ *  by its shape: the attribution line, which Gmail may wrap over up to three lines, then
+ *  nothing but quoted (">") and blank lines to the end. */
+function withoutQuotedReply(lines: readonly string[]): string[] | undefined {
+  let start = lines.length;
+  while (start > 0 && (lines[start - 1]!.trim() === "" || lines[start - 1]!.trimStart().startsWith(">"))) start -= 1;
+  if (!lines.slice(start).some((line) => line.trimStart().startsWith(">"))) return undefined;
+  for (let top = start - 1; top >= Math.max(0, start - 3) && lines[top]!.trim() !== ""; top -= 1) {
+    // Gmail may break the line inside the address, just after "<".
+    const attribution = lines.slice(top, start).map((line) => line.trim()).join(" ").replace(/<\s+/g, "<").replace(/\s+>/g, ">");
+    if (QUOTE_ATTRIBUTION.test(attribution)) return lines.slice(0, top);
+  }
+  return undefined;
+}
+
+/** The lines above his own Gmail signature at the end, and above its "-- " line if it has one.
+ *  Only that exact signature: other text at the end stays. */
+function withoutSignature(lines: readonly string[], signature: string): string[] | undefined {
+  const wanted = plainWords(signature);
+  if (!wanted) return undefined;
+  let end = lines.length;
+  while (end > 0 && lines[end - 1]!.trim() === "") end -= 1;
+  for (let start = end - 1; start >= 0; start -= 1) {
+    const tail = plainWords(lines.slice(start, end).join(" "));
+    if (tail.length > wanted.length) return undefined;
+    if (tail !== wanted) continue;
+    let cut = start;
+    while (cut > 0 && lines[cut - 1]!.trim() === "") cut -= 1;
+    if (cut > 0 && lines[cut - 1]!.trim() === "--") cut -= 1;
+    return lines.slice(0, cut);
+  }
+  return undefined;
+}
+
+/** His words in an email: its text with only what Gmail reliably adds at the end taken off,
+ *  the quoted thread and his own signature, in either order. Anything else he or anyone wrote
+ *  stays, so a draft and its sent email match only when his words are the same. */
+function hisWords(message: gmail_v1.Schema$Message, signature: string | null): string {
+  let lines = (message.payload ? plainTextBody(message.payload) : "").replace(/\r\n?/g, "\n").split("\n");
+  for (let pass = 0; pass < 4; pass += 1) {
+    const next = withoutQuotedReply(lines) ?? (signature ? withoutSignature(lines, signature) : undefined);
+    if (!next) break;
+    lines = next;
+  }
+  return plainWords(lines.join("\n"));
+}
+
+/** His work signature as text, as Gmail adds it. None known: only the quoted thread comes off. */
+async function workSignature(): Promise<string | null> {
+  const html = await signatureHtmlFor((await workGmail()).account);
+  return html ? signaturePlainText(html) || null : null;
+}
+
+function sightingOf(message: gmail_v1.Schema$Message | undefined, at: Date, signature: string | null): DraftSighting | null {
+  if (!message?.id || !message.threadId) return null;
+  const body = hisWords(message, signature);
+  return {
+    messageId: message.id, threadId: message.threadId, at: at.toISOString(),
+    subject: plainWords(messageHeader(message, "Subject")).toLowerCase(), bodyLength: body.length, bodyHash: digest(body),
+  };
+}
+
+function sightingIn(row: SalesSequenceRecord): DraftSighting | null {
+  if (!row.draft_seen) return null;
+  try {
+    const seen = JSON.parse(row.draft_seen) as Partial<DraftSighting>;
+    return typeof seen.messageId === "string" && typeof seen.threadId === "string" && typeof seen.at === "string" &&
+      typeof seen.subject === "string" && typeof seen.bodyLength === "number" && typeof seen.bodyHash === "string"
+      ? seen as DraftSighting
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Same subject and exactly the same words of his. Gmail's quoted thread and his signature
+ *  may be added; any other text, added or changed, means it isn't surely the draft. */
+function isDraftAsSeen(message: gmail_v1.Schema$Message, seen: DraftSighting, signature: string | null): boolean {
+  if (seen.bodyLength === 0 || plainWords(messageHeader(message, "Subject")).toLowerCase() !== seen.subject) return false;
+  const body = hisWords(message, signature);
+  return body.length === seen.bodyLength && digest(body) === seen.bodyHash;
+}
+
+/** The email a draft he sent from Gmail became, recognised only by its identity. */
+async function sentFromGmail(gmail: gmail_v1.Gmail, seen: DraftSighting | null, prospect: string): Promise<DraftLocation> {
+  if (!seen) return { state: "missing" };
+  // The draft's own message, now sent.
+  try {
+    const { data } = await gmail.users.messages.get({ userId: "me", id: seen.messageId, format: "minimal" });
+    if (data.labelIds?.includes("SENT") && !data.labelIds.includes("DRAFT")) return { state: "sent", messageId: seen.messageId };
+  } catch (error) {
+    if (!isGoogleNotFound(error)) throw error;
+  }
+  // Else its thread: what he sent the prospect there since the draft was last seen unsent.
+  let thread: gmail_v1.Schema$Thread;
+  try {
+    thread = (await gmail.users.threads.get({ userId: "me", id: seen.threadId, format: "full" })).data;
+  } catch (error) {
+    if (isGoogleNotFound(error)) return { state: "missing" };
+    throw error;
+  }
+  const since = new Date(seen.at).getTime() - CLOCK_MARGIN_MS;
+  const sent = (thread.messages ?? []).filter((message) =>
+    message.id && message.labelIds?.includes("SENT") && !message.labelIds.includes("DRAFT") &&
+    Number(message.internalDate ?? 0) >= since &&
+    parseAddressList(messageHeader(message, "To")).some(({ email }) => email === prospect));
+  if (sent.length === 0) return { state: "missing" };
+  const signature = await workSignature();
+  const same = sent.filter((message) => isDraftAsSeen(message, seen, signature));
+  if (same.length === 1) return { state: "sent", messageId: same[0]!.id! };
+  return {
+    state: "unconfirmed",
+    why: same.length > 1
+      ? "more than one email you sent on that thread matches the draft, so I can't tell which one they are for"
+      : "the email you sent on that thread isn't the draft as I last saw it, so I can't be sure it's the one you approved them for",
+  };
+}
+
+/** Reads only. Aadi's own record of the send comes first, then the draft in Gmail, then, for
+ *  one he sent from Gmail himself, the email it became, recognised by its identity. */
+async function locateDraft(
+  gmail: gmail_v1.Gmail,
+  draftId: string,
+  sentByHand?: { seen: DraftSighting | null; prospect: string },
+): Promise<DraftLocation> {
+  const action = latestDraftAction(draftId, "work");
+  const recorded = action?.status === "sent"
+    ? action.sent_message_id
+    : getCommandSendByKey(`draftnow:work:${draftId}`)?.sent_message_id;
+  if (recorded && recorded !== "unknown") return { state: "sent", messageId: recorded };
+  try {
+    const { draft } = await resolveGmailDraft(draftId, "work");
+    const header = (name: string): string => draft.message ? messageHeader(draft.message, name) : "";
+    return {
+      state: "unsent", to: header("To"), cc: header("Cc"), subject: header("Subject").trim() || "(no subject)",
+      seen: sightingOf(draft.message, new Date(), await workSignature()),
+    };
+  } catch (error) {
+    if (!(error instanceof GmailDraftNotFoundError)) throw error;
+  }
+  if (action?.status === "discarded") return { state: "discarded" };
+  return sentByHand ? sentFromGmail(gmail, sentByHand.seen, sentByHand.prospect) : { state: "missing" };
+}
+
+type DraftSettlement = { state: "unsent" | "sent" | "missing" | "changed" } | { state: "closed"; why: string };
+
+/** Brings a sequence attached to a draft up to date with it, at the revision read: if he
+ *  changed it meanwhile, nothing is written and it is read again. Once the email is out, the
+ *  sequence follows that email; if it now goes to someone else, the sequence closes. */
+async function settleDraft(gmail: gmail_v1.Gmail, row: SalesSequenceRecord): Promise<DraftSettlement> {
+  if (!waitsForDraft(row)) return { state: "sent" };
+  const close = (reason: string, why: string): DraftSettlement => {
+    if (!stopProposedSalesSequence(row.id, reason, row.revision)) return { state: "changed" };
+    console.log(`Sequence ${row.id}: closed reason=${reason}`);
+    return { state: "closed", why };
+  };
+  const selfAddresses = await loadFollowupSelfAddresses();
+  const stillTheirs = (toHeader: string): boolean =>
+    soleProspect({ to: parseAddressList(toHeader) }, { selfAddresses })?.email === row.prospect_email;
+  const found = await locateDraft(gmail, row.draft_id!, { seen: sightingIn(row), prospect: row.prospect_email });
+  if (found.state === "missing") return { state: "missing" };
+  if (found.state === "discarded") return close("draft_discarded", "the draft was discarded");
+  if (found.state === "unconfirmed") return close("draft_unconfirmed", found.why);
+  if (found.state === "unsent") {
+    if (found.to.trim() && !stillTheirs(found.to)) {
+      return close("draft_recipient_changed", "the draft is addressed to someone else now");
+    }
+    if (found.seen) noteSalesSequenceDraftSeen(row.id, row.draft_id!, JSON.stringify(found.seen));
+    return { state: "unsent" };
+  }
+  const { data: message } = await gmail.users.messages.get({ userId: "me", id: found.messageId, format: "metadata" });
+  if (!message.threadId || !stillTheirs(messageHeader(message, "To"))) {
+    return close("draft_recipient_changed", "the email went to someone else");
+  }
+  const bound = bindSalesSequenceToSentEmail(row.id, {
+    draftId: row.draft_id!, revision: row.revision,
+    threadId: message.threadId, messageId: found.messageId,
+    sentAt: new Date(Number(message.internalDate ?? 0)).toISOString(),
+    subject: messageHeader(message, "Subject").trim() || "(no subject)",
+  });
+  if (bound === "changed") return { state: "changed" };
+  return bound === "bound" ? { state: "sent" } : close("thread_in_sequence", EXCLUSION_LABELS.in_sequence);
+}
+
+/** SQLite's CURRENT_TIMESTAMP is UTC with no zone on it. */
+function utcTime(stamp: string): number {
+  return new Date(`${stamp.replace(" ", "T")}Z`).getTime();
+}
+
+const draftMissingSince = new Map<number, number>();
+
+/** The approved sequences whose draft has gone out begin here, on the runner's tick. Returns
+ *  what he has to know: the ones he approved that won't begin, and why. */
+export async function startSentDraftSequences(gmail: gmail_v1.Gmail, now: Date): Promise<string[]> {
+  const notices: string[] = [];
+  for (const row of listDraftSalesSequences()) {
+    const wontStart = (why: string): void => {
+      if (row.approved_at) notices.push(`Follow-ups to ${prospectLabel(row)} won't start: ${why}.`);
+    };
+    try {
+      const settled = await settleDraft(gmail, row);
+      if (settled.state !== "missing") draftMissingSince.delete(row.id);
+      // He changed it while it was being read: the next tick reads it again.
+      if (settled.state === "changed") continue;
+      if (settled.state === "closed") {
+        wontStart(settled.why);
+        continue;
+      }
+      if (settled.state === "missing") {
+        const since = draftMissingSince.get(row.id) ?? now.getTime();
+        draftMissingSince.set(row.id, since);
+        if (now.getTime() - since >= DRAFT_MISSING_MS) {
+          draftMissingSince.delete(row.id);
+          if (stopProposedSalesSequence(row.id, "draft_missing", row.revision)) {
+            wontStart(`the draft '${row.subject}' is gone, and I found no sent email I can be sure it became`);
+          }
+        }
+        continue;
+      }
+      if (settled.state === "unsent") {
+        const since = row.approved_at ? new Date(row.approved_at).getTime() : utcTime(row.created_at);
+        if (now.getTime() - since >= DRAFT_WAIT_DAYS * DAY_MS && stopProposedSalesSequence(row.id, "draft_unsent", row.revision)) {
+          wontStart(`the draft '${row.subject}' was still unsent after ${DRAFT_WAIT_DAYS} days`);
+        }
+        continue;
+      }
+      // Only what his Start tap approved, at the revision it approved, and only while that
+      // approval stands: a change after it needs a new tap.
+      const approved = getSalesSequence(row.id);
+      if (!approved?.approved_at) continue;
+      const outcome = await enrolProposed(row.id, { ...enrolPlanOf(approved), requireApproval: true });
+      if (outcome.ok || outcome.reason === "check_failed" || outcome.reason === "not_proposed" || outcome.reason === "changed") continue;
+      if (outcome.reason === "too_many" && !stopProposedSalesSequence(row.id, "too_many", approved.revision)) continue;
+      wontStart(outcome.reason === "excluded" ? EXCLUSION_LABELS[outcome.exclusion] : "that thread has reached its follow-up limit");
+    } catch (error) {
+      const errorType = error instanceof Error ? error.name : "UnknownError";
+      console.error(`Sequence ${row.id}: draft check failed (${errorType}); tried again next tick`);
+    }
+  }
+  return notices;
 }
 
 function revivable(row: SalesSequenceRecord): boolean {
@@ -743,78 +1212,53 @@ const SEND_STATE_TEXT: Record<Exclude<SendState, "sent">, string> = {
   scheduled: "No follow-ups started: the email is scheduled. Start them once it goes out.",
 };
 
-const FOLLOWUP_LIMIT = 6;
-const GAP_LIMIT = 14;
-const CTA_LIMIT = 100;
-
-export interface SequenceArguments {
+export interface SequenceArguments extends SettingsInput {
   prospect?: unknown;
   source?: unknown;
+  draft_id?: unknown;
   preview?: unknown;
-  total_steps?: unknown;
-  step_days?: unknown;
-  cta?: unknown;
-  cc_first_only?: unknown;
 }
 
 /** What a draft card keeps until its Send tap: the settings, and who he asked to send it to. */
 interface DeferredSequence extends SequenceArguments {
   authorized_to: string[];
-}
-
-interface CommandSettings {
-  followups: number;
-  gapDays: number | null;
-  cta: string | null;
-  ccFirstOnly: boolean;
+  /** He gave the address itself, not a name that led to it. */
+  named_exactly: boolean;
 }
 
 interface SequenceRequest {
   prospect: string;
-  source: "prospect" | "current_send" | "replied_email";
+  source: "prospect" | "current_send" | "replied_email" | "draft";
+  draftId?: string;
   preview: boolean;
-  settings: CommandSettings;
+  settings: SequenceSettings;
   adjustments: string[];
 }
 
 function sequenceRequest(values: SequenceArguments): SequenceRequest | string {
-  const { total_steps, step_days, cta, cc_first_only, source = "prospect", preview = false } = values;
-  if (source !== "prospect" && source !== "current_send" && source !== "replied_email") {
-    return "Not started: choose a prospect, this turn's send, or the replied-to email.";
+  const draftId = typeof values.draft_id === "string" ? values.draft_id.trim() : "";
+  const { source = draftId ? "draft" : "prospect", preview = false } = values;
+  if (source !== "prospect" && source !== "current_send" && source !== "replied_email" && source !== "draft") {
+    return "Not started: choose a prospect, this turn's send, the replied-to email, or an unsent draft.";
   }
-  if (typeof preview !== "boolean" || (cc_first_only !== undefined && typeof cc_first_only !== "boolean")) {
+  if (typeof preview !== "boolean") {
     return "Not started: preview and cc_first_only must be true or false.";
   }
-  if (total_steps !== undefined && (typeof total_steps !== "number" || !Number.isSafeInteger(total_steps))) {
-    return "Not started: total_steps must be a whole number.";
-  }
-  if (step_days !== undefined && (typeof step_days !== "number" || !Number.isSafeInteger(step_days))) {
-    return "Not started: step_days must be a whole number.";
-  }
-  if (cta !== undefined && typeof cta !== "string") {
-    return "Not started: provide the call to action as text.";
-  }
+  const change = readSettings(values, "Not started");
+  if (typeof change === "string") return change;
   const prospect = typeof values.prospect === "string" ? values.prospect.trim() : "";
   if (source === "prospect" && !prospect) return WHO;
-  const requestedSteps = total_steps ?? 3;
-  const followups = Math.max(1, Math.min(FOLLOWUP_LIMIT, requestedSteps));
-  const gapDays = step_days === undefined ? null : Math.max(1, Math.min(GAP_LIMIT, step_days));
-  const ask = cta?.trim() || null;
-  const adjustments: string[] = [];
-  if (followups !== requestedSteps) adjustments.push(`Adjusted ${requestedSteps} requested follow-ups to ${followups} (allowed: 1–${FOLLOWUP_LIMIT}).`);
-  if (step_days !== undefined && gapDays !== step_days) adjustments.push(`Adjusted the interval from ${step_days} to ${gapDays} days (allowed: 1–${GAP_LIMIT}).`);
-  if (ask && ask.length > CTA_LIMIT) adjustments.push(`Shortened the call to action to ${CTA_LIMIT} characters.`);
-  return {
-    prospect, source, preview, adjustments,
-    settings: { followups, gapDays, cta: ask?.slice(0, CTA_LIMIT) ?? null, ccFirstOnly: cc_first_only ?? true },
-  };
+  const settings = startSettings(change, "Not started");
+  if (typeof settings === "string") return settings;
+  return { prospect, source, ...(draftId ? { draftId } : {}), preview, settings, adjustments: change.adjustments };
 }
 
 type SequenceDecision = {
   action: "enroll" | "card";
   via: SequenceRequest["source"];
   person: string | null;
-  settings: CommandSettings;
+  draftId?: string;
+  settings: SequenceSettings;
   reasons: string[];
 };
 
@@ -834,34 +1278,20 @@ function dayAndTime(at: Date, timeZone: string): string {
   }).format(at);
 }
 
-function settingsLine(followups: number, gap: number, cta: string | null): string {
-  return `${followups} follow-up${followups === 1 ? "" : "s"}, every ${gap} day${gap === 1 ? "" : "s"}, CTA: ${cta ?? "same ask as your email"}`;
-}
-
 /** Exactly what was set, worked out from the row, so a repeat reports the same. */
 function commandStartedText(row: SalesSequenceRecord): string {
-  const followups = row.total_steps - row.manual_followups;
-  const gap = row.step_days ?? config.sequenceStepDays;
-  const count = `${followups} ${row.manual_followups > 0 ? "more " : ""}follow-up${followups === 1 ? "" : "s"}`;
+  const settings = settingsOf(row, listSalesSequenceSteps(row.id));
   const own = row.manual_followups > 0 ? ` (you've sent ${row.manual_followups} yourself)` : "";
-  const first = nextSendWindow(new Date(row.next_step_at ?? Date.now()), row.prospect_timezone);
+  const first = nextSendWindow(new Date(salesSequenceDueAt(row) ?? Date.now()), row.prospect_timezone);
   const when = row.prospect_timezone
     ? `${dayAndTime(first, row.prospect_timezone)} their time`
     : `${dayAndTime(first, TIME_ZONE)} IST, once their time zone is checked`;
-  return `Started ${count} to ${prospectLabel(row)}${own}, every ${gap} day${gap === 1 ? "" : "s"}, CTA: ${row.cta ?? "same ask as your email"}. First one goes ${when}.${switchedOffNote()}`;
-}
-
-/** The settings a command card holds, for the Start tap. A detection card holds none. */
-function settingsOfRow(row: SalesSequenceRecord): EnrolSettings {
-  return row.command_key
-    ? {
-        followups: Math.max(1, row.total_steps - row.manual_followups),
-        stepDays: row.step_days,
-        cta: row.cta,
-        ccFirstOnly: row.cc_first_only !== 0,
-        commandKey: row.command_key,
-      }
-    : {};
+  const plan = describeSettings(
+    `Started ${followupCount(settings.followups, row.manual_followups > 0)} to ${prospectLabel(row)}${own}`,
+    settings, config.sequenceStepDays,
+  );
+  const copied = settings.cc !== "first" || settings.ccPeople ? `${describeCc(settings)}. ` : "";
+  return `${plan}${plan.includes("\n") ? "\n" : ". "}${copied}First one goes ${when}.${switchedOffNote()}`;
 }
 
 interface SequenceSend {
@@ -901,7 +1331,7 @@ async function sentAddressedTo(
   who: string,
   accepts: (mailbox: ParsedMailbox) => boolean,
   newestOnly = false,
-): Promise<Array<{ threadId: string; at: number; matched: ParsedMailbox[] }>> {
+): Promise<Array<{ id: string; threadId: string; at: number; subject: string; matched: ParsedMailbox[] }>> {
   const search = who.replace(/["\\\s]+/g, " ").trim();
   if (!search) return [];
   const listed = await gmail.users.messages.list({
@@ -910,19 +1340,31 @@ async function sentAddressedTo(
     maxResults: SENT_SEARCH_LIMIT,
   });
   const ids = (listed.data.messages ?? []).map((message) => message.id).filter((id): id is string => Boolean(id));
-  const found: Array<{ threadId: string; at: number; matched: ParsedMailbox[] }> = [];
+  const found: Array<{ id: string; threadId: string; at: number; subject: string; matched: ParsedMailbox[] }> = [];
   // Gmail lists newest first, so the newest match is in the first batch that has one.
   for (let from = 0; from < ids.length && !(newestOnly && found.length > 0); from += SENT_READ_BATCH) {
     const batch = await Promise.all(ids.slice(from, from + SENT_READ_BATCH).map((id) =>
-      gmail.users.messages.get({ userId: "me", id, format: "metadata", metadataHeaders: ["To"] })));
+      gmail.users.messages.get({ userId: "me", id, format: "metadata", metadataHeaders: ["To", "Subject"] })));
     for (const { data: message } of batch) {
       const matched = parseAddressList(messageHeader(message, "To")).filter(accepts);
       if (matched.length > 0 && message.threadId && message.labelIds?.includes("SENT")) {
-        found.push({ threadId: message.threadId, at: Number(message.internalDate ?? 0), matched });
+        found.push({
+          id: message.id ?? "", threadId: message.threadId, at: Number(message.internalDate ?? 0),
+          subject: messageHeader(message, "Subject"), matched,
+        });
       }
     }
   }
   return found.sort((left, right) => right.at - left.at);
+}
+
+/** How his own request reads a thread: a card or a declined row on it is his to replace. */
+function requestedThread(threadId: string, partnerNamed: boolean): AssessOptions {
+  return {
+    ignoreSequence: (row) => row.thread_id === threadId && revivable(row),
+    requested: true,
+    partnerNamed,
+  };
 }
 
 /** The thread of his newest email to exactly this address. That email decides: if it can't
@@ -932,23 +1374,22 @@ async function newestThreadTo(
   address: string,
   selfAddresses: ReadonlySet<string>,
   ownAddress: string,
+  partnerNamed: boolean,
 ): Promise<ThreadAssessment | undefined> {
   const [newest] = await sentAddressedTo(gmail, address, (mailbox) => mailbox.email === address, true);
   if (!newest) return undefined;
-  return assessLive(gmail, newest.threadId, selfAddresses, ownAddress, {
-    ignoreSequence: (row) => row.thread_id === newest.threadId && revivable(row),
-  });
+  return assessLive(gmail, newest.threadId, selfAddresses, ownAddress, requestedThread(newest.threadId, partnerNamed));
 }
 
 /** The Gmail message an Aadi message was about: a draft card that went out, or a
  *  "Sent to ..." note. */
 function emailForTelegramMessage(
   telegramMessageId: number,
-): { state: "sent"; sentMessageId: string; account: string } | { state: "unsent_draft" | "never_sent" | "unknown" } {
+): { state: "sent"; sentMessageId: string; account: string } | { state: "unsent_draft"; draftId: string } | { state: "never_sent" | "unknown" } {
   const card = draftCardForTelegramMessage(telegramMessageId);
   if (card) {
     if (card.status === "pending") {
-      return { state: "unsent_draft" };
+      return card.draft_id ? { state: "unsent_draft", draftId: card.draft_id } : { state: "unknown" };
     }
     if (card.status !== "sent") {
       return { state: "never_sent" };
@@ -964,9 +1405,29 @@ function emailForTelegramMessage(
   return { state: "unknown" };
 }
 
-async function sendCommandCard(api: Api, row: SalesSequenceRecord, settings: CommandSettings): ReturnType<typeof sendPitchCard> {
-  const gap = settings.gapDays ?? config.sequenceStepDays;
-  return sendPitchCard(api, row, `Start follow-ups to ${prospectLabel(row)}? ${settingsLine(settings.followups, gap, settings.cta)}. Cc: ${settings.ccFirstOnly ? "first follow-up only" : "eligible teammates on each follow-up"}.`);
+/** How he already knows this address, when it belongs to a partner or an account. */
+function knownParty(email: string): string | undefined {
+  const account = decodedAccounts().find((item) => accountMatchesEmail(item, email));
+  if (account?.relationship === "partner") return `they're at your partner ${account.name}`;
+  if (account) return `they're in your accounts as ${account.name}${account.stage ? ` (${account.stage})` : ""}`;
+  return domainInSet(domainOf(email), blockedAutoSendDomains()) ? "their company is one of your partners" : undefined;
+}
+
+/** The Start card, all from the row: whatever Start enrols is on it. */
+async function sendCommandCard(api: Api, row: SalesSequenceRecord): ReturnType<typeof sendPitchCard> {
+  const settings = settingsOf(row);
+  const plan = describeSettings(followupCount(settings.followups), settings, config.sequenceStepDays);
+  const leftOut = planFacts(row).leftOut ?? [];
+  const party = row.partner_ok === 1 ? knownParty(row.prospect_email) : undefined;
+  return sendPitchCard(api, row, [
+    `Start follow-ups to ${prospectLabel(row)}? ${plan}${plan.includes("\n") ? "\n" : ". "}${describeCc(settings)}.`,
+    party ? `Partner check: ${party}.` : "",
+    leftOut.length > 0 ? `Left out: ${leftOut.join(", ")}. They were copied on your email, but the follow-ups won't copy them.` : "",
+    waitsForDraft(row)
+      ? `Your email '${row.subject}' is still an unsent draft. Start approves only the follow-ups: they begin once you send it.`
+      : "",
+    hasFixedWording(settings) ? "Exact wording goes out as shown, with the opt-out line and your signature added." : "",
+  ].filter(Boolean).join("\n\n"));
 }
 
 interface CarryContext {
@@ -977,6 +1438,8 @@ interface CarryContext {
   /** Who he asked to send that email to, when its card could be edited before it went out. If
    *  it went to anyone else, follow-ups need a new request. */
   authorizedTo?: readonly string[];
+  /** He gave the address itself, when the request was kept for later. */
+  namedExactly?: boolean;
   commandKey?: string;
 }
 
@@ -1065,15 +1528,207 @@ async function recordedThreadFor(
   address: string,
   selfAddresses: ReadonlySet<string>,
   ownAddress: string,
+  partnerNamed: boolean,
 ): Promise<ThreadAssessment | undefined> {
   const recorded = latestRecordedSendTo(address);
   if (!recorded || recorded.account !== "work") return undefined;
   const message = await gmail.users.messages.get({ userId: "me", id: recorded.sentMessageId, format: "minimal" });
   const threadId = message.data.threadId;
   if (!threadId) return undefined;
-  return (await assessLive(gmail, threadId, selfAddresses, ownAddress, {
-    ignoreSequence: (row) => row.thread_id === threadId && revivable(row),
-  })) ?? undefined;
+  return assessLive(gmail, threadId, selfAddresses, ownAddress, requestedThread(threadId, partnerNamed));
+}
+
+/** Why this person or email can't have follow-ups, in his words. */
+function exclusionReason(exclusion: PitchExclusion, email: string): string {
+  const reason = EXCLUSION_LABELS[exclusion];
+  const partner = (exclusion === "partner_or_self_domain" || exclusion === "account_match") &&
+    !domainInSet(domainOf(email), new Set([OWN_DOMAIN]));
+  return partner ? `${reason}, so follow-ups need their exact email address and a Start tap` : reason;
+}
+
+/** The proposed row a card or an enrolment works on: the thread's own while it can still be
+ *  used, else a new one, which takes the place of a card for this person he never tapped. */
+function proposedRowFor(
+  input: Parameters<typeof createProposedSalesSequence>[0],
+): { row: SalesSequenceRecord; isNew: boolean } | { reply: string } {
+  const existing = getSalesSequenceByThread(input.threadId);
+  const thread = { threadId: input.threadId, subject: input.subject };
+  // An open row keeps the person it was made for.
+  if (existing?.status === "proposed" && existing.prospect_key !== input.prospectKey) {
+    return { reply: refusedFor(input.prospectEmail, "an earlier follow-up card on that thread is for someone else", thread) };
+  }
+  if (existing?.status === "proposed") return { row: existing, isNew: false };
+  const open = getOpenSalesSequenceForKey(input.prospectKey);
+  if (existing && existing.prospect_key === input.prospectKey && revivable(existing) && !open) {
+    const again = reproposeDeclinedSalesSequence(existing.id);
+    if (again) return { row: again, isNew: false };
+  }
+  const row = createProposedSalesSequence({ ...input, replaceUntapped: true });
+  return row
+    ? { row, isNew: true }
+    : { reply: refusedFor(input.prospectEmail, open ? EXCLUSION_LABELS.prospect_in_sequence : "that thread can't take another sequence", thread) };
+}
+
+interface CardOffer {
+  settings: SequenceSettings;
+  manualFollowups: number;
+  commandKey: string | null;
+  reasons: string[];
+  partner: boolean;
+  leftOut: string[];
+  draftId: string | null;
+  isNew: boolean;
+  /** Anything a limit changed, for the result. */
+  note?: string;
+}
+
+/** Posts the Start card. It holds exactly what was understood, and Start enrols exactly that. */
+async function offerCard(row: SalesSequenceRecord, offer: CardOffer, api: Api): Promise<string> {
+  const { settings } = offer;
+  setProposedSalesSequenceSettings(row.id, {
+    totalSteps: offer.manualFollowups + settings.followups,
+    stepDays: settings.gapDays,
+    cta: settings.cta,
+    ccFirstOnly: settings.cc !== "all",
+    commandKey: offer.commandKey,
+    // Today's count of his own follow-ups, so the card's number is what Start enrols.
+    manualFollowups: offer.manualFollowups,
+    planVersion: needsThisRelease(settings) || offer.partner || offer.draftId ? 2 : 1,
+    plan: planJson(settings, offer.leftOut.length > 0 ? { leftOut: offer.leftOut } : {}),
+    objective: settings.objective,
+    partnerOk: offer.partner,
+    draftId: offer.draftId,
+  });
+  const carded = getSalesSequence(row.id)!;
+  const waiting = waitsForDraft(carded);
+  noteEmailTarget("start_sequence", {
+    account: "work", to: [carded.prospect_email], cc: [], subject: carded.subject, intent: "card",
+    ...(waiting ? { draft_id: carded.draft_id!, thread_id: null } : { thread_id: carded.thread_id, email_id: carded.original_message_id }),
+  });
+  const posted = await sendCommandCard(api, carded);
+  if (posted === "unconfirmed") return "Telegram didn't confirm the Start card. Check Telegram before requesting another card.";
+  if (posted === "refused") {
+    if (offer.isNew) {
+      deleteProposedSalesSequence(row.id);
+    }
+    return "Not started: the Start card wasn't posted. No sequence was enrolled.";
+  }
+  const plan = describeSettings(followupCount(settings.followups), settings, config.sequenceStepDays);
+  return toolOutcome("awaiting_approval", [
+    `Start card sent for ${prospectLabel(carded)}: ${offer.reasons.join("; ")}. Tap Start for ${plan.includes("\n") ? followupCount(settings.followups) : plan}. Nothing is enrolled until you tap Start.`,
+    waiting ? "The email itself is still a draft with its own Send card: Start doesn't send it, and the follow-ups begin only once it goes out." : "",
+    offer.note ?? "",
+  ].filter(Boolean).join(" "));
+}
+
+/** The card again with changed settings, for a sequence that hasn't begun. An earlier Start
+ *  no longer counts: he taps this one. */
+export async function reofferSequence(
+  row: SalesSequenceRecord,
+  settings: SequenceSettings,
+  turn: CommandTurn,
+  explicitApi?: Api,
+): Promise<string> {
+  requireWritableEmailTurn();
+  return offerCard(row, {
+    settings, manualFollowups: row.manual_followups, commandKey: commandKeyOf(turn) ?? row.command_key,
+    reasons: ["the settings changed"], partner: row.partner_ok === 1, leftOut: planFacts(row).leftOut ?? [],
+    draftId: row.draft_id, isNew: false,
+  }, cardApi(explicitApi));
+}
+
+/** The draft he means: his only unsent one to that person. */
+function pendingDraftTo(person: string | undefined): string | { reply: string } {
+  const address = person ? addressIn(person) : undefined;
+  const tokens = person ? nameTokens(person) : [];
+  const unsent = listPendingWorkDrafts()
+    .map((action) => ({
+      id: action.draft_id!, subject: action.subject ?? "(no subject)",
+      to: parseAddressList(action.live_to_header ?? action.to_header ?? ""),
+    }))
+    .filter(({ to }) => !person || to.some((mailbox) => address ? mailbox.email === address : mailboxMatches(mailbox, tokens)));
+  const [only, ...others] = unsent;
+  if (!only) {
+    return { reply: toolOutcome("refused", `Not started: there's no unsent draft${person ? ` to ${person}` : ""} on a Send card. For new outreach, create the email with draft_new_email first, then call this again with source draft.`) };
+  }
+  if (others.length > 0) {
+    const options = unsent.map(({ id, subject, to }) => `- '${subject}' to ${mailboxList(to)} (draft_id: ${id})`);
+    return { reply: toolOutcome("refused", `Not started: more than one unsent draft matches. If you made one of them for this request, call again with its draft_id; otherwise ask which one.\n${options.join("\n")}`) };
+  }
+  return only.id;
+}
+
+/** Follow-ups for an email that is still a draft. Always a Start card: the draft keeps its
+ *  own Send card, and nothing here sends it. */
+async function offerForDraft(decision: SequenceDecision, carry: CarryContext): Promise<string> {
+  let person: string | undefined;
+  if (decision.person) {
+    const named = await namedProspect(decision.person, carry.turn);
+    if (typeof named !== "string") return named.reply;
+    person = named;
+  }
+  const draftId = decision.draftId ?? pendingDraftTo(person);
+  if (typeof draftId !== "string") return draftId.reply;
+  if (latestDraftAction(draftId)?.google_account === "personal") {
+    return "Not started: follow-ups only run from your work mailbox.";
+  }
+  let found: DraftLocation;
+  let ownAddress: string;
+  let selfAddresses: ReadonlySet<string>;
+  try {
+    const { gmail } = await workGmail();
+    ownAddress = await ownAddressOf(gmail);
+    selfAddresses = await loadFollowupSelfAddresses();
+    found = await locateDraft(gmail, draftId);
+  } catch (error) {
+    const errorType = error instanceof Error ? error.name : "UnknownError";
+    console.error(`Sequence command: draft check failed (${errorType})`);
+    return noteEmailFailure(new EmailOperationError(
+      "Not started: I couldn't read that draft. Read it before requesting follow-ups.", "provider_read_failed",
+      { account: "work", draftId, recipient: person },
+    ));
+  }
+  // It went out in the meantime: the same request, on the sent email.
+  if (found.state === "sent") {
+    return carryOutSequenceDecision({ ...decision, via: "replied_email" }, { ...carry, email: { sentMessageId: found.messageId, account: "work" } });
+  }
+  if (found.state !== "unsent") {
+    return toolOutcome("refused", `Not started: that draft ${found.state === "discarded" ? "was discarded" : "isn't in Gmail any more"}.`);
+  }
+  const to = parseAddressList(found.to);
+  if (person) {
+    const named = await namedAddressee(person, to, carry.turn);
+    if (typeof named !== "string") return named.reply;
+  }
+  const facts: PitchFacts = {
+    to, cc: parseAddressList(found.cc), threadSenders: [], earlierTo: [], earlierCc: [], manualFollowups: 0,
+    isCalendarOrAutomated: false,
+    noReplyOrIgnored: isAlgorithmicallyExcluded(found.to, found.cc, ownAddress, selfAddresses),
+  };
+  const threadId = draftThreadId(draftId);
+  const partnerNamed = carry.namedExactly ?? addressIn(decision.person ?? "") !== undefined;
+  const exclusion = evaluatePitchExclusion(facts, pitchEnvironment(threadId, selfAddresses, requestedThread(threadId, partnerNamed)));
+  const prospect = soleProspect(facts, { selfAddresses });
+  if (exclusion || !prospect) {
+    const who = prospect?.email ?? mailboxList(to);
+    return refusedFor(who, exclusionReason(exclusion ?? "no_external_recipient", prospect?.email ?? ""), { threadId, subject: found.subject });
+  }
+  requireWritableEmailTurn();
+  const domain = domainOf(prospect.email);
+  const proposed = proposedRowFor({
+    threadId, draftId, prospectEmail: prospect.email, prospectDomain: domain, prospectKey: prospectKey(prospect.email),
+    prospectName: prospect.name, prospectCompany: companyFromDomain(domain, PERSONAL_DOMAINS), subject: found.subject,
+    // Both are filled in from the email itself once it goes out.
+    originalMessageId: "", originalSentAt: new Date().toISOString(),
+    manualFollowups: 0, classifierConfidence: null, classifierReason: null,
+  });
+  if ("reply" in proposed) return proposed.reply;
+  if (found.seen) noteSalesSequenceDraftSeen(proposed.row.id, draftId, JSON.stringify(found.seen));
+  return offerCard(proposed.row, {
+    settings: decision.settings, manualFollowups: 0, commandKey: carry.commandKey ?? commandKeyOf(carry.turn) ?? null,
+    reasons: [...decision.reasons, "the email is still a draft"], partner: knownParty(prospect.email) !== undefined,
+    leftOut: outsideCc(facts, prospect.email, selfAddresses), draftId, isNew: proposed.isNew,
+  }, carry.api);
 }
 
 /** Enrol or post a pre-filled card.
@@ -1081,6 +1736,9 @@ async function recordedThreadFor(
 async function carryOutSequenceDecision(decision: SequenceDecision, carry: CarryContext): Promise<string> {
   const turn = carry.turn;
   const commandKey = carry.commandKey ?? commandKeyOf(turn);
+  if (decision.via === "draft") {
+    return offerForDraft(decision, carry);
+  }
   if (decision.via !== "prospect" && !carry.email) {
     return UNKNOWN_EMAIL;
   }
@@ -1090,13 +1748,13 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
   let chosen: ThreadAssessment | undefined;
   /** Who the email this rests on was addressed to. Nobody else can be enrolled from it. */
   let addressees: string[];
-  let account: LoadedGoogleAccount;
+  let selfAddresses: ReadonlySet<string>;
+  // A partner or an account is only ever the address he gave, and then only on a Start card.
+  const partnerNamed = carry.namedExactly ?? addressIn(decision.person ?? "") !== undefined;
   try {
-    const work = await workGmail();
-    account = work.account;
-    const { gmail } = work;
+    const { gmail } = await workGmail();
     const ownAddress = await ownAddressOf(gmail);
-    const selfAddresses = await loadFollowupSelfAddresses();
+    selfAddresses = await loadFollowupSelfAddresses();
     if (decision.via === "prospect") {
       const target = await prospectAddress(gmail, decision.person!, turn, selfAddresses);
       if (typeof target !== "string") {
@@ -1106,8 +1764,8 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
         return refusedFor(target, `follow-up sequences only go to people outside ${OWN_DOMAIN}`);
       }
       addressees = [target];
-      chosen = (await newestThreadTo(gmail, target, selfAddresses, ownAddress)) ??
-        (await recordedThreadFor(gmail, target, selfAddresses, ownAddress));
+      chosen = (await newestThreadTo(gmail, target, selfAddresses, ownAddress, partnerNamed)) ??
+        (await recordedThreadFor(gmail, target, selfAddresses, ownAddress, partnerNamed));
       if (!chosen) {
         return noSentEmailTo(target);
       }
@@ -1132,9 +1790,7 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
         }
         addressees = [named];
       }
-      chosen = await assessLive(gmail, threadId, selfAddresses, ownAddress, {
-        ignoreSequence: (row) => row.thread_id === threadId && revivable(row),
-      });
+      chosen = await assessLive(gmail, threadId, selfAddresses, ownAddress, requestedThread(threadId, partnerNamed));
       if (!chosen) {
         return UNKNOWN_EMAIL;
       }
@@ -1158,15 +1814,15 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
   if (commandKey && already?.status === "active" && already.command_key === commandKey) {
     noteEmailFailure(new EmailOperationError("That sequence is already active.", "already_handled",
       { account: "work", sequenceId: already.id }));
-    return commandStartedText(already);
+    return `${commandStartedText(already)} ${NOT_SHOWN_TO_HIM}`;
   }
   if (chosen.exclusion || !chosen.prospect) {
     return refusedFor(chosen.prospect?.email ?? addressees.join(", "),
-      EXCLUSION_LABELS[chosen.exclusion ?? "no_external_recipient"], chosen);
+      exclusionReason(chosen.exclusion ?? "no_external_recipient", chosen.prospect?.email ?? ""), chosen);
   }
   const remaining = salesSequenceStepCap() - chosen.facts.manualFollowups;
   if (remaining < 1) return "Not started: this thread has already reached its follow-up limit.";
-  const settings = { ...decision.settings, followups: Math.min(decision.settings.followups, remaining) };
+  const settings = limitFollowups(decision.settings, remaining);
   const threadLimit = settings.followups < decision.settings.followups
     ? `Capped at ${settings.followups} additional follow-ups for this thread.`
     : "";
@@ -1174,47 +1830,39 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
   const prospect = chosen.prospect;
   requireWritableEmailTurn();
   const domain = domainOf(prospect.email);
-  const existing = getSalesSequenceByThread(chosen.threadId);
-  // The thread's own row is reused below, and it keeps the person it was made for.
-  if (existing && existing.prospect_key !== prospectKey(prospect.email)) {
-    return refusedFor(prospect.email, "an earlier follow-up card on that thread is for someone else", chosen);
-  }
-  const row = !existing
-    ? createProposedSalesSequence({
-        threadId: chosen.threadId,
-        prospectEmail: prospect.email,
-        prospectDomain: domain,
-        prospectKey: prospectKey(prospect.email),
-        prospectName: prospect.name,
-        prospectCompany: companyFromDomain(domain, PERSONAL_DOMAINS),
-        subject: chosen.subject,
-        originalMessageId: chosen.latestSentId,
-        originalSentAt: chosen.sentAt.toISOString(),
-        manualFollowups: chosen.facts.manualFollowups,
-        classifierConfidence: null,
-        classifierReason: null,
-      })
-    : existing.status === "proposed"
-      ? existing
-      : reproposeDeclinedSalesSequence(existing.id);
-  if (!row) {
-    return `Not started for ${prospect.email}: ${EXCLUSION_LABELS.prospect_in_sequence}.`;
-  }
-  const enrolSettings: EnrolSettings = {
-    followups: settings.followups,
-    stepDays: settings.gapDays,
-    cta: settings.cta,
-    ccFirstOnly: settings.ccFirstOnly,
-    commandKey,
-  };
-  if (decision.action === "enroll") {
+  const proposed = proposedRowFor({
+    threadId: chosen.threadId,
+    prospectEmail: prospect.email,
+    prospectDomain: domain,
+    prospectKey: prospectKey(prospect.email),
+    prospectName: prospect.name,
+    prospectCompany: companyFromDomain(domain, PERSONAL_DOMAINS),
+    subject: chosen.subject,
+    originalMessageId: chosen.latestSentId,
+    originalSentAt: chosen.sentAt.toISOString(),
+    manualFollowups: chosen.facts.manualFollowups,
+    classifierConfidence: null,
+    classifierReason: null,
+  });
+  if ("reply" in proposed) return proposed.reply;
+  const { row, isNew } = proposed;
+  // Things he has to see before anything runs, however clearly he asked.
+  const party = knownParty(prospect.email);
+  const leftOut = outsideCc(chosen.facts, prospect.email, selfAddresses);
+  const toCheck = [
+    party ? `${party}, which needs a Start tap` : "",
+    leftOut.length > 0 ? `${leftOut.join(", ")} on Cc won't be copied` : "",
+    hasFixedWording(settings) ? "the exact wording needs a check" : "",
+  ].filter(Boolean);
+  if (decision.action === "enroll" && toCheck.length === 0) {
     allowOwnTurnSequenceEnrollment(turn);
-    const outcome = await enrolProposed(row.id, enrolSettings);
+    // The row as his command found it: a card changed meanwhile is not overwritten.
+    const outcome = await enrolProposed(row.id, { revision: row.revision, settings, commandKey });
     if (outcome.ok) {
       console.log(`Sequence ${row.id}: enrolled by command steps=${outcome.row.total_steps}`);
-      return [commandStartedText(outcome.row), threadLimit].filter(Boolean).join(" ");
+      return toolOutcome("ok", [commandStartedText(outcome.row), threadLimit, NOT_SHOWN_TO_HIM].filter(Boolean).join(" "));
     }
-    if (!existing && getSalesSequence(row.id)?.status === "proposed") {
+    if (isNew && getSalesSequence(row.id)?.status === "proposed") {
       deleteProposedSalesSequence(row.id);
     }
     if (outcome.reason === "excluded") {
@@ -1223,6 +1871,9 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
     if (outcome.reason === "too_many") {
       return "Not started: the thread reached its follow-up limit while I was checking it.";
     }
+    if (outcome.reason === "changed") {
+      return "Not started: the follow-up settings for that thread changed while I was checking it. Nothing was enrolled; ask again if you still want them.";
+    }
     return outcome.reason === "check_failed"
       ? noteEmailFailure(new EmailOperationError(
         "Not started: I couldn't check that thread. Read the latest sent email before requesting follow-ups.",
@@ -1230,31 +1881,10 @@ async function carryOutSequenceDecision(decision: SequenceDecision, carry: Carry
       ))
       : "Not started: that sequence was already started or stopped.";
   }
-  // A card: it holds exactly what was understood, and Start enrols exactly that.
-  setProposedSalesSequenceSettings(row.id, {
-    totalSteps: chosen.facts.manualFollowups + settings.followups,
-    stepDays: settings.gapDays,
-    cta: settings.cta,
-    ccFirstOnly: settings.ccFirstOnly,
-    commandKey: commandKey ?? null,
-    // Today's count of his own follow-ups, so the card's number is what Start enrols.
-    manualFollowups: chosen.facts.manualFollowups,
-  });
-  const carded = getSalesSequence(row.id)!;
-  noteEmailTarget("start_sequence", {
-    account: account.id, to: [carded.prospect_email], cc: [], thread_id: carded.thread_id,
-    email_id: carded.original_message_id, subject: carded.subject, intent: decision.action,
-  });
-  const posted = await sendCommandCard(carry.api, carded, settings);
-  if (posted === "unconfirmed") return "Telegram didn't confirm the Start card. Check Telegram before requesting another card.";
-  if (posted === "refused") {
-    if (!existing) {
-      deleteProposedSalesSequence(row.id);
-    }
-    return "Not started: the Start card wasn't posted. No sequence was enrolled.";
-  }
-  const gap = settings.gapDays ?? config.sequenceStepDays;
-  return `Start card sent for ${prospectLabel(carded)}: ${decision.reasons.join("; ")}. Tap Start for ${settingsLine(settings.followups, gap, settings.cta)}. Nothing is enrolled until you tap Start.${threadLimit ? ` ${threadLimit}` : ""}`;
+  return offerCard(row, {
+    settings, manualFollowups: chosen.facts.manualFollowups, commandKey: commandKey ?? null,
+    reasons: [...decision.reasons, ...toCheck], partner: party !== undefined, leftOut, draftId: null, isNew, note: threadLimit,
+  }, carry.api);
 }
 
 async function runSequenceRequest(request: SequenceRequest, carry: CarryContext): Promise<string> {
@@ -1267,6 +1897,7 @@ async function runSequenceRequest(request: SequenceRequest, carry: CarryContext)
     action: reasons.length ? "card" : "enroll",
     via: request.source,
     person: request.prospect || null,
+    ...(request.draftId ? { draftId: request.draftId } : {}),
     settings: request.settings,
     reasons,
   }, carry);
@@ -1285,7 +1916,7 @@ export async function startSequenceFromTool(
   const request = sequenceRequest({ ...values, prospect: target });
   if (typeof request === "string") return request;
   const carry: CarryContext = { turn, api };
-  if (request.source === "prospect") return runSequenceRequest(request, carry);
+  if (request.source === "prospect" || request.source === "draft") return runSequenceRequest(request, carry);
 
   if (request.source === "replied_email") {
     if (turn.confirmation?.chatId !== config.ownerTelegramId) return UNKNOWN_EMAIL;
@@ -1293,7 +1924,7 @@ export async function startSequenceFromTool(
     if (repliedTo === undefined) return UNKNOWN_EMAIL;
     const found = emailForTelegramMessage(repliedTo);
     if (found.state !== "sent") {
-      if (found.state === "unsent_draft") return "Not started: that draft has not been sent.";
+      if (found.state === "unsent_draft") return runSequenceRequest({ ...request, source: "draft", draftId: found.draftId }, carry);
       if (found.state === "never_sent") return "Not started: that draft was never sent.";
       return UNKNOWN_EMAIL;
     }
@@ -1320,9 +1951,8 @@ export async function startSequenceFromTool(
     if (typeof named !== "string") return named.reply;
     // Store the validated settings so the Send tap can offer the same sequence.
     const deferred: DeferredSequence = {
-      prospect: named, authorized_to: sent.to.map(({ email }) => email), source: request.source,
-      total_steps: request.settings.followups, step_days: request.settings.gapDays ?? undefined,
-      cta: request.settings.cta ?? undefined, cc_first_only: request.settings.ccFirstOnly,
+      ...settingsInput(request.settings), source: request.source, prospect: named,
+      named_exactly: addressIn(request.prospect) !== undefined, authorized_to: sent.to.map(({ email }) => email),
     };
     if (card?.status === "pending" && setPendingActionFollowups(card.id, JSON.stringify(deferred), key)) {
       const message = "The follow-ups will be offered on a Start card after this email goes out.";
@@ -1339,12 +1969,14 @@ export async function offerFollowupsAfterCardSend(
 ): Promise<string> {
   let values: SequenceArguments;
   let authorizedTo: string[];
+  let namedExactly: boolean;
   try {
     const parsed: unknown = JSON.parse(stored.settings);
     if (typeof parsed !== "object" || parsed === null || !("source" in parsed) || parsed.source !== "current_send") {
       return "Ask for follow-ups again to choose the settings for the email you just sent.";
     }
     values = parsed;
+    namedExactly = "named_exactly" in parsed && parsed.named_exactly === true;
     const to = "authorized_to" in parsed && Array.isArray(parsed.authorized_to) ? parsed.authorized_to : [];
     authorizedTo = to.filter((email): email is string => typeof email === "string");
     if (authorizedTo.length === 0) {
@@ -1355,7 +1987,7 @@ export async function offerFollowupsAfterCardSend(
   }
   const request = sequenceRequest(values);
   if (typeof request === "string") return request;
-  return runSequenceRequest({ ...request, preview: true }, { turn: {}, api: cardApi(), email: send, authorizedTo, commandKey: stored.key });
+  return runSequenceRequest({ ...request, preview: true }, { turn: {}, api: cardApi(), email: send, authorizedTo, namedExactly, commandKey: stored.key });
 }
 
 export function registerSequenceDetection(api: Api): IntervalJob | undefined {

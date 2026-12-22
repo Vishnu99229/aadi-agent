@@ -175,7 +175,7 @@ function hasRequiredIdentity(tool: string, target: EmailExecutionTarget["resolve
     case "confirm_send_pending_draft":
       return Boolean(target.draft_id && target.thread_id && target.bcc && target.subject !== undefined);
     case "start_sequence":
-      return Boolean(target.email_id && target.thread_id && target.intent);
+      return Boolean((target.draft_id || (target.email_id && target.thread_id)) && target.intent);
     default:
       return false;
   }
@@ -477,7 +477,8 @@ export function emailRecoveryFor(
     : search;
   // The turn's uncertain-delivery guard still applies across targets.
   const readOnly = reason === "write_unconfirmed" || (status !== "sent" && turnCommand?.status === "unconfirmed") || Boolean(uncertainty);
-  if (status === "sent" && scheduleId === undefined) {
+  // Follow-ups on a draft that has gone out: the refusal itself is what matters.
+  if (status === "sent" && scheduleId === undefined && tool !== "start_sequence") {
     state.reply_context = threadId ? "Use this mailbox, thread and recipient for a fresh reply. Read the latest inbound message before drafting."
       : "The historical row has no thread ID. Read the sent message to recover it before drafting a reply.";
     return { reason: "draft_closed", state, next: readSent, read_only: readOnly, terminal: true, userMessage };
@@ -493,7 +494,7 @@ export function emailRecoveryFor(
   else if (reason === "provider_read_failed" && (tool === "draft_reply" || tool === "start_sequence") && sourceMessageId) next = { tool: "read_email", arguments: { id: sourceMessageId, account } };
   else if ((reason === "provider_read_failed" || reason === "provider_rejected" || reason === "body_not_read") && draftId && status !== "superseded" && status !== "discarded") next = readDraft;
   else if (reason === "refused" || reason === "excluded" || reason === "already_handled") {
-    next = { owner_input: reason === "excluded" ? "Give Vishnu this reason. Only he names another person or email: never suggest or try one yourself."
+    next = { owner_input: reason === "excluded" ? "Give Vishnu this reason. Only he names another person or email: never suggest or try one yourself. If he asks again later, call the tool again: this can change."
       : reason === "already_handled" ? "No further confirmation is needed for this command." : detail };
   } else next = search;
   return {

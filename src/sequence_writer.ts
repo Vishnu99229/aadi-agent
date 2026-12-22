@@ -6,6 +6,7 @@ import {
   getSalesSequence,
   getSalesSequenceStep,
   listSalesSequenceSteps,
+  salesSequenceDueAt,
   searchMemories,
   setSalesSequenceOriginalAsk,
   setSalesStepPrepared,
@@ -33,9 +34,9 @@ const THREAD_TOTAL_CHARS = 12000;
 
 /** Every written follow-up is ready to send as written. */
 export type PrepareOutcome =
-  | { kind: "ready"; body: string }
+  | { kind: "ready"; body: string; revision: number }
   | { kind: "deferred"; reason: "writer_failed" }
-  | { kind: "skipped"; reason: "not_active" | "paused" | "no_step" };
+  | { kind: "skipped"; reason: "not_active" | "paused" | "no_step" | "changed" };
 
 /** The same ask as the original email, in the words a step may use. */
 export function askPhrase(ask: SalesOriginalAsk): { short: string; offer: string } {
@@ -89,8 +90,13 @@ export function stepBrief(
   hasSlots = true,
   total: number = SEQUENCE_STEPS,
   cta?: string | null,
+  /** What he said this one should be about. It takes the place of the step's usual angle. */
+  own?: string | null,
 ): string {
   const { short, offer } = askPhrase(ask);
+  if (own) {
+    return `Write about what Vishnu asked for in this one: ${own}. Take facts only from SALES FACTS, the ORIGINAL THREAD and his words here. Unless he asked for something else, end with one clear ask${cta ? `: ${cta}` : ` for ${short}`}. Never write a date or time he didn't give.${total > 1 && stepNo === total ? " This is the last follow-up." : ""}`;
+  }
   const angle = stepAngle(stepNo, total);
   const timesHere = stepNo === slotStep(total) && offersTimes(cta);
   const times = !timesHere
@@ -310,6 +316,8 @@ export interface StepContext {
   vishnuText: string;
   background: string;
   earlierSteps: string;
+  /** Someone else wrote on the thread before his latest email. */
+  repliedBefore: boolean;
   latest: gmail_v1.Schema$Message;
 }
 
@@ -398,6 +406,7 @@ export async function gatherStepContext(
     vishnuText,
     background: sections.join("\n\n"),
     earlierSteps: earlierSteps || "(none)",
+    repliedBefore: messages.some((message) => !message.labelIds?.includes("SENT")),
     latest,
   };
 }
@@ -436,14 +445,18 @@ export function writerInput(input: {
   hasSlots: boolean;
   sequence: SalesSequenceRecord;
   context: StepContext;
+  /** What he said this follow-up should be about. */
+  brief?: string | null;
 }): string {
   const { short } = askPhrase(input.ask);
   const total = input.sequence.total_steps ?? SEQUENCE_STEPS;
   const cta = input.sequence.cta;
   return [
     `SEQUENCE STEP: ${input.stepNo} of ${total}`,
-    `THIS FOLLOW-UP: ${stepBrief(input.stepNo, input.ask, input.hasSlots, total, cta)}`,
+    `THIS FOLLOW-UP: ${stepBrief(input.stepNo, input.ask, input.hasSlots, total, cta, input.brief)}`,
     `THE ASK: ${cta ?? short}`,
+    ...(input.sequence.objective ? [`CAMPAIGN OBJECTIVE (Vishnu's aim; serve it, don't state it): ${input.sequence.objective}`] : []),
+    ...(input.context.repliedBefore ? ["CONVERSATION SO FAR: they wrote earlier in this thread, and haven't answered Vishnu's latest email. Build on what was said; never write as if they had never replied."] : []),
     `ORIGINAL SUBJECT: ${input.sequence.subject}`,
     `RECIPIENT: ${input.sequence.prospect_name || input.sequence.prospect_email}${input.sequence.prospect_company ? `, ${input.sequence.prospect_company}` : ""}`,
     `SALES FACTS:\n${input.facts || "(none)"}`,
@@ -500,8 +513,19 @@ export async function prepareSequenceStep(
   if (!step) {
     return finish({ kind: "skipped", reason: "no_step" });
   }
-  if (step.status !== "planned" || !sequence.next_step_at) {
+  if (step.status !== "planned" || sequence.paused_at || !salesSequenceDueAt(sequence)) {
     return finish({ kind: "skipped", reason: "paused" });
+  }
+  /** Kept only while his settings are still the ones this was written for. */
+  const ready = (text: string): PrepareOutcome => {
+    const final = withSequenceFooter(text);
+    return finish(setSalesStepPrepared(sequenceId, step.step_no, final, sequence.revision)
+      ? { kind: "ready", body: final, revision: sequence.revision }
+      : { kind: "skipped", reason: "changed" });
+  };
+  // His exact wording, as he approved it: no model touches it.
+  if (step.fixed_text) {
+    return ready(step.fixed_text);
   }
 
   let body: string;
@@ -515,7 +539,7 @@ export async function prepareSequenceStep(
     // His own CTA replaces the ask in his email, so the model needn't work it out.
     const ask = sequence.cta ? "meeting" : await ensureOriginalAsk(sequence, context);
     const total = sequence.total_steps ?? SEQUENCE_STEPS;
-    const timesStep = step.step_no === slotStep(total) && offersTimes(sequence.cta);
+    const timesStep = !step.brief && step.step_no === slotStep(total) && offersTimes(sequence.cta);
     const slotLines = timesStep ? await offerSlots(now, sequence.prospect_timezone) : [];
     const hasSlots = slotLines.length > 0;
     const written = await writeDraft({
@@ -525,6 +549,7 @@ export async function prepareSequenceStep(
       hasSlots,
       sequence,
       context,
+      brief: step.brief,
     });
     if (timesStep && hasSlots && !written.includes(SLOTS_TOKEN)) {
       throw new Error("Sequence writer left out the times.");
@@ -542,7 +567,5 @@ export async function prepareSequenceStep(
   if (!body) {
     return finish({ kind: "deferred", reason: "writer_failed" });
   }
-  body = withSequenceFooter(body);
-  setSalesStepPrepared(sequenceId, step.step_no, body);
-  return finish({ kind: "ready", body });
+  return ready(body);
 }

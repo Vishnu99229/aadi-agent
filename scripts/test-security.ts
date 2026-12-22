@@ -767,13 +767,18 @@ assert(
   for (const entry of [
     "export async function startSequenceFromTool(",
     "export async function offerFollowupsAfterCardSend(",
-    "export async function handleSequenceCommand(",
   ]) {
     const body = bodyOf(entry);
     assert(body.includes("runSequenceRequest(") || body.includes("carryOutSequenceDecision("), `${entry} uses the sequence executor`);
     assert(!body.includes("enrolProposed(") && !body.includes("activateSalesSequence("), `${entry} never enrols itself`);
   }
-  assert((sequencesSrc.match(/enrolProposed\(/g) ?? []).length === 3, "enrolProposed: defined, the Start tap, the executor");
+  assert((sequencesSrc.match(/enrolProposed\(/g) ?? []).length === 4, "enrolProposed: defined, the Start tap, the executor, an approved draft that went out");
+  assert(bodyOf("export async function startSentDraftSequences(").indexOf("if (!approved?.approved_at) continue;") <
+    bodyOf("export async function startSentDraftSequences(").indexOf("enrolProposed(row.id, { ...enrolPlanOf(approved), requireApproval: true })"),
+    "a sent draft enrols only what his Start tap approved, at that revision");
+  const dbText = await readFile(join(root, "src/db.ts"), "utf8");
+  assert(/WHERE id = \? AND status = 'proposed' AND revision = \?/.test(dbText.slice(dbText.indexOf("export function activateSalesSequence("))),
+    "activation is bound to the approved revision in the same write");
   assert(bodyOf("export async function handleSequenceCallback(").includes("enrolProposed("), "the Start tap enrols");
   assert(!/export\s+(?:async\s+)?function\s+enrolProposed/.test(sequencesSrc), "enrolProposed is not exported");
   assert((sequencesSrc.match(/activateSalesSequence\(/g) ?? []).length === 1, "sequences.ts activates in one place");

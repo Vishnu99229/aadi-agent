@@ -526,6 +526,7 @@ function enrol(options: {
     classifierReason: "pitch",
   })!;
   activateSalesSequence(row.id, {
+    revision: row.revision,
     nextStepAt: new Date(clock.getTime() - MIN).toISOString(),
     enrolledAt: new Date(clock.getTime() - DAY).toISOString(),
     manualFollowups: manual,
@@ -820,7 +821,7 @@ assert(
   "quoted text can't mark do-not-contact",
 );
 assert(
-  classifyInbound(inbound({ body: "Our newsletter. Click to unsubscribe.", listUnsubscribe: true })) === "reply",
+  classifyInbound(inbound({ body: "Our newsletter. Click to unsubscribe.", listUnsubscribe: true })) === "bulk",
   "a bulk footer doesn't mark do-not-contact",
 );
 assert(topReplyText("New text\n\nOn Mon, X wrote:\n> old").trim() === "New text", "the top of a reply is kept");
@@ -899,9 +900,11 @@ function gateInput(overrides: Partial<SequenceSendGateInput> = {}): SequenceSend
       steps_sent: 0,
       manual_followups: 0,
       prospect_timezone: null,
+      revision: 0,
     },
     openSequenceId: 7,
     stepNo: 1,
+    revision: 0,
     step: {
       status: "planned",
       draft_text: "Hello",
@@ -930,6 +933,7 @@ const sequenceWith = (patch: object) => ({ ...gateInput().sequence!, ...patch })
 const stepWith = (patch: object) => ({ ...gateInput().step!, ...patch });
 const refusals: Array<[string, Partial<SequenceSendGateInput>, string]> = [
   ["kill switch", { enabled: false }, "disabled"],
+  ["the sequence changed after this email was written", { revision: 1 }, "revision_changed"],
   ["personal account", { accountId: "personal" }, "not_work_account"],
   ["personal sender", { fromAddress: "me@gmail.com" }, "not_work_sender"],
   ["other recipient", { to: "x@acme.com" }, "recipient_mismatch"],
@@ -1047,6 +1051,7 @@ assert(
     inReplyTo: item.pitch.messageId,
     references: "",
     body,
+    revision: prepared.kind === "ready" ? prepared.revision : -1,
     selfAddresses: new Set([ME]),
     now: clock,
   };
@@ -1392,6 +1397,7 @@ function localHour(at: Date, zone: string): number {
       inReplyTo: item.pitch.messageId,
       references: "",
       body: prepared.kind === "ready" ? prepared.body : "",
+      revision: prepared.kind === "ready" ? prepared.revision : -1,
       selfAddresses: new Set([ME]),
       now: clock, // 11:30 IST is the middle of the night in California
     });
@@ -2134,6 +2140,7 @@ for (const domain of ["supertronindia.com", "mail.supertronindia.com", "supertro
       inReplyTo: item.pitch.messageId,
       references: "",
       body: prepared.kind === "ready" ? prepared.body : "",
+      revision: prepared.kind === "ready" ? prepared.revision : -1,
       selfAddresses: new Set([ME]),
       now: clock,
     });

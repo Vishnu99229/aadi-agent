@@ -3555,8 +3555,8 @@ await expectCancelled("delete_task", async (row) => {
       "the model's explicit preview posts one Start card");
     assert(proposed?.status === "proposed" && listSalesSequenceSteps(proposed.id).length === 0,
       "the preview leaves the sequence proposed with no enrolled steps");
-    assert(preview.startsWith("Start card posted for") && preview.endsWith(`\n\n${previewText}`),
-      `the confirmed card outcome comes before the model's prose: ${preview}`);
+    assert(!preview.includes("Start card posted for") && preview.endsWith(previewText),
+      `the card is its own announcement and the reply is the model's: ${preview}`);
 
     chatScript = params => params.messages.at(-1)?.role === "tool" ? modelReply({ text: "The original discussion was about a partnership." })
       : modelReply({ tools: [{ name: "start_sequence", input: sequenceArgs }] });
@@ -3564,9 +3564,9 @@ await expectCancelled("delete_task", async (row) => {
       skipHistory: true, sendConfirmation: sequenceTurn(),
     });
     assert(getSalesSequenceByThread(outreach.threadId)?.status === "active" &&
-      enrolled.split("\n").filter(line => line.startsWith("Started 3 follow-ups to")).length === 1 &&
+      !enrolled.includes("Started 3 follow-ups to") &&
       enrolled.endsWith("The original discussion was about a partnership."),
-      `an acknowledged enrollment has one code-rendered outcome: ${enrolled}`);
+      `the enrollment is on record and the acknowledgement is the model's: ${enrolled}`);
   } finally {
     users.messages.list = list;
     chatScript = undefined;

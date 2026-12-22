@@ -35,13 +35,13 @@ export const EXCLUSION_LABELS: Record<PitchExclusion, string> = {
   account_match: "that domain is an account in your list",
   noreply_or_ignored: "that address is no-reply or on the ignore list",
   do_not_contact: "that person is marked do-not-contact",
-  replied: "they already replied on that thread",
+  replied: "they have replied since your latest email on that thread",
   bounced: "that thread has a delivery failure",
   other_sender: "someone else has written on that thread",
   other_recipient_in_thread: "others were on earlier emails in that thread",
   recipient_mismatch: "your latest email on that thread went to someone else",
-  followups_used_up: "you've already sent all 4 follow-ups yourself",
-  in_sequence: "that thread already had a sequence",
+  followups_used_up: "4 follow-ups on that thread are already unanswered",
+  in_sequence: "that thread already has an open sequence",
   prospect_in_sequence: "that person already has an open sequence",
   meeting_auto_scheduling: "that thread is in meeting auto-scheduling",
   replied_elsewhere: "they have emailed you since on another thread",
@@ -58,7 +58,8 @@ export const UNCLASSIFIABLE_EXCLUSIONS: ReadonlySet<PitchExclusion> = new Set([
 export interface PitchFacts {
   to: ParsedMailbox[];
   cc: ParsedMailbox[];
-  /** Addresses that wrote on the thread, self removed. */
+  /** Addresses that wrote on the thread after his latest email, self removed. An older reply
+   *  he has since answered isn't here; a delivery failure always is. */
   threadSenders: string[];
   /** To of every earlier sent message in the thread, self removed. */
   earlierTo: string[];
@@ -82,6 +83,11 @@ export interface PitchEnvironment {
   /** This exact address already has an open sequence. */
   prospectHasOpenSequence(email: string): boolean;
   threadInMeetingFlow: boolean;
+  /** He asked for this person himself: an outsider on Cc is left out of the follow-ups
+   *  (outsideCc) instead of ruling the email out. */
+  requested?: boolean;
+  /** He gave this partner's or account's exact address. Only his Start tap enrols it. */
+  partnerNamed?: boolean;
 }
 
 export function domainOf(email: string): string {
@@ -173,8 +179,8 @@ function isOwnTeam(email: string, selfAddresses: ReadonlySet<string>): boolean {
   );
 }
 
-/** The Cc that follow-up 1 keeps: his own team on the pitch's Cc, in order, without
- *  the address he sends from. Follow-ups 2 to 4 never carry a Cc. */
+/** His own team on the pitch's Cc, in order, without the address he sends from: the only
+ *  people a follow-up may copy. */
 export function ownTeamCc(
   cc: readonly ParsedMailbox[],
   selfAddresses: ReadonlySet<string>,
@@ -194,6 +200,16 @@ export function ownTeamCc(
     }
   }
   return kept;
+}
+
+/** Outsiders copied on the email or on earlier ones in its thread. No follow-up copies them. */
+export function outsideCc(
+  facts: Pick<PitchFacts, "cc" | "earlierCc">,
+  prospectEmail: string,
+  selfAddresses: ReadonlySet<string>,
+): string[] {
+  const copied = [...facts.cc.map((item) => item.email), ...facts.earlierCc];
+  return [...new Set(copied)].filter((email) => email !== prospectEmail && !isOwnTeam(email, selfAddresses));
 }
 
 /** The one external person this email went to, when there is exactly one. */
@@ -238,14 +254,15 @@ export function evaluatePitchExclusion(
       ? "multiple_recipients"
       : "external_cc";
   }
-  if (external.length > 1) {
+  if (external.length > 1 && !env.requested) {
     return "external_cc";
   }
   const domain = domainOf(prospect.email);
-  if (domainInSet(domain, env.blockedDomains)) {
+  const partnerAllowed = env.partnerNamed === true && !domainInSet(domain, new Set([OWN_DOMAIN]));
+  if (domainInSet(domain, env.blockedDomains) && !partnerAllowed) {
     return "partner_or_self_domain";
   }
-  if (env.isAccountEmail(prospect.email)) {
+  if (env.isAccountEmail(prospect.email) && !partnerAllowed) {
     return "account_match";
   }
   if (facts.noReplyOrIgnored) {
@@ -269,9 +286,9 @@ export function evaluatePitchExclusion(
   }
   if (
     facts.earlierTo.some((email) => email !== prospect.email) ||
-    facts.earlierCc.some(
+    (!env.requested && facts.earlierCc.some(
       (email) => email !== prospect.email && !isOwnTeam(email, env.selfAddresses),
-    )
+    ))
   ) {
     return "other_recipient_in_thread";
   }

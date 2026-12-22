@@ -151,6 +151,15 @@ export function allowOwnerChatStopSequence(confirmation: {
   requireOwnerChatConfirmation(confirmation);
 }
 
+/** change_sequence runs only on Vishnu's own chat/voice turn. Changing or resuming lets
+ *  emails out, so both also need allowOwnTurnSequenceEnrollment. */
+export function allowOwnerChatChangeSequence(confirmation: {
+  chatId: number;
+  messageId: number;
+} | undefined): void {
+  requireOwnerChatConfirmation(confirmation);
+}
+
 /** set_sequence_timezone runs only on Vishnu's own chat/voice turn. A forwarded
  *  message or an email can't move when follow-ups go out. */
 export function allowOwnerChatSequenceTimezone(confirmation: {

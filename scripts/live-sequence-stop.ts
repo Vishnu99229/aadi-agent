@@ -46,6 +46,7 @@ function seed(people: Array<[string, string, string]>): void {
       classifierReason: "pitch",
     })!;
     activateSalesSequence(created.id, {
+      revision: created.revision,
       nextStepAt: new Date().toISOString(),
       enrolledAt: new Date().toISOString(),
       manualFollowups: 0,

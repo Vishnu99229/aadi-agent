@@ -284,6 +284,7 @@ function enrol(pitch: typeof DEMO_PITCH, manualFollowups = 0): number {
   })!;
   assert(
     activateSalesSequence(row.id, {
+      revision: row.revision,
       nextStepAt: new Date().toISOString(),
       enrolledAt: new Date().toISOString(),
       manualFollowups,

@@ -52,6 +52,7 @@ import {
   handleSequenceStopCallback,
   sequencesPanel,
 } from "./sequence_runner.js";
+import { handleSequenceWordingCallback } from "./sequence_changes.js";
 import {
   createReactionSession,
   startContextualReaction,
@@ -1019,6 +1020,10 @@ bot.callbackQuery(/^cmdsend:/, async (ctx) => {
 
 bot.callbackQuery(/^seq:stop:/, async (ctx) => {
   await handleSequenceStopCallback(ctx);
+});
+
+bot.callbackQuery(/^seq:approve:/, async (ctx) => {
+  await handleSequenceWordingCallback(ctx);
 });
 
 bot.callbackQuery(/^seq:/, async (ctx) => {

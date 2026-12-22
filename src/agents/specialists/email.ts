@@ -87,6 +87,7 @@ export const emailAgent: SpecialistDefinition = {
     { name: "draft_mom", effect: "draft", retry: "never" },
     { name: "start_sequence", effect: "draft", retry: "never" },
     { name: "resend_draft_card", effect: "write", retry: "never" },
+    { name: "change_sequence", effect: "write", retry: "never" },
     { name: "stop_sequence", effect: "write", retry: "never" },
     { name: "set_sequence_timezone", effect: "write", retry: "never" },
     { name: "confirm_send_pending_draft", effect: "external", retry: "never" },

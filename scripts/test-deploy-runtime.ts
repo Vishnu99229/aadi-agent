@@ -460,7 +460,7 @@ await section("the release check: every unresolved write is kept and refused, an
      VALUES ('thread-release-check', 'p@prospect.example', 'prospect.example', 'p@prospect.example', 'msg-release-check', ?, 'active')`,
   ).run(at).lastInsertRowid);
   handle.prepare("INSERT INTO sales_sequence_steps (sequence_id, step_no) VALUES (?, 1)").run(sequenceId);
-  check(db.claimSalesStepSending(sequenceId, 1, at), "a sequence step is claimed");
+  check(db.claimSalesStepSending(sequenceId, 1, at, 0), "a sequence step is claimed");
   // Command sends: one in flight when Aadi stopped, one Gmail never confirmed.
   check(db.claimCommandSend({ key: "release-check-command-sending", account: "work", threadId: null }), "a command send is claimed");
   check(db.claimCommandSend({ key: "release-check-command-unconfirmed", account: "work", threadId: "thread-release-check" }), "another command send is claimed");

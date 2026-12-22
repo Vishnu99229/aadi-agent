@@ -46,7 +46,7 @@ The tool code in `src/tools/` did not move; ownership is declared in
 | Agent | Tools it owns | Coded workflows |
 | --- | --- | --- |
 | Aadi | get_current_time, react_to_message, resolve_contact (shared with Email, Calendar and Sales) | routing, delegation, authorization, the reply |
-| Email | search_emails, read_email, read_draft, draft_reply, draft_new_email, update_draft, draft_mom, resend_draft_card, confirm_send_pending_draft, discard_pending_draft, send_email, cancel_scheduled_send, start_sequence, stop_sequence, set_sequence_timezone | outbox, check_reply, prepare_followups |
+| Email | search_emails, read_email, read_draft, draft_reply, draft_new_email, update_draft, draft_mom, resend_draft_card, confirm_send_pending_draft, discard_pending_draft, send_email, cancel_scheduled_send, start_sequence, change_sequence, stop_sequence, set_sequence_timezone | outbox, check_reply, prepare_followups |
 | Calendar | list_events, propose_calendar_event, create_event, create_meeting, book_meeting, move_event, delete_calendar_event, add_calendar_attendee | next_meeting, check_conflicts, book_confirmed_meeting |
 | Sales | account_status, list_accounts, add_account, update_account, remove_account, list_sales_facts, add_sales_fact, remove_sales_fact | pipeline, accounts_needing_followup |
 | Knowledge | read_document, list_documents, read_attachment, list_attachments, read_drive_file, search_drive, read_sheet, search_qa_bank, learn_qa_bank, web_search, latest_release, search_memories, list_memories, remember, update_memory, forget_memory, search_history, search_notes | extract_bill |

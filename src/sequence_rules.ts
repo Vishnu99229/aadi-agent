@@ -98,12 +98,14 @@ export interface InboundFact {
   autoReplyHeader: boolean;
   precedence: string;
   listUnsubscribe: boolean;
+  /** It names the email it answers (In-Reply-To or References). */
+  answersEmail?: boolean;
   /** Full body, quoted text removed by classifyInbound. */
   body: string;
   at: number;
 }
 
-export type InboundKind = "bounce" | "out_of_office" | "do_not_contact" | "reply";
+export type InboundKind = "bounce" | "out_of_office" | "do_not_contact" | "bulk" | "reply";
 
 const OOO_SUBJECT =
   /^(?:automatic reply|auto(?:matic)?[- ]?(?:reply|response)|autoreply|out of (?:the )?office|ooo\b|auto:|away from)/i;
@@ -130,7 +132,18 @@ export function classifyInbound(message: InboundFact): InboundKind {
   }
   const bulk =
     message.listUnsubscribe || ["bulk", "list"].includes(message.precedence.toLowerCase());
-  return !bulk && DO_NOT_CONTACT.test(top) ? "do_not_contact" : "reply";
+  if (bulk) {
+    return "bulk";
+  }
+  return DO_NOT_CONTACT.test(top) ? "do_not_contact" : "reply";
+}
+
+/** Whether they have written back. A company newsletter hasn't; mail sent through a mailing
+ *  tool that answers him, or lands on the sequence's own thread, has. */
+export function isAnswer(message: InboundFact, threadId: string): boolean {
+  const kind = classifyInbound(message);
+  return kind === "reply" || kind === "do_not_contact" ||
+    (kind === "bulk" && (message.threadId === threadId || message.answersEmail === true));
 }
 
 /** The return date an out-of-office states, as 10:00 in their zone, or a few days
@@ -185,7 +198,8 @@ export interface StopFacts {
   bounced: boolean;
   inbound: InboundFact[];
   meeting: boolean;
-  /** His sent mail to the prospect since enrolment, recorded steps removed. */
+  /** His sent mail since enrolment to the prospect, or to their company on this thread,
+   *  recorded steps removed. */
   ownSends: OwnSendFact[];
   /** A colleague wrote on the sequence's thread since enrolment. */
   colleagueOnThread: boolean;
@@ -236,7 +250,7 @@ export function evaluateStopRules(facts: StopFacts): StopDecision {
       doNotContact: refusals.map((item) => item.message.from),
     };
   }
-  if (kinds.some((item) => item.kind === "reply")) {
+  if (facts.inbound.some((message) => isAnswer(message, facts.threadId))) {
     return { action: "stop", reason: "replied" };
   }
   if (facts.meeting) {
