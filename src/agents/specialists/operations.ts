@@ -29,6 +29,7 @@ export const operationsAgent: SpecialistDefinition = {
     { name: "delete_task", effect: "write", retry: "never" },
     { name: "set_reminder", effect: "write", retry: "never" },
     { name: "cancel_reminder", effect: "write", retry: "never" },
+    { name: "move_reminder", effect: "write", retry: "never" },
     { name: "add_date", effect: "write", retry: "never" },
     { name: "remove_date", effect: "write", retry: "never" },
     { name: "mark_bill_paid", effect: "write", retry: "never" },

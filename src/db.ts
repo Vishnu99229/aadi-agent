@@ -3555,6 +3555,32 @@ export function transitionReminderStatus(
   return result.changes === 1;
 }
 
+/** The identity delivery claims a reminder's Telegram notice under (postScheduledNotice).
+ *  It is taken before the post and kept after it, so from then on the reminder may already
+ *  be on his screen while its status still reads pending. */
+export function reminderNoticeIdentity(id: number): string {
+  return `reminder:${id}`;
+}
+
+/**
+ * Moves a pending reminder to a new time and changes nothing else: its id, text, tag,
+ * recurrence, series, links and status stay. Returns false, changing nothing, when it is no
+ * longer pending or once delivery has claimed its notice, since the post may then be on its
+ * way or already shown at the old time. Delivery compares remind_at with the due scan's copy
+ * before it claims (deliverReminder), so a reminder moved after that scan isn't posted at its
+ * old time either.
+ */
+export function rescheduleReminder(id: number, remindAt: string): boolean {
+  return db
+    .prepare(
+      `UPDATE reminders
+          SET remind_at = ?
+        WHERE id = ? AND status = 'pending'
+          AND NOT EXISTS (SELECT 1 FROM telegram_notices WHERE identity = ?)`,
+    )
+    .run(remindAt, id, reminderNoticeIdentity(id)).changes === 1;
+}
+
 export interface DocumentActionItem {
   text: string;
   tag: ItemTag;

@@ -10,7 +10,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "cancel_reminder",
   description:
-    "Cancel a pending reminder using its numeric ID from list_reminders. Sent reminders cannot be cancelled.",
+    "Cancel a pending reminder using its numeric ID from list_reminders. Sent reminders cannot be cancelled. To change only its time, use move_reminder.",
   inputSchema: {
     type: "object",
     properties: {

@@ -122,6 +122,7 @@ const ACTION_WORDS: Readonly<Record<string, string>> = {
   delete_task: "delete the task",
   set_reminder: "set the reminder",
   cancel_reminder: "cancel the reminder",
+  move_reminder: "move the reminder",
   add_date: "save the date",
   remove_date: "remove the date",
   mark_bill_paid: "mark the bill paid",

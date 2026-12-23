@@ -12,6 +12,7 @@ import {
   getDueReminders,
   getReminder,
   markTaskDone,
+  reminderNoticeIdentity,
   transitionBillStatus,
   transitionReminderStatus,
   type ReminderRecord,
@@ -98,7 +99,15 @@ async function deliverReminder(
   missedWhileOffline: boolean,
 ): Promise<void> {
   const current = getReminder(reminder.id);
-  if (!current || current.status !== "pending" || reminderIsIgnored(current)) {
+  // A reminder moved since the due scan read it (move_reminder) goes at its new time, not
+  // this one. Nothing awaits between this check and the notice claim below, so a move can't
+  // land in between; once the claim is taken, rescheduleReminder refuses.
+  if (
+    !current ||
+    current.status !== "pending" ||
+    current.remind_at !== reminder.remind_at ||
+    reminderIsIgnored(current)
+  ) {
     return;
   }
   const heading = missedWhileOffline
@@ -108,7 +117,7 @@ async function deliverReminder(
     new Date(reminder.remind_at),
   )} (${reminder.tag})`;
 
-  const posted = await postScheduledNotice(`reminder:${reminder.id}`, () => api.sendMessage(config.ownerTelegramId, message, {
+  const posted = await postScheduledNotice(reminderNoticeIdentity(reminder.id), () => api.sendMessage(config.ownerTelegramId, message, {
     reply_markup: reminderKeyboard(reminder.id),
   }));
   if (!posted) return;

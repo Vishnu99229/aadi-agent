@@ -45,7 +45,7 @@ for (const entry of ownership) {
 }
 assert(Object.keys(tools).every((name) => owners.get(name)?.length === 1), "every registered tool has one owner");
 assert(ownership.length === Object.keys(tools).length, "and nothing is owned that isn't a registered tool");
-const ADDED = ["show_panel", "change_setting", "manage_big_job", "file_meeting_notes", "run_maintenance", "answer_contact_question", "propose_meeting_slots", "edit_scheduled_email", "change_sequence"];
+const ADDED = ["show_panel", "change_setting", "manage_big_job", "file_meeting_notes", "run_maintenance", "answer_contact_question", "propose_meeting_slots", "edit_scheduled_email", "change_sequence", "move_reminder"];
 assert(
   TOOL_ORDER.slice(TOOL_ORDER.indexOf("list_documents") + 1).join(",") === ADDED.join(","),
   `the cached tool order is unchanged up to list_documents; the tools that replaced slash commands are appended after it (${TOOL_ORDER.slice(-8).join(",")})`,
@@ -57,7 +57,7 @@ const expectOwner: Record<string, string> = {
   book_meeting: "calendar", list_events: "calendar", delete_calendar_event: "calendar",
   add_account: "sales", list_sales_facts: "sales",
   read_document: "knowledge", web_search: "knowledge", save_memory: "knowledge", read_sheet: "knowledge",
-  set_reminder: "operations", add_task: "operations", mark_bill_paid: "operations",
+  set_reminder: "operations", move_reminder: "operations", add_task: "operations", mark_bill_paid: "operations",
   get_current_time: "aadi",
 };
 for (const [tool, owner] of Object.entries(expectOwner)) {
