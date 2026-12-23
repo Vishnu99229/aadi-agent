@@ -10,7 +10,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "list_reminders",
   description:
-    "List matching reminders. Optional tag and status. Use before cancel_reminder.",
+    "List matching reminders. Optional tag and status. Use before cancel_reminder or move_reminder.",
   inputSchema: {
     type: "object",
     properties: {

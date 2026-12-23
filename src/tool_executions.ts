@@ -60,6 +60,7 @@ interface RetryLink {
  */
 const RETRY_LINKS: Readonly<Record<string, RetryLink>> = {
   cancel_reminder: { recordId: "id" },
+  move_reminder: { recordId: "id", sameArguments: true },
   complete_task: { recordId: "id" },
   delete_task: { recordId: "id" },
   remove_date: { recordId: "id" },

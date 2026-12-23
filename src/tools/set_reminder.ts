@@ -11,7 +11,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "set_reminder",
   description:
-    "Set a tagged reminder. Call get_current_time first, then pass the next ISO 8601 datetime in Asia/Kolkata. Past times are rejected.",
+    "Set a new tagged reminder. Call get_current_time first, then pass the next ISO 8601 datetime in Asia/Kolkata. Past times are rejected. To give a reminder that already exists a different time, use move_reminder: setting another would leave the first one set as well.",
   inputSchema: {
     type: "object",
     properties: {

@@ -8,6 +8,7 @@ import * as bookMeeting from "./book_meeting.js";
 import * as confirmSendPendingDraft from "./confirm_send_pending_draft.js";
 import * as createEvent from "./create_event.js";
 import * as moveEvent from "./move_event.js";
+import * as moveReminder from "./move_reminder.js";
 import * as createMeeting from "./create_meeting.js";
 import * as discardPendingDraft from "./discard_pending_draft.js";
 import * as resendDraftCard from "./resend_draft_card.js";
@@ -161,6 +162,7 @@ const modules = {
   list_memories: listMemories,
   mark_bill_paid: markBillPaid,
   move_event: moveEvent,
+  move_reminder: moveReminder,
   propose_calendar_event: proposeCalendarEvent,
   react_to_message: reactToMessage,
   resend_draft_card: resendDraftCard,
@@ -284,6 +286,7 @@ export const TOOL_ORDER = [
   "edit_scheduled_email",
   // Appended, so the cached prefix before it is unchanged.
   "change_sequence",
+  "move_reminder",
 ] as const;
 
 /**
