@@ -13,11 +13,12 @@ import {
   continueTask,
   delegate,
   startWorkflow,
+  summarizeWorkflow,
   workflowTimeoutMs,
   type TaskSummary,
   type WorkflowSummary,
 } from "./engine.js";
-import { mayHaveChanged, type WorkflowToolRun } from "./dispatch.js";
+import { mayHaveChanged, recordChange, type WorkflowToolRun } from "./dispatch.js";
 import { addEmailOutcomes, composeEmailOutcomes, currentEmailTurn, dropConfirmation, newEmailTurn, noteConfirmation, oneLine, withEmailTurn } from "../email_outcomes.js";
 import { normalizeSpans, wholeSpan, type ComposedText } from "../provenance.js";
 import type { CardButton } from "./helpers.js";
@@ -490,9 +491,7 @@ function delegateTool(
       }
       const foregroundWait = milliseconds("WORKFLOW_WAIT_MS", WORKFLOW_WAIT_MS);
       const workflowStartedAt = Date.now();
-      // The job keeps its own journal, so this turn's record holds that it may still write.
       const foregroundJournal = currentEmailTurn();
-      const jobMayWrite = plan.some((task) => findCapability(task.agentId, task.capability)?.effect !== "read");
       const running = startWorkflow({
         title: String(values.title ?? DEFAULT_JOB_TITLE),
         origin: "delegate",
@@ -547,7 +546,7 @@ function delegateTool(
       });
       const wait = new AbortController();
       let finished: WorkflowSummary | undefined;
-      if (foregroundJournal && jobMayWrite) foregroundJournal.openWrites += 1;
+      const closeChanges = trackJobChanges("delegate_tasks", plan);
       try {
         finished = await waitForRead(Promise.race([
           running,
@@ -559,13 +558,7 @@ function delegateTool(
         throw error;
       } finally {
         wait.abort();
-        if (foregroundJournal && jobMayWrite) {
-          // Still running, or its end is unknown: it may change something after this turn.
-          if (!finished || finished.toolsRun?.some(mayHaveChanged) || finished.tasks.some((task) => task.error?.uncertain)) {
-            foregroundJournal.changed.add("delegate_tasks");
-          }
-          foregroundJournal.openWrites -= 1;
-        }
+        closeChanges(finished);
       }
       if (!finished) {
         if (meter) meter.pending += 1;
@@ -592,6 +585,33 @@ function delegateTool(
         deferred: finished.tasks.some((task) => task.state === "input-required" || task.state === "auth-required"),
       };
     },
+  };
+}
+
+/**
+ * Keeps a job on this turn's record while it runs: its calls may be recorded elsewhere, and
+ * between them nothing else shows it can still write. The returned function closes it with
+ * what the job's own records say; with none (still running, or it threw), it may have
+ * changed something.
+ */
+function trackJobChanges(
+  name: string,
+  tasks: ReadonlyArray<{ agentId: string; capability: string }>,
+): (ended: Pick<WorkflowSummary, "tasks" | "toolsRun"> | undefined) => void {
+  const journal = currentEmailTurn();
+  if (!journal || tasks.every((task) => findCapability(task.agentId, task.capability)?.effect === "read")) {
+    return () => undefined;
+  }
+  journal.openWrites += 1;
+  return (ended) => {
+    for (const run of ended?.toolsRun ?? []) recordChange(journal, run);
+    // An outside agent's calls are not on record here, so its finished step counts too.
+    if (!ended || ended.tasks.some((task) => task.error?.uncertain ||
+        (task.state === "completed" && getAgent(task.agentId)?.manifest.location === "remote"))) {
+      journal.changed.add(name);
+      journal.changesNotShown.add(name);
+    }
+    journal.openWrites -= 1;
   };
 }
 
@@ -655,7 +675,18 @@ function continueTool(chatId: number | undefined, postCard: CardPoster | undefin
         return { content: "Not done: only Vishnu's own message can answer a waiting task.", isError: true };
       }
       const fields = values.fields && typeof values.fields === "object" ? (values.fields as Record<string, unknown>) : {};
-      const result = await continueTask(taskId, { ...fields, answer: String(values.answer ?? "") }, grant);
+      // The whole workflow may go on from here, not only this task.
+      const closeChanges = trackJobChanges("continue_task", summarizeWorkflow(task.workflow_id)?.tasks ?? []);
+      let result: AgentTaskResult | undefined;
+      let ended: Pick<WorkflowSummary, "tasks" | "toolsRun"> | undefined;
+      try {
+        result = await continueTask(taskId, { ...fields, answer: String(values.answer ?? "") }, grant);
+        ended = result
+          ? { tasks: summarizeWorkflow(task.workflow_id)?.tasks ?? [], toolsRun: result.toolsRun }
+          : { tasks: [] };
+      } finally {
+        closeChanges(ended);
+      }
       if (!result) {
         return { content: "That task is no longer waiting.", isError: true };
       }

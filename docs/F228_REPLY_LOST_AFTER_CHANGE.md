@@ -19,8 +19,16 @@ reads the reply or his words, and no model call is made.
   that went through, one whose outcome is unknown, and an external write that threw part-way.
   A refusal, a no-op, a read or a reaction is not a change.
 - The dispatcher marks the journal when each call ends, not when its whole step does.
-- `openWrites` counts writes still running, including a delegated job that may write. A job
-  still running when the turn's wait ends stays on the turn's record as a possible change.
+- `openWrites` counts writes still running. A job counts for as long as it runs, between its
+  calls too, whether `delegate_tasks` started it or `continue_task` resumed it
+  (`trackJobChanges`). A job still running when the turn's wait ends, or one that threw, stays
+  on the turn's record as a possible change.
+- A capability that commits something itself, not through a tool, records it at once with
+  `ctx.noteChange()`: the bill in `track_bill_with_reminder` and the build in `request_build`.
+  A bill therefore stays on record when its reminder fails or its biller is ignored, and the
+  model is told which part is done.
+- `recordChange` also notes whether a change has a line or card of its own
+  (`changesNotShown`), so a confirmed change never hides one beside it that has none.
 
 ## What he sees
 
@@ -29,7 +37,7 @@ reads the reply or his words, and no model call is made.
 | Empty reply | "… Could you ask again?" | "… Part of it may already have gone through, so please check before trying again." |
 | Raw data twice | "… Could you ask that again?" | The same "please check" sentence |
 | Provider error or timeout | "… It's safe to try again.", with Retry | The same "please check" sentence, no Retry |
-| A line about another call is all there is | That line | That line and the "please check" sentence |
+| Code-written lines are all there is | Those lines | Those lines, and the "please check" sentence when a change is in none of them |
 
 **Retry** works once. The journal is read again at the tap, so a change that finished after
 the button was shown closes it. Records are in memory, so a button from before a restart is
@@ -48,7 +56,6 @@ refused is no longer called "Done.", and one waiting on a card says so.
 - A normal-looking reply that wrongly says the change failed. Catching that would need a
   reply checker.
 - A restart in the middle of a turn or a background job: no notice was found for either.
-- When one change has a code-written line and another in the same turn does not, a lost reply
-  shows only the first.
 - Buttons outside chat turns (menu, build) keep their own "Please try again." text.
-- It is cautious: an external call that threw on bad arguments also counts as uncertain.
+- It is cautious: an external call that threw on bad arguments, and any finished step of an
+  outside agent, also count as possible changes.

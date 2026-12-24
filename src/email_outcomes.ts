@@ -91,6 +91,8 @@ export interface EmailTurnOutcomes {
   /** Tools that changed something this turn, or may have: a write that went through or whose
    *  outcome is unknown, and a delegated job still running when its wait ended. */
   changed: Set<string>;
+  /** Those of them that no line or card of their own shows him. */
+  changesNotShown: Set<string>;
   /** Plain-word confirmations of changes this turn's tools completed, from their own
    *  records (confirmAction). Rendered once above the reply, like the email lines. */
   confirmations: Set<string>;
@@ -129,6 +131,7 @@ export function newEmailTurn(): EmailTurnOutcomes {
     openWrites: 0,
     calls: 0,
     changed: new Set(),
+    changesNotShown: new Set(),
     confirmations: new Set(),
   };
 }
@@ -240,9 +243,12 @@ export function turnMayHaveChanged(journal: EmailTurnOutcomes): boolean {
   return journal.writes.size > 0 || journal.changed.size > 0 || journal.uncertain || journal.inFlight > 0 || journal.openWrites > 0;
 }
 
-/** Something may have changed and no code-written line of the turn shows a completed change. */
+/**
+ * Some change of this turn has no code-written line or card, whatever the others have, or a
+ * write is still running. An email write under way (inFlight) has a notice of its own.
+ */
 export function changeNotShown(journal: EmailTurnOutcomes): boolean {
-  return turnMayHaveChanged(journal) && !journal.uncertain && journal.writes.size === 0 && journal.confirmations.size === 0;
+  return journal.changesNotShown.size > 0 || journal.openWrites > journal.inFlight;
 }
 
 function sameDraft(left: DraftOutcomeRef, right: DraftOutcomeRef): boolean {

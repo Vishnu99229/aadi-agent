@@ -40,7 +40,7 @@ export const buildAgent: SpecialistDefinition = {
         required: ["task"],
         additionalProperties: false,
       },
-      handler: async (input) => {
+      handler: async (input, ctx) => {
         const { config } = await import("../../config.js");
         const { isBuildConfigured, confirmBuildText } = await import("../../build_logic.js");
         const { notSetupMessage } = await import("../../builds.js");
@@ -53,6 +53,7 @@ export const buildAgent: SpecialistDefinition = {
         }
         const { createBuild } = await import("../../db.js");
         const build = createBuild(task);
+        ctx.noteChange();
         console.log(`Build ${build.id}: status -> pending_confirm`);
         const buttons: CardButton[][] = [
           [

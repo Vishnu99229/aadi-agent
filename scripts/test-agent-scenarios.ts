@@ -18,6 +18,8 @@ import { listPausedTasks } from "../src/agents/store.ts";
 import { createAccount, db, getBuild, getReminders, listBuilds, updateBuild } from "../src/db.ts";
 import { setGoogleAccountForTests } from "../src/google/auth.ts";
 import { setCompleteForTests, type CompleteParams, type ToolCall } from "../src/llm.ts";
+import { newEmailTurn, withEmailTurn } from "../src/email_outcomes.ts";
+import { CHECK_BEFORE_RETRY } from "../src/turns.ts";
 import { modelReply, nextMessageId } from "./fakes.ts";
 
 // The scenarios reuse message ids with different fixture content. Real email
@@ -354,6 +356,45 @@ script = [
 await say("never mind, drop that one");
 assert(listPausedTasks(CHAT).length === 0, "Vishnu can drop a waiting task");
 passed.push("C: a missing due date pauses the task (input-required); it can be dropped");
+
+// C3: the answer resumes the task and it changes things; then the model writes nothing.
+extraction = { biller: "Example Water", amount: 450, currency: "INR", due_date: null };
+script = [
+  {
+    tools: [
+      {
+        name: "delegate_tasks",
+        input: {
+          title: "Water bill",
+          tasks: [
+            { key: "bill", agent: "knowledge", capability: "extract_bill", input: { document_id: 9 } },
+            { key: "remind", agent: "operations", capability: "track_bill_with_reminder", input: { days_before: 3 }, depends_on: ["bill"] },
+          ],
+        },
+      },
+    ],
+  },
+  { text: "When is the water bill due?" },
+];
+await say("Read the water bill I uploaded and remind me 3 days before it's due");
+const resumeJournal = newEmailTurn();
+let openWhileResumed = 0;
+script = [
+  (params) => {
+    const id = /task_id (\S+?) \(operations\.track_bill_with_reminder\)/.exec(JSON.stringify(params.system) + JSON.stringify(params.messages))?.[1] ?? "";
+    return { tools: [{ name: "continue_task", input: { task_id: id, answer: dueDate, fields: { due_date: dueDate } } }] };
+  },
+  () => {
+    openWhileResumed = resumeJournal.openWrites;
+    return { text: "" };
+  },
+];
+const resumedReply = await withEmailTurn(resumeJournal, () => say(`It's due on ${dueDate}`));
+assert(openWhileResumed === 0 && resumeJournal.openWrites === 0, "the resumed job is closed on the turn's record once it ends");
+assert(resumeJournal.changed.has("track_bill_with_reminder") && resumeJournal.changed.has("set_reminder"),
+  `the bill and its reminder are both on the turn's record (${[...resumeJournal.changed].join(",")})`);
+assert(resumedReply.includes(CHECK_BEFORE_RETRY), `a lost reply says to check, not to ask again (${resumedReply})`);
+passed.push("C: a resumed task's changes count on the turn that resumed it");
 
 // =====================================================================
 // Scenario D: Build Agent

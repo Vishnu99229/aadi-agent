@@ -5,7 +5,7 @@ import type { LlmTool, ToolCall } from "../llm.js";
 import { toolSucceeded } from "../receipt.js";
 import { tools as toolRegistry, type ToolTurn } from "../tools/index.js";
 import { authorize } from "./auth.js";
-import { dispatchTool, newTurnContext, type TurnContext } from "./dispatch.js";
+import { dispatchTool, newTurnContext, recordDirectChange, type TurnContext } from "./dispatch.js";
 import type { AgentHandle, ExecutionEnv, ReconcileVerdict } from "./handle.js";
 import { validateSchema } from "./schema.js";
 import { capsForTask, goalLimits, goalMeter } from "./goal_policy.js";
@@ -51,6 +51,8 @@ export interface CapabilityContext extends ExecutionEnv {
   agent: LocalSpecialist;
   /** Runs one of this agent's own tools, under the task's grant. */
   runTool(name: string, input: Record<string, unknown>): Promise<string>;
+  /** Records a change the capability just committed itself, outside runTool. */
+  noteChange(): void;
 }
 
 export interface LocalCapability {
@@ -641,6 +643,7 @@ export class LocalSpecialist implements AgentHandle {
       ...env,
       request,
       agent: this,
+      noteChange: () => recordDirectChange(turnContext, request.capability),
       runTool: async (name, input) => {
         const call: ToolCall = { id: `${request.taskId}:${name}`, name, input, execution: "client" };
         const outcome = await dispatchTool(call, this.toolTurn(env, [name]), turnContext);

@@ -1264,7 +1264,8 @@ async function runAgentLoop(
         shownByCode = true;
       }
     }
-    // The dispatcher marked its own calls as they ended; this adds a delegated job's.
+    // The dispatcher and the job tools already recorded theirs as they ended (recordChange);
+    // this covers a call they did not run themselves.
     if (mayHaveChanged({ tool: receipt.name, status: receipt.status, emailRecovery: extra.recovery })) {
       turnContext.emailTurn.changed.add(receipt.name);
     }

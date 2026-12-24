@@ -1,8 +1,10 @@
 import { recordImmediateDraftSend } from "../src/db.ts";
-import { newEmailTurn, recordEmailOutcome } from "../src/email_outcomes.ts";
+import { changeNotShown, newEmailTurn, recordEmailOutcome, turnMayHaveChanged } from "../src/email_outcomes.ts";
 import { NO_ANSWER_TEXT, runAgent, setToolInterceptorForTests } from "../src/agent.ts";
 import { summaryForOwner } from "../src/agents/orchestrator.ts";
-import { mayHaveChanged } from "../src/agents/dispatch.ts";
+import { mayHaveChanged, recordChange } from "../src/agents/dispatch.ts";
+import { operationsAgent } from "../src/agents/specialists/operations.ts";
+import { AgentTaskError } from "../src/agents/types.ts";
 import { isSuccessfulToolResult } from "../src/receipt.ts";
 import { LlmChainError, setCompleteForTests } from "../src/llm.ts";
 import { formatHealthReport } from "../src/scheduler.ts";
@@ -164,6 +166,45 @@ async function testLostReplyAfterChange(): Promise<void> {
   assert(read === NO_ANSWER_TEXT, `empty after a read still asks again: ${read}`);
 }
 
+/** F-228: a change with its own line never hides one beside it that has none. */
+function testMixedChanges(): void {
+  const mixed = newEmailTurn();
+  recordChange(mixed, { tool: "add_task", status: "ok", confirmation: "Task added: \u201cPay rent\u201d." });
+  assert(turnMayHaveChanged(mixed) && !changeNotShown(mixed), "a confirmed change is shown");
+  recordChange(mixed, { tool: "set_reminder", status: "refused", isError: true });
+  assert(!changeNotShown(mixed), "a refused call changed nothing");
+  recordChange(mixed, { tool: "set_reminder", status: "ok" });
+  assert(changeNotShown(mixed), "the reminder beside it is not shown by the task's line");
+
+  const running = newEmailTurn();
+  running.openWrites = 1;
+  assert(changeNotShown(running), "nor is a write still running");
+  running.inFlight = 1;
+  assert(!changeNotShown(running), "an email write under way has its own notice");
+}
+
+/** F-228: the bill is committed first, so it stays on record when its reminder fails. */
+async function testBillKeptWhenReminderFails(): Promise<void> {
+  const capability = operationsAgent.capabilities!.find((item) => item.name === "track_bill_with_reminder")!;
+  const order: string[] = [];
+  const ctx = {
+    dependencies: {},
+    request: { taskId: "bill-test" },
+    noteChange: () => order.push("change"),
+    runTool: async () => {
+      order.push("reminder");
+      throw new AgentTaskError({ code: "failed", message: "Tool failed: disk full", retryable: false });
+    },
+  };
+  let failure: unknown;
+  await capability.handler({ biller: "Example Power", amount: 100, due_date: "2030-01-31" }, ctx as never)
+    .catch((error: unknown) => { failure = error; });
+  assert(order.join(",") === "change,reminder", `the bill is recorded before the reminder is tried (${order.join(",")})`);
+  assert(failure instanceof AgentTaskError && /bill is tracked \(created\).*setting its reminder failed/.test(failure.message),
+    `the model is told which part is done: ${String(failure)}`);
+  assert(mayHaveChanged({ tool: "track_bill_with_reminder", status: "ok", direct: true }), "a direct commit counts as a change");
+}
+
 function testLateStepLines(): void {
   const line = (status: "ok" | "refused" | "awaiting_approval", tool = "set_reminder", agentId = "operations"): string => summaryForOwner({
     workflowId: "wf", title: "Reminder", state: "completed",
@@ -256,6 +297,8 @@ async function main(): Promise<void> {
   testRetryFollowsRecord();
   testMayHaveChanged();
   await testLostReplyAfterChange();
+  testMixedChanges();
+  await testBillKeptWhenReminderFails();
   testLateStepLines();
   await testThrownEmptyTimeout();
   testHealthCounts();

@@ -107,6 +107,8 @@ export interface WorkflowToolRun extends ToolOutcome {
   taskId?: string;
   tool: string;
   ok: boolean;
+  /** Committed by the capability named in `tool` itself, not through a tool call. */
+  direct?: true;
 }
 
 /**
@@ -115,12 +117,29 @@ export interface WorkflowToolRun extends ToolOutcome {
  * rule as its task record's `uncertain`). An email write that did not finish is in doubt
  * only when its recovery says so. A reaction doesn't count: repeating it does no harm.
  */
-export function mayHaveChanged(run: Pick<WorkflowToolRun, "tool" | "status" | "isError" | "emailRecovery">): boolean {
+export function mayHaveChanged(run: Pick<WorkflowToolRun, "tool" | "status" | "isError" | "emailRecovery" | "direct">): boolean {
+  if (run.direct) return true;
   const effect = toolOwnership(run.tool)?.effect;
   if (!effect || effect === "read" || isSilentTool(run.tool)) return false;
   if (run.emailRecovery) return run.emailRecovery.read_only;
   return toolSucceeded(run.status) || run.status === "uncertain" ||
     (run.status === "failed" && run.isError === true && effect === "external");
+}
+
+/** Puts what a call changed, or may have, on a turn's record, and whether its own line or card shows it. */
+export function recordChange(journal: EmailTurnOutcomes, run: Omit<WorkflowToolRun, "ok" | "content">): void {
+  if (!mayHaveChanged(run)) return;
+  journal.changed.add(run.tool);
+  const shown = run.confirmation !== undefined || run.status === "awaiting_approval" ||
+    run.emailRecovery !== undefined || run.emailOutcomes?.some((outcome) => !outcome.unshown);
+  if (!shown) journal.changesNotShown.add(run.tool);
+}
+
+/** A change a capability committed itself, recorded as it happens, before any later step can fail. */
+export function recordDirectChange(ctx: TurnContext, capability: string): void {
+  const run: WorkflowToolRun = { tool: capability, ok: true, status: "ok", content: "", direct: true };
+  recordChange(ctx.emailTurn, run);
+  noteWorkflowToolRun(ctx, run);
 }
 
 const MAX_TRACKED_WORKFLOWS = 50;
@@ -583,7 +602,7 @@ async function runCall(
   }
   if (wrote) {
     // On the turn's record as soon as this call ends, not once the calls beside it do.
-    if (mayHaveChanged({ tool: call.name, ...outcome })) ctx.emailTurn.changed.add(call.name);
+    recordChange(ctx.emailTurn, { tool: call.name, ...outcome });
     ctx.emailTurn.openWrites -= 1;
   }
   // Which earlier calls this one resolved, from execution records only: never because the
