@@ -58,7 +58,7 @@ import {
 } from "./email_outcomes.js";
 import { currentCorrelation } from "./execution_trace.js";
 import { authoredSpan, normalizeSpans, spansLength, wholeSpan, type ReplySpan } from "./provenance.js";
-import { didNotFinish, failureLine, failureLines, isSilentTool, markRetried, mayWrite, stillUnfinished, type TurnTool, type TurnToolStatus } from "./turn_outcomes.js";
+import { didNotFinish, failureLine, failureLines, isModelExplained, isSilentTool, markRetried, mayWrite, stillUnfinished, type TurnTool, type TurnToolStatus } from "./turn_outcomes.js";
 import { acceptsRetryLink, retryRecordArgument } from "./tool_executions.js";
 import { FORMAT_PROBLEM_TEXT, isRawPayload } from "./raw_text_guard.js";
 import type { WorkflowToolRun } from "./agents/dispatch.js";
@@ -115,9 +115,13 @@ const COMMAND_ONLY_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /** Off leaves the tool list exactly as it was, so nothing changes for the cached prefix. */
-export function defaultToolNames(sendOnCommand: boolean, crmLeads = config.crmLeadsEnabled): string[] {
+export function defaultToolNames(
+  sendOnCommand: boolean, crmLeads = config.crmLeadsEnabled, leadCalls = config.voiceCallsEnabled && crmLeads,
+): string[] {
   return TOOL_ORDER.filter((name) =>
-    name === "find_crm_leads" ? crmLeads : sendOnCommand ? name !== "create_meeting" : !COMMAND_ONLY_TOOLS.has(name),
+    name === "find_crm_leads" ? crmLeads
+    : name === "request_lead_call" || name === "lead_call_status" ? leadCalls
+    : sendOnCommand ? name !== "create_meeting" : !COMMAND_ONLY_TOOLS.has(name),
   );
 }
 
@@ -441,10 +445,10 @@ function toolStatus(status: ToolStatus, recovery: EmailRecovery | undefined): Tu
 }
 
 /** Under a reply cut short by a step limit: that it is partial, in his words, not the loop's. */
-const PARTIAL_REPLY_NOTE = "I couldn't get through all of that in one go, so this may be incomplete.";
+export const PARTIAL_REPLY_NOTE = "I couldn't get through all of that in one go, so this may be incomplete.";
 
 /** Instead of a reply the model never wrote, when no code-written line covers the turn. */
-const NO_ANSWER_TEXT = "Sorry, I couldn't put an answer together for that. Could you ask again?";
+export const NO_ANSWER_TEXT = "Sorry, I couldn't put an answer together for that. Could you ask again?";
 
 const FORMAT_RETRY_PROMPT =
   "Your last reply was raw data (JSON, or a tool call written out as text), so it was not sent and nothing in it was run. To use a tool, make a real tool call. Otherwise answer Vishnu in plain words.";
@@ -1250,7 +1254,9 @@ async function runAgentLoop(
       // tool's own text (an exception, a tool name) stays in the log. Email write failures
       // live in recoveries (keyed by execution), never also in the unkeyed notices set.
       const line = failureLine(tool);
-      console.log(`agent loop: ${receipt.name} did not finish status=${status}: ${(receipt.content ?? "").replace(/\s+/g, " ").slice(0, 200)}`);
+      // A lead call's text can name the lead, which is kept out of the log.
+      const detail = isModelExplained(receipt.name) ? "" : `: ${(receipt.content ?? "").replace(/\s+/g, " ").slice(0, 200)}`;
+      console.log(`agent loop: ${receipt.name} did not finish status=${status}${detail}`);
       if (line) {
         turnContext.emailTurn.notices.add(line);
         noteNoticeKind(turnContext.emailTurn, line, status === "uncertain" ? "uncertain" : "failed");

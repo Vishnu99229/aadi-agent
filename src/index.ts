@@ -16,7 +16,7 @@ import { logGoogleAccounts, pendingTokenSaves } from "./google/auth.js";
 import { registerWeeklyBackup } from "./backup.js";
 import { applyPendingDeployResult } from "./builds.js";
 import { config } from "./config.js";
-import { db, clearUncertainExternalWrite, reconcileCommandClaims, recordUncertainExternalWrite } from "./db.js";
+import { db, clearUncertainExternalWrite, reconcileCommandClaims, reconcileLeadCalls, recordUncertainExternalWrite } from "./db.js";
 import { noteGetUpdatesCompleted, writeHeartbeat } from "./heartbeat.js";
 import { gracefulShutdown, isShuttingDown, setUncertainWriteStore, writeShutdownReport } from "./lifecycle.js";
 import { onMeetingDraftSent } from "./meeting_book.js";
@@ -73,6 +73,13 @@ for (const claim of reconcileCommandClaims("startup")) {
   void bot.api.sendMessage(config.ownerTelegramId, notice).catch((error: unknown) => {
     console.error(`Command send: interrupted-send notice failed (${error instanceof Error ? error.name : "UnknownError"})`);
   });
+}
+
+// A call to a lead that the stop cut off may have rung: it becomes unconfirmed and is never
+// placed again by itself. The model tells him on his next message (leadCallsContext).
+const cutOffCalls = reconcileLeadCalls(new Date().toISOString());
+if (cutOffCalls.unconfirmed + cutOffCalls.notStarted > 0) {
+  console.log(`Lead calls at startup: unconfirmed=${cutOffCalls.unconfirmed} not_started=${cutOffCalls.notStarted}`);
 }
 
 // Each agent starts the scheduled work it owns. Aadi keeps only what belongs to

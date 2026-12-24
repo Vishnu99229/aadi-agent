@@ -492,7 +492,7 @@ interface Turn {
 }
 
 /** Rows Aadi sent unprompted: they can follow a turn without being part of it. */
-const UNPROMPTED: ReadonlySet<string> = new Set(["outbound", "brief"]);
+const UNPROMPTED: ReadonlySet<string> = new Set(["outbound", "brief", "lead_call"]);
 
 /** Rows before the window's first message of his belong to a turn it does not hold: left out. */
 function turnsOf(messages: readonly StoredMessage[], evidence: ExecutionEvidence): Turn[] {

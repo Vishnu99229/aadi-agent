@@ -937,6 +937,34 @@ db.exec(`
     sent_at TEXT
   );
 
+  -- One row per call card (voice_calls.ts). A row past awaiting_approval is the only record
+  -- of an attempt: the calling service returns no id of its own.
+  CREATE TABLE IF NOT EXISTS lead_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lead_id TEXT NOT NULL,
+    lead_name TEXT NOT NULL,
+    company TEXT NOT NULL,
+    phone_ending TEXT NOT NULL,
+    number_key TEXT NOT NULL,
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    card_message_id INTEGER,
+    earlier_id INTEGER,
+    status TEXT NOT NULL CHECK (status IN (
+      'awaiting_approval', 'cancelled', 'expired', 'requested', 'initiated', 'failed', 'unconfirmed'
+    )),
+    reason TEXT,
+    http_status INTEGER,
+    told_message_id INTEGER,
+    explained INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    approved_at TEXT,
+    requested_at TEXT,
+    finished_at TEXT
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_lead_calls_lead ON lead_calls (lead_id, status);
+
   CREATE TABLE IF NOT EXISTS command_send_choices (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     request TEXT NOT NULL,
@@ -8916,6 +8944,181 @@ export function listUncertainExternalWrites(): UncertainExternalWrite[] {
   return db
     .prepare("SELECT id, kind, target, started_at, recorded_at, pid, release_sha FROM uncertain_external_writes ORDER BY recorded_at")
     .all() as UncertainExternalWrite[];
+}
+
+export type LeadCallStatus =
+  | "awaiting_approval" | "cancelled" | "expired" | "requested" | "initiated" | "failed" | "unconfirmed";
+
+export interface LeadCall {
+  id: number;
+  lead_id: string;
+  lead_name: string;
+  company: string;
+  phone_ending: string;
+  /** Changes when any of the lead's numbers does; the numbers are not kept. */
+  number_key: string;
+  chat_id: number;
+  /** His message that asked for the call. */
+  message_id: number;
+  card_message_id: number | null;
+  /** The earlier attempt this card showed him. Tapping Call allows a repeat of that one only. */
+  earlier_id: number | null;
+  status: LeadCallStatus;
+  reason: string | null;
+  http_status: number | null;
+  /** The message in which he was first told of this attempt, or the message of his whose turn told him. */
+  told_message_id: number | null;
+  /** 1 once a reply about the outcome reached him. */
+  explained: number;
+  created_at: string;
+  approved_at: string | null;
+  requested_at: string | null;
+  finished_at: string | null;
+}
+
+/** A lead is not called again within this long of a call that started. */
+export const LEAD_CALL_REPEAT_MS = 30 * 60_000;
+/** How long a card can be tapped. */
+export const LEAD_CALL_CARD_MS = 10 * 60_000;
+/** Longest gap between his tap and the call, so one never rings after the phone has slept. */
+const LEAD_CALL_START_MS = 60_000;
+
+const before = (now: string, ms: number): string => new Date(Date.parse(now) - ms).toISOString();
+
+export function getLeadCall(id: number): LeadCall | undefined {
+  return db.prepare("SELECT * FROM lead_calls WHERE id = ?").get(id) as LeadCall | undefined;
+}
+
+/**
+ * The attempt that stops another call to this lead, if there is one: a call being placed
+ * now, one that started in the last 30 minutes, or one with an unknown outcome however old.
+ * An attempt he has since approved a repeat of no longer counts; that repeat does, unless
+ * it was never started.
+ */
+export function leadCallInTheWay(leadId: string, now: string, exceptId = 0): LeadCall | undefined {
+  return db
+    .prepare(
+      `SELECT * FROM lead_calls c
+       WHERE lead_id = ? AND id <> ?
+         AND (status = 'requested'
+           OR (status = 'awaiting_approval' AND approved_at IS NOT NULL)
+           OR ((status = 'unconfirmed' OR (status = 'initiated' AND requested_at > ?))
+             AND NOT EXISTS (SELECT 1 FROM lead_calls r WHERE r.earlier_id = c.id AND r.status IN ('requested', 'initiated', 'unconfirmed'))))
+       ORDER BY id DESC LIMIT 1`,
+    )
+    .get(leadId, exceptId, before(now, LEAD_CALL_REPEAT_MS)) as LeadCall | undefined;
+}
+
+export function noteLeadCallTold(id: number, messageId: number): void {
+  db.prepare("UPDATE lead_calls SET told_message_id = ? WHERE id = ? AND told_message_id IS NULL").run(messageId, id);
+}
+
+/** Closes cards nobody tapped in time. */
+export function expireLeadCallCards(now: string): void {
+  db.prepare(
+    "UPDATE lead_calls SET status = 'expired', finished_at = ? WHERE status = 'awaiting_approval' AND approved_at IS NULL AND created_at <= ?",
+  ).run(now, before(now, LEAD_CALL_CARD_MS));
+}
+
+/** A new card for a lead closes that lead's earlier untapped ones. */
+export function createLeadCall(
+  call: Pick<LeadCall, "lead_id" | "lead_name" | "company" | "phone_ending" | "number_key" | "chat_id" | "message_id" | "earlier_id">,
+  now: string,
+): number {
+  return db.transaction(() => {
+    db.prepare(
+      "UPDATE lead_calls SET status = 'expired', reason = 'replaced', finished_at = ? WHERE lead_id = ? AND status = 'awaiting_approval' AND approved_at IS NULL",
+    ).run(now, call.lead_id);
+    return Number(db.prepare(
+      `INSERT INTO lead_calls (lead_id, lead_name, company, phone_ending, number_key, chat_id, message_id, earlier_id, status, created_at)
+       VALUES (@lead_id, @lead_name, @company, @phone_ending, @number_key, @chat_id, @message_id, @earlier_id, 'awaiting_approval', @now)`,
+    ).run({ ...call, now }).lastInsertRowid);
+  })();
+}
+
+export function setLeadCallCard(id: number, cardMessageId: number): void {
+  db.prepare("UPDATE lead_calls SET card_message_id = ? WHERE id = ?").run(cardMessageId, id);
+}
+
+/** Takes his tap once: only on the card's own message, still open and in time. */
+export function takeLeadCallTap(
+  id: number, tap: { chatId: number; cardMessageId: number; call: boolean }, now: string,
+): boolean {
+  expireLeadCallCards(now);
+  const set = tap.call ? "approved_at = @now" : "status = 'cancelled', explained = 1, finished_at = @now";
+  return db.prepare(
+    `UPDATE lead_calls SET ${set}
+     WHERE id = @id AND chat_id = @chatId AND card_message_id = @cardMessageId
+       AND status = 'awaiting_approval' AND approved_at IS NULL`,
+  ).run({ id, chatId: tap.chatId, cardMessageId: tap.cardMessageId, now }).changes === 1;
+}
+
+/**
+ * The claim taken right before the one request to the calling service. Only an approved card
+ * still awaiting its call can take it, so no attempt is ever made twice, and only when the
+ * one attempt in the way (if any) is the one the card showed him.
+ */
+export function claimLeadCall(id: number, now: string): "claimed" | "duplicate" | "late" | "closed" {
+  return db.transaction(() => {
+    const call = getLeadCall(id);
+    if (!call || call.status !== "awaiting_approval" || !call.approved_at) return "closed" as const;
+    if (call.approved_at <= before(now, LEAD_CALL_START_MS)) return "late" as const;
+    const other = leadCallInTheWay(call.lead_id, now, id);
+    if (other && (other.id !== call.earlier_id || other.status === "requested" || other.status === "awaiting_approval")) {
+      return "duplicate" as const;
+    }
+    db.prepare("UPDATE lead_calls SET status = 'requested', requested_at = ? WHERE id = ?").run(now, id);
+    return "claimed" as const;
+  }).immediate();
+}
+
+/** Records how an approved call ended. A row that already has an outcome keeps it. */
+export function finishLeadCall(
+  id: number, outcome: { status: "initiated" | "failed" | "unconfirmed"; reason: string; httpStatus?: number }, now: string,
+): void {
+  db.prepare(
+    `UPDATE lead_calls SET status = ?, reason = ?, http_status = ?, finished_at = ?
+     WHERE id = ? AND approved_at IS NOT NULL AND status IN ('awaiting_approval', 'requested')`,
+  ).run(outcome.status, outcome.reason, outcome.httpStatus ?? null, now, id);
+}
+
+/** A card that never reached him, or a feature switched off before the tap. */
+export function dropLeadCall(id: number, reason: string, now: string): void {
+  db.prepare(
+    "UPDATE lead_calls SET status = 'expired', reason = ?, finished_at = ? WHERE id = ? AND status = 'awaiting_approval' AND approved_at IS NULL",
+  ).run(reason, now, id);
+}
+
+/**
+ * At startup nothing of this process is in flight. A call the last process had requested may
+ * or may not have rung: unconfirmed. One he had approved but that was never requested did not.
+ */
+export function reconcileLeadCalls(now: string): { unconfirmed: number; notStarted: number } {
+  return db.transaction(() => ({
+    unconfirmed: db.prepare(
+      "UPDATE lead_calls SET status = 'unconfirmed', reason = 'interrupted', finished_at = ? WHERE status = 'requested'",
+    ).run(now).changes,
+    notStarted: db.prepare(
+      "UPDATE lead_calls SET status = 'failed', reason = 'restarting', finished_at = ? WHERE status = 'awaiting_approval' AND approved_at IS NOT NULL",
+    ).run(now).changes,
+  }))();
+}
+
+export function listLeadCalls(
+  filter: { chatId?: number; leadId?: string; since?: string }, limit: number,
+): LeadCall[] {
+  return db.prepare(
+    `SELECT * FROM lead_calls
+     WHERE (@chatId IS NULL OR chat_id = @chatId) AND (@leadId IS NULL OR lead_id = @leadId)
+       AND (@since IS NULL OR created_at > @since)
+     ORDER BY id DESC LIMIT @limit`,
+  ).all({ chatId: filter.chatId ?? null, leadId: filter.leadId ?? null, since: filter.since ?? null, limit }) as LeadCall[];
+}
+
+/** He has been told these outcomes, in the message with this id or in the turn of his that has it. */
+export function markLeadCallsExplained(ids: readonly number[], messageId: number): void {
+  const mark = db.prepare("UPDATE lead_calls SET explained = 1, told_message_id = COALESCE(told_message_id, ?) WHERE id = ?");
+  for (const id of ids) mark.run(messageId, id);
 }
 
 db.exec(`CREATE TABLE IF NOT EXISTS telegram_notices (identity TEXT PRIMARY KEY, message_id INTEGER);

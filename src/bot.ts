@@ -10,7 +10,7 @@ import { Bot, InlineKeyboard, Keyboard, type Api, type Context } from "grammy";
 import { isShuttingDown, runOwnerTurn as runTrackedTurn } from "./lifecycle.js";
 import { inTestRun } from "./test_seam.js";
 import { isDraftCardOnly } from "./draft_confirm.js";
-import { defaultToolNames, runAgent, type MetaTool, type RunReport } from "./agent.js";
+import { defaultToolNames, NO_ANSWER_TEXT, PARTIAL_REPLY_NOTE, runAgent, type MetaTool, type RunReport } from "./agent.js";
 import { listWorkflows } from "./agents/store.js";
 import type { CardButton } from "./agents/helpers.js";
 import {
@@ -44,6 +44,7 @@ import { parseAddressList } from "./address_list.js";
 import { toolOwnership } from "./agents/registry.js";
 import { recordingOwnerTurn, recordOwnerTurn } from "./conversation_record.js";
 import { handleCommandSendCallback } from "./command_email.js";
+import { handleLeadCallTap, leadCallTapText } from "./voice_calls.js";
 import { handleScheduledSendCallback, handleScheduledSendsCommand } from "./scheduled_sends.js";
 import { FORWARDED_TOOLS } from "./tools/index.js";
 import { handleSequenceCallback } from "./sequences.js";
@@ -82,9 +83,11 @@ import {
   clearMessages,
   getMeetingBrief,
   getSetting,
+  markLeadCallsExplained,
   pruneProcessedMessages,
   saveMessage,
   setSetting,
+  type LeadCall,
 } from "./db.js";
 import { handler as listBills } from "./tools/list_bills.js";
 import { handler as listTasks } from "./tools/list_tasks.js";
@@ -1017,6 +1020,40 @@ bot.callbackQuery(/^cmdsend:(?:hold|cancelsched|confirmsched):/, async (ctx) => 
 bot.callbackQuery(/^cmdsend:/, async (ctx) => {
   await handleCommandSendCallback(ctx);
 });
+
+bot.callbackQuery(/^leadcall:/, async (ctx) => {
+  await whileTyping(ctx, async () => {
+    const call = await handleLeadCallTap(ctx);
+    if (call) await explainLeadCall(ctx, call);
+  });
+});
+
+/**
+ * The model tells him what came of his tap, in one call with no tools. If it writes nothing
+ * usable, nothing is sent in its place: the outcome is on record and goes to the model with
+ * his next message.
+ */
+async function explainLeadCall(ctx: Context, call: LeadCall): Promise<void> {
+  const settled = await settleChatWork(() => runOwnerTurn(leadCallTapText(call), {
+    ownerText: "",
+    guardText: "",
+    chatId: call.chat_id,
+    toolNames: [],
+    maxIterations: 1,
+    saveUserMessage: false,
+    saveAssistantMessage: false,
+  }), turnTimeoutMs());
+  const reply = settled.status === "ok" ? settled.reply.trim() : "";
+  if (!reply || [NO_ANSWER_TEXT, PARTIAL_REPLY_NOTE, FORMAT_PROBLEM_TEXT].some((line) => reply.includes(line))) {
+    console.log(`Lead call ${call.id}: outcome not explained yet (${settled.status}); it goes with his next message`);
+    return;
+  }
+  const [first, ...rest] = splitForTelegram(reply);
+  const sent = await ctx.reply(first!);
+  markLeadCallsExplained([call.id], sent.message_id);
+  saveMessage("assistant", reply, null, { source: "lead_call", originId: null, spans: wholeSpan(reply, "model") });
+  for (const chunk of rest) await ctx.reply(chunk);
+}
 
 bot.callbackQuery(/^seq:stop:/, async (ctx) => {
   await handleSequenceStopCallback(ctx);
