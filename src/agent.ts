@@ -53,15 +53,16 @@ import type { ReactionSession } from "./contextual_react.js";
 import { legacyToolStatus, toolSucceeded, type ToolReceipt, type ToolStatus } from "./receipt.js";
 import { clearResolvedRecoveries, emailRecoveryForModel, hasEmailRecovery, recordEmailRecovery, type EmailRecovery } from "./email_recovery.js";
 import {
-  addEmailOutcomes, composeEmailOutcomes, currentEmailTurn, dropConfirmation, hasEmailOutcomeLines, newEmailTurn,
-  noteConfirmation, noteNoticeKind, ownerVisibleOutcomes, renderEmailOutcomes, withEmailTurn, type ComposedEmailReply,
+  addEmailOutcomes, changeNotShown, composeEmailOutcomes, currentEmailTurn, dropConfirmation, hasEmailOutcomeLines, newEmailTurn,
+  noteConfirmation, noteNoticeKind, ownerVisibleOutcomes, renderEmailOutcomes, turnMayHaveChanged, withEmailTurn, type ComposedEmailReply,
 } from "./email_outcomes.js";
 import { currentCorrelation } from "./execution_trace.js";
 import { authoredSpan, normalizeSpans, spansLength, wholeSpan, type ReplySpan } from "./provenance.js";
 import { didNotFinish, failureLine, failureLines, isModelExplained, isSilentTool, markRetried, mayWrite, stillUnfinished, type TurnTool, type TurnToolStatus } from "./turn_outcomes.js";
 import { acceptsRetryLink, retryRecordArgument } from "./tool_executions.js";
-import { FORMAT_PROBLEM_TEXT, isRawPayload } from "./raw_text_guard.js";
-import type { WorkflowToolRun } from "./agents/dispatch.js";
+import { isRawPayload } from "./raw_text_guard.js";
+import { CHECK_BEFORE_RETRY, formatTurnFailure, garbledReplyNotice } from "./turns.js";
+import { mayHaveChanged, type WorkflowToolRun } from "./agents/dispatch.js";
 import {
   parseSearchSources,
   replyCitationParts,
@@ -447,7 +448,7 @@ function toolStatus(status: ToolStatus, recovery: EmailRecovery | undefined): Tu
 /** Under a reply cut short by a step limit: that it is partial, in his words, not the loop's. */
 export const PARTIAL_REPLY_NOTE = "I couldn't get through all of that in one go, so this may be incomplete.";
 
-/** Instead of a reply the model never wrote, when no code-written line covers the turn. */
+/** Instead of a reply the model never wrote, when nothing changed and no code-written line covers the turn. */
 export const NO_ANSWER_TEXT = "Sorry, I couldn't put an answer together for that. Could you ask again?";
 
 const FORMAT_RETRY_PROMPT =
@@ -1263,7 +1264,8 @@ async function runAgentLoop(
         shownByCode = true;
       }
     }
-    if (effect && effect !== "read" && receipt.success && !extra.recovery) {
+    // The dispatcher marked its own calls as they ended; this adds a delegated job's.
+    if (mayHaveChanged({ tool: receipt.name, status: receipt.status, emailRecovery: extra.recovery })) {
       turnContext.emailTurn.changed.add(receipt.name);
     }
     // A completed change, as its own record puts it: shown once, above the reply.
@@ -1308,7 +1310,7 @@ async function runAgentLoop(
    * model's to explain from the error result it was given.
    */
   const unreportedWriteLines = (): string[] => failureLines(unreportedFailures.filter(mayWrite));
-  const formatProblem = (): string => [...recordLines(), FORMAT_PROBLEM_TEXT].join("\n\n");
+  const formatProblem = (): string => [...recordLines(), garbledReplyNotice(turnMayHaveChanged(journal))].join("\n\n");
   /** The reply of a run cut short (a step or continuation limit): what the model wrote, marked as partial. */
   const savePartial = (): string => {
     const text = collectedText.join("\n\n");
@@ -1558,18 +1560,21 @@ async function runAgentLoop(
     if (!responseText && collectedText.length === 0 && !options.delegation) {
       succeeded = turnSucceeded();
       const lines = recordLines();
+      // A line about one call never stands alone for a change that no line shows.
+      const unshown = changeNotShown(journal);
       if (lines.length > 0) {
-        return saveReply(lines.join("\n\n"), saveAssistantMessage);
+        return saveReply([...lines, ...(unshown ? [CHECK_BEFORE_RETRY] : [])].join("\n\n"), saveAssistantMessage);
       }
       if (hasEmailOutcomeLines(journal)) {
-        return saveReply(DRAFT_CARD_ONLY, saveAssistantMessage);
+        return saveReply(unshown ? CHECK_BEFORE_RETRY : DRAFT_CARD_ONLY, saveAssistantMessage);
       }
       if (toolsUsed.has("react_to_message")) {
         // The reaction is the answer: a non-empty marker the sender drops, so the turn is
         // neither sent as text nor treated as an empty (failed) reply.
         return REACTION_ONLY;
       }
-      return saveReply(NO_ANSWER_TEXT, saveAssistantMessage);
+      // Asked to ask again only when the turn's records show nothing changed.
+      return saveReply(turnMayHaveChanged(journal) ? formatTurnFailure({ kind: "empty" }, true) : NO_ANSWER_TEXT, saveAssistantMessage);
     }
     const finalReply = responseText || collectedText.at(-1) || (toolsUsed.has("react_to_message") ? "" : "I couldn't produce a text response.");
     if (!finalReply) {

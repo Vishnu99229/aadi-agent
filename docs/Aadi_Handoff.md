@@ -38,7 +38,7 @@ The [verification and state-transition report](B07_progress.md) records the revi
    - **Deferred action:** if the reply says it will check/search later (`src/deferred_action.ts`), retry once (“Do that now”).
    - **Receipt:** if the reply claims sent/booked/searched/etc. without a successful matching tool this turn (`src/receipt.ts`), retry once, then replace the reply with a failure line.
 5. After a successful `web_search`, append any missing source titles/URLs.
-6. Turn wrapper (`src/turns.ts`): 60s timeout, Retry button, outcomes in `chat_turns`.
+6. Turn wrapper (`src/turns.ts`): 60s timeout, Retry button (only when nothing may have changed), outcomes in `chat_turns`.
 
 ### Model fallback cascade (`src/llm.ts` + `src/llm_fallback.ts`)
 
@@ -192,7 +192,7 @@ Aadi has no slash commands (`src/bot.ts`). Vishnu asks in his own words, and Aad
 | Cancel a running multi-step job | `manage_big_job` | Owner lock; jobs cannot send/book |
 | Forget a memory | `forget_memory` | Owner lock |
 
-Retry callback `retry:<turnId>` re-runs the last failed user text for that turn.
+Retry callback `retry:<turnId>` re-runs the last failed user text for that turn, once. The button is shown only when the turn's execution record shows nothing changed or is still running, and that record is read again at the tap (`offerRetry` / `takeRetry`, `src/turns.ts`). A used button, or one from before a restart, is refused. See `docs/F228_REPLY_LOST_AFTER_CHANGE.md`.
 
 ### Chat tools (no slash command)
 

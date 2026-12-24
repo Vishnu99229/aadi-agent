@@ -69,6 +69,7 @@ import {
 import { setDomainLookupForTests } from "../src/email_grounding.ts";
 import { newEmailTurn, observeEmailTool, renderEmailOutcomes, withEmailTurn, type EmailToolObservation } from "../src/email_outcomes.ts";
 import { RETRY_OF_PROPERTY } from "../src/agents/cache_policy.ts";
+import { offerRetry } from "../src/turns.ts";
 import {
   clearLinkedRecoverableFailure,
   emailRecoveryForModel,
@@ -2559,6 +2560,7 @@ await expectCancelled("delete_task", async (row) => {
     //    or make a draft at all.
     const turnId = beginChatTurn();
     setChatTurnRetryText(turnId, "email c.replay@new-co.com saying hello");
+    assert(offerRetry(turnId, newEmailTurn()), "a turn that changed nothing offers Retry");
     step = 0;
     await bot.handleUpdate({
       update_id: replayId + 3,

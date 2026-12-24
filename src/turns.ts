@@ -1,10 +1,12 @@
 import { attachInboxTurn, noteTurnFailure } from "./telegram_inbox.js";
 import { milliseconds, executionBudget } from "./execution_budget.js";
 import { InlineKeyboard } from "grammy";
+import { turnMayHaveChanged, type EmailTurnOutcomes } from "./email_outcomes.js";
 import { LlmChainError } from "./llm.js";
 import { NoModelError } from "./model_settings.js";
 import type { CallOutcome } from "./models/circuit.js";
 import { PROVIDER_LABELS, type ProviderId } from "./models/registry.js";
+import { FORMAT_PROBLEM_TEXT } from "./raw_text_guard.js";
 import { assertTestSeam } from "./test_seam.js";
 import {
   beginChatTurn as insertChatTurn,
@@ -114,6 +116,11 @@ export function formatTurnFailure(cause: TurnFailureCause, changed = false): str
   return `${plainFailure(cause)} ${changed ? CHECK_BEFORE_RETRY : SAFE_TO_RETRY}`;
 }
 
+/** In place of a reply that was raw data: he is asked to ask again only when nothing changed. */
+export function garbledReplyNotice(changed: boolean): string {
+  return changed ? `Sorry, my answer came out garbled. ${CHECK_BEFORE_RETRY}` : FORMAT_PROBLEM_TEXT;
+}
+
 /** The technical detail of a failed turn, for the log only. */
 export function turnFailureDetail(cause: TurnFailureCause): string {
   switch (cause.kind) {
@@ -130,6 +137,33 @@ export function turnFailureDetail(cause: TurnFailureCause): string {
 
 export function retryKeyboard(turnId: number): InlineKeyboard {
   return new InlineKeyboard().text("Retry", `retry:${turnId}`);
+}
+
+/** The answer to a Retry tap that can't be run: it was used, or its turn can't be shown unchanged. */
+export const RETRY_CLOSED_TEXT =
+  "I can't run that again from this button, because I can't rule out that part of it already went through. Please check, then ask me again if you still need it.";
+
+const MAX_RETRY_OFFERS = 50;
+/** The failed turns that can be run again, each with its live execution record. */
+const retryOffers = new Map<number, EmailTurnOutcomes>();
+
+/** Keeps a failed turn's record for its Retry button. False, and no button, when it may have changed something. */
+export function offerRetry(turnId: number, journal: EmailTurnOutcomes): boolean {
+  if (turnMayHaveChanged(journal)) return false;
+  if (retryOffers.size >= MAX_RETRY_OFFERS) retryOffers.delete(retryOffers.keys().next().value!);
+  retryOffers.set(turnId, journal);
+  return true;
+}
+
+/**
+ * Whether a Retry tap may run its turn again. Works once. The record is read again at the
+ * tap, so a change that finished after the button was shown closes it. A button with no
+ * record here (already used, or from before a restart) can't be shown safe, so it is closed.
+ */
+export function takeRetry(turnId: number): boolean {
+  const journal = retryOffers.get(turnId);
+  retryOffers.delete(turnId);
+  return journal !== undefined && !turnMayHaveChanged(journal);
 }
 
 export function beginTurn(): TurnGate {

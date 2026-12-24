@@ -567,6 +567,7 @@ async function testDeferredWorkflow(): Promise<void> {
     await Promise.all(activeJobWork());
     assert(notices.length === 1 && notices[0]!.includes(RESEARCH) && notices[0]!.includes(ACCOUNT),
       "a single late notice reports both completed steps after the parent closes");
+    assert(notices[0]!.startsWith(`That job finished: ${PLAN.title}\n`), `it names the job by its title: ${notices[0]}`);
     passed.push("foreground wait ends, dependent workflow finishes under its own budget and reports once");
   } finally {
     turn.close();

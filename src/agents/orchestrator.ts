@@ -17,8 +17,8 @@ import {
   type TaskSummary,
   type WorkflowSummary,
 } from "./engine.js";
-import type { WorkflowToolRun } from "./dispatch.js";
-import { addEmailOutcomes, composeEmailOutcomes, currentEmailTurn, dropConfirmation, newEmailTurn, noteConfirmation, withEmailTurn } from "../email_outcomes.js";
+import { mayHaveChanged, type WorkflowToolRun } from "./dispatch.js";
+import { addEmailOutcomes, composeEmailOutcomes, currentEmailTurn, dropConfirmation, newEmailTurn, noteConfirmation, oneLine, withEmailTurn } from "../email_outcomes.js";
 import { normalizeSpans, wholeSpan, type ComposedText } from "../provenance.js";
 import type { CardButton } from "./helpers.js";
 import { localSpecialists } from "./index.js";
@@ -26,7 +26,7 @@ import { contactQuestionContext, openContactQuestionId, settleContactQuestion } 
 import { pendingIgnoreAskedAt, pendingIgnoreContext, settlePendingIgnoreQuestion } from "../ignore_pending.js";
 import { presentedItemsContext } from "../referents.js";
 import { formatPendingAction, getPendingAction } from "../action_context.js";
-import { getAgent, listAgentIds, listAgents } from "./registry.js";
+import { findCapability, getAgent, listAgentIds, listAgents } from "./registry.js";
 import { resolveAgentModel } from "../models/agent_models.js";
 import { goalLimits, goalSpend, parseGoalTier } from "./goal_policy.js";
 import { GOAL_CAPABILITY } from "./types.js";
@@ -200,6 +200,44 @@ const UNFINISHED_REASON: Readonly<Record<TaskError["code"], string>> = {
   failed: "it ran into a problem",
 };
 
+const DEFAULT_JOB_TITLE = "Delegated job";
+
+/** Whether a step did what it was given: a single tool can end without doing it (refused, nothing matched). */
+function stepDone(task: TaskSummary): boolean {
+  return task.state === "completed" && !(isToolStep(task) && task.output?.ok === false);
+}
+
+function isToolStep(task: TaskSummary): boolean {
+  return findCapability(task.agentId, task.capability)?.kind === "tool";
+}
+
+/** How a single-tool step ended, from its call's record. Its raw output is never shown. */
+function toolStepLine(task: TaskSummary, toolsRun: readonly WorkflowToolRun[]): string {
+  const run = toolsRun.find((item) => item.taskId === task.taskId && item.tool === task.capability);
+  if (stepDone(task)) {
+    return run?.status === "awaiting_approval" ? "Ready, and waiting for your tap on its card." : "Done.";
+  }
+  return run && !mayHaveChanged(run)
+    ? "Didn't go through, so nothing was changed."
+    : "Didn't go through. Please check before trying again.";
+}
+
+/** The first line of a late notice: how the job ended, and which job, by its own title. */
+function lateHeading(summary: WorkflowSummary): string {
+  const { tasks } = summary;
+  const title = oneLine(summary.title);
+  const ended = tasks.some((task) => task.state === "input-required" || task.state === "auth-required")
+    ? "That job needs your answer"
+    : summary.state === "working"
+      ? "That job is waiting for its next step"
+      : tasks.every(stepDone)
+        ? "That job finished"
+        : tasks.some(stepDone)
+          ? "That job only partly finished"
+          : "That job didn't finish";
+  return title && title !== DEFAULT_JOB_TITLE && !isRawPayload(title) ? `${ended}: ${title}` : `${ended}.`;
+}
+
 /**
  * What a job that finished after its turn tells Vishnu. A tool capability's text
  * is the tool's raw output, so it is never shown: what it did reaches him as the
@@ -210,14 +248,13 @@ export function summaryForOwner(summary: WorkflowSummary): string {
     .map((task) => {
       const agent = getAgent(task.agentId);
       const label = agent?.manifest.name ?? task.agentId;
-      const kind = agent?.manifest.capabilities.find((item) => item.name === task.capability)?.kind;
       const shown = (text: string | undefined): string | undefined => {
         const clean = text?.trim();
         return clean && !isRawPayload(clean) ? clean : undefined;
       };
       let body: string;
       if (task.state === "completed") {
-        body = (kind === "tool" ? undefined : shown(task.text)) ?? "Done.";
+        body = isToolStep(task) ? toolStepLine(task, summary.toolsRun ?? []) : shown(task.text) ?? "Done.";
       } else if (task.state === "input-required" || task.state === "auth-required") {
         body = shown(task.inputRequired?.question) ?? "Waiting on you.";
       } else {
@@ -453,8 +490,11 @@ function delegateTool(
       }
       const foregroundWait = milliseconds("WORKFLOW_WAIT_MS", WORKFLOW_WAIT_MS);
       const workflowStartedAt = Date.now();
+      // The job keeps its own journal, so this turn's record holds that it may still write.
+      const foregroundJournal = currentEmailTurn();
+      const jobMayWrite = plan.some((task) => findCapability(task.agentId, task.capability)?.effect !== "read");
       const running = startWorkflow({
-        title: String(values.title ?? "Delegated job"),
+        title: String(values.title ?? DEFAULT_JOB_TITLE),
         origin: "delegate",
         chatId,
         grant,
@@ -464,7 +504,6 @@ function delegateTool(
       });
       let reportLater!: (deferred: boolean) => void;
       const deferred = new Promise<boolean>(resolve => { reportLater = resolve; });
-      const foregroundJournal = currentEmailTurn();
       const noticeMs = Math.min(2_147_483_647, workflowTimeoutMs() + deliveryMs);
       // Reserve the one completion notice while this owner turn is live. Only
       // the persisted workflow result can use it once the foreground wait ends.
@@ -495,8 +534,7 @@ function delegateTool(
           await postCards(late, postCard);
           logUnfinishedSteps(late);
           logLocalStep(late.workflowId, localStepModel(late.workflowId));
-          const heading = late.state === "working" ? "That job is waiting for its next step." : "That job finished.";
-          const composed = composeEmailOutcomes(lateJournal, `${heading}\n${summaryForOwner(late)}`);
+          const composed = composeEmailOutcomes(lateJournal, `${lateHeading(late)}\n${summaryForOwner(late)}`);
           // The heading is code's; the summary carries the agents' own words.
           await lateNotifier?.(composed.text, {
             text: composed.text,
@@ -509,6 +547,7 @@ function delegateTool(
       });
       const wait = new AbortController();
       let finished: WorkflowSummary | undefined;
+      if (foregroundJournal && jobMayWrite) foregroundJournal.openWrites += 1;
       try {
         finished = await waitForRead(Promise.race([
           running,
@@ -520,6 +559,13 @@ function delegateTool(
         throw error;
       } finally {
         wait.abort();
+        if (foregroundJournal && jobMayWrite) {
+          // Still running, or its end is unknown: it may change something after this turn.
+          if (!finished || finished.toolsRun?.some(mayHaveChanged) || finished.tasks.some((task) => task.error?.uncertain)) {
+            foregroundJournal.changed.add("delegate_tasks");
+          }
+          foregroundJournal.openWrites -= 1;
+        }
       }
       if (!finished) {
         if (meter) meter.pending += 1;

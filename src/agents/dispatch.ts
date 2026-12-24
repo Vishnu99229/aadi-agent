@@ -47,6 +47,7 @@ import {
   toolExecution,
   type ToolExecution,
 } from "../tool_executions.js";
+import { isSilentTool } from "../turn_outcomes.js";
 
 /**
  * The single route from a model's tool call to a tool handler. Whoever asks
@@ -106,6 +107,20 @@ export interface WorkflowToolRun extends ToolOutcome {
   taskId?: string;
   tool: string;
   ok: boolean;
+}
+
+/**
+ * Whether a call changed something or may have, from its own record: a write that went
+ * through, one whose outcome is unknown, or an external one that threw part-way (the same
+ * rule as its task record's `uncertain`). An email write that did not finish is in doubt
+ * only when its recovery says so. A reaction doesn't count: repeating it does no harm.
+ */
+export function mayHaveChanged(run: Pick<WorkflowToolRun, "tool" | "status" | "isError" | "emailRecovery">): boolean {
+  const effect = toolOwnership(run.tool)?.effect;
+  if (!effect || effect === "read" || isSilentTool(run.tool)) return false;
+  if (run.emailRecovery) return run.emailRecovery.read_only;
+  return toolSucceeded(run.status) || run.status === "uncertain" ||
+    (run.status === "failed" && run.isError === true && effect === "external");
 }
 
 const MAX_TRACKED_WORKFLOWS = 50;
@@ -471,6 +486,8 @@ async function runCall(
   // A test stand-in that throws is simulating a crash, not a tool error: it is
   // recorded like any failure and then thrown on, as it always was.
   let crash: { error: unknown } | undefined;
+  /** The handler of a tool that can change something was started. */
+  let wrote = false;
   try {
     // The test seam stands in for the handler only: every check above still ran.
     let intercepted: string | undefined;
@@ -498,6 +515,10 @@ async function runCall(
         observeEmailTool(observation, () => {
           if (!repeatable && ctx.emailTurn.uncertain) {
             throw new EmailOperationError("An email write is unconfirmed. Use read-only tools to check what happened.", "write_unconfirmed");
+          }
+          if (!repeatable) {
+            wrote = true;
+            ctx.emailTurn.openWrites += 1;
           }
           return tool.handler(input, handlerTurn);
         }),
@@ -559,6 +580,11 @@ async function runCall(
         if (!emailResolved) console.log(`agent dispatch: retry_of not linked capability=${call.name} reason=email target or recovery`);
       }
     }
+  }
+  if (wrote) {
+    // On the turn's record as soon as this call ends, not once the calls beside it do.
+    if (mayHaveChanged({ tool: call.name, ...outcome })) ctx.emailTurn.changed.add(call.name);
+    ctx.emailTurn.openWrites -= 1;
   }
   // Which earlier calls this one resolved, from execution records only: never because the
   // same tool succeeded later. Email writes are resolved only by their own validated retry_of

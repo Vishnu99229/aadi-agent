@@ -1,14 +1,19 @@
 import { recordImmediateDraftSend } from "../src/db.ts";
-import { recordEmailOutcome } from "../src/email_outcomes.ts";
-import { runAgent, setToolInterceptorForTests } from "../src/agent.ts";
+import { newEmailTurn, recordEmailOutcome } from "../src/email_outcomes.ts";
+import { NO_ANSWER_TEXT, runAgent, setToolInterceptorForTests } from "../src/agent.ts";
+import { summaryForOwner } from "../src/agents/orchestrator.ts";
+import { mayHaveChanged } from "../src/agents/dispatch.ts";
 import { isSuccessfulToolResult } from "../src/receipt.ts";
 import { LlmChainError, setCompleteForTests } from "../src/llm.ts";
 import { formatHealthReport } from "../src/scheduler.ts";
 import {
   beginTurn,
+  CHECK_BEFORE_RETRY,
   closeTurn,
   formatTurnFailure,
   formatTurnsHealthLine,
+  offerRetry,
+  takeRetry,
   turnFailureDetail,
   retryKeyboard,
   settleChatWork,
@@ -101,6 +106,75 @@ function testRetryButton(): void {
   assert(row?.callback_data === "retry:42", "Retry callback includes the turn id");
 }
 
+/** F-228: Retry follows the turn's live execution record, at the button and at the tap. */
+function testRetryFollowsRecord(): void {
+  const unchanged = newEmailTurn();
+  assert(offerRetry(9001, unchanged), "a turn that changed nothing offers Retry");
+  assert(takeRetry(9001), "and its tap runs it");
+  assert(!takeRetry(9001), "a second tap on the same button is refused");
+
+  const changed = newEmailTurn();
+  changed.changed.add("set_reminder");
+  assert(!offerRetry(9002, changed) && !takeRetry(9002), "a turn that set a reminder has no Retry");
+
+  const running = newEmailTurn();
+  running.openWrites = 1;
+  assert(!offerRetry(9003, running), "nor does one whose write is still running");
+
+  const late = newEmailTurn();
+  assert(offerRetry(9004, late), "offered while nothing had changed");
+  late.changed.add("create_event");
+  assert(!takeRetry(9004), "a change recorded after the button was shown closes it");
+  assert(!takeRetry(9005), "a button from before a restart has no record, so it is closed");
+}
+
+function testMayHaveChanged(): void {
+  assert(mayHaveChanged({ tool: "set_reminder", status: "ok" }), "a completed write");
+  assert(mayHaveChanged({ tool: "create_event", status: "failed", isError: true }), "an external write that threw");
+  assert(!mayHaveChanged({ tool: "set_reminder", status: "refused" }), "a refused write");
+  assert(!mayHaveChanged({ tool: "cancel_reminder", status: "no_op" }), "nothing matched");
+  assert(!mayHaveChanged({ tool: "list_reminders", status: "ok" }), "a read");
+  assert(!mayHaveChanged({ tool: "react_to_message", status: "ok" }), "a reaction");
+}
+
+/** F-228: a reply that is empty or raw data never asks him to repeat a completed change. */
+async function testLostReplyAfterChange(): Promise<void> {
+  const lostReply = async (tool: string, input: Record<string, unknown>, text: string): Promise<string> => {
+    let called = false;
+    setCompleteForTests(async (params) => {
+      if (params.tools.length === 0) return modelReply({ text: '{"facts":[]}' });
+      if (called) return modelReply({ text });
+      called = true;
+      return modelReply({ text: "", tools: [{ name: tool, input }] });
+    });
+    setToolInterceptorForTests(() => "{\"status\":\"pending\"}");
+    try {
+      return await runAgent("remind me to call the bank", { saveUserMessage: false, saveAssistantMessage: false, skipHistory: true });
+    } finally {
+      setCompleteForTests(undefined);
+      setToolInterceptorForTests(undefined);
+    }
+  };
+  const reminder = { text: "call the bank", remind_at: "2030-01-31T10:00:00+05:30" };
+  const empty = await lostReply("set_reminder", reminder, "");
+  assert(empty === formatTurnFailure({ kind: "empty" }, true), `empty after a change: ${empty}`);
+  const garbled = await lostReply("set_reminder", reminder, '{"tool":"x"}');
+  assert(garbled.includes(CHECK_BEFORE_RETRY) && !garbled.includes("ask that again"), `garbled after a change: ${garbled}`);
+  const read = await lostReply("list_reminders", {}, "");
+  assert(read === NO_ANSWER_TEXT, `empty after a read still asks again: ${read}`);
+}
+
+function testLateStepLines(): void {
+  const line = (status: "ok" | "refused" | "awaiting_approval", tool = "set_reminder", agentId = "operations"): string => summaryForOwner({
+    workflowId: "wf", title: "Reminder", state: "completed",
+    tasks: [{ key: "a", taskId: "t", contextId: "c", agentId, capability: tool, state: "completed", attempts: 1, output: { ok: status !== "refused" } }],
+    toolsRun: [{ taskId: "t", tool, ok: status !== "refused", status, content: "" }],
+  });
+  assert(line("ok").endsWith(": Done."), "a completed step");
+  assert(line("refused").endsWith(": Didn't go through, so nothing was changed."), "a refused step is never called done");
+  assert(line("awaiting_approval", "request_lead_call", "sales").endsWith(": Ready, and waiting for your tap on its card."), "a call card is not a call");
+}
+
 async function testThrownEmptyTimeout(): Promise<void> {
   const thrown = await settleChatWork(async () => {
     throw new Error("boom from model");
@@ -179,6 +253,10 @@ async function main(): Promise<void> {
   await testNoToolNoRecordLine();
   await testRealToolSuccessAllowed();
   testRetryButton();
+  testRetryFollowsRecord();
+  testMayHaveChanged();
+  await testLostReplyAfterChange();
+  testLateStepLines();
   await testThrownEmptyTimeout();
   testHealthCounts();
   console.log("test-anti-laziness: ok");
