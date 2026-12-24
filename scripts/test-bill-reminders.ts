@@ -8,6 +8,8 @@ import {
   getReminders,
   transitionBillStatus,
 } from "../src/db.ts";
+import { entitiesFromToolResult } from "../src/referents.ts";
+import { handler as listReminders } from "../src/tools/list_reminders.ts";
 
 if (process.env.AADI_DB_PATH !== ":memory:") {
   console.error(
@@ -51,6 +53,26 @@ for (const r of linkedReminders) {
   assert.match(
     r.text,
     /^Bill due: ACME Power for INR 1249\. Due on 2099-12-01\. Tap Done when paid\.$/,
+  );
+}
+
+// list_reminders says which bill the three belong to and when each goes out, below rows
+// that referents.ts still reads back one per reminder.
+{
+  const listed = listReminders({ status: "pending" });
+  const record = listed.split("\n").find((line) => line.startsWith("{"));
+  assert(record, "the bill's record is listed");
+  assert.deepEqual(JSON.parse(record), {
+    bill_id: bill.id,
+    biller: "ACME Power",
+    due_date: futureDue,
+    bill_status: "upcoming",
+    reminders: linkedReminders.map((r, index) => ({ id: r.id, days_before_due: [3, 1, 0][index] })),
+  });
+  assert.deepEqual(
+    entitiesFromToolResult("list_reminders", listed).map((item) => item.id),
+    linkedReminders.map((r) => String(r.id)),
+    "one item per reminder, none for the bill",
   );
 }
 

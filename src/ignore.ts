@@ -35,6 +35,7 @@ import {
   type ReminderRecurrence,
   type TaskRecord,
 } from "./db.js";
+import { BILL_REMINDER_OFFSETS } from "./bill_reminders.js";
 import { confirmAction, toolOutcome } from "./receipt.js";
 
 const TIME_ZONE = "Asia/Kolkata";
@@ -709,7 +710,7 @@ function restoreBillReminders(rule: IgnoreRuleRecord, now: Date): void {
     }
     const linked = () =>
       getReminders().filter((reminder) => reminder.related_bill_id === bill.id);
-    for (const offset of [-3, -1, 0]) {
+    for (const offset of BILL_REMINDER_OFFSETS) {
       const slot = nineAmKolkataIso(addDaysYmd(bill.due_date, offset));
       const at = new Date(slot).getTime();
       const same = linked().filter((reminder) => sameInstant(reminder.remind_at, slot));

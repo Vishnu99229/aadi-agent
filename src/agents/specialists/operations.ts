@@ -1,3 +1,4 @@
+import { confirmWhen } from "../../confirm_text.js";
 import type { SpecialistDefinition, Stoppable } from "../specialist.js";
 import { InputRequiredSignal } from "../types.js";
 
@@ -104,13 +105,17 @@ export const operationsAgent: SpecialistDefinition = {
         const offset = new Date(remindAt.getTime() + 330 * 60_000).toISOString().slice(0, 19);
         const ignored =
           tracked.action !== "skipped" && billIsIgnored(tracked.bill);
-        const reminder = ignored
-          ? "That biller is ignored, so no reminder was set."
-          : await ctx.runTool("set_reminder", {
-              text: `Pay ${biller}${amount === null ? "" : ` (${currency} ${amount})`}, due ${dueDate}`,
-              tag,
-              remind_at: `${offset}+05:30`,
-            });
+        let reminder = "That biller is ignored, so no reminder was set.";
+        if (!ignored) {
+          // Throws unless the reminder was set. Its result is written for the model, and this
+          // step's text can reach him as it is (summaryForOwner), so the result isn't quoted.
+          await ctx.runTool("set_reminder", {
+            text: `Pay ${biller}${amount === null ? "" : ` (${currency} ${amount})`}, due ${dueDate}`,
+            tag,
+            remind_at: `${offset}+05:30`,
+          });
+          reminder = `Its ${tag} reminder is on ${confirmWhen(remindAt.toISOString())} IST.`;
+        }
         return {
           text: `${biller} bill ${tracked.action === "skipped" ? "was already handled" : `is tracked (${tracked.action})`}, due ${dueDate}. ${reminder}${!ignored && late ? " It is due in under " + daysBefore + " days, so the reminder is set for now." : ""}`,
           output: {

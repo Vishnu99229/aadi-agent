@@ -1,6 +1,6 @@
 import type { LlmTool } from "../llm.js";
-import { confirmAction } from "../receipt.js";
-import { quoted } from "../confirm_text.js";
+import { NOT_SHOWN_TO_HIM } from "../receipt.js";
+import { confirmWhen } from "../confirm_text.js";
 import {
   getReminder,
   transitionReminderStatus,
@@ -23,6 +23,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   },
 };
 
+/** Records no confirmation: the result carries what was cancelled, and the model tells him in its own words. */
 export function handler(input: unknown): string {
   const values = input as { id?: unknown };
   if (
@@ -53,10 +54,14 @@ export function handler(input: unknown): string {
   }
 
   console.log(`Reminder ${reminder.id}: status -> cancelled`);
-  confirmAction(`Reminder cancelled: ${quoted(reminder.text)}.`);
   return JSON.stringify({
     id: reminder.id,
+    text: reminder.text,
     tag: reminder.tag,
+    remind_at: reminder.remind_at,
+    when: `${confirmWhen(reminder.remind_at) ?? reminder.remind_at} IST`,
+    recurrence: reminder.recurrence,
     status: "cancelled",
+    hint: NOT_SHOWN_TO_HIM,
   });
 }

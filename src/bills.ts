@@ -24,6 +24,7 @@ import { stripSensitive } from "./sensitive.js";
 import { loadFollowupSelfAddresses } from "./mail_helpers.js";
 import { extractBillDeterministic } from "./bill_extract.js";
 import { billersMatch, canonicalBiller } from "./bill_aliases.js";
+import { BILL_REMINDER_OFFSETS } from "./bill_reminders.js";
 import { applyIgnore, billIsIgnored, emailSourceIsIgnored } from "./ignore.js";
 import {
   classifyBillMail,
@@ -923,9 +924,8 @@ export function scheduleBillReminders(bill: BillRecord, reason?: string): number
   const text =
     `Bill due: ${bill.biller} for ${formatAmountForReminder(bill)}. ` +
     `Due on ${bill.due_date}.${reason ? ` Why it is yours: ${reason}.` : ""} Tap Done when paid.`;
-  const offsets = [-3, -1, 0];
   let created = 0;
-  for (const offset of offsets) {
+  for (const offset of BILL_REMINDER_OFFSETS) {
     const day = addDaysYmd(bill.due_date, offset);
     const remindAt = nineAmKolkataIso(day);
     if (new Date(remindAt).getTime() <= now) continue;
