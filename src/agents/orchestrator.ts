@@ -46,6 +46,7 @@ import { parseRef } from "./refs.js";
 import { approvalStateNote } from "../approval_state.js";
 import { activeMeetingNote } from "../owner_calendar.js";
 import { isRawPayload } from "../raw_text_guard.js";
+import { leadCallsContext } from "../voice_calls.js";
 
 /**
  * Aadi as orchestrator. Every one of Vishnu's chat turns starts with Aadi's own
@@ -754,6 +755,7 @@ function actionContext(chatId: number | undefined, confirmation?: RunAgentOption
     ignoreQuestion,
     openQuestionsNote(chatId, [contactQuestion, ignoreQuestion]),
     presentedItemsContext(chatId),
+    leadCallsContext(chatId),
   ].filter(Boolean).join("\n\n");
 }
 

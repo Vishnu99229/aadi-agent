@@ -1,7 +1,8 @@
 import { config } from "../config.js";
-import { searchCrmLeads, type CrmLead, type LeadSearch, type LeadSearchFailure } from "../crm/leads.js";
+import { noteOnlyMatch, searchCrmLeads, type CrmLead, type LeadSearch, type LeadSearchFailure } from "../crm/leads.js";
 import type { LlmTool } from "../llm.js";
 import { toolOutcome } from "../receipt.js";
+import type { ToolTurn } from "./index.js";
 
 const MAX_PAGE = 200;
 
@@ -9,11 +10,13 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "find_crm_leads",
   description:
-    "Find sales leads in the company CRM: a live, read-only search of the leads this connection can see. It can miss leads the connection has no access to, and ones added or edited moments ago, so a result is what the search returned, not proof of everything the CRM holds. Use it when he means a lead or prospect held in the CRM. The CRM is separate from the Epicode accounts Aadi keeps (list_accounts, account_status) and from the people he writes to or meets (resolve_contact). Give one of text, email or phone. In text put what identifies the lead together, such as name and company: every word must match, part of a word is enough, and a misspelling matches nothing. When he refers to someone from earlier in the conversation, search with the name and company from there. If more than one lead could be the one he means, ask him which in your own words, using what tells them apart; never choose for him. Search again with more or different detail whenever that helps. Lead ids are for you, not for him.",
+    "Find sales leads in the company CRM: a live, read-only search of the leads this connection can see. It can miss leads the connection has no access to, and ones added or edited moments ago, so a result is what the search returned, not proof of everything the CRM holds. Use it when he means a lead or prospect held in the CRM. The CRM is separate from the Epicode accounts Aadi keeps (list_accounts, account_status) and from the people he writes to or meets (resolve_contact). Give name, company or both; or one of text, email or phone. Prefer name and company: they look only in those two fields, need whole words, and tell apart leads that a wider search returns together. text is the wider search, for part of a word or when name and company find nothing: every word must match, but in any field, so it can also return a lead whose email merely contains the word. A misspelling matches nothing. When he refers to someone from earlier in the conversation, search with the name and company from there. If more than one lead could be the one he means, ask him which in your own words, using what tells them apart, before answering about any one of them; never choose for him. Search again with more or different detail whenever that helps. Lead ids are for you, not for him.",
   inputSchema: {
     type: "object",
     properties: {
-      text: { type: "string", description: 'Words from the lead\'s name or company, or both, e.g. "Rahul Pinnacle".' },
+      name: { type: "string", description: "The lead's name, or whole words of it. May be combined with company." },
+      company: { type: "string", description: "The lead's company, or whole words of it. May be combined with name." },
+      text: { type: "string", description: "Words or parts of words, looked for in every field of the lead." },
       email: { type: "string", description: "The lead's email address, or part of it." },
       phone: { type: "string", description: "The lead's phone number, or part of it." },
       page: { type: "integer", description: "Later pages of the same search, when a result says there are more. Defaults to 1." },
@@ -23,14 +26,28 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 };
 
 function searchFrom(input: Record<string, unknown>): LeadSearch {
+  const read = (key: string): string => {
+    const raw = input[key];
+    return typeof raw === "string" ? raw.replace(/\s+/g, " ").trim() : "";
+  };
   const given = (["text", "email", "phone"] as const).flatMap((by) => {
-    const raw = input[by];
-    const value = typeof raw === "string" ? raw.replace(/\s+/g, " ").trim() : "";
+    const value = read(by);
     return value ? [{ by, value }] : [];
   });
+  const name = read("name");
+  const company = read("company");
   const search = given[0];
+  if (name || company) {
+    if (search) {
+      throw new Error("Give name and company, or one of text, email or phone, not both.");
+    }
+    if ([name, company].some((value) => value.length === 1 || value.length > 100)) {
+      throw new Error("name and company must be 2 to 100 characters.");
+    }
+    return { by: "identity", name, company };
+  }
   if (!search || given.length > 1) {
-    throw new Error("Give exactly one of text, email or phone.");
+    throw new Error("Give name or company, or exactly one of text, email or phone.");
   }
   if (search.by === "phone") {
     if (!/^\+?[0-9\s\-().]{3,49}$/.test(search.value)) {
@@ -81,7 +98,7 @@ const FAILURES: Record<LeadSearchFailure, string> = {
   unexpected_reply: "the CRM's answer could not be read",
 };
 
-export async function handler(input: unknown): Promise<string> {
+export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   if (!config.crmLeadsEnabled) {
     return toolOutcome("refused", "CRM lead lookup is switched off, so nothing was searched.");
   }
@@ -102,6 +119,10 @@ export async function handler(input: unknown): Promise<string> {
         ? `The search worked. It returned nothing on page ${page}.`
         : "The search worked and returned no leads. That does not prove the lead is not in the CRM: it may be one this connection can't see, or have been added or edited moments ago. A different spelling, fewer words, or an email or phone search may still find them.",
     );
+  }
+  if (result.coverage === "complete" && page === 1 && result.leads.length === 1 && turn.confirmation) {
+    // What request_lead_call relies on: this turn's search returned one lead and no other.
+    noteOnlyMatch(turn.confirmation, result.leads[0]!.id);
   }
   const coverage = {
     complete: page > 1 ? "The search returned no pages after this one." : "The search returned no other matches.",

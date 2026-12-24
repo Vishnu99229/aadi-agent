@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import {
   claimCommandSend,
   claimDraftDelivery,
+  claimLeadCall,
   claimSalesStepSending,
   claimScheduledSend,
   db,
@@ -158,6 +159,20 @@ function collect(nowIso: string): UnresolvedWrite[] {
       ref: `draft ${row.account}:${row.draft_id}`,
       at: row.attempted_at,
       refusedBy: state === "claimed" || state === "none" ? "" : `the draft's delivery claim answers ${state}`,
+    });
+  }
+
+  // The calling service returns no id, so an attempt without a clear answer stays open. The
+  // claim is taken only by an approved card that has not called yet, never by such a row.
+  const calls = db
+    .prepare("SELECT id, status, requested_at FROM lead_calls WHERE status IN ('requested', 'unconfirmed')")
+    .all() as Array<{ id: number; status: string; requested_at: string | null }>;
+  for (const row of calls) {
+    found.push({
+      table: "lead_calls",
+      ref: `lead call ${row.id} (${row.status})`,
+      at: row.requested_at,
+      refusedBy: probe(() => claimLeadCall(row.id, nowIso)) === "claimed" ? "" : "its claim cannot be taken again; no other call to that lead can start until he reports whether it rang",
     });
   }
   return found;

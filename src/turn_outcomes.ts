@@ -42,6 +42,17 @@ export function isSilentTool(name: string): boolean {
   return SILENT_TOOLS.has(name);
 }
 
+/**
+ * Tools whose unfinished calls the model explains itself, from the outcome they return:
+ * the owner asked for no code-written lines about calls to leads. Unlike a silent tool,
+ * one that did not finish still counts against the turn.
+ */
+const MODEL_EXPLAINED_TOOLS: ReadonlySet<string> = new Set(["request_lead_call"]);
+
+export function isModelExplained(name: string): boolean {
+  return MODEL_EXPLAINED_TOOLS.has(name);
+}
+
 /** Whether a tool can change anything. An effect not on record counts as a possible write. */
 export function mayWrite(tool: Pick<TurnTool, "effect">): boolean {
   return tool.effect !== "read" && tool.effect !== "task";
@@ -138,13 +149,14 @@ const ACTION_WORDS: Readonly<Record<string, string>> = {
 };
 
 /**
- * The line for one tool call that did not finish, or none (a silent tool, or one that
- * finished). It describes that attempt only, never the whole request: another call in the
- * same turn may still have done what he asked, and this line has to stay true beside it.
+ * The line for one tool call that did not finish, or none (a silent tool, one the model
+ * explains, or one that finished). It describes that attempt only, never the whole request:
+ * another call in the same turn may still have done what he asked, and this line has to stay
+ * true beside it.
  * The failure itself is never hidden; only a dispatcher link withdraws it (markRetried).
  */
 export function failureLine(tool: Pick<TurnTool, "name" | "effect" | "status">): string | undefined {
-  if (isSilentTool(tool.name) || !didNotFinish(tool)) {
+  if (isSilentTool(tool.name) || isModelExplained(tool.name) || !didNotFinish(tool)) {
     return undefined;
   }
   if (!mayWrite(tool)) {

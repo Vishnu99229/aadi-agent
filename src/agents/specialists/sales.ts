@@ -19,6 +19,9 @@ export const salesAgent: SpecialistDefinition = {
     { name: "list_sales_facts", effect: "read", retry: "safe" },
     // Offered only while CRM_LEADS_ENABLED is on (defaultToolNames).
     { name: "find_crm_leads", effect: "read", retry: "safe" },
+    // Offered only while VOICE_CALLS_ENABLED is on as well. The first posts a card; his tap calls.
+    { name: "request_lead_call", effect: "external", retry: "never" },
+    { name: "lead_call_status", effect: "read", retry: "safe" },
     { name: "add_account", effect: "write", retry: "never" },
     { name: "update_account", effect: "write", retry: "never" },
     { name: "remove_account", effect: "write", retry: "never" },
