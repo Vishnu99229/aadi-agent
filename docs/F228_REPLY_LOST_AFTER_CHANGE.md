@@ -22,7 +22,8 @@ reads the reply or his words, and no model call is made.
 - `openWrites` counts writes still running. A job counts for as long as it runs, between its
   calls too, whether `delegate_tasks` started it or `continue_task` resumed it
   (`trackJobChanges`). A job still running when the turn's wait ends, or one that threw, stays
-  on the turn's record as a possible change.
+  on the turn's record as a possible change. So does one that returned with a write step still
+  `submitted` or `working`, because recovery may run it later.
 - A capability that commits something itself, not through a tool, records it at once with
   `ctx.noteChange()`: the bill in `track_bill_with_reminder` and the build in `request_build`.
   A bill therefore stays on record when its reminder fails or its biller is ignored, and the

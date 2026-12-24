@@ -592,14 +592,17 @@ function delegateTool(
  * Keeps a job on this turn's record while it runs: its calls may be recorded elsewhere, and
  * between them nothing else shows it can still write. The returned function closes it with
  * what the job's own records say; with none (still running, or it threw), it may have
- * changed something.
+ * changed something. A summary doesn't mean the job is over: a step left submitted or
+ * working (a later retry, a deadline, a shutdown) can still be run by recovery.
  */
 function trackJobChanges(
   name: string,
   tasks: ReadonlyArray<{ agentId: string; capability: string }>,
 ): (ended: Pick<WorkflowSummary, "tasks" | "toolsRun"> | undefined) => void {
   const journal = currentEmailTurn();
-  if (!journal || tasks.every((task) => findCapability(task.agentId, task.capability)?.effect === "read")) {
+  const mayWrite = (task: { agentId: string; capability: string }): boolean =>
+    findCapability(task.agentId, task.capability)?.effect !== "read";
+  if (!journal || !tasks.some(mayWrite)) {
     return () => undefined;
   }
   journal.openWrites += 1;
@@ -607,6 +610,7 @@ function trackJobChanges(
     for (const run of ended?.toolsRun ?? []) recordChange(journal, run);
     // An outside agent's calls are not on record here, so its finished step counts too.
     if (!ended || ended.tasks.some((task) => task.error?.uncertain ||
+        ((task.state === "submitted" || task.state === "working") && mayWrite(task)) ||
         (task.state === "completed" && getAgent(task.agentId)?.manifest.location === "remote"))) {
       journal.changed.add(name);
       journal.changesNotShown.add(name);
