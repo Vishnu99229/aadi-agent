@@ -23,7 +23,7 @@ type ReadTool = (typeof READ_TOOLS)[number];
 const LOOKUP_TIMEOUT_MS = 10_000;
 const PAGE_SIZE = 10;
 /** Only what a lead is told apart by. The email and other details are never requested. */
-const LEAD_FIELDS = "Full_Name,Company,Lead_Status,Phone,Mobile,Converted_Contact,Converted_Account";
+const LEAD_FIELDS = "Full_Name,Company,Lead_Status,Phone,Mobile,$converted_detail";
 const FIELD_MAX_CHARS = 120;
 const PHONE_ENDING_DIGITS = 4;
 
@@ -79,7 +79,8 @@ function leadFrom(value: unknown): CrmLead | undefined {
     company,
     status: text(row.Lead_Status),
     phoneEnding: phoneEnding(row),
-    converted: Boolean(row.Converted_Contact ?? row.Converted_Account),
+    // Filled in only for a converted lead. Its contact and account fields can be empty.
+    converted: Object.keys(record(row.$converted_detail) ?? {}).length > 0,
   };
 }
 
@@ -173,6 +174,10 @@ export function zohoLeadProvider(rawUrl: string): CrmLeadProvider {
           },
           options(),
         );
+        // A reply can beat a late timer after the phone has slept: the clock decides.
+        if (signal.aborted || Date.now() >= deadline) {
+          return { kind: "failed", reason: "timeout" };
+        }
         return readReply(result);
       } catch (error) {
         return failure(error, signal.aborted || Date.now() >= deadline);
