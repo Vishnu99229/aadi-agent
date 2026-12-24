@@ -1,4 +1,4 @@
-import { InlineKeyboard, type Api, type Context } from "grammy";
+import { GrammyError, InlineKeyboard, type Api, type Context } from "grammy";
 import { config } from "./config.js";
 import { listCrmCalls, readCrmLead, wasOnlyMatch, type CallableLead, type CrmCall, type CrmCallsResult } from "./crm/leads.js";
 import {
@@ -12,6 +12,7 @@ import {
   getLeadCall,
   leadCallInTheWay,
   leadCallUnsettled,
+  leadCallsWithoutCheckCard,
   listLeadCalls,
   setLeadCallCard,
   setLeadCallCheckCard,
@@ -23,6 +24,7 @@ import {
 import { ExternalWritesClosedError, trackExternalWrite } from "./lifecycle.js";
 import { ownerChat } from "./owner_chat.js";
 import { toolOutcome } from "./receipt.js";
+import { postRecordedNotice, postScheduledNotice } from "./telegram_notice.js";
 import type { ToolTurn } from "./tools/index.js";
 
 /**
@@ -30,7 +32,9 @@ import type { ToolTurn } from "./tools/index.js";
  * a card; his tap on Call is the one thing that places a call. After the tap the lead is read
  * again, a claim is stored, and one request is sent. It is never sent twice: an attempt whose
  * outcome is unknown blocks every other call to that lead until he reports, by a tap on a card
- * about that attempt, whether it rang. His report is kept beside the outcome, never as it.
+ * about that attempt, whether it rang. Code posts that card as soon as the attempt ends that
+ * way (showCheckCard); no tool and no message can settle one. His report is kept beside the
+ * outcome, never as it.
  *
  * What the model is given here is a record of what happened. It tells him in its own words;
  * nothing here takes a reply as proof that he was told.
@@ -46,6 +50,9 @@ const RECENT_MS = 24 * 60 * 60_000;
 const MATCH_BEFORE_MS = 60_000;
 const MATCH_AFTER_MS = 5 * 60_000;
 const SHOWN_CALLS = 5;
+/** A card at most this many messages back is still in view: it is updated, not posted again. */
+const NEAR_MESSAGES = 10;
+const CRM_NOT_CHECKED = "CRM calls near that time: not checked yet";
 
 /** On only together with lead lookup: a call starts from a lead that was just found. */
 export function voiceCallsOn(): boolean {
@@ -133,28 +140,114 @@ function crmNearLine(crm: CrmCallsResult, call: LeadCall): string {
   const near = crm.kind === "calls" ? crm.calls.filter((entry) => inWindow(entry, call)) : [];
   const partial = crm.kind === "calls" && !crm.complete ? " (the CRM list was incomplete)" : "";
   return near.length === 0
-    ? `CRM calls near that time: none listed${partial}`
+    ? `CRM calls near that time: none listed so far${partial}`
     : `CRM calls near that time, not confirmed as this one: ${near.slice(0, SHOWN_CALLS).map((entry) =>
         `${when(entry.startedAt)}${entry.durationSeconds === undefined ? "" : `, ${entry.durationSeconds} s`}`).join("; ")}${partial}`;
 }
 
-/** Asks him about one unsettled attempt. Only his tap on this card settles it. */
-async function askWhatHappened(call: LeadCall, api: Api): Promise<string> {
-  const crmLine = crmNearLine(await listCrmCalls(call.lead_id), call);
-  try {
-    const card = await api.sendMessage(call.chat_id, checkCardText(call, crmLine), {
-      reply_markup: new InlineKeyboard().text("It rang", `leadcall:rang:${call.id}`).text("It didn't ring", `leadcall:norang:${call.id}`),
-    });
-    setLeadCallCheckCard(call.id, card.message_id);
-  } catch (error) {
-    console.error(`Lead call ${call.id}: check card failed (${error instanceof Error ? error.name : "UnknownError"})`);
-    return toolOutcome("failed", `Nothing was called. ${attemptLine(call)} The card asking him about it could not be shown.`);
+function checkCardKeyboard(call: LeadCall): InlineKeyboard {
+  return new InlineKeyboard().text("It rang", `leadcall:rang:${call.id}`).text("It didn't ring", `leadcall:norang:${call.id}`);
+}
+
+const checkCardsInFlight = new Map<number, Promise<void>>();
+
+/**
+ * Shows the card that asks him about an unsettled attempt, once for each attempt, across
+ * restarts too (postScheduledNotice). A send that never reached Telegram is tried again by
+ * the job below. One that may have arrived is not: a second card could follow the first, so
+ * another is made only when he asks for a call again.
+ */
+function showCheckCard(api: Api, call: LeadCall): Promise<void> {
+  const running = checkCardsInFlight.get(call.id);
+  if (running) {
+    return running;
   }
-  console.log(`Lead call ${call.id}: check card shown`);
+  const work = (async () => {
+    // Read again: a card shown since, a newer one included, must not lose its place to this one.
+    const now = getLeadCall(call.id);
+    if (!now || !leadCallUnsettled(now) || now.check_card_message_id !== null) {
+      return;
+    }
+    const card = await postScheduledNotice(`lead-call-check:${call.id}`, () =>
+      api.sendMessage(call.chat_id, checkCardText(call, CRM_NOT_CHECKED), { reply_markup: checkCardKeyboard(call) }));
+    if (card) {
+      setLeadCallCheckCard(call.id, card.message_id);
+      console.log(`Lead call ${call.id}: check card shown`);
+    }
+  })().finally(() => checkCardsInFlight.delete(call.id));
+  checkCardsInFlight.set(call.id, work);
+  return work;
+}
+
+/** Every unsettled attempt still without its card: one a restart cut off, or whose card could
+ *  not be sent when the attempt ended. */
+export async function showMissingCheckCards(api: Api): Promise<void> {
+  for (const call of leadCallsWithoutCheckCard()) {
+    await showCheckCard(api, call).catch((error: unknown) => logCheckCardFailure(call.id, error));
+  }
+}
+
+function logCheckCardFailure(id: number, error: unknown): void {
+  console.error(`Lead call ${id}: check card failed (${error instanceof Error ? error.name : "UnknownError"})`);
+}
+
+/**
+ * He asked for a call while an earlier attempt is unsettled: brings its card up to date with
+ * what the CRM lists. The card stays where it is while it is near the end of the chat.
+ * Farther up, or gone, it is replaced by one at the end, and the old one stops working.
+ */
+async function askWhatHappened(call: LeadCall, api: Api, messageId: number): Promise<string> {
+  await showCheckCard(api, call).catch((error: unknown) => logCheckCardFailure(call.id, error));
+  const crmLine = crmNearLine(await listCrmCalls(call.lead_id), call);
+  let now = getLeadCall(call.id)!;
+  if (!leadCallUnsettled(now)) {
+    return toolOutcome("refused", `No card was made and nothing was called. ${attemptLine(now)} Another call needs a new request from him.`);
+  }
+  const shown = now.check_card_message_id;
+  try {
+    if (shown === null || messageId - shown > NEAR_MESSAGES || !(await refreshCheckCard(api, now, shown, crmLine))) {
+      const card = await postScheduledNotice(`lead-call-check:${call.id}:${messageId}`, () =>
+        api.sendMessage(call.chat_id, checkCardText(call, crmLine), { reply_markup: checkCardKeyboard(call) }));
+      if (!card) {
+        return toolOutcome("failed", `Nothing was called. ${attemptLine(now)} Showing an up-to-date card just now was not confirmed.`);
+      }
+      setLeadCallCheckCard(call.id, card.message_id);
+      now = getLeadCall(call.id)!;
+      // The one that lost its place, or this one if he settled the attempt meanwhile.
+      const stale = now.check_card_message_id === card.message_id ? shown : card.message_id;
+      if (stale !== null) {
+        await showOnCard(api, call.chat_id, stale, checkCardText(call, "", "No longer active"));
+      }
+    }
+    now = getLeadCall(call.id)!;
+    if (!leadCallUnsettled(now)) {
+      // He tapped while the card was being updated: put his answer back on it.
+      if (now.check_card_message_id !== null) {
+        await showOnCard(api, call.chat_id, now.check_card_message_id, checkCardText(now, "", reportState(now)));
+      }
+      return toolOutcome("refused", `No card was made and nothing was called. ${attemptLine(now)} Another call needs a new request from him.`);
+    }
+  } catch (error) {
+    logCheckCardFailure(call.id, error);
+    return toolOutcome("failed", `Nothing was called. ${attemptLine(now)} Showing an up-to-date card just now was not confirmed.`);
+  }
   return toolOutcome(
     "awaiting_approval",
-    `No call card was made and nothing was called, because an earlier attempt is unsettled. ${attemptLine(getLeadCall(call.id)!)} The card also says: ${crmLine}. That does not settle whether it rang. What he types does not settle it, only his tap. After it, another call needs a new request from him and a new Call card.`,
+    `No Call card was made and nothing was called, because an earlier attempt is unsettled. ${attemptLine(now)} The card says: ${crmLine}. That does not settle whether it rang. After his tap, another call needs a new request from him and a new Call card.`,
   );
+}
+
+/** False when the card is no longer in the chat to be updated. */
+async function refreshCheckCard(api: Api, call: LeadCall, messageId: number, crmLine: string): Promise<boolean> {
+  try {
+    await api.editMessageText(call.chat_id, messageId, checkCardText(call, crmLine), { reply_markup: checkCardKeyboard(call) });
+    return true;
+  } catch (error) {
+    if (!(error instanceof GrammyError) || error.error_code !== 400) {
+      throw error;
+    }
+    return /message is not modified/i.test(error.description);
+  }
 }
 
 /** Posts a Call/Cancel card for one lead. Nothing is dialled here. */
@@ -183,7 +276,7 @@ export async function requestLeadCall(input: { leadId: string; again: boolean },
       return refuse("A call to this lead is being placed right now.");
     }
     if (leadCallUnsettled(earlier)) {
-      return askWhatHappened(earlier, chat.api);
+      return askWhatHappened(earlier, chat.api, turn.confirmation.messageId);
     }
     // The card shows him this earlier call, so his tap is on a repeat he can see.
     if (!input.again) {
@@ -234,6 +327,10 @@ export async function requestLeadCall(input: { leadId: string; again: boolean },
 
 // ---------------------------------------------------------------- the tap
 
+function reportState(call: LeadCall): string {
+  return call.owner_report === "rang" ? "You reported: it rang" : "You reported: it didn't ring";
+}
+
 /** His report on an unconfirmed attempt. Taken once, from the newest card about that attempt. */
 async function handleReportTap(ctx: Context, id: number, report: LeadCallReport, message: { chat: { id: number }; message_id: number }): Promise<void> {
   const taken = takeLeadCallReport(id, { chatId: message.chat.id, cardMessageId: message.message_id, report }, new Date().toISOString());
@@ -241,7 +338,7 @@ async function handleReportTap(ctx: Context, id: number, report: LeadCallReport,
   // Read from the record, so a second tap can only show what the first one stored.
   const state = row.check_card_message_id !== message.message_id || row.owner_report === null
     ? "No longer active"
-    : row.owner_report === "rang" ? "You reported: it rang" : "You reported: it didn't ring";
+    : reportState(row);
   console.log(`Lead call ${id}: report tap=${report} taken=${taken}`);
   await showOnCard(ctx.api, message.chat.id, message.message_id, checkCardText(row, "", state));
 }
@@ -286,7 +383,11 @@ export async function handleLeadCallTap(ctx: Context): Promise<LeadCall | undefi
   }
   const ended = getLeadCall(id)!;
   await showLeadCallOutcome(ctx.api, ended);
-  return ended;
+  if (leadCallUnsettled(ended)) {
+    // Its own delivery time, not what is left of this tap's.
+    await postRecordedNotice(() => showCheckCard(ctx.api, ended)).catch((error: unknown) => logCheckCardFailure(id, error));
+  }
+  return getLeadCall(id);
 }
 
 /** Everything after his approval: check, claim, one request, one outcome on record. */
@@ -407,7 +508,7 @@ function attemptLine(call: LeadCall): string {
     case "failed":
       return `Call to ${about}: not started (${asked}), because ${NOT_STARTED[call.reason ?? ""] ?? "of an internal error"}.`;
     case "unconfirmed":
-      return `Call to ${about}: unconfirmed (${asked}). There was no clear answer from the calling service, so the phone may or may not have rung. ${reportLine(call)}`;
+      return `Call to ${about}: unconfirmed (${asked}). Aadi tried to send the request and got no clear answer, so it is unknown whether the request got through and whether the phone rang. Never say it went through, started, rang or failed. ${reportLine(call)}`;
   }
 }
 
@@ -416,9 +517,10 @@ function reportLine(call: LeadCall): string {
   if (call.owner_report !== null) {
     return `Vishnu reported${call.owner_reported_at ? ` at ${when(call.owner_reported_at)}` : ""} that it ${call.owner_report === "rang" ? "rang" : "did not ring"}. That is his report, not a verified outcome.`;
   }
-  return call.check_card_message_id === null
-    ? "Every other call to this lead is blocked until he says on a card whether it rang; request_lead_call posts that card."
-    : "Every other call to this lead is blocked until he says whether it rang, on the card about it in the chat.";
+  const card = call.check_card_message_id === null
+    ? "The card that asks him whether it rang is not confirmed as shown."
+    : "A card in the chat asks him whether it rang.";
+  return `${card} Only his tap on that card settles this; nothing typed in the chat does, so don't ask him to tell you. Until then no other call to this lead can be made. When he asks for one, use find_crm_leads and request_lead_call in that same turn to bring up the card, rather than saying you will.`;
 }
 
 /** The day's cards and calls and every unsettled attempt, for the part of the prompt that
