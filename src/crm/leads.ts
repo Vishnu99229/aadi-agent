@@ -18,6 +18,9 @@ export interface CrmLead {
   phoneEnding: string;
   /** Already turned into a contact, account or deal in the CRM. */
   converted: boolean;
+  /** "approved", or the CRM's own word for another state, known here or not. Empty when the
+   *  CRM didn't give one, which is not the same as either. */
+  approval: string;
 }
 
 /** One kind of search at a time. */
@@ -41,10 +44,11 @@ export type LeadSearchResult =
   | {
       kind: "found";
       leads: CrmLead[];
-      /** complete: these are all the matches. more: later pages have others. partial: part of
+      /** complete: the CRM returned no more for this search. more: later pages have others. partial: part of
        *  the reply could not be read, or the CRM didn't say whether there are others. */
       coverage: "complete" | "more" | "partial";
     }
+  /** The search returned nothing. That does not prove the lead is not in the CRM. */
   | { kind: "none" }
   /** code: the CRM's own error code or an HTTP status, never its message. */
   | { kind: "failed"; reason: LeadSearchFailure; code?: string };

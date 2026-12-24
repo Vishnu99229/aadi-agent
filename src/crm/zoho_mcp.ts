@@ -23,7 +23,29 @@ type ReadTool = (typeof READ_TOOLS)[number];
 const LOOKUP_TIMEOUT_MS = 10_000;
 const PAGE_SIZE = 10;
 /** Only what a lead is told apart by. The email and other details are never requested. */
-const LEAD_FIELDS = "Full_Name,Company,Lead_Status,Phone,Mobile,$converted_detail";
+const LEAD_FIELDS = "Full_Name,Company,Lead_Status,Phone,Mobile,$converted_detail,$approval_state";
+/**
+ * Every approval state the server lists. Left out, Zoho searches approved leads only and says
+ * nothing of the rest. Its schema describes one state per search, but it takes a
+ * comma-separated list. A state it doesn't know is ignored without an error.
+ */
+const APPROVAL_STATES = [
+  "approval_process_pending",
+  "webform_invalid",
+  "review_process_pending",
+  "webform_invalid_approval",
+  "zia_vision_validation",
+  "review_process_rejected",
+  "webform_unapproved",
+  "email_parser_waiting",
+  "approved",
+  "merge_pending",
+  "email_parser_rejected",
+  "zia_vision_rejected",
+  "zia_vision_pending",
+  "approval_process_rejected",
+  "webform_double_optin",
+].join(",");
 const FIELD_MAX_CHARS = 120;
 const PHONE_ENDING_DIGITS = 4;
 
@@ -81,6 +103,7 @@ function leadFrom(value: unknown): CrmLead | undefined {
     phoneEnding: phoneEnding(row),
     // Filled in only for a converted lead. Its contact and account fields can be empty.
     converted: Object.keys(record(row.$converted_detail) ?? {}).length > 0,
+    approval: text(row.$approval_state),
   };
 }
 
@@ -168,6 +191,7 @@ export function zohoLeadProvider(rawUrl: string): CrmLeadProvider {
               fields: LEAD_FIELDS,
               // Its default leaves converted leads out, which would read as "no such lead".
               converted: "both",
+              approval_state: APPROVAL_STATES,
               page,
               per_page: PAGE_SIZE,
             },
