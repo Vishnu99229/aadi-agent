@@ -115,9 +115,9 @@ const COMMAND_ONLY_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /** Off leaves the tool list exactly as it was, so nothing changes for the cached prefix. */
-export function defaultToolNames(sendOnCommand: boolean): string[] {
+export function defaultToolNames(sendOnCommand: boolean, crmLeads = config.crmLeadsEnabled): string[] {
   return TOOL_ORDER.filter((name) =>
-    sendOnCommand ? name !== "create_meeting" : !COMMAND_ONLY_TOOLS.has(name),
+    name === "find_crm_leads" ? crmLeads : sendOnCommand ? name !== "create_meeting" : !COMMAND_ONLY_TOOLS.has(name),
   );
 }
 

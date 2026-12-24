@@ -45,7 +45,7 @@ for (const entry of ownership) {
 }
 assert(Object.keys(tools).every((name) => owners.get(name)?.length === 1), "every registered tool has one owner");
 assert(ownership.length === Object.keys(tools).length, "and nothing is owned that isn't a registered tool");
-const ADDED = ["show_panel", "change_setting", "manage_big_job", "file_meeting_notes", "run_maintenance", "answer_contact_question", "propose_meeting_slots", "edit_scheduled_email", "change_sequence", "move_reminder"];
+const ADDED = ["show_panel", "change_setting", "manage_big_job", "file_meeting_notes", "run_maintenance", "answer_contact_question", "propose_meeting_slots", "edit_scheduled_email", "change_sequence", "move_reminder", "find_crm_leads"];
 assert(
   TOOL_ORDER.slice(TOOL_ORDER.indexOf("list_documents") + 1).join(",") === ADDED.join(","),
   `the cached tool order is unchanged up to list_documents; the tools that replaced slash commands are appended after it (${TOOL_ORDER.slice(-8).join(",")})`,

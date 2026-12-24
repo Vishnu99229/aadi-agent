@@ -43,7 +43,7 @@ const claimed = (id: number): boolean =>
 // Registered, offered to Aadi, and named where a move used to look like a new reminder.
 assert.equal(definition.name, "move_reminder");
 assert.ok((TOOL_ORDER as readonly string[]).includes("move_reminder") && tools.move_reminder, "a registered tool");
-assert.equal(TOOL_ORDER[TOOL_ORDER.length - 1], "move_reminder", "appended, so the cached tool prefix is unchanged");
+assert.equal(TOOL_ORDER.indexOf("move_reminder"), TOOL_ORDER.indexOf("change_sequence") + 1, "appended, so the cached tool prefix is unchanged");
 for (const other of [setReminderDefinition, listRemindersDefinition, cancelReminderDefinition]) {
   assert.match(other.description ?? "", /move_reminder/, `${other.name} points to move_reminder`);
 }
