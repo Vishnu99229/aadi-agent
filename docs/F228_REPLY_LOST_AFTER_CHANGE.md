@@ -1,55 +1,62 @@
 # F-228: a reply lost after a completed change can invite a repeat
 
-Status: open. Nothing here is implemented. Found while reviewing PR #102, by reading the
-code; line numbers are for that branch after main `68537ff` was merged in.
+Status: fix written on `fix/reply-lost-after-change`, from main `b89638e`. Typechecked only:
+no test has been run.
 
 ## The problem
 
-A tool completes a change (a reminder is set, say), then the model's reply fails. Some of
-the messages he then gets invite him to ask again, which can make the change twice:
-`set_reminder` always adds a new reminder.
+A tool completes a change (a reminder is set, say), then the model's reply fails. Some of the
+messages he then got invited him to ask again, which can make the change twice:
+`set_reminder` always adds a new reminder. PR #102 widened this for set and cancel, because
+their code-written lines used to show even when the model wrote nothing.
 
-Most failures are already handled. `formatTurnFailure` (`src/turns.ts`) adds "Part of it may
-already have gone through, so please check before trying again." when the turn's records show
-a change (`turnMayHaveChanged`). The gaps are the paths that skip it, or that read the
-records too early.
+## What decides it
 
-| Failure after the change | What he sees | Correct |
+The turn's execution journal (`EmailTurnOutcomes`), through `turnMayHaveChanged`. Nothing
+reads the reply or his words, and no model call is made.
+
+- `mayHaveChanged` (`src/agents/dispatch.ts`) reads one call's record. It is true for a write
+  that went through, one whose outcome is unknown, and an external write that threw part-way.
+  A refusal, a no-op, a read or a reaction is not a change.
+- The dispatcher marks the journal when each call ends, not when its whole step does.
+- `openWrites` counts writes still running. A job counts for as long as it runs, between its
+  calls too, whether `delegate_tasks` started it or `continue_task` resumed it
+  (`trackJobChanges`). A job still running when the turn's wait ends, or one that threw, stays
+  on the turn's record as a possible change. So does one that returned with a write step still
+  `submitted` or `working`, because recovery may run it later.
+- A capability that commits something itself, not through a tool, records it at once with
+  `ctx.noteChange()`: the bill in `track_bill_with_reminder` and the build in `request_build`.
+  A bill therefore stays on record when its reminder fails or its biller is ignored, and the
+  model is told which part is done.
+- `recordChange` also notes whether a change has a line or card of its own
+  (`changesNotShown`), so a confirmed change never hides one beside it that has none.
+
+## What he sees
+
+| Failure | Nothing changed | Changed, still running or uncertain |
 |---|---|---|
-| Provider error or timeout, change already recorded | "… please check before trying again", with a Retry button | Text yes, button doubtful |
-| The model writes nothing (`src/agent.ts:1572`) | "Could you ask again?" | No |
-| The reply is raw data twice (`src/agent.ts:1311`) | "Could you ask that again?" | No |
-| Timeout while another call of the same step runs | "It's safe to try again." The change is recorded only after the whole step (`src/agent.ts:1267`) | No |
-| Error or timeout after a job is left running in the background | "It's safe to try again." The job keeps its own records | No |
+| Empty reply | "… Could you ask again?" | "… Part of it may already have gone through, so please check before trying again." |
+| Raw data twice | "… Could you ask that again?" | The same "please check" sentence |
+| Provider error or timeout | "… It's safe to try again.", with Retry | The same "please check" sentence, no Retry |
+| Code-written lines are all there is | Those lines | Those lines, and the "please check" sentence when a change is in none of them |
 
-**Retry button.** It runs the whole message again. That run may not send email, but it may
-set a reminder.
+**Retry** works once. The journal is read again at the tap, so a change that finished after
+the button was shown closes it. Records are in memory, so a button from before a restart is
+refused too: it can't be shown safe. Nothing is stored and there is no schema change.
 
-**Delegated jobs.** An agent that makes a change and then loses its model reports a failure
-with `uncertain: false`, because its goal's effect is `write` (`src/agents/specialist.ts:480`).
-The late notice then has no advice to check first, and in a live turn Aadi's model is told
-`may_have_happened: false`. A single-tool step that finishes late says only "Done."
+**Delegated jobs.** A failed step whose own calls changed something is marked `uncertain`, so
+the late notice and Aadi's model (`may_have_happened`) both say to check first. The late
+notice's first line says how the job ended and gives its title. A single-tool step that was
+refused is no longer called "Done.", and one waiting on a card says so.
 
-**What PR #102 changes.** Before it, the code-written "Reminder set …" and "Reminder
-cancelled …" lines were shown even when the model wrote nothing, so set and cancel were
-covered in a live turn and in a late notice. Without those lines they behave like
-`move_reminder` and the other changes that show no line.
+**Lead calls (PR #101).** The approval card, the tap and outcome tracking are unchanged. A
+"please check" notice never counts as having explained a call's outcome (`explainLeadCall`).
 
-## Proposed fix, not approved
-
-1. `src/agent.ts`: for an empty or raw-data reply, use the existing "please check" sentence
-   when `turnMayHaveChanged` is true. Otherwise keep today's text.
-2. `src/agents/dispatch.ts`: record the change when the call completes, not after its step.
-3. `src/agents/orchestrator.ts`: count a job left running as a possible change. Say "please
-   check" for a failed job whose own tool records show a completed change. Put the job's
-   title in the late notice.
-4. `src/bot.ts`: leave out the Retry button when the turn's records show a change. This
-   affects every tool, so it needs the owner's decision.
-
-It needs no new model call, reply check, schema change or confirmation line.
-
-## Not covered by it
+## Not covered
 
 - A normal-looking reply that wrongly says the change failed. Catching that would need a
   reply checker.
-- A restart in the middle of a turn. No notice was found for that case.
+- A restart in the middle of a turn or a background job: no notice was found for either.
+- Buttons outside chat turns (menu, build) keep their own "Please try again." text.
+- It is cautious: an external call that threw on bad arguments, and any finished step of an
+  outside agent, also count as possible changes.

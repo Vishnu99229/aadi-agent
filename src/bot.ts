@@ -35,8 +35,8 @@ import { noteRepliedPeople } from "./recipient_facts.js";
 import { draftReadMiss, linkedDraftWriteInProgress } from "./context_draft.js";
 import { routeMiss, type PreRouteResult } from "./pre_route.js";
 import {
-  composeEmailOutcomes, currentEmailTurn, EmailOperationError, newEmailTurn, noteEmailNotice, outcomeShownByCard,
-  turnMayHaveChanged, withEmailTurn, type ComposedEmailReply, type EmailOutcome,
+  changeNotShown, composeEmailOutcomes, currentEmailTurn, EmailOperationError, newEmailTurn, noteEmailNotice, outcomeShownByCard,
+  turnMayHaveChanged, withEmailTurn, type ComposedEmailReply, type EmailOutcome, type EmailTurnOutcomes,
 } from "./email_outcomes.js";
 import { normalizeSpans, receiptText, sliceSpans, wholeSpan, withPresentation, type ReplySpan } from "./provenance.js";
 import { present, sendPresented, type Presentation } from "./receipt_delivery.js";
@@ -177,9 +177,14 @@ import { FORMAT_PROBLEM_TEXT, isRawPayload } from "./raw_text_guard.js";
 import {
   attachRetryText,
   beginTurn,
+  CHECK_BEFORE_RETRY,
   closeTurn,
   failureCause,
   formatTurnFailure,
+  garbledReplyNotice,
+  offerRetry,
+  RETRY_CLOSED_TEXT,
+  takeRetry,
   turnFailureDetail,
   markTurnForwarded,
   retryKeyboard,
@@ -263,7 +268,8 @@ async function sendPlainText(ctx: Context, text: string, presentation?: Presenta
   // Checked whole, before splitting: a long payload split in chunks is still raw data.
   if (isRawPayload(text)) {
     console.error(`Outgoing text guard: a ${text.trim().length}-char reply was raw data; sent the formatting notice instead.`);
-    await ctx.reply(FORMAT_PROBLEM_TEXT);
+    const journal = currentEmailTurn();
+    await ctx.reply(garbledReplyNotice(journal !== undefined && turnMayHaveChanged(journal)));
     return;
   }
   const presented = presentation?.text === text ? presentation : undefined;
@@ -316,16 +322,21 @@ async function whileTyping<T>(
   }
 }
 
+/**
+ * What failed, and whether asking again is safe, from the turn's execution record. Retry is
+ * offered only when that record shows nothing changed; with no record, nothing is promised.
+ */
 async function sendTurnFailure(
   ctx: Context,
   gate: TurnGate,
   cause: TurnFailureCause,
-  changed: boolean,
+  journal: EmailTurnOutcomes | undefined,
 ): Promise<void> {
+  const changed = journal === undefined || !offerRetry(gate.id, journal);
   const text = formatTurnFailure(cause, changed);
   console.log(`Turn failure: ${turnFailureDetail(cause)} may_have_changed=${changed}`);
   try {
-    await ctx.reply(text, { reply_markup: retryKeyboard(gate.id) });
+    await ctx.reply(text, changed ? undefined : { reply_markup: retryKeyboard(gate.id) });
   } catch (error) {
     console.error(`Turn failure reply failed: ${safeErrorText(error)}`);
   }
@@ -383,22 +394,26 @@ async function completeChatReply(
       gate.open = false;
       closeTurn(gate, settled.status === "failed" ? "failed" : settled.status === "timeout" ? "timeout" : "empty", startedAt);
       await sendPlainText(ctx, reply, presented);
+      // Those lines are about other calls: a change none of them shows is not left out.
+      if (changeNotShown(journal)) {
+        await sendTurnFailure(ctx, gate, settled.status === "failed" ? settled.cause : { kind: settled.status }, journal);
+      }
       return;
     }
     if (settled.status === "timeout") {
       gate.open = false;
       closeTurn(gate, "timeout", startedAt);
-      await sendTurnFailure(ctx, gate, { kind: "timeout" }, turnMayHaveChanged(journal));
+      await sendTurnFailure(ctx, gate, { kind: "timeout" }, journal);
       return;
     }
     if (settled.status === "empty") {
       closeTurn(gate, "empty", startedAt);
-      await sendTurnFailure(ctx, gate, { kind: "empty" }, turnMayHaveChanged(journal));
+      await sendTurnFailure(ctx, gate, { kind: "empty" }, journal);
       return;
     }
     if (settled.status === "failed") {
       closeTurn(gate, "failed", startedAt, settled.reason);
-      await sendTurnFailure(ctx, gate, settled.cause, turnMayHaveChanged(journal));
+      await sendTurnFailure(ctx, gate, settled.cause, journal);
       return;
     }
     if (!gate.open) {
@@ -449,8 +464,9 @@ async function completeChatReply(
         await replyWithButtons(ctx, reply, rows, presented);
       } else {
         const raw = isRawPayload(reply);
-        if (ctx.chat && queueReply(ctx.chat.id, raw ? FORMAT_PROBLEM_TEXT : reply, gate.id, startedAt, raw ? undefined : presented)) return;
-        await sendPlainText(ctx, reply, presented);
+        const outgoing = raw ? garbledReplyNotice(turnMayHaveChanged(journal)) : reply;
+        if (ctx.chat && queueReply(ctx.chat.id, outgoing, gate.id, startedAt, raw ? undefined : presented)) return;
+        await sendPlainText(ctx, outgoing, presented);
       }
     }
     closeTurn(gate, "ok", startedAt);
@@ -836,9 +852,12 @@ bot.callbackQuery("meetings:next", async (ctx) => {
 bot.callbackQuery(/^retry:(\d+)$/, async (ctx) => {
   const turnId = Number(ctx.match[1]);
   await ctx.answerCallbackQuery().catch(() => undefined);
-  const retryText = retryTextFor(turnId);
+  // One tap, one run: the button goes, and the turn's record decides whether it may run.
+  const retryText = takeRetry(turnId) ? retryTextFor(turnId) : undefined;
+  await ctx.editMessageReplyMarkup().catch(() => undefined);
   if (!retryText) {
-    await ctx.reply("Nothing to retry.");
+    console.log(`turn id=${turnId} outcome=retry_closed`);
+    await ctx.reply(RETRY_CLOSED_TEXT);
     return;
   }
   console.log(`turn id=${turnId} outcome=retry`);
@@ -1043,7 +1062,7 @@ async function explainLeadCall(ctx: Context, call: LeadCall): Promise<void> {
     saveAssistantMessage: false,
   }), turnTimeoutMs());
   const reply = settled.status === "ok" ? settled.reply.trim() : "";
-  if (!reply || [NO_ANSWER_TEXT, PARTIAL_REPLY_NOTE, FORMAT_PROBLEM_TEXT].some((line) => reply.includes(line))) {
+  if (!reply || [NO_ANSWER_TEXT, PARTIAL_REPLY_NOTE, FORMAT_PROBLEM_TEXT, CHECK_BEFORE_RETRY].some((line) => reply.includes(line))) {
     console.log(`Lead call ${call.id}: no explanation sent (${settled.status}); the card and the records have the outcome`);
     return;
   }
@@ -1471,8 +1490,9 @@ bot.on("message:voice", async (ctx) => {
     await handleUserText(ctx, ctx.from.id, transcript, { voiceReply: true });
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
-    console.error(`Voice agent request failed (${errorType}).`);
-    await replySomethingBroke(ctx, error);
+    console.error(`Voice agent request failed (${errorType}): ${shortError(error)}`);
+    // Part of the turn may have run before it failed, so nothing is promised here.
+    await ctx.reply(formatTurnFailure(failureCause(error), true));
   }
 });
 
@@ -1605,7 +1625,7 @@ bot.on("message:text", async (ctx) => {
     }
     closeTurn(gate, "failed", Date.now(), shortError(error));
     // Pre-routing may have written before it failed, so nothing is promised here.
-    await sendTurnFailure(ctx, gate, failureCause(error), true);
+    await sendTurnFailure(ctx, gate, failureCause(error), undefined);
   }
 });
 

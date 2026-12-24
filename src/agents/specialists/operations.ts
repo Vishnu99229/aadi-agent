@@ -1,6 +1,6 @@
 import { confirmWhen } from "../../confirm_text.js";
 import type { SpecialistDefinition, Stoppable } from "../specialist.js";
-import { InputRequiredSignal } from "../types.js";
+import { AgentTaskError, InputRequiredSignal } from "../types.js";
 
 /** 09:00 Asia/Kolkata, some days before a YYYY-MM-DD date. */
 export function reminderInstant(dueDate: string, daysBefore: number): Date {
@@ -96,6 +96,8 @@ export const operationsAgent: SpecialistDefinition = {
           threadId: `agent:${ctx.request.taskId}`,
           snippet: "",
         });
+        // On record now: the bill stays tracked whatever becomes of its reminder.
+        if (tracked.action === "created" || tracked.action === "updated") ctx.noteChange();
         let remindAt = reminderInstant(dueDate, daysBefore);
         const soonest = new Date(Date.now() + 5 * 60_000);
         const late = remindAt.getTime() < soonest.getTime();
@@ -109,11 +111,20 @@ export const operationsAgent: SpecialistDefinition = {
         if (!ignored) {
           // Throws unless the reminder was set. Its result is written for the model, and this
           // step's text can reach him as it is (summaryForOwner), so the result isn't quoted.
-          await ctx.runTool("set_reminder", {
-            text: `Pay ${biller}${amount === null ? "" : ` (${currency} ${amount})`}, due ${dueDate}`,
-            tag,
-            remind_at: `${offset}+05:30`,
-          });
+          try {
+            await ctx.runTool("set_reminder", {
+              text: `Pay ${biller}${amount === null ? "" : ` (${currency} ${amount})`}, due ${dueDate}`,
+              tag,
+              remind_at: `${offset}+05:30`,
+            });
+          } catch (error) {
+            if (!(error instanceof AgentTaskError) || tracked.action === "skipped") throw error;
+            // For the model: which part is done and which is not.
+            throw new AgentTaskError({
+              ...error.detail,
+              message: `The ${biller} bill is tracked (${tracked.action}), due ${dueDate}, but setting its reminder failed. ${error.detail.message}`,
+            });
+          }
           reminder = `Its ${tag} reminder is on ${confirmWhen(remindAt.toISOString())} IST.`;
         }
         return {

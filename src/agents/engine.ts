@@ -1,6 +1,6 @@
 import { db } from "../db.js";
 import { resolveGrant, type AuthGrant } from "./auth.js";
-import { WORKER_ID, takeWorkflowToolRuns, type WorkflowToolRun } from "./dispatch.js";
+import { WORKER_ID, mayHaveChanged, takeWorkflowToolRuns, type WorkflowToolRun } from "./dispatch.js";
 import type { AgentHandle, DependencyResult, ExecutionEnv } from "./handle.js";
 import { findCapability, getAgent } from "./registry.js";
 import {
@@ -564,7 +564,15 @@ async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
     directHandoffs: records.filter((task) => taskDependencies(task.task_id).length > 0).length,
     completed: summary.tasks.every((task) => task.state === "completed"),
   });
-  return { ...summary, toolsRun: takeWorkflowToolRuns(workflowId) };
+  const toolsRun = takeWorkflowToolRuns(workflowId);
+  return { ...summary, tasks: summary.tasks.map((task) => withChangeRecord(task, toolsRun)), toolsRun };
+}
+
+/** A step that failed after one of its own calls changed something may be partly done, and says so. */
+function withChangeRecord(task: TaskSummary, toolsRun: readonly WorkflowToolRun[]): TaskSummary {
+  return task.error && !task.error.uncertain && toolsRun.some((run) => run.taskId === task.taskId && mayHaveChanged(run))
+    ? { ...task, error: { ...task.error, uncertain: true } }
+    : task;
 }
 
 /**
