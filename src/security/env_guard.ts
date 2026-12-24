@@ -9,6 +9,8 @@ const SECRET_PATTERNS: Array<{ name: string; pattern: RegExp }> = [
   // Tight on purpose: 32 hex after sk- only. Do not widen to
   // sk-[A-Za-z0-9_-]{20,} — that false-positives on benign strings.
   { name: "deepseek", pattern: /sk-[a-f0-9]{32}/gi },
+  // The address is the credential (ZOHO_MCP_URL), so all of it goes.
+  { name: "zoho_mcp", pattern: /https?:\/\/[^\s"'<>]*zohomcp\.[^\s"'<>]+/gi },
 ];
 
 export const REQUIRED_ENV_VARS = [

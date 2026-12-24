@@ -17,6 +17,8 @@ export const salesAgent: SpecialistDefinition = {
     { name: "account_status", effect: "read", retry: "safe" },
     { name: "list_accounts", effect: "read", retry: "safe" },
     { name: "list_sales_facts", effect: "read", retry: "safe" },
+    // Offered only while CRM_LEADS_ENABLED is on (defaultToolNames).
+    { name: "find_crm_leads", effect: "read", retry: "safe" },
     { name: "add_account", effect: "write", retry: "never" },
     { name: "update_account", effect: "write", retry: "never" },
     { name: "remove_account", effect: "write", retry: "never" },

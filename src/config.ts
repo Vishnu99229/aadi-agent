@@ -643,6 +643,10 @@ export const config = {
   compactToolHistoryEnabled: parseBool(process.env.COMPACT_TOOL_HISTORY_ENABLED, false),
   localModelUrl:
     process.env.LOCAL_MODEL_URL?.trim() || "http://100.107.110.118:11434",
+  /** Read-only lead lookup in the company CRM (crm/leads.ts). Off by default. */
+  crmLeadsEnabled: parseBool(process.env.CRM_LEADS_ENABLED, false),
+  /** The Zoho MCP server's address. It is a credential: whoever holds it can use the server. */
+  zohoMcpUrl: process.env.ZOHO_MCP_URL?.trim() ?? "",
   backupPassword: process.env.BACKUP_PASSWORD?.trim() ?? "",
   googleVisionApiKey: process.env.GOOGLE_VISION_API_KEY?.trim() ?? "",
   cursorApiKey: process.env.CURSOR_API_KEY?.trim() ?? "",
