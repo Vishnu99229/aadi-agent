@@ -159,6 +159,13 @@ function parseNonNegativeNumber(
   return value;
 }
 
+/** Comma-separated CRM lead ids. One bad entry empties the whole list: nobody is called on a
+ *  list that may not say what was meant. */
+function parseLeadIds(raw: string | undefined): ReadonlySet<string> {
+  const ids = (raw ?? "").split(",").map((id) => id.trim());
+  return new Set(ids.every((id) => /^\d{10,30}$/.test(id)) ? ids : []);
+}
+
 function parseBool(raw: string | undefined, fallback: boolean): boolean {
   const value = raw?.trim().toLowerCase();
   if (!value) {
@@ -647,6 +654,12 @@ export const config = {
   crmLeadsEnabled: parseBool(process.env.CRM_LEADS_ENABLED, false),
   /** The Zoho MCP server's address. It is a credential: whoever holds it can use the server. */
   zohoMcpUrl: process.env.ZOHO_MCP_URL?.trim() ?? "",
+  /** Calls to CRM leads, each on his tap (voice_calls.ts). Off by default; needs crmLeadsEnabled. */
+  voiceCallsEnabled: parseBool(process.env.VOICE_CALLS_ENABLED, false),
+  /** Where a call is started. It asks for no authentication, so treat it as a credential. */
+  voiceCallUrl: process.env.VOICE_CALL_URL?.trim() ?? "",
+  /** The only leads that may be called. */
+  voiceCallTestLeadIds: parseLeadIds(process.env.VOICE_CALL_TEST_LEAD_IDS),
   backupPassword: process.env.BACKUP_PASSWORD?.trim() ?? "",
   googleVisionApiKey: process.env.GOOGLE_VISION_API_KEY?.trim() ?? "",
   cursorApiKey: process.env.CURSOR_API_KEY?.trim() ?? "",

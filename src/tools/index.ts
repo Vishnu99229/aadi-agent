@@ -26,6 +26,8 @@ import * as completeTask from "./complete_task.js";
 import * as deleteCalendarEvent from "./delete_calendar_event.js";
 import * as deleteTask from "./delete_task.js";
 import * as findCrmLeads from "./find_crm_leads.js";
+import * as leadCallStatus from "./lead_call_status.js";
+import * as requestLeadCall from "./request_lead_call.js";
 import * as forgetMemory from "./forget_memory.js";
 import * as ignoreBill from "./ignore_bill.js";
 import * as ignoreItem from "./ignore_item.js";
@@ -142,6 +144,8 @@ const modules = {
   draft_mom: draftMom,
   draft_new_email: draftNewEmail,
   find_crm_leads: findCrmLeads,
+  lead_call_status: leadCallStatus,
+  request_lead_call: requestLeadCall,
   forget_memory: forgetMemory,
   draft_reply: draftReply,
   get_current_time: getCurrentTime,
@@ -290,6 +294,8 @@ export const TOOL_ORDER = [
   "change_sequence",
   "move_reminder",
   "find_crm_leads",
+  "request_lead_call",
+  "lead_call_status",
 ] as const;
 
 /**

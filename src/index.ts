@@ -16,10 +16,11 @@ import { logGoogleAccounts, pendingTokenSaves } from "./google/auth.js";
 import { registerWeeklyBackup } from "./backup.js";
 import { applyPendingDeployResult } from "./builds.js";
 import { config } from "./config.js";
-import { db, clearUncertainExternalWrite, reconcileCommandClaims, recordUncertainExternalWrite } from "./db.js";
+import { db, clearUncertainExternalWrite, reconcileCommandClaims, reconcileLeadCalls, recordUncertainExternalWrite } from "./db.js";
 import { noteGetUpdatesCompleted, writeHeartbeat } from "./heartbeat.js";
 import { gracefulShutdown, isShuttingDown, setUncertainWriteStore, writeShutdownReport } from "./lifecycle.js";
 import { onMeetingDraftSent } from "./meeting_book.js";
+import { showLeadCallOutcome } from "./voice_calls.js";
 import { runMwfAudit } from "./mwf_audit.js";
 import { appRoot, dataDir, isReleaseFolder, releaseSha } from "./paths.js";
 import { activeJobWork, everyMs, registerMwfAuditJob } from "./scheduler.js";
@@ -73,6 +74,13 @@ for (const claim of reconcileCommandClaims("startup")) {
   void bot.api.sendMessage(config.ownerTelegramId, notice).catch((error: unknown) => {
     console.error(`Command send: interrupted-send notice failed (${error instanceof Error ? error.name : "UnknownError"})`);
   });
+}
+
+// A call to a lead that the stop cut off may have rung: it becomes unconfirmed and is never
+// placed again by itself. Its card shows that, and the model has it on his next message.
+for (const call of reconcileLeadCalls(new Date().toISOString())) {
+  console.log(`Lead call ${call.id}: status -> ${call.status} at startup`);
+  void showLeadCallOutcome(bot.api, call);
 }
 
 // Each agent starts the scheduled work it owns. Aadi keeps only what belongs to

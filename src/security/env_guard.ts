@@ -13,6 +13,9 @@ const SECRET_PATTERNS: Array<{ name: string; pattern: RegExp }> = [
   { name: "zoho_mcp", pattern: /https?:\/\/[^\s"'<>]*zohomcp\.[^\s"'<>]+/gi },
 ];
 
+/** Settings whose exact value is a secret with no recognisable shape. */
+const SECRET_ENV_VALUES = ["VOICE_CALL_URL"] as const;
+
 export const REQUIRED_ENV_VARS = [
   "TELEGRAM_BOT_TOKEN",
   "OWNER_TELEGRAM_ID",
@@ -62,6 +65,12 @@ export function redactSecrets(text: string): string {
   let cleaned = text;
   for (const item of SECRET_PATTERNS) {
     cleaned = cleaned.replace(item.pattern, "[redacted]");
+  }
+  for (const name of SECRET_ENV_VALUES) {
+    const value = envValue(name);
+    if (value.length >= 12) {
+      cleaned = cleaned.replaceAll(value, "[redacted]");
+    }
   }
   return cleaned;
 }
