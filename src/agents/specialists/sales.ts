@@ -102,4 +102,10 @@ export const salesAgent: SpecialistDefinition = {
       },
     },
   ],
+  jobs: async (api) => {
+    const { everyMs } = await import("../../scheduler.js");
+    const { showMissingCheckCards } = await import("../../voice_calls.js");
+    // Unsettled calls whose card isn't in the chat yet: right after a start, then each minute.
+    return [everyMs("lead-call-check-card", 60_000, () => showMissingCheckCards(api), { runImmediately: true })];
+  },
 };

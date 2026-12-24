@@ -9027,6 +9027,13 @@ export function leadCallInTheWay(leadId: string, now: string, exceptId = 0): Lea
     .get(leadId, exceptId, before(now, LEAD_CALL_REPEAT_MS)) as LeadCall | undefined;
 }
 
+/** Unsettled attempts with no card on record that asks him about them, oldest first. */
+export function leadCallsWithoutCheckCard(): LeadCall[] {
+  return db.prepare(
+    "SELECT * FROM lead_calls WHERE status = 'unconfirmed' AND owner_report IS NULL AND check_card_message_id IS NULL ORDER BY id",
+  ).all() as LeadCall[];
+}
+
 /** The card now asking him about this attempt. An earlier one for it stops working. */
 export function setLeadCallCheckCard(id: number, cardMessageId: number): void {
   db.prepare("UPDATE lead_calls SET check_card_message_id = ? WHERE id = ? AND status = 'unconfirmed' AND owner_report IS NULL").run(cardMessageId, id);
