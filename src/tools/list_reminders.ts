@@ -4,6 +4,7 @@ import {
   type ItemTag,
   type ReminderStatus,
 } from "../db.js";
+import { billReminderContext } from "../bill_reminders.js";
 import { refreshIgnoreRules, reminderIsIgnored } from "../ignore.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
@@ -84,7 +85,7 @@ export function handler(input: unknown): string {
     return "No matching reminders.";
   }
 
-  return reminders
+  const rows = reminders
     .map(
       (reminder) =>
         `#${reminder.id} [${reminder.status}] (${reminder.tag}) ${reminder.text} — ${reminder.remind_at}${
@@ -94,4 +95,7 @@ export function handler(input: unknown): string {
         }`,
     )
     .join("\n");
+  // Below the rows, which stay as they are: referents.ts reads each "#id" line back.
+  const bills = billReminderContext(reminders);
+  return bills ? `${rows}\n\n${bills}` : rows;
 }

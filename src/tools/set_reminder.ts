@@ -1,6 +1,6 @@
 import type { LlmTool } from "../llm.js";
-import { confirmAction } from "../receipt.js";
-import { confirmWhen, quoted, tagNote } from "../confirm_text.js";
+import { NOT_SHOWN_TO_HIM } from "../receipt.js";
+import { confirmWhen } from "../confirm_text.js";
 import {
   createReminder,
   type ItemTag,
@@ -63,6 +63,7 @@ function parseRecurrence(value: unknown): ReminderRecurrence {
   return value;
 }
 
+/** Records no confirmation: the result carries what was set, and the model tells him in its own words. */
 export function handler(input: unknown): string {
   const values = input as {
     text?: unknown;
@@ -99,14 +100,14 @@ export function handler(input: unknown): string {
     parseRecurrence(values.recurrence),
   );
   console.log(`Reminder ${reminder.id}: status -> pending`);
-  confirmAction(
-    `Reminder set for ${confirmWhen(reminder.remind_at) ?? reminder.remind_at}${tagNote(reminder.tag)}: ${quoted(reminder.text)}${reminder.recurrence && reminder.recurrence !== "none" ? `, repeating ${reminder.recurrence}` : ""}.`,
-  );
   return JSON.stringify({
     id: reminder.id,
+    text: reminder.text,
     tag: reminder.tag,
     remind_at: reminder.remind_at,
+    when: `${confirmWhen(reminder.remind_at) ?? reminder.remind_at} IST`,
     recurrence: reminder.recurrence,
     status: reminder.status,
+    hint: NOT_SHOWN_TO_HIM,
   });
 }
