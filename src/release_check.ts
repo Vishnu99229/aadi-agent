@@ -172,7 +172,7 @@ function collect(nowIso: string): UnresolvedWrite[] {
       table: "lead_calls",
       ref: `lead call ${row.id} (${row.status})`,
       at: row.requested_at,
-      refusedBy: probe(() => claimLeadCall(row.id, nowIso)) === "claimed" ? "" : "its claim cannot be taken again; another call needs a new card he approves",
+      refusedBy: probe(() => claimLeadCall(row.id, nowIso)) === "claimed" ? "" : "its claim cannot be taken again; no other call to that lead can start until he reports whether it rang",
     });
   }
   return found;

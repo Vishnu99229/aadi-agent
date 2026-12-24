@@ -20,6 +20,7 @@ import { db, clearUncertainExternalWrite, reconcileCommandClaims, reconcileLeadC
 import { noteGetUpdatesCompleted, writeHeartbeat } from "./heartbeat.js";
 import { gracefulShutdown, isShuttingDown, setUncertainWriteStore, writeShutdownReport } from "./lifecycle.js";
 import { onMeetingDraftSent } from "./meeting_book.js";
+import { showLeadCallOutcome } from "./voice_calls.js";
 import { runMwfAudit } from "./mwf_audit.js";
 import { appRoot, dataDir, isReleaseFolder, releaseSha } from "./paths.js";
 import { activeJobWork, everyMs, registerMwfAuditJob } from "./scheduler.js";
@@ -76,10 +77,10 @@ for (const claim of reconcileCommandClaims("startup")) {
 }
 
 // A call to a lead that the stop cut off may have rung: it becomes unconfirmed and is never
-// placed again by itself. The model tells him on his next message (leadCallsContext).
-const cutOffCalls = reconcileLeadCalls(new Date().toISOString());
-if (cutOffCalls.unconfirmed + cutOffCalls.notStarted > 0) {
-  console.log(`Lead calls at startup: unconfirmed=${cutOffCalls.unconfirmed} not_started=${cutOffCalls.notStarted}`);
+// placed again by itself. Its card shows that, and the model has it on his next message.
+for (const call of reconcileLeadCalls(new Date().toISOString())) {
+  console.log(`Lead call ${call.id}: status -> ${call.status} at startup`);
+  void showLeadCallOutcome(bot.api, call);
 }
 
 // Each agent starts the scheduled work it owns. Aadi keeps only what belongs to

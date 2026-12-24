@@ -83,7 +83,6 @@ import {
   clearMessages,
   getMeetingBrief,
   getSetting,
-  markLeadCallsExplained,
   pruneProcessedMessages,
   saveMessage,
   setSetting,
@@ -1030,8 +1029,8 @@ bot.callbackQuery(/^leadcall:/, async (ctx) => {
 
 /**
  * The model tells him what came of his tap, in one call with no tools. If it writes nothing
- * usable, nothing is sent in its place: the outcome is on record and goes to the model with
- * his next message.
+ * usable, nothing is sent in its place: the card shows the outcome, and the records give it
+ * to the model with his next message. No reply is ever recorded as having told him.
  */
 async function explainLeadCall(ctx: Context, call: LeadCall): Promise<void> {
   const settled = await settleChatWork(() => runOwnerTurn(leadCallTapText(call), {
@@ -1045,12 +1044,11 @@ async function explainLeadCall(ctx: Context, call: LeadCall): Promise<void> {
   }), turnTimeoutMs());
   const reply = settled.status === "ok" ? settled.reply.trim() : "";
   if (!reply || [NO_ANSWER_TEXT, PARTIAL_REPLY_NOTE, FORMAT_PROBLEM_TEXT].some((line) => reply.includes(line))) {
-    console.log(`Lead call ${call.id}: outcome not explained yet (${settled.status}); it goes with his next message`);
+    console.log(`Lead call ${call.id}: no explanation sent (${settled.status}); the card and the records have the outcome`);
     return;
   }
   const [first, ...rest] = splitForTelegram(reply);
-  const sent = await ctx.reply(first!);
-  markLeadCallsExplained([call.id], sent.message_id);
+  await ctx.reply(first!);
   saveMessage("assistant", reply, null, { source: "lead_call", originId: null, spans: wholeSpan(reply, "model") });
   for (const chunk of rest) await ctx.reply(chunk);
 }

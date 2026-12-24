@@ -82,7 +82,8 @@ export interface CrmCall {
   summary: string;
 }
 
-export type CrmCallsResult = { kind: "calls"; calls: CrmCall[] } | { kind: "none" } | Failed;
+/** complete: every call the CRM lists was read. Otherwise some may be missing here. */
+export type CrmCallsResult = { kind: "calls"; calls: CrmCall[]; complete: boolean } | { kind: "none" } | Failed;
 
 export interface CrmLeadProvider {
   readonly name: string;

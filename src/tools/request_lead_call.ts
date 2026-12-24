@@ -7,12 +7,12 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "request_lead_call",
   description:
-    `Post a Call/Cancel card for an automated voice call to one CRM lead. It places no call: only Vishnu's tap on Call does. Use it when he wants a lead called. First run find_crm_leads in this same turn, narrow enough that it returns only the lead he means, and pass that lead_id; an id from an earlier turn is refused. If his words fit more than one lead, ask him which before making a card. If this returns an earlier call to the lead (one started in the last ${REPEAT_MINUTES} minutes, or one with an unknown outcome), tell him about it; only when he then asks again for a call, call this with again: true. Afterwards never say the lead was called: say what the result says, in your own words.`,
+    `Post a Call/Cancel card for an automated voice call to one CRM lead. It places no call: only Vishnu's tap on Call does. Use it when he wants a lead called. First run find_crm_leads in this same turn, narrow enough that it returns only the lead he means, and pass that lead_id; an id from an earlier turn is refused. If his words fit more than one lead, ask him which before making a card. If it returns a call started in the last ${REPEAT_MINUTES} minutes, use again: true only when his own words ask for another. If an earlier attempt is unconfirmed, this posts a card asking him whether that call rang instead of a Call card; only his tap there settles it, and what he types does not. Afterwards never say the lead was called: say what the result says, in your own words.`,
   inputSchema: {
     type: "object",
     properties: {
       lead_id: { type: "string", description: "The lead id find_crm_leads returned in this turn." },
-      again: { type: "boolean", description: "True only when he was told about an earlier call to this lead and has asked for another in this message." },
+      again: { type: "boolean", description: "True only when his own words ask for another call to a lead that was just called." },
     },
     required: ["lead_id"],
   },

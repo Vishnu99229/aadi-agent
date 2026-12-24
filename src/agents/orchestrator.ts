@@ -4,7 +4,7 @@ import { runDetachedJob } from "../scheduler.js";
 import { deliveryMs } from "../telegram_transport.js";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createHash } from "node:crypto";
-import { HAND_OFF_TOOL, NO_ANSWER_TEXT, runAgent, newRunReport, type MetaTool, type RunAgentOptions, type RunReport } from "../agent.js";
+import { HAND_OFF_TOOL, runAgent, newRunReport, type MetaTool, type RunAgentOptions, type RunReport } from "../agent.js";
 import { config } from "../config.js";
 import type { ToolTurn } from "../tools/index.js";
 import { issueGrant, type AuthGrant } from "./auth.js";
@@ -46,8 +46,7 @@ import { parseRef } from "./refs.js";
 import { approvalStateNote } from "../approval_state.js";
 import { activeMeetingNote } from "../owner_calendar.js";
 import { isRawPayload } from "../raw_text_guard.js";
-import { markLeadCallsExplained } from "../db.js";
-import { leadCallsContext, unexplainedLeadCalls } from "../voice_calls.js";
+import { leadCallsContext } from "../voice_calls.js";
 
 /**
  * Aadi as orchestrator. Every one of Vishnu's chat turns starts with Aadi's own
@@ -839,7 +838,6 @@ export async function runOwnerTurn(modelText: string, options: OwnerTurnOptions)
   const contactBefore = ownMessage ? openContactQuestionId(chatId) : undefined;
   const ignoreBefore = ownMessage ? pendingIgnoreAskedAt(chatId) : undefined;
   const rerun: { agentId?: string } = {};
-  const callsToTell = ownMessage ? unexplainedLeadCalls(chatId) : [];
   try {
     const pending = actionContext(chatId, agentOptions.sendConfirmation);
     const waiting = full ? pausedContext(chatId) : "";
@@ -904,10 +902,6 @@ export async function runOwnerTurn(modelText: string, options: OwnerTurnOptions)
   }
   if (failure !== undefined) {
     throw failure;
-  }
-  // The model had these outcomes as not yet told, and answered.
-  if (callsToTell.length > 0 && agentOptions.sendConfirmation && !reply.includes(NO_ANSWER_TEXT)) {
-    markLeadCallsExplained(callsToTell, agentOptions.sendConfirmation.messageId);
   }
   console.log(
     `agent routing: route=${route.kind === "specialist" ? route.agentId : `aadi (${route.reason})`} handed_back=${report.widened} llm_calls=${report.llmCalls} first_input_tokens=${report.inputTokens} cost_usd=${report.costUsd.toFixed(6)} tools=[${report.tools.map((entry) => `${entry.owner}.${entry.tool}`).join(", ")}] ms=${Date.now() - startedAt}`,

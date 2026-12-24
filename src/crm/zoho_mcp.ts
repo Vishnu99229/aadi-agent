@@ -52,7 +52,6 @@ const PHONE_ENDING_DIGITS = 4;
 /** Fewer digits than this can't be dialled. */
 const MIN_PHONE_DIGITS = 7;
 const SUMMARY_MAX_CHARS = 600;
-const MAX_CALLS = 5;
 /** Where BotCompose's calls appear. The related list named Calls stays empty. */
 const CALLS_LIST = "Calls_History";
 const CALL_FIELDS = "Call_Start_Time,Call_Duration_in_seconds,Outgoing_Call_Status,Call_Type,Description";
@@ -212,7 +211,7 @@ function readCalls(result: CallToolResult): CrmCallsResult {
     return { kind: "failed", reason: "unexpected_reply" };
   }
   calls.sort((left, right) => right.startedAt.localeCompare(left.startedAt));
-  return { kind: "calls", calls: calls.slice(0, MAX_CALLS) };
+  return { kind: "calls", calls, complete: reply.more === false && calls.length === reply.rows.length };
 }
 
 /** Why a request failed, from the error's type and code. Its message is never read or kept:
