@@ -3976,6 +3976,12 @@ export interface ImportantDateRecord {
 const BILL_COLUMNS = `id, biller, amount, currency, due_date, thread_id,
   status, created_at, suspected_duplicate_of, source_text, status_reason`;
 
+/** The row is already there. Any other database error is a failure, never "already recorded". */
+export function isUniqueViolation(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === "SQLITE_CONSTRAINT_UNIQUE";
+}
+
+/** Undefined only when an identical bill (biller, due date, amount, currency) exists. */
 export function createBill(
   biller: string,
   amount: number | null,
@@ -4003,8 +4009,11 @@ export function createBill(
         suspectedDuplicateOf,
       );
     return getBill(Number(result.lastInsertRowid))!;
-  } catch {
-    return undefined;
+  } catch (error) {
+    if (isUniqueViolation(error)) {
+      return undefined;
+    }
+    throw error;
   }
 }
 
