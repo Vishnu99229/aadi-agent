@@ -1,6 +1,7 @@
 import type { LlmTool } from "../llm.js";
 import {
   createBill,
+  db,
   searchUpcomingBills,
   transitionBillStatus,
   type BillRecord,
@@ -180,20 +181,23 @@ function skipCurrentCycle(query: string): string {
     );
   }
   const bill = matches[0]!;
-  if (!transitionBillStatus(bill.id, "upcoming", "ignored", "skip_cycle")) {
-    throw new Error(`Bill ${bill.id} could not be skipped.`);
-  }
-  console.log(`Bill ${bill.id}: status -> ignored (skip cycle)`);
   const nextDue = addOneMonthYmd(bill.due_date);
-  const nextBill = createBill(
-    bill.biller,
-    bill.amount,
-    bill.currency,
-    nextDue,
-    bill.thread_id,
-    bill.source_text,
-    null,
-  );
+  // Together, so a failure to record the next cycle doesn't leave this one skipped.
+  const nextBill = db.transaction(() => {
+    if (!transitionBillStatus(bill.id, "upcoming", "ignored", "skip_cycle")) {
+      throw new Error(`Bill ${bill.id} could not be skipped.`);
+    }
+    return createBill(
+      bill.biller,
+      bill.amount,
+      bill.currency,
+      nextDue,
+      bill.thread_id,
+      bill.source_text,
+      null,
+    );
+  }).immediate();
+  console.log(`Bill ${bill.id}: status -> ignored (skip cycle)`);
   if (!nextBill) {
     console.log(
       `Bill ${bill.id}: next-cycle row for ${bill.biller} on ${nextDue} already exists; skip only.`,

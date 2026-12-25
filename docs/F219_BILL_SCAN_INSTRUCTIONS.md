@@ -41,24 +41,33 @@ exactly what #87 decided. There is no new kind of model call and no second call 
 The scan always looked back two days, so mail from a longer outage was never read, and the old
 limit of 40 per mailbox silently dropped the oldest. Now:
 
-- `bill_scan_from` (settings table, no schema change) is where the next scan's listing starts, and
-  `bill_scan_read` holds the ids already read that the listing can still return.
+- `bill_scan_from:personal` and `bill_scan_from:work` (settings table, no schema change) are where
+  the next listing of each mailbox starts, and `bill_scan_read` holds the ids already read that the
+  listing can still return.
 - A scan lists everything since that start, drops the ids already read, and classifies the 80
   oldest of the rest in one call. A message is therefore read once, and every scan moves on.
 - When some are left, the start moves to two days before the last message read, otherwise to two
-  days before the scan began. It never moves back, and only a finished scan moves it. The two days
-  are for mail Gmail shows late; they cost no second reading.
+  days before the scan began. It never moves back, and only a finished scan that read that
+  mailbox moves it. The two days are for mail Gmail shows late; they cost no second reading.
 - Messages received at the same instant are told apart by id, so a cut between them skips none.
 - Gmail documents that `messages.list` returns newest first, but not by which time, so nothing
   relies on it: all unread messages are fetched, five at a time, and ordered here by
   `internalDate`. `after:` with seconds is documented.
-- A message Gmail fails to return fails the scan, so it is retried. One deleted since is passed over.
+- A mailbox that can't be read, or one of whose messages can't, keeps its place and its ids. The
+  other mailbox goes on. The job counts as failed and is tried again, and he is told once that
+  mailbox has been behind for more than a day and a half. A message deleted since is passed over.
+- A mailbox with no saved sign-in also keeps its place, and he is told once. It does not fail the
+  job, since it can't come back before a restart. Before, it was skipped and its mail passed by.
+- An unexpected database error stops the scan and undoes all of it. `createBill` used to answer
+  every error as "already recorded"; now only the unique index means that. "Skip this cycle" uses
+  it too, so there the skip and the next cycle are now saved together or not at all.
 - Mail with no verdict, one still open after its text was read, or a bill of his with no due date
   or biller is named to him. Nothing is tracked for it.
 - When scans have not finished for more than a day and a half, a failing one tells him, at most
   once a day.
 
-Limit: more than 80 matching emails a day, every day, would leave the scan further and further
+Limits: a mailbox reconnected after a long time is read oldest first, so its backlog holds up new
+mail in both. More than 80 matching emails a day, every day, would leave the scan further and further
 behind. Production has about 25 a day. `more_waiting` in the log shows it.
 
 ## Duplicates
@@ -108,9 +117,9 @@ Not run. Each step needs his go-ahead.
    command has not been tried.) It reads real mail and makes the scan's usual model calls, but uses an in-memory database and
    prints its messages instead of sending them. It does not know the bills on record, so it can show
    one that the real scan would skip. It covers the first 80 messages.
-3. Back up the database, then set `bill_scan_from` to `<start>`. This is one settings row. Best
-   done before the first new scan. Later also works, but mail read in between may then be read
-   again; bills already recorded from it are named to him, not added twice.
+3. Back up the database, then set `bill_scan_from:personal` and `bill_scan_from:work` to `<start>`.
+   Best done before the first new scan. Later also works, but mail read in between may then be
+   read again; bills already recorded from it are named to him, not added twice.
 4. The next daily scans read on from there, 80 messages at a time. The log line `Bill scan position`
    shows how far they are and whether more is waiting. New mail waits until the backlog is read.
 

@@ -12,10 +12,11 @@ if (start && !Number.isFinite(Date.parse(start))) {
   throw new Error("The start must be an ISO time, such as 2026-01-31T03:30:00Z.");
 }
 
-const { BILL_SCAN_FROM_KEY, runBillScan } = await import("../src/bills.ts");
+const { billScanFromKey, runBillScan } = await import("../src/bills.ts");
 const { setSetting } = await import("../src/db.ts");
+const { GOOGLE_ACCOUNT_CONFIGS } = await import("../src/google/auth.ts");
 if (start) {
-  setSetting(BILL_SCAN_FROM_KEY, new Date(start).toISOString());
+  GOOGLE_ACCOUNT_CONFIGS.forEach((account) => setSetting(billScanFromKey(account.id), new Date(start).toISOString()));
 }
 
 let sent = 0;

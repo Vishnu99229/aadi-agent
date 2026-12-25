@@ -13,6 +13,7 @@ import {
   getBills,
   getRecentBills,
   getSetting,
+  isUniqueViolation,
   markBillSuspectedDuplicate,
   setSetting,
   transitionBillStatus,
@@ -22,7 +23,7 @@ import {
 import { findNearDuplicate } from "./dedupe.js";
 import { checkExecution } from "./execution_budget.js";
 import { noticeStillDue, postScheduledNotice } from "./telegram_notice.js";
-import { getGoogleAccount, loadGoogleAccounts, type GoogleAccountId } from "./google/auth.js";
+import { getGoogleAccount, GOOGLE_ACCOUNT_CONFIGS, loadGoogleAccounts, type GoogleAccountId } from "./google/auth.js";
 import { gmailClient, plainTextBody } from "./google/mail.js";
 import { completeBackground } from "./llm.js";
 import { stripSensitive } from "./sensitive.js";
@@ -46,8 +47,9 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const SCAN_OVERLAP_MS = 2 * DAY_MS;
 /** Most messages one scan reads, oldest first. The next scan carries on with the rest. */
 const MAX_SCAN_MESSAGES = 80;
-/** Where the next scan's listing starts (ISO). It only moves when a scan finishes. */
-export const BILL_SCAN_FROM_KEY = "bill_scan_from";
+/** Where the next listing of one mailbox starts (ISO). It moves only when a scan that read that
+ *  mailbox finishes. */
+export const billScanFromKey = (accountId: GoogleAccountId): string => `bill_scan_from:${accountId}`;
 /** Ids already read that the listing can still return. */
 const BILL_SCAN_READ_KEY = "bill_scan_read";
 /** Messages of finished scans that have not gone out yet. */
@@ -191,15 +193,15 @@ function savedList(key: string): unknown[] {
   }
 }
 
-/** Where this scan's listing starts. The first time, two days back, and kept, so that a run of
+/** Where this scan's listing of a mailbox starts. The first time, two days back, and kept, so that a run of
  *  failed scans leaves the start where it was instead of moving it along. */
-function scanFrom(now: number): number {
-  const saved = Date.parse(getSetting(BILL_SCAN_FROM_KEY) ?? "");
+function scanFrom(accountId: GoogleAccountId, now: number): number {
+  const saved = Date.parse(getSetting(billScanFromKey(accountId)) ?? "");
   if (Number.isFinite(saved)) {
     return Math.min(saved, now);
   }
   const from = now - SCAN_OVERLAP_MS;
-  setSetting(BILL_SCAN_FROM_KEY, new Date(from).toISOString());
+  setSetting(billScanFromKey(accountId), new Date(from).toISOString());
   return from;
 }
 
@@ -219,7 +221,7 @@ async function listMessageIds(gmail: gmail_v1.Gmail, accountId: string, query: s
 }
 
 /** One message's headers and snippet; undefined when it is gone from the mailbox. Any other
- *  failure fails the scan, so the message is tried again. */
+ *  failure leaves the whole mailbox for the next scan, so the message is tried again. */
 async function readCandidate(gmail: gmail_v1.Gmail, accountId: string, id: string): Promise<BillCandidate | undefined> {
   let response;
   try {
@@ -269,41 +271,76 @@ interface NewMail {
   listed: Set<string>;
   /** Unread messages are left for the next scan. */
   leftOut: boolean;
+  /** Mailboxes read in full. Only these move on. */
+  done: GoogleAccountId[];
+  /** Mailboxes that are connected but could not be read this time. */
+  failed: GoogleAccountId[];
+  /** Mailboxes with no saved sign-in. */
+  missing: GoogleAccountId[];
 }
 
-/** Mail listed since `from` that no finished scan has read. All of it is fetched and put in
- *  order here by receipt time, so nothing depends on the order Gmail lists it in. */
-async function listNewMail(from: number, read: ReadonlySet<string>): Promise<NewMail> {
-  const query = `after:${Math.floor(from / 1000) - 1} ${SCAN_TERMS}`;
-  const listed = new Set<string>();
+/** Mail listed since each mailbox's start that no finished scan has read. All of it is fetched
+ *  and put in order here by receipt time, so nothing depends on the order Gmail lists it in. A
+ *  mailbox that can't be read contributes nothing and does not hold up the other. */
+async function listNewMail(starts: ReadonlyMap<GoogleAccountId, number>, read: ReadonlySet<string>): Promise<NewMail> {
+  const loaded = await loadGoogleAccounts();
+  const mail: NewMail = { candidates: [], listed: new Set(), leftOut: false, done: [], failed: [], missing: [] };
   const found: BillCandidate[] = [];
-  for (const account of await loadGoogleAccounts()) {
-    const gmail = gmailClient(account);
-    const ids = await listMessageIds(gmail, account.id, query);
-    ids.forEach((id) => listed.add(mailKey(account.id, id)));
-    const unread = ids.filter((id) => !read.has(mailKey(account.id, id)));
-    for (let start = 0; start < unread.length; start += PARALLEL_READS) {
-      const part = await Promise.all(
-        unread.slice(start, start + PARALLEL_READS).map((id) => readCandidate(gmail, account.id, id)),
-      );
-      found.push(...part.filter((item): item is BillCandidate => item !== undefined));
+  for (const [accountId, from] of starts) {
+    const account = loaded.find((item) => item.id === accountId);
+    if (!account) {
+      mail.missing.push(accountId);
+      continue;
+    }
+    try {
+      const gmail = gmailClient(account);
+      const ids = await listMessageIds(gmail, accountId, `after:${Math.floor(from / 1000) - 1} ${SCAN_TERMS}`);
+      const unread = ids.filter((id) => !read.has(mailKey(accountId, id)));
+      const messages: BillCandidate[] = [];
+      for (let start = 0; start < unread.length; start += PARALLEL_READS) {
+        const part = await Promise.all(
+          unread.slice(start, start + PARALLEL_READS).map((id) => readCandidate(gmail, accountId, id)),
+        );
+        messages.push(...part.filter((item): item is BillCandidate => item !== undefined));
+      }
+      found.push(...messages);
+      ids.forEach((id) => mail.listed.add(mailKey(accountId, id)));
+      mail.done.push(accountId);
+    } catch (error) {
+      checkExecution(); // Out of time or shutting down: the scan's failure, not the mailbox's.
+      console.warn(`Bill scan: could not read the ${accountId} mailbox (${error instanceof Error ? error.name : "UnknownError"}).`);
+      mail.failed.push(accountId);
     }
   }
   found.sort((left, right) => left.receivedAt - right.receivedAt);
-  const candidates = found.slice(0, MAX_SCAN_MESSAGES);
-  return { candidates, listed, leftOut: found.length > candidates.length };
+  mail.candidates = found.slice(0, MAX_SCAN_MESSAGES);
+  mail.leftOut = found.length > mail.candidates.length;
+  return mail;
 }
 
-/** Records what was read. The start moves up to the last message read when some are left, and
- *  those are told apart by id, so messages received at the same instant are not skipped. */
-function savePosition(from: number, read: ReadonlySet<string>, mail: NewMail, startedAt: number): void {
+/** Records what was read. A mailbox's start moves up to the last message read when some are
+ *  left, and those are told apart by id, so messages received at the same instant are not
+ *  skipped. A mailbox that was not read keeps its start and its ids. */
+function savePosition(
+  starts: ReadonlyMap<GoogleAccountId, number>,
+  read: ReadonlySet<string>,
+  mail: NewMail,
+  startedAt: number,
+): void {
   const reached = mail.leftOut ? mail.candidates.at(-1)!.receivedAt : startedAt;
-  const next = new Date(Math.max(from, reached - SCAN_OVERLAP_MS)).toISOString();
-  const ids = new Set([...read].filter((key) => mail.listed.has(key)));
+  for (const accountId of mail.done) {
+    const next = new Date(Math.max(starts.get(accountId)!, reached - SCAN_OVERLAP_MS)).toISOString();
+    setSetting(billScanFromKey(accountId), next);
+    console.log(`Bill scan position: mailbox=${accountId}, from=${next}`);
+  }
+  const ids = new Set(
+    [...read].filter((key) => mail.listed.has(key) || !mail.done.some((accountId) => key.startsWith(mailKey(accountId, "")))),
+  );
   mail.candidates.forEach((candidate) => ids.add(mailKey(candidate.account, candidate.messageId)));
-  setSetting(BILL_SCAN_FROM_KEY, next);
   setSetting(BILL_SCAN_READ_KEY, JSON.stringify([...ids]));
-  console.log(`Bill scan position: from=${next}, read=${mail.candidates.length}, more_waiting=${mail.leftOut}`);
+  console.log(
+    `Bill scan position: read=${mail.candidates.length}, more_waiting=${mail.leftOut}, failed=${mail.failed.join("+") || "none"}, missing=${mail.missing.join("+") || "none"}`,
+  );
 }
 
 const MAX_CONTENT_READS = 12;
@@ -661,13 +698,21 @@ export function trackPayableBill(input: {
       typeof input.amount === "number" &&
       Number.isFinite(input.amount)
     ) {
-      const updated = updateBillDetails(existing.id, {
-        biller,
-        amount: input.amount,
-        currency,
-        threadId: input.threadId,
-        sourceText: input.snippet,
-      });
+      let updated: BillRecord | undefined;
+      try {
+        updated = updateBillDetails(existing.id, {
+          biller,
+          amount: input.amount,
+          currency,
+          threadId: input.threadId,
+          sourceText: input.snippet,
+        });
+      } catch (error) {
+        // A paid or ignored bill already has exactly these details.
+        if (!isUniqueViolation(error)) {
+          throw error;
+        }
+      }
       if (!updated) {
         return { action: "skipped" };
       }
@@ -849,48 +894,73 @@ async function deliverNotices(api: Api): Promise<number> {
 /** A listing start older than this means a whole daily scan was missed. */
 const BEHIND_MS = SCAN_OVERLAP_MS + 1.5 * DAY_MS;
 
-/** Says, at most once a day, that mail is going unchecked and from when. */
-async function tellBehind(api: Api, from: number, now: number): Promise<void> {
+function istTime(at: number): string {
+  return new Date(at).toLocaleString("en-IN", { timeZone: TIME_ZONE, dateStyle: "medium", timeStyle: "short" });
+}
+
+async function tellProblem(api: Api, key: string, text: string): Promise<void> {
+  try {
+    await postScheduledNotice(key, () => api.sendMessage(config.ownerTelegramId, text));
+  } catch (error) {
+    console.warn(`Bill scan: could not send ${key} (${error instanceof Error ? error.name : "UnknownError"}).`);
+  }
+}
+
+/** Says, at most once a day, that mail is going unchecked and from when: one mailbox's, or all. */
+async function tellBehind(api: Api, from: number, now: number, accountId?: GoogleAccountId): Promise<void> {
   if (now - from < BEHIND_MS) {
     return;
   }
-  const since = new Date(from).toLocaleString("en-IN", { timeZone: TIME_ZONE, dateStyle: "medium", timeStyle: "short" });
   const day = new Date(now).toLocaleDateString("en-CA", { timeZone: TIME_ZONE });
-  try {
-    await postScheduledNotice(`bill-scan:behind:${day}`, () =>
-      api.sendMessage(
-        config.ownerTelegramId,
-        `The bill scan isn't working. Bills in mail since ${since} may be missing. The next scan that works starts from there.`,
-      ),
-    );
-  } catch (error) {
-    console.warn(`Bill scan: could not send the behind notice (${error instanceof Error ? error.name : "UnknownError"}).`);
-  }
+  await tellProblem(
+    api,
+    `bill-scan:behind:${accountId ?? "all"}:${day}`,
+    `${accountId ? `The bill scan can't read your ${accountId} mailbox.` : "The bill scan isn't working."} Bills in mail since ${istTime(from)} may be missing. The next scan that works starts from there.`,
+  );
+}
+
+/** Says once, for as long as a mailbox stays disconnected, that its bills are not checked. */
+async function tellDisconnected(api: Api, from: number, accountId: GoogleAccountId): Promise<void> {
+  await tellProblem(
+    api,
+    `bill-scan:disconnected:${accountId}:${new Date(from).toISOString()}`,
+    `Your ${accountId} mailbox isn't connected, so its mail isn't being checked for bills. Once it is connected again, the scan starts from ${istTime(from)}.`,
+  );
 }
 
 /**
  * Reads the mail no finished scan has read. Its bills, their reminders, the messages about them
  * and the new position are saved together, or none are, so a scan that stops part-way is simply
- * done again. The messages go out after that; one still waiting makes the job try again, which
- * does not read the same mail twice.
+ * done again. Each mailbox has its own position, so one that can't be read keeps its place while
+ * the other goes on. The messages go out after that; one still waiting, or a mailbox that failed,
+ * makes the job try again, which does not read the same mail twice.
  */
 export async function runBillScan(api: Api): Promise<void> {
   const startedAt = Date.now();
-  const from = scanFrom(startedAt);
+  const starts = new Map(GOOGLE_ACCOUNT_CONFIGS.map((account) => [account.id, scanFrom(account.id, startedAt)]));
   const read = new Set(savedList(BILL_SCAN_READ_KEY).filter((key): key is string => typeof key === "string"));
   let failure: unknown;
   try {
-    const mail = await listNewMail(from, read);
+    const mail = await listNewMail(starts, read);
     const record = await scanBills(mail.candidates);
     checkExecution();
     db.transaction(() => {
       const notices = record();
-      savePosition(from, read, mail, startedAt);
+      savePosition(starts, read, mail, startedAt);
       setSetting(BILL_SCAN_NOTICES_KEY, JSON.stringify([...waitingNotices(), ...notices]));
     }).immediate();
+    for (const accountId of mail.missing) {
+      await tellDisconnected(api, starts.get(accountId)!, accountId);
+    }
+    for (const accountId of mail.failed) {
+      await tellBehind(api, starts.get(accountId)!, startedAt, accountId);
+    }
+    if (mail.failed.length > 0) {
+      failure = new SoftJobError(`could not read mailbox: ${mail.failed.join(", ")}`);
+    }
   } catch (error) {
     failure = error;
-    await tellBehind(api, from, startedAt);
+    await tellBehind(api, Math.min(...starts.values()), startedAt);
   }
   const waiting = await deliverNotices(api);
   if (failure !== undefined) {
