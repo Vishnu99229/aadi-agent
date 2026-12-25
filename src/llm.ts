@@ -990,6 +990,11 @@ async function completeWithOpenAiCompatible(
       dynamic: [system.dynamic, jsonMode.systemExtra].filter(Boolean).join("\n"),
     };
   }
+  // Gemini's OpenAI-compatible endpoint keeps only the last system message, so the two parts go
+  // as one. The cacheable part stays first, which leaves the shared prefix the same.
+  if (label === "gemini" && system.dynamic) {
+    system = { cacheable: `${system.cacheable}\n\n${system.dynamic}` };
+  }
   const forced =
     tools.length > 0 && !options.thinking && options.forcesTools !== false ? openAiToolChoice(params.toolChoice) : undefined;
   logToolsSent(label, model, tools.flatMap((tool) => (tool.type === "function" ? [tool.function.name] : [])), forced);

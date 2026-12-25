@@ -39,6 +39,10 @@ class BillClassifierError extends SoftJobError {
   override name = "BillClassifierError";
 }
 
+/** Room for a verdict on every candidate: each takes well over 100 tokens, and an answer cut
+ *  short is invalid JSON, which loses the whole scan. */
+const CLASSIFIER_MAX_TOKENS = 16_384;
+
 interface BillCandidate {
   messageId: string;
   threadId: string;
@@ -407,13 +411,19 @@ Approved organizations: ${approvedBillOrganizations().join(", ") || "none"}.`,
     },
     messages: [{ role: "user", content: JSON.stringify(payload) }],
     tools: [],
+    maxTokens: CLASSIFIER_MAX_TOKENS,
   });
   console.log(
     `Bill scan classification: candidates=${candidates.length}, input_tokens=${response.usage.inputTokens}, output_tokens=${response.usage.outputTokens}, cache_creation_input_tokens=${response.usage.cacheCreationInputTokens ?? 0}, cache_read_input_tokens=${response.usage.cacheReadInputTokens ?? 0}, estimated_cost_usd=${response.usage.estimatedCostUsd.toFixed(6)}`,
   );
   const raw = response.textParts.join("\n");
   try {
-    return parseBillClassifications(raw, candidates.length);
+    const results = parseBillClassifications(raw, candidates.length);
+    if (results.length === 0) {
+      // An array with no verdict in it is a failed reading, not "none of these is a bill".
+      throw new BillClassifierError("Bill classifier returned no verdicts.");
+    }
+    return results;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error(
