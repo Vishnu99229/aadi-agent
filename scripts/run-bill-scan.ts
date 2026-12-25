@@ -3,24 +3,27 @@
 // With a start it reads the mail since then, as a catch-up would. Prints the messages it would send.
 import type { Api } from "grammy";
 
-const { BILL_SCAN_COVERED_KEY, runBillScan } = await import("../src/bills.ts");
-const { setSetting } = await import("../src/db.ts");
-
-if (process.env.AADI_DB_PATH !== ":memory:") {
+// Checked before anything that opens the database is imported.
+if (process.env.AADI_DB_PATH?.trim() !== ":memory:") {
   throw new Error("This needs AADI_DB_PATH=:memory:, as npm run bill-scan:manual sets it.");
 }
 const start = process.argv[2];
-if (start) {
-  if (!Number.isFinite(Date.parse(start))) {
-    throw new Error("The start must be an ISO time, such as 2026-01-31T03:30:00Z.");
-  }
-  setSetting(BILL_SCAN_COVERED_KEY, new Date(start).toISOString());
+if (start && !Number.isFinite(Date.parse(start))) {
+  throw new Error("The start must be an ISO time, such as 2026-01-31T03:30:00Z.");
 }
 
+const { BILL_SCAN_FROM_KEY, runBillScan } = await import("../src/bills.ts");
+const { setSetting } = await import("../src/db.ts");
+if (start) {
+  setSetting(BILL_SCAN_FROM_KEY, new Date(start).toISOString());
+}
+
+let sent = 0;
 const fakeApi = {
   async sendMessage(_chat: unknown, text: string) {
     console.log(`[fake telegram] would send:\n${text}\n`);
-    return {};
+    sent += 1;
+    return { message_id: sent };
   },
 } as unknown as Api;
 

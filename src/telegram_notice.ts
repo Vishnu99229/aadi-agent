@@ -26,6 +26,13 @@ export async function postScheduledNotice(key: string, post: () => Promise<{ mes
     throw error;
   }
 }
+/** Whether postScheduledNotice may still send this one: not claimed yet, or its last attempt never
+ *  reached Telegram. False once confirmed, refused or in doubt. */
+export function noticeStillDue(key: string): boolean {
+  const row = db.prepare("SELECT message_id, retry_at FROM telegram_notices WHERE identity=?").get(key) as
+    { message_id: number | null; retry_at: number | null } | undefined;
+  return !row || (row.message_id === null && row.retry_at !== null);
+}
 /** For a confirmed outcome or card transition whose Telegram notice is still due. */
 export function postRecordedNotice(post: () => Promise<unknown>): Promise<unknown> {
   return outsideExecutionBudget(() => runDetachedJob("telegram:recorded-notice", deliveryMs, post, { externalWrites: false }));

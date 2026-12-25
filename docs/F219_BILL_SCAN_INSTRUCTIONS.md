@@ -38,28 +38,62 @@ exactly what #87 decided. There is no new kind of model call and no second call 
 
 ## Not losing bills
 
-The scan always looked back two days, so mail from a longer outage was never read. Now:
+The scan always looked back two days, so mail from a longer outage was never read, and the old
+limit of 40 per mailbox silently dropped the oldest. Now:
 
-- `bill_scan_covered_until` (settings table, no schema change) holds the instant up to which mail
-  has been through a finished scan. It moves only when a scan finishes. A scan reads from there, and
-  always at least the last two days.
-- One scan reads at most 80 messages, oldest first, in one classification call; the next carries on.
-  The old limit of 40 per mailbox silently dropped the oldest.
+- `bill_scan_from` (settings table, no schema change) is where the next scan's listing starts, and
+  `bill_scan_read` holds the ids already read that the listing can still return.
+- A scan lists everything since that start, drops the ids already read, and classifies the 80
+  oldest of the rest in one call. A message is therefore read once, and every scan moves on.
+- When some are left, the start moves to two days before the last message read, otherwise to two
+  days before the scan began. It never moves back, and only a finished scan moves it. The two days
+  are for mail Gmail shows late; they cost no second reading.
+- Messages received at the same instant are told apart by id, so a cut between them skips none.
+- Gmail documents that `messages.list` returns newest first, but not by which time, so nothing
+  relies on it: all unread messages are fetched, five at a time, and ordered here by
+  `internalDate`. `after:` with seconds is documented.
 - A message Gmail fails to return fails the scan, so it is retried. One deleted since is passed over.
 - Mail with no verdict, one still open after its text was read, or a bill of his with no due date
-  or biller is named to him once. Nothing is tracked for it.
-- If no scan has finished for a day and a half, a failing scan tells him, at most once a day.
+  or biller is named to him. Nothing is tracked for it.
+- When scans have not finished for more than a day and a half, a failing one tells him, at most
+  once a day.
+
+Limit: more than 80 matching emails a day, every day, would leave the scan further and further
+behind. Production has about 25 a day. `more_waiting` in the log shows it.
 
 ## Duplicates
 
-- A bill on record for the same email thread or biller, with the same due date and currency and no
-  conflicting amount, is not created again, whatever its status. Before, a paid or ignored bill
-  without an amount could come back, because the unique index does not match empty amounts.
-- Payment-status lines and the list of unsettled mail are sent once per message
-  (`bill_scan_told`), however many scans read it.
+A scan never drops a bill of his without saying so. For a bill with the same biller, due date and
+currency as one on record:
 
-Limit: two different bills from one biller with the same due date and no amount count as one. That
-was already so for upcoming bills.
+| Amounts | What happens |
+|---|---|
+| Both known and different | A new bill. Its card names the other one and says to ignore the wrong one |
+| On record without an amount, now known, still upcoming | The bill is updated, and he is told |
+| The same, or either unknown otherwise | Nothing is added, and the email is named to him with the bill it matches |
+
+- The last row also covers paid and ignored bills, and mail in the same thread under another biller
+  name. Reminder mails for one bill look exactly like this, so they are not made into new bills.
+- Different amounts used to be dropped in `trackPayableBill` with only a log line. That is fixed
+  there, so a bill he asks for in chat gets the same treatment.
+- Two bills equal in biller, due date, amount and currency can't both be stored: the table has a
+  unique index on those. The second is named to him.
+- Skipping a cycle records the next one with the same amount. If the real bill differs, he now gets
+  both, with the note on the card, where before the real amount was dropped.
+
+## Messages
+
+- Bills, their reminders, the new position and the messages about them are saved in one
+  transaction. A scan that stops part-way leaves nothing behind and is done again.
+- The messages then go out through `postScheduledNotice`, the claim reminders already use. One that
+  never reached Telegram, or was rate limited, waits in `bill_scan_notices`. One that Telegram
+  confirmed, refused, or may have received is not sent again.
+- While one waits, the job counts as failed and is retried in its usual window, then by the next
+  day's scan. Mail already read is not classified again.
+- Before, a card that failed to send was lost: the bill was on record, so the retry kept quiet.
+
+Limit: a card whose delivery is in doubt is not repeated, by the same rule as every notice. The
+bill and its reminders are still there.
 
 ## Catch-up, proposed
 
@@ -74,8 +108,9 @@ Not run. Each step needs his go-ahead.
    command has not been tried.) It reads real mail and makes the scan's usual model calls, but uses an in-memory database and
    prints its messages instead of sending them. It does not know the bills on record, so it can show
    one that the real scan would skip. It covers the first 80 messages.
-3. Back up the database, then set `bill_scan_covered_until` to `<start>`. This is one settings row,
-   and it works before or after the first new scan.
+3. Back up the database, then set `bill_scan_from` to `<start>`. This is one settings row. Best
+   done before the first new scan. Later also works, but mail read in between may then be read
+   again; bills already recorded from it are named to him, not added twice.
 4. The next daily scans read on from there, 80 messages at a time. The log line `Bill scan position`
    shows how far they are and whether more is waiting. New mail waits until the backlog is read.
 

@@ -8,6 +8,7 @@ import {
   cancelPendingRemindersForBill,
   createBill,
   createReminder,
+  db,
   getBill,
   getBills,
   getRecentBills,
@@ -19,6 +20,8 @@ import {
   type BillRecord,
 } from "./db.js";
 import { findNearDuplicate } from "./dedupe.js";
+import { checkExecution } from "./execution_budget.js";
+import { noticeStillDue, postScheduledNotice } from "./telegram_notice.js";
 import { getGoogleAccount, loadGoogleAccounts, type GoogleAccountId } from "./google/auth.js";
 import { gmailClient, plainTextBody } from "./google/mail.js";
 import { completeBackground } from "./llm.js";
@@ -38,15 +41,17 @@ const SCAN_TERMS =
   '(bill OR invoice OR statement OR "due date" OR payment OR EMI OR subscription OR renewal OR premium OR insurance)';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-/** Every scan reads at least this far back; further when earlier scans did not finish. */
+/** Every scan lists at least this far back, for mail Gmail shows late. Mail already read is
+ *  known by its id, so listing it again costs no second reading. */
 const SCAN_OVERLAP_MS = 2 * DAY_MS;
-/** Most messages one scan reads, oldest first. The next scan carries on from there. */
+/** Most messages one scan reads, oldest first. The next scan carries on with the rest. */
 const MAX_SCAN_MESSAGES = 80;
-/** Mail received up to this instant (ISO) has been through a finished scan. */
-export const BILL_SCAN_COVERED_KEY = "bill_scan_covered_until";
-/** What he has already been told about, so a repeated scan does not say it twice. */
-const BILL_SCAN_TOLD_KEY = "bill_scan_told";
-const MAX_TOLD = 500;
+/** Where the next scan's listing starts (ISO). It only moves when a scan finishes. */
+export const BILL_SCAN_FROM_KEY = "bill_scan_from";
+/** Ids already read that the listing can still return. */
+const BILL_SCAN_READ_KEY = "bill_scan_read";
+/** Messages of finished scans that have not gone out yet. */
+const BILL_SCAN_NOTICES_KEY = "bill_scan_notices";
 
 class BillClassifierError extends SoftJobError {
   override name = "BillClassifierError";
@@ -177,32 +182,29 @@ function originalDate(headerValue: string, internalDate: string | null | undefin
   return Number.isFinite(received) && received > 0 ? new Date(received).toISOString() : "";
 }
 
-/** How far finished scans have read. The first time it is asked, two days back, and kept, so
- *  that a run of failed scans leaves the start where it was instead of moving it along. */
-function scanCoveredUntil(now: number): number {
-  const saved = Date.parse(getSetting(BILL_SCAN_COVERED_KEY) ?? "");
-  if (Number.isFinite(saved)) {
-    return Math.min(saved, now);
-  }
-  const start = now - SCAN_OVERLAP_MS;
-  setSetting(BILL_SCAN_COVERED_KEY, new Date(start).toISOString());
-  return start;
-}
-
-function toldAlready(): string[] {
+function savedList(key: string): unknown[] {
   try {
-    const parsed: unknown = JSON.parse(getSetting(BILL_SCAN_TOLD_KEY) ?? "[]");
-    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+    const parsed: unknown = JSON.parse(getSetting(key) ?? "[]");
+    return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
   }
 }
 
-function markTold(keys: readonly string[]): void {
-  setSetting(BILL_SCAN_TOLD_KEY, JSON.stringify([...toldAlready(), ...keys].slice(-MAX_TOLD)));
+/** Where this scan's listing starts. The first time, two days back, and kept, so that a run of
+ *  failed scans leaves the start where it was instead of moving it along. */
+function scanFrom(now: number): number {
+  const saved = Date.parse(getSetting(BILL_SCAN_FROM_KEY) ?? "");
+  if (Number.isFinite(saved)) {
+    return Math.min(saved, now);
+  }
+  const from = now - SCAN_OVERLAP_MS;
+  setSetting(BILL_SCAN_FROM_KEY, new Date(from).toISOString());
+  return from;
 }
 
-/** Every message id in the window, newest first as Gmail lists them. */
+const mailKey = (accountId: string, messageId: string): string => `${accountId}:${messageId}`;
+
 async function listMessageIds(gmail: gmail_v1.Gmail, accountId: string, query: string): Promise<string[]> {
   const ids: string[] = [];
   let pageToken: string | undefined;
@@ -216,72 +218,92 @@ async function listMessageIds(gmail: gmail_v1.Gmail, accountId: string, query: s
   return ids;
 }
 
-/**
- * The oldest messages received since `since`, up to MAX_SCAN_MESSAGES, and the instant up to
- * which they are complete: null when nothing was left out. A message that can't be read fails
- * the scan, so it is tried again, unless it is gone from the mailbox.
- */
-async function listBillCandidates(since: number): Promise<{ candidates: BillCandidate[]; completeUntil: number | null }> {
-  const query = `after:${Math.floor(since / 1000) - 1} ${SCAN_TERMS}`;
-  const candidates: BillCandidate[] = [];
-  // Where an account has more than one scan reads, the instant its messages are complete up to.
-  let bound = Infinity;
+/** One message's headers and snippet; undefined when it is gone from the mailbox. Any other
+ *  failure fails the scan, so the message is tried again. */
+async function readCandidate(gmail: gmail_v1.Gmail, accountId: string, id: string): Promise<BillCandidate | undefined> {
+  let response;
+  try {
+    response = await withGmailRetry("get message", () =>
+      gmail.users.messages.get({
+        userId: "me",
+        id,
+        format: "metadata",
+        metadataHeaders: ["Subject", "From", "To", "Cc", "Delivered-To", "Date"],
+      }),
+    );
+  } catch (error) {
+    const failure = error as { code?: unknown; status?: unknown } | null;
+    if (Number(failure?.code) !== 404 && failure?.status !== 404) {
+      throw error;
+    }
+    console.warn(`Bill scan: one message on ${accountId} is no longer there.`);
+    return undefined;
+  }
+  const threadId = response.data.threadId;
+  if (!threadId) {
+    return undefined;
+  }
+  const headers = response.data.payload?.headers;
+  return {
+    messageId: id,
+    threadId,
+    subject: header(headers, "Subject"),
+    snippet: stripSensitive(response.data.snippet ?? ""),
+    fromHeader: header(headers, "From"),
+    toHeader: header(headers, "To"),
+    ccHeader: header(headers, "Cc"),
+    deliveredTo: header(headers, "Delivered-To"),
+    sentByOwner: (response.data.labelIds ?? []).includes("SENT"),
+    account: accountId,
+    date: originalDate(header(headers, "Date"), response.data.internalDate),
+    receivedAt: Number(response.data.internalDate) || 0,
+  };
+}
+
+const PARALLEL_READS = 5;
+
+interface NewMail {
+  /** The oldest unread messages, up to MAX_SCAN_MESSAGES. */
+  candidates: BillCandidate[];
+  /** Every message the listing returned, read before or not. */
+  listed: Set<string>;
+  /** Unread messages are left for the next scan. */
+  leftOut: boolean;
+}
+
+/** Mail listed since `from` that no finished scan has read. All of it is fetched and put in
+ *  order here by receipt time, so nothing depends on the order Gmail lists it in. */
+async function listNewMail(from: number, read: ReadonlySet<string>): Promise<NewMail> {
+  const query = `after:${Math.floor(from / 1000) - 1} ${SCAN_TERMS}`;
+  const listed = new Set<string>();
+  const found: BillCandidate[] = [];
   for (const account of await loadGoogleAccounts()) {
     const gmail = gmailClient(account);
     const ids = await listMessageIds(gmail, account.id, query);
-    let lastRead = since;
-    for (const id of ids.slice(-MAX_SCAN_MESSAGES)) {
-      let response;
-      try {
-        response = await withGmailRetry("get message", () =>
-          gmail.users.messages.get({
-            userId: "me",
-            id,
-            format: "metadata",
-            metadataHeaders: ["Subject", "From", "To", "Cc", "Delivered-To", "Date"],
-          }),
-        );
-      } catch (error) {
-        const failure = error as { code?: unknown; status?: unknown } | null;
-        if (Number(failure?.code) !== 404 && failure?.status !== 404) {
-          throw error;
-        }
-        console.warn(`Bill scan: one message on ${account.id} is no longer there.`);
-        continue;
-      }
-      const threadId = response.data.threadId;
-      if (!threadId) {
-        continue;
-      }
-      const receivedAt = Number(response.data.internalDate) || since;
-      lastRead = Math.max(lastRead, receivedAt);
-      candidates.push({
-        messageId: id,
-        threadId,
-        subject: header(response.data.payload?.headers, "Subject"),
-        snippet: stripSensitive(response.data.snippet ?? ""),
-        fromHeader: header(response.data.payload?.headers, "From"),
-        toHeader: header(response.data.payload?.headers, "To"),
-        ccHeader: header(response.data.payload?.headers, "Cc"),
-        deliveredTo: header(response.data.payload?.headers, "Delivered-To"),
-        sentByOwner: (response.data.labelIds ?? []).includes("SENT"),
-        account: account.id,
-        date: originalDate(header(response.data.payload?.headers, "Date"), response.data.internalDate),
-        receivedAt,
-      });
-    }
-    if (ids.length > MAX_SCAN_MESSAGES) {
-      bound = Math.min(bound, lastRead);
+    ids.forEach((id) => listed.add(mailKey(account.id, id)));
+    const unread = ids.filter((id) => !read.has(mailKey(account.id, id)));
+    for (let start = 0; start < unread.length; start += PARALLEL_READS) {
+      const part = await Promise.all(
+        unread.slice(start, start + PARALLEL_READS).map((id) => readCandidate(gmail, account.id, id)),
+      );
+      found.push(...part.filter((item): item is BillCandidate => item !== undefined));
     }
   }
-  const complete = candidates
-    .filter((candidate) => candidate.receivedAt <= bound)
-    .sort((left, right) => left.receivedAt - right.receivedAt);
-  const taken = complete.slice(0, MAX_SCAN_MESSAGES);
-  if (complete.length > taken.length) {
-    bound = taken.at(-1)!.receivedAt;
-  }
-  return { candidates: taken, completeUntil: Number.isFinite(bound) ? bound : null };
+  found.sort((left, right) => left.receivedAt - right.receivedAt);
+  const candidates = found.slice(0, MAX_SCAN_MESSAGES);
+  return { candidates, listed, leftOut: found.length > candidates.length };
+}
+
+/** Records what was read. The start moves up to the last message read when some are left, and
+ *  those are told apart by id, so messages received at the same instant are not skipped. */
+function savePosition(from: number, read: ReadonlySet<string>, mail: NewMail, startedAt: number): void {
+  const reached = mail.leftOut ? mail.candidates.at(-1)!.receivedAt : startedAt;
+  const next = new Date(Math.max(from, reached - SCAN_OVERLAP_MS)).toISOString();
+  const ids = new Set([...read].filter((key) => mail.listed.has(key)));
+  mail.candidates.forEach((candidate) => ids.add(mailKey(candidate.account, candidate.messageId)));
+  setSetting(BILL_SCAN_FROM_KEY, next);
+  setSetting(BILL_SCAN_READ_KEY, JSON.stringify([...ids]));
+  console.log(`Bill scan position: from=${next}, read=${mail.candidates.length}, more_waiting=${mail.leftOut}`);
 }
 
 const MAX_CONTENT_READS = 12;
@@ -520,11 +542,21 @@ function formatBillLine(bill: BillRecord): string {
   return `${bill.biller} — ${amount} — due ${bill.due_date}`;
 }
 
-async function notifyNewBill(api: Api, bill: BillRecord, reason?: string): Promise<void> {
+/** One message of a scan. It is saved with the scan's results and posted afterwards. */
+interface ScanNotice {
+  /** Its identity in telegram_notices, which decides whether it may go out again. */
+  key: string;
+  text: string;
+  /** The bill whose Paid and Ignore buttons it carries. Not posted once that bill is settled. */
+  billId?: number;
+}
+
+function newBillNotice(bill: BillRecord, reason?: string, conflictsWith?: BillRecord): ScanNotice {
   const why = reason ? `\nWhy it is yours: ${reason}` : "";
-  await api.sendMessage(config.ownerTelegramId, `New bill\n\n${formatBillLine(bill)}${why}`, {
-    reply_markup: billKeyboard(bill.id),
-  });
+  const conflict = conflictsWith
+    ? `\n\nAnother bill with the same date but a different amount is on record: ${formatBillLine(conflictsWith)}. If they are the same bill, tap Ignore on the wrong one.`
+    : "";
+  return { key: `bill:new:${bill.id}`, text: `New bill\n\n${formatBillLine(bill)}${why}${conflict}`, billId: bill.id };
 }
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
@@ -580,38 +612,33 @@ export function detectDuplicateBill(input: {
   return match?.record ?? null;
 }
 
-/** Match payable bills by canonical biller + due_date + currency (not amount). */
-export function findMatchingPayableBill(input: {
+/** Upcoming bills with the same canonical biller, due date and currency, whatever the amount. */
+function matchingPayableBills(input: {
   biller: string;
   currency: string;
   dueDate: string;
-}): BillRecord | null {
+}): BillRecord[] {
   const currency = input.currency.trim().toUpperCase();
-  const dueDate = input.dueDate;
-  const upcoming = getBills().filter((row) => row.status === "upcoming");
-  for (const row of upcoming) {
-    if (row.due_date !== dueDate) {
-      continue;
-    }
-    if (row.currency.trim().toUpperCase() !== currency) {
-      continue;
-    }
-    if (billersMatch(row.biller, input.biller)) {
-      return row;
-    }
-  }
-  return null;
+  return getBills().filter(
+    (row) =>
+      row.status === "upcoming" &&
+      row.due_date === input.dueDate &&
+      row.currency.trim().toUpperCase() === currency &&
+      billersMatch(row.biller, input.biller),
+  );
 }
 
 export type TrackBillResult =
-  | { action: "created"; bill: BillRecord }
+  /** conflictsWith: a bill like it, for a different amount, that it was kept apart from. */
+  | { action: "created"; bill: BillRecord; conflictsWith?: BillRecord }
   | { action: "updated"; bill: BillRecord }
   | { action: "kept"; bill: BillRecord }
   | { action: "skipped" };
 
 /**
  * Insert or merge a genuine invoice. Canonical biller + due_date + currency
- * match updates an amount-unknown row; already-amounted rows are kept.
+ * match updates an amount-unknown row; a row with the same amount is kept. Two
+ * different known amounts are two bills.
  */
 export function trackPayableBill(input: {
   biller: string;
@@ -623,11 +650,11 @@ export function trackPayableBill(input: {
 }): TrackBillResult {
   const biller = canonicalBiller(input.biller);
   const currency = input.currency.trim().toUpperCase() || "INR";
-  const existing = findMatchingPayableBill({
-    biller,
-    currency,
-    dueDate: input.dueDate,
-  });
+  const alike = matchingPayableBills({ biller, currency, dueDate: input.dueDate });
+  const existing =
+    input.amount === null
+      ? alike[0]
+      : (alike.find((row) => row.amount === input.amount) ?? alike.find((row) => row.amount === null));
   if (existing) {
     if (
       existing.amount === null &&
@@ -662,18 +689,19 @@ export function trackPayableBill(input: {
     input.dueDate,
     input.threadId,
     input.snippet,
-    soft?.id ?? null,
+    soft?.id ?? alike[0]?.id ?? null,
   );
   if (!bill) {
     return { action: "skipped" };
   }
-  return { action: "created", bill };
+  return { action: "created", bill, ...(alike[0] ? { conflictsWith: alike[0] } : {}) };
 }
 
 /**
- * A bill already on record for the same mail or biller, due date and currency, whatever became
- * of it. Mail is read by more than one scan, and trackPayableBill looks only at upcoming bills,
- * so without this a bill he paid or ignored would come back as new.
+ * A bill on record that this mail may be about again: the same due date and currency, the same
+ * biller or thread, and no conflicting amount. trackPayableBill looks only at upcoming bills by
+ * biller, so without this a bill he paid or ignored would come back as new from a reminder mail.
+ * It can also be a separate bill, so the scan names it to him instead of dropping it.
  */
 function billOnRecord(input: {
   biller: string;
@@ -683,8 +711,8 @@ function billOnRecord(input: {
   threadId: string;
 }): BillRecord | undefined {
   const currency = input.currency.trim().toUpperCase() || "INR";
-  if (findMatchingPayableBill({ biller: input.biller, currency, dueDate: input.dueDate })) {
-    return undefined; // trackPayableBill keeps or completes it.
+  if (matchingPayableBills({ biller: input.biller, currency, dueDate: input.dueDate }).length > 0) {
+    return undefined; // trackPayableBill decides.
   }
   return getBills().find(
     (row) =>
@@ -735,92 +763,155 @@ export async function handleBillDuplicateCallback(
   await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
 }
 
-/** The payment-status line for a message, once however many scans read it. */
-async function sendStatusFyi(api: Api, candidate: BillCandidate): Promise<boolean> {
-  if (toldAlready().includes(candidate.messageId)) {
-    return false;
-  }
-  await api.sendMessage(
-    config.ownerTelegramId,
-    paymentStatusFyiLine({ subject: candidate.subject, fromHeader: candidate.fromHeader }),
-  );
-  markTold([candidate.messageId]);
-  return true;
+const MAIL_PER_NOTICE = 20;
+
+/** One line of a notice that names mail the scan added nothing for. */
+interface NamedMail {
+  candidate: BillCandidate;
+  note?: string;
 }
 
-const UNSETTLED_PER_MESSAGE = 20;
-
-/** Mail the scan could neither track nor rule out, named to him once instead of dropped. */
-async function tellUnsettled(api: Api, unsettled: readonly BillCandidate[]): Promise<void> {
-  const told = new Set(toldAlready());
-  const fresh = unsettled.filter(
-    (candidate) =>
-      !told.has(candidate.messageId) &&
+/** Mail the scan added nothing for, named to him instead of dropped. */
+function mailNotices(kind: string, heading: string, items: readonly NamedMail[]): ScanNotice[] {
+  const named = items.filter(
+    ({ candidate }) =>
       !emailSourceIsIgnored({ fromHeader: candidate.fromHeader, subject: candidate.subject, tag: "personal" }),
   );
-  for (let start = 0; start < fresh.length; start += UNSETTLED_PER_MESSAGE) {
-    const part = fresh.slice(start, start + UNSETTLED_PER_MESSAGE);
+  const notices: ScanNotice[] = [];
+  for (let start = 0; start < named.length; start += MAIL_PER_NOTICE) {
+    const part = named.slice(start, start + MAIL_PER_NOTICE);
     const lines = part.map(
-      (candidate) => `• ${candidate.subject.slice(0, 80) || "(no subject)"} (${candidate.fromHeader.slice(0, 60)})`,
+      ({ candidate, note }) =>
+        `• ${candidate.subject.slice(0, 80) || "(no subject)"} (${candidate.fromHeader.slice(0, 60)})${note ? `: ${note.slice(0, 90)}` : ""}`,
     );
-    await api.sendMessage(
-      config.ownerTelegramId,
-      `The bill scan couldn't settle whether these emails are bills for you to pay, or when they are due. Nothing was added for them:\n\n${lines.join("\n")}`,
-    );
-    markTold(part.map((candidate) => candidate.messageId));
+    const first = part[0]!.candidate;
+    notices.push({
+      key: `bill-scan:${kind}:${mailKey(first.account, first.messageId)}`,
+      text: `${heading}\n\n${lines.join("\n")}`,
+    });
   }
+  return notices;
 }
 
-/** Longer than this without a finished scan means a whole daily scan was missed. */
-const BEHIND_MS = 1.5 * DAY_MS;
+function statusNotice(candidate: BillCandidate): ScanNotice {
+  return {
+    key: `bill-scan:status:${mailKey(candidate.account, candidate.messageId)}`,
+    text: paymentStatusFyiLine({ subject: candidate.subject, fromHeader: candidate.fromHeader }),
+  };
+}
+
+function waitingNotices(): ScanNotice[] {
+  return savedList(BILL_SCAN_NOTICES_KEY).filter(
+    (item): item is ScanNotice =>
+      typeof (item as ScanNotice | null)?.key === "string" && typeof (item as ScanNotice).text === "string",
+  );
+}
+
+/**
+ * Posts the messages finished scans left, through the same claim reminders use
+ * (telegram_notice.ts): one that never reached Telegram stays waiting, one Telegram confirmed
+ * or may have received is never sent again. Returns how many still wait.
+ */
+async function deliverNotices(api: Api): Promise<number> {
+  const queue = waitingNotices();
+  const left: ScanNotice[] = [];
+  while (queue.length > 0) {
+    const notice = queue.shift()!;
+    const bill = notice.billId === undefined ? undefined : getBill(notice.billId);
+    if (notice.billId === undefined || (bill?.status === "upcoming" && !billIsIgnored(bill))) {
+      let posted = false;
+      try {
+        posted = Boolean(
+          await postScheduledNotice(notice.key, () =>
+            api.sendMessage(
+              config.ownerTelegramId,
+              notice.text,
+              bill ? { reply_markup: billKeyboard(bill.id) } : undefined,
+            ),
+          ),
+        );
+      } catch (error) {
+        console.warn(`Bill scan notice ${notice.key}: not confirmed (${error instanceof Error ? error.name : "UnknownError"})`);
+      }
+      if (!posted) {
+        if (noticeStillDue(notice.key)) {
+          left.push(notice);
+        } else {
+          console.warn(`Bill scan notice ${notice.key}: delivery unconfirmed or refused; not sent again.`);
+        }
+      }
+    }
+    setSetting(BILL_SCAN_NOTICES_KEY, JSON.stringify([...left, ...queue]));
+  }
+  return left.length;
+}
+
+/** A listing start older than this means a whole daily scan was missed. */
+const BEHIND_MS = SCAN_OVERLAP_MS + 1.5 * DAY_MS;
 
 /** Says, at most once a day, that mail is going unchecked and from when. */
-async function tellBehind(api: Api, coveredUntil: number, now: number): Promise<void> {
-  const key = `behind:${new Date(now).toLocaleDateString("en-CA", { timeZone: TIME_ZONE })}`;
-  if (now - coveredUntil < BEHIND_MS || toldAlready().includes(key)) {
+async function tellBehind(api: Api, from: number, now: number): Promise<void> {
+  if (now - from < BEHIND_MS) {
     return;
   }
-  const since = new Date(coveredUntil).toLocaleString("en-IN", { timeZone: TIME_ZONE, dateStyle: "medium", timeStyle: "short" });
+  const since = new Date(from).toLocaleString("en-IN", { timeZone: TIME_ZONE, dateStyle: "medium", timeStyle: "short" });
+  const day = new Date(now).toLocaleDateString("en-CA", { timeZone: TIME_ZONE });
   try {
-    await api.sendMessage(
-      config.ownerTelegramId,
-      `The bill scan isn't working. Mail since ${since} hasn't been checked for bills. The next scan that works starts from there.`,
+    await postScheduledNotice(`bill-scan:behind:${day}`, () =>
+      api.sendMessage(
+        config.ownerTelegramId,
+        `The bill scan isn't working. Bills in mail since ${since} may be missing. The next scan that works starts from there.`,
+      ),
     );
-    markTold([key]);
   } catch (error) {
     console.warn(`Bill scan: could not send the behind notice (${error instanceof Error ? error.name : "UnknownError"}).`);
   }
 }
 
 /**
- * Reads the mail since the last finished scan, and always the last two days. The position moves
- * only when a scan finishes, so mail from a failed or missed scan is read by the next one.
+ * Reads the mail no finished scan has read. Its bills, their reminders, the messages about them
+ * and the new position are saved together, or none are, so a scan that stops part-way is simply
+ * done again. The messages go out after that; one still waiting makes the job try again, which
+ * does not read the same mail twice.
  */
 export async function runBillScan(api: Api): Promise<void> {
   const startedAt = Date.now();
-  const coveredUntil = scanCoveredUntil(startedAt);
+  const from = scanFrom(startedAt);
+  const read = new Set(savedList(BILL_SCAN_READ_KEY).filter((key): key is string => typeof key === "string"));
+  let failure: unknown;
   try {
-    const completeUntil = await scanBills(api, Math.min(coveredUntil, startedAt - SCAN_OVERLAP_MS));
-    const reached = Math.max(coveredUntil, completeUntil ?? startedAt);
-    setSetting(BILL_SCAN_COVERED_KEY, new Date(reached).toISOString());
-    console.log(`Bill scan position: covered_until=${new Date(reached).toISOString()}, more_waiting=${completeUntil !== null}`);
+    const mail = await listNewMail(from, read);
+    const record = await scanBills(mail.candidates);
+    checkExecution();
+    db.transaction(() => {
+      const notices = record();
+      savePosition(from, read, mail, startedAt);
+      setSetting(BILL_SCAN_NOTICES_KEY, JSON.stringify([...waitingNotices(), ...notices]));
+    }).immediate();
   } catch (error) {
-    await tellBehind(api, coveredUntil, startedAt);
-    throw error;
+    failure = error;
+    await tellBehind(api, from, startedAt);
+  }
+  const waiting = await deliverNotices(api);
+  if (failure !== undefined) {
+    throw failure;
+  }
+  if (waiting > 0) {
+    throw new SoftJobError(`${waiting} bill scan message(s) still to be sent`);
   }
 }
 
-/** One scan of the mail since `since`. Returns the instant it is complete up to, null for now. */
-async function scanBills(api: Api, since: number): Promise<number | null> {
-  const { candidates, completeUntil } = await listBillCandidates(since);
+/** Classifies the mail and changes nothing. Returns the step that records the outcome and gives
+ *  the messages to send. */
+async function scanBills(candidates: BillCandidate[]): Promise<() => ScanNotice[]> {
   if (candidates.length === 0) {
     console.log("Bill scan complete: candidates=0, tracked=0");
-    return completeUntil;
+    return () => [];
   }
+  const notices: ScanNotice[] = [];
   // Amount-first: deterministic extract with an amount is always an invoice.
   // Status patterns apply only to amountless mail (actionable FYI vs noise).
-  const direct: Array<{ candidate: BillCandidate; biller: string;
-    amount: number; currency: string; dueDate: string }> = [];
+  const direct: ParsedBill[] = [];
   const needsLlm: BillCandidate[] = [];
   let skippedStatus = 0;
   let actionableFyi = 0;
@@ -869,9 +960,8 @@ async function scanBills(api: Api, since: number): Promise<number | null> {
       console.log(
         `Bill scan: skip=payment_status_actionable message=${candidate.messageId}`,
       );
-      if (await sendStatusFyi(api, candidate)) {
-        actionableFyi += 1;
-      }
+      actionableFyi += 1;
+      notices.push(statusNotice(candidate));
       continue;
     }
     needsLlm.push(candidate);
@@ -917,13 +1007,35 @@ async function scanBills(api: Api, since: number): Promise<number | null> {
     }
   }
   console.log(`Bill scan content: open=${open.length}, read=${reread.length}`);
-  let notOwed = 0;
+  return () => recordVerdicts(direct, needsLlm, verdicts, notices, skippedStatus, actionableFyi);
+}
 
+/** A candidate whose biller, amount and due date were read without the model. */
+interface ParsedBill {
+  candidate: BillCandidate;
+  biller: string;
+  amount: number;
+  currency: string;
+  dueDate: string;
+}
+
+/** Tracks what the verdicts establish and adds to `notices` what he is to be told. It awaits
+ *  nothing, so it runs inside the transaction that also saves the scan's position. */
+function recordVerdicts(
+  direct: readonly ParsedBill[],
+  needsLlm: readonly BillCandidate[],
+  verdicts: ReadonlyMap<BillCandidate, BillClassification>,
+  notices: ScanNotice[],
+  skippedStatus: number,
+  actionableFyi: number,
+): ScanNotice[] {
+  let notOwed = 0;
   let tracked = 0;
-  const unsettled: BillCandidate[] = [];
+  const unsettled: NamedMail[] = [];
+  const onRecord: NamedMail[] = [];
   for (const item of direct) {
     if (verdictIsOpen(verdicts.get(item.candidate))) {
-      unsettled.push(item.candidate);
+      unsettled.push({ candidate: item.candidate });
     }
     const verdict = verdicts.get(item.candidate);
     const reason = verdict ? ownerPaymentReason(verdict) : null;
@@ -942,37 +1054,14 @@ async function scanBills(api: Api, since: number): Promise<number | null> {
       threadId: item.candidate.threadId,
       snippet: item.candidate.snippet,
     };
-    const onRecord = billOnRecord(bill);
-    if (onRecord) {
-      console.log(`Bill ${onRecord.id}: already on record (${onRecord.status})`);
-      continue;
-    }
-    const result = trackPayableBill(bill);
-    if (result.action === "skipped") {
-      continue;
-    }
-    if (result.action === "created" || result.action === "updated") {
-      const surfaced = await surfaceTrackedBill(
-        api,
-        result.bill,
-        result.action,
-        item.candidate.fromHeader,
-        item.candidate.subject,
-        reason,
-      );
-      if (surfaced) {
-        tracked += 1;
-      }
-      continue;
-    }
-    console.log(`Bill ${result.bill.id}: kept existing (deterministic)`);
+    tracked += recordBill(bill, item.candidate, reason, notices, onRecord);
   }
 
   if (needsLlm.length > 0) {
     for (const candidate of needsLlm) {
       const item = verdicts.get(candidate);
       if (verdictIsOpen(item)) {
-        unsettled.push(candidate);
+        unsettled.push({ candidate });
       }
       if (!item) {
         continue;
@@ -992,7 +1081,7 @@ async function scanBills(api: Api, since: number): Promise<number | null> {
         !/^\d{4}-\d{2}-\d{2}$/.test(item.due_date)
       ) {
         if (item.is_bill) {
-          unsettled.push(candidate); // His to pay, but the mail gives no biller or due date.
+          unsettled.push({ candidate }); // His to pay, but the mail gives no biller or due date.
         }
         continue;
       }
@@ -1030,9 +1119,8 @@ async function scanBills(api: Api, since: number): Promise<number | null> {
         console.log(
           `Bill scan: skip=payment_status_actionable message=${candidate.messageId}`,
         );
-        if (await sendStatusFyi(api, candidate)) {
-          actionableFyi += 1;
-        }
+        actionableFyi += 1;
+        notices.push(statusNotice(candidate));
         continue;
       }
       const currency =
@@ -1045,71 +1133,64 @@ async function scanBills(api: Api, since: number): Promise<number | null> {
         threadId: candidate.threadId,
         snippet: candidate.snippet,
       };
-      const onRecord = billOnRecord(bill);
-      if (onRecord) {
-        console.log(`Bill ${onRecord.id}: already on record (${onRecord.status})`);
-        continue;
-      }
-      const result = trackPayableBill(bill);
-      if (result.action === "skipped") {
-        continue;
-      }
-      if (result.action === "created" || result.action === "updated") {
-        const surfaced = await surfaceTrackedBill(
-          api,
-          result.bill,
-          result.action,
-          candidate.fromHeader,
-          candidate.subject,
-          reason ?? undefined,
-        );
-        if (surfaced) {
-          tracked += 1;
-        }
-        continue;
-      }
-      console.log(`Bill ${result.bill.id}: kept existing (llm)`);
+      tracked += recordBill(bill, candidate, reason ?? undefined, notices, onRecord);
     }
   }
 
-  await tellUnsettled(api, unsettled);
-  console.log(
-    `Bill scan complete: candidates=${candidates.length}, tracked=${tracked}, skipped_status=${skippedStatus}, actionable_fyi=${actionableFyi}, not_owner_payable=${notOwed}, unsettled=${unsettled.length}`,
+  notices.push(
+    ...mailNotices(
+      "unsettled",
+      "The bill scan couldn't settle whether these emails are bills for you to pay, or when they are due. Nothing was added for them:",
+      unsettled,
+    ),
+    ...mailNotices(
+      "on-record",
+      "These emails look like bills already on record, so nothing was added for them. Please check that none is a separate bill:",
+      onRecord,
+    ),
   );
-  return completeUntil;
+  console.log(
+    `Bill scan complete: classified=${direct.length + needsLlm.length}, tracked=${tracked}, skipped_status=${skippedStatus}, actionable_fyi=${actionableFyi}, not_owner_payable=${notOwed}, unsettled=${unsettled.length}, on_record=${onRecord.length}`,
+  );
+  return notices;
 }
 
-async function surfaceTrackedBill(
-  api: Api,
-  bill: BillRecord,
-  action: "created" | "updated",
-  fromHeader?: string,
-  subject?: string,
-  reason?: string,
-): Promise<boolean> {
+/** Tracks one bill he owes, or adds its mail to `onRecord` when a bill it may be about is there.
+ *  Returns 1 when he is told of a new or updated bill. */
+function recordBill(
+  input: Parameters<typeof trackPayableBill>[0],
+  candidate: BillCandidate,
+  reason: string | undefined,
+  notices: ScanNotice[],
+  onRecord: NamedMail[],
+): number {
+  const recorded = billOnRecord(input);
+  const result: TrackBillResult = recorded ? { action: "kept", bill: recorded } : trackPayableBill(input);
+  if (result.action === "kept" || result.action === "skipped") {
+    console.log(`Bill scan: on record message=${candidate.messageId} bill=${result.action === "kept" ? result.bill.id : "same details"}`);
+    onRecord.push({ candidate, ...(result.action === "kept" ? { note: `${formatBillLine(result.bill)}, ${result.bill.status}` } : {}) });
+    return 0;
+  }
+  const { bill, action } = result;
   if (
     billIsIgnored(bill) ||
-    emailSourceIsIgnored({
-      fromHeader,
-      subject,
-      tag: "personal",
-    })
+    emailSourceIsIgnored({ fromHeader: candidate.fromHeader, subject: candidate.subject, tag: "personal" })
   ) {
     console.log(`Bill ${bill.id}: suppressed by ignore rule (${action})`);
-    return false;
+    return 0;
   }
   if (action === "created") {
     console.log(`Bill ${bill.id}: status -> upcoming`);
     scheduleBillReminders(bill, reason);
-    await notifyNewBill(api, bill, reason);
-    return true;
+    notices.push(newBillNotice(bill, reason, result.conflictsWith));
+    return 1;
   }
   console.log(`Bill ${bill.id}: merged amount=${bill.amount}`);
-  await api.sendMessage(
-    config.ownerTelegramId,
-    `Bill updated\n\n${formatBillLine(bill)}`,
-  );
-  return true;
+  notices.push({
+    key: `bill:updated:${bill.id}:${mailKey(candidate.account, candidate.messageId)}`,
+    text: `Bill updated\n\n${formatBillLine(bill)}`,
+  });
+  return 1;
 }
 
 function formatAmountForReminder(bill: BillRecord): string {
