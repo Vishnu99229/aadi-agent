@@ -406,6 +406,12 @@ export function billIsIgnored(bill: BillRecord, now = new Date()): boolean {
   return isIgnored(billSubject(bill), now);
 }
 
+/** Every active rule covering this bill, by the same test as billIsIgnored. */
+export function billIgnoreRules(bill: BillRecord, now = new Date()): IgnoreRuleRecord[] {
+  const prepared = prepareSubject(billSubject(bill));
+  return activeRules(now).filter((rule) => ruleCoversSubject(rule, prepared));
+}
+
 export function taskIsIgnored(task: TaskRecord, now = new Date()): boolean {
   return isIgnored(taskSubject(task), now);
 }

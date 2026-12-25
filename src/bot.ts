@@ -88,7 +88,7 @@ import {
   setSetting,
   type LeadCall,
 } from "./db.js";
-import { handler as listBills } from "./tools/list_bills.js";
+import { billList, type ListedBill } from "./tools/list_bills.js";
 import { handler as listTasks } from "./tools/list_tasks.js";
 import {
   handleBillCallback,
@@ -602,36 +602,21 @@ export async function refreshReplyKeyboardOnce(api: Api): Promise<boolean> {
   return true;
 }
 
-function formatBills(raw: string, heading: string): string {
-  if (raw === "No matching bills.") {
+function formatBills(rows: readonly ListedBill[], heading: string): string {
+  if (rows.length === 0) {
     return `${heading}\nNone`;
   }
-  try {
-    const rows = JSON.parse(raw) as Array<{
-      id: number;
-      biller: string;
-      amount: number | null;
-      currency: string;
-      due_date: string;
-      status: string;
-    }>;
-    if (!Array.isArray(rows) || rows.length === 0) {
-      return `${heading}\nNone`;
-    }
-    const lines = rows.map((row) => {
-      const amount =
-        row.amount === null ? "amount unknown" : `${row.currency} ${row.amount}`;
-      return `#${row.id} ${row.biller} — ${amount} — due ${row.due_date}`;
-    });
-    return `${heading}\n${lines.join("\n")}`;
-  } catch {
-    return `${heading}\nNone`;
-  }
+  const lines = rows.map((row) => {
+    const amount =
+      row.amount === null ? "amount unknown" : `${row.currency} ${row.amount}`;
+    return `#${row.id} ${row.biller} — ${amount} — due ${row.due_date}`;
+  });
+  return `${heading}\n${lines.join("\n")}`;
 }
 
 async function sendUpcomingBills(ctx: Context): Promise<void> {
-  const upcoming = formatBills(listBills({ filter: "upcoming" }), "Upcoming");
-  const overdue = formatBills(listBills({ filter: "overdue" }), "Overdue");
+  const upcoming = formatBills(billList("upcoming").bills, "Upcoming");
+  const overdue = formatBills(billList("overdue").bills, "Overdue");
   await sendPlainText(ctx, `${upcoming}\n\n${overdue}`);
 }
 

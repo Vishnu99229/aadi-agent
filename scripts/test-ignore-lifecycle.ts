@@ -726,8 +726,12 @@ function remindersOf(billId: number): number {
   assert.equal(getBill(bill.id)!.status, "ignored", "Resume does not undo the skip");
   assert.equal(getBill(bill.id)!.status_reason, "skip_cycle");
   assert.equal(remindersOf(bill.id), before, "no reminders rebuilt for a skipped cycle");
-  const listed = JSON.parse(listBills({ filter: "all" })) as Array<{ id: number; status: string }>;
-  assert.equal(listed.find((row) => row.id === bill.id)?.status, "ignored", "reports keep the skip");
+  const listed = JSON.parse(listBills({ filter: "all" })) as {
+    bills: Array<{ id: number; effective_status: string; stored_status: string }>;
+  };
+  const skipped = listed.bills.find((row) => row.id === bill.id);
+  assert.equal(skipped?.effective_status, "ignored", "reports keep the skip");
+  assert.equal(skipped?.stored_status, "ignored");
   const next = getBills().find(
     (row) => row.biller === "Skipcheck Fibre" && row.due_date === "2027-01-12",
   );
