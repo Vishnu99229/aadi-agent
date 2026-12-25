@@ -145,11 +145,11 @@ function asTasks(content: string): ReferentEntity[] {
 export function entitiesFromToolResult(tool: string, content: string): ReferentEntity[] {
   if (tool === "list_bills") {
     try {
-      const parsed = JSON.parse(content) as unknown;
-      if (!Array.isArray(parsed)) {
+      const { bills } = JSON.parse(content) as { bills?: unknown };
+      if (!Array.isArray(bills)) {
         return [];
       }
-      return parsed.map(asBill).filter((item): item is ReferentEntity => item !== undefined);
+      return bills.map(asBill).filter((item): item is ReferentEntity => item !== undefined);
     } catch {
       return [];
     }

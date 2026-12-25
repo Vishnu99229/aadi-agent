@@ -90,10 +90,10 @@ function testBillDedupeAndTools(): void {
   assert(first !== undefined, "bill created");
   assert(dup === undefined, "duplicate bill rejected");
   const listed = JSON.parse(listBills({ filter: "upcoming" })) as {
-    id: number;
-  }[];
+    bills: { id: number }[];
+  };
   assert(
-    listed.some((row) => row.id === first!.id),
+    listed.bills.some((row) => row.id === first!.id),
     "list_bills upcoming includes bill",
   );
   const paid = JSON.parse(markBillPaid({ id: first!.id })) as {
