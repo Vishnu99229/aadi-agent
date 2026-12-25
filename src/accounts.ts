@@ -33,6 +33,7 @@ import {
   type OpenItemLine,
   type WrapUpBits,
 } from "./account_logic.js";
+import { redactEmailCodes } from "./otp_redaction.js";
 
 function header(
   headers: Array<{ name?: string | null; value?: string | null }> | undefined,
@@ -205,7 +206,7 @@ async function workEmailInteractions(
       kind: "email",
       date,
       dateMs: Number.isFinite(dateMs) ? dateMs : 0,
-      text: subject || "(no subject)",
+      text: redactEmailCodes(subject) || "(no subject)",
     });
     if (threads.size >= 3) {
       break;

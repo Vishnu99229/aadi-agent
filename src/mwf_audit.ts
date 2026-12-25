@@ -8,6 +8,7 @@ import { plainTextBody } from "./google/mail.js";
 import { completeBackground } from "./llm.js";
 import { splitTelegramText } from "./approvals.js";
 import { workGmail } from "./sequences.js";
+import { redactEmailCodes } from "./otp_redaction.js";
 
 const LOOKBACK_DAYS = 3;
 const MAX_EMAILS = 12;
@@ -65,8 +66,8 @@ async function recentMail(): Promise<string> {
     });
     const from = messageHeader(data, "From");
     const subject = messageHeader(data, "Subject") || "(no subject)";
-    const body = data.payload ? plainTextBody(data.payload) : data.snippet ?? "";
-    lines.push(`From: ${from}\nSubject: ${subject}\n${clip(body)}`);
+    const body = redactEmailCodes(data.payload ? plainTextBody(data.payload) : data.snippet ?? "", subject);
+    lines.push(`From: ${from}\nSubject: ${redactEmailCodes(subject)}\n${clip(body)}`);
   }
   return lines.join("\n---\n") || "(none)";
 }

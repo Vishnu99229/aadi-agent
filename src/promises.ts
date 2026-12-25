@@ -32,6 +32,7 @@ import {
 import { gmailClient } from "./google/mail.js";
 import { completeBackground } from "./llm.js";
 import { taskIsIgnored } from "./ignore.js";
+import { redactEmailCodes } from "./otp_redaction.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 const DAY_MS = 24 * 60 * 60 * 1_000;
@@ -167,16 +168,16 @@ function candidateFromMessage(
   const sentTime = messageTime(message);
   if (!threadId || !messageId || sentTime === 0) return undefined;
   const rawBody = extractPlainBody(message.payload);
-  const body = stripQuotedReply(rawBody);
+  const subject = header(message.payload?.headers, "Subject").trim();
+  const body = redactEmailCodes(stripQuotedReply(rawBody), subject);
   return {
     threadId,
     messageId,
     recipient: header(message.payload?.headers, "To").trim(),
     cc: header(message.payload?.headers, "Cc").trim(),
-    subject:
-      header(message.payload?.headers, "Subject").trim() || "(no subject)",
+    subject: redactEmailCodes(subject) || "(no subject)",
     sentAt: new Date(sentTime).toISOString(),
-    snippet: message.snippet?.trim() ?? "",
+    snippet: redactEmailCodes(message.snippet?.trim() ?? "", subject),
     body,
   };
 }

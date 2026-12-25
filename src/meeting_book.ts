@@ -89,6 +89,7 @@ import {
   type AutoBookGateInput,
   type SchedulingSendGateInput,
 } from "./security/auto_book.js";
+import { redactEmailCodes } from "./otp_redaction.js";
 
 export interface MeetingTestHooks {
   detect?: (input: {
@@ -190,6 +191,11 @@ function collectPlain(part: gmail_v1.Schema$MessagePart | undefined): string {
     return decodeBody(part.body.data);
   }
   return (part.parts ?? []).map((child) => collectPlain(child)).filter(Boolean).join("\n");
+}
+
+/** A message's plain text without one-time codes: all its text that a model or an alert is given. */
+function mailText(message: gmail_v1.Schema$Message): string {
+  return redactEmailCodes(collectPlain(message.payload), messageHeader(message, "Subject"));
 }
 
 export function parseAddressList(value: string): string[] {
@@ -1227,11 +1233,11 @@ async function processReplyOnProposal(input: {
       api: input.api,
       proposal: input.proposal,
       reason: "new_cc",
-      snippetText: collectPlain(input.message.payload),
+      snippetText: mailText(input.message),
     });
     return;
   }
-  const body = collectPlain(input.message.payload);
+  const body = mailText(input.message);
   const mapping = await (testHooks.mapReply ?? mapReplyToSlot)({
     slotCount: parseSlots(input.proposal.slots).length,
     body,
@@ -1467,7 +1473,7 @@ async function processOwnerSentReply(input: {
   message: gmail_v1.Schema$Message;
   now: Date;
 }): Promise<void> {
-  const body = collectPlain(input.message.payload);
+  const body = mailText(input.message);
   const mapping = await (testHooks.mapReply ?? mapReplyToSlot)({
     slotCount: parseSlots(input.proposal.slots).length,
     body,
@@ -1536,8 +1542,8 @@ export async function gatherMeetingContext(
     );
     const lines = messages.map((message) => {
       const from = messageHeader(message, "From");
-      const subject = messageHeader(message, "Subject");
-      const body = clipText(collectPlain(message.payload), 400);
+      const subject = redactEmailCodes(messageHeader(message, "Subject"));
+      const body = clipText(mailText(message), 400);
       return `From: ${from}\nSubject: ${subject}\n${body}`;
     });
     parts.push(`Thread (oldest first):\n${clipText(lines.join("\n---\n"), 4500)}`);
@@ -1564,7 +1570,7 @@ export async function gatherMeetingContext(
         metadataHeaders: ["Subject"],
       });
       const subject = messageHeader(message.data, "Subject");
-      lines.push(`Subject: ${subject}\n${clipText(message.data.snippet ?? "", 180)}`);
+      lines.push(`Subject: ${redactEmailCodes(subject)}\n${clipText(redactEmailCodes(message.data.snippet ?? "", subject), 180)}`);
     }
     parts.push(`Other emails from this sender:\n${lines.join("\n---\n") || "(none)"}`);
   } catch (error) {
@@ -1727,7 +1733,7 @@ export async function processInboundMeetingMessage(
     );
     return;
   }
-  const bodyText = collectPlain(message.payload);
+  const bodyText = mailText(message);
   const context = testHooks.detect
     ? ""
     : await gatherMeetingContext(gmailClient(work), {
@@ -1736,7 +1742,7 @@ export async function processInboundMeetingMessage(
         fromName: senderDisplay(fromHeader),
       });
   const detection = await (testHooks.detect ?? detectMeetingRequest)({
-    subject,
+    subject: redactEmailCodes(subject),
     body: bodyText,
     context,
   });
@@ -1757,7 +1763,7 @@ export async function processInboundMeetingMessage(
           name,
           company,
           senderType: detection.sender_type,
-          subject,
+          subject: redactEmailCodes(subject),
         }),
         name,
         company,

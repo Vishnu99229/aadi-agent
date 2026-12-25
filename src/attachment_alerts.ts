@@ -22,6 +22,7 @@ import {
   senderDisplay,
 } from "./gmail_attachments.js";
 import { isSelfEmail } from "./mom_logic.js";
+import { redactEmailCodes } from "./otp_redaction.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 // Only look at mail from the last 24 hours. Older mail that never got
@@ -74,7 +75,7 @@ export async function runAttachmentAlertScan(api: Api): Promise<number> {
     if (isSelfEmail(fromEmail(from))) {
       continue;
     }
-    const subject = messageHeader(message, "Subject");
+    const subject = redactEmailCodes(messageHeader(message, "Subject"));
     const sender = senderDisplay(from);
     const attachments = collectAttachmentParts(message.payload);
     for (const attachment of attachments) {

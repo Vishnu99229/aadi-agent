@@ -5,6 +5,7 @@ import { messageHeader } from "./gmail_attachments.js";
 import { plainTextBody } from "./google/mail.js";
 import { completeBackground } from "./llm.js";
 import { config } from "./config.js";
+import { redactEmailCodes } from "./otp_redaction.js";
 
 /** A sequence's zone is an IANA name (DST-aware) or a fixed "+HH:MM" offset. */
 export const IST_ZONE = "Asia/Kolkata";
@@ -341,7 +342,7 @@ async function prospectMessages(
     messages.push({
       dateHeader: messageHeader(data, "Date"),
       at: new Date(Number(data.internalDate ?? 0)),
-      body: data.payload ? plainTextBody(data.payload) : "",
+      body: data.payload ? redactEmailCodes(plainTextBody(data.payload), messageHeader(data, "Subject")) : "",
     });
   }
   return messages.sort((left, right) => right.at.getTime() - left.at.getTime());
@@ -474,7 +475,7 @@ async function threadText(gmail: gmail_v1.Gmail, threadId: string): Promise<stri
   const { data } = await gmail.users.threads.get({ userId: "me", id: threadId, format: "full" });
   return (data.messages ?? [])
     .filter((message) => !message.labelIds?.includes("DRAFT"))
-    .map((message) => `From: ${messageHeader(message, "From")}\n${message.payload ? plainTextBody(message.payload) : ""}`)
+    .map((message) => `From: ${messageHeader(message, "From")}\n${message.payload ? redactEmailCodes(plainTextBody(message.payload), messageHeader(message, "Subject")) : ""}`)
     .join("\n---\n");
 }
 
