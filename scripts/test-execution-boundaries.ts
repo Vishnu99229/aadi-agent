@@ -17,7 +17,11 @@ import { postRecordedNotice } from "../src/telegram_notice.ts";
 import { runTrackedJob } from "../src/scheduler.ts";
 import { TelegramRuntime } from "../src/telegram_runtime.ts";
 import { deliveryMs, transport } from "../src/telegram_transport.ts";
-import { newTurnControl, stoppable } from "../src/turn_stop.ts";
+import { newTurnControl, requestStop, stoppable } from "../src/turn_stop.ts";
+import "../src/agents/index.ts";
+import { dispatchTool, newTurnContext, STOPPED_BEFORE_START } from "../src/agents/dispatch.ts";
+import { setGovernorLimitsForTests } from "../src/governor.ts";
+import { tools } from "../src/tools/index.ts";
 
 assert.equal(process.env.AADI_DB_PATH, ":memory:");
 const owner = 1;
@@ -164,6 +168,48 @@ async function testStopWhenInboxFull() {
   console.log("PASS a Stop tap reaches the running turn while the inbox is full");
 }
 
+async function testStopWhileToolsWait() {
+  const real = { add_task: tools.add_task!, list_tasks: tools.list_tasks! };
+  const turn = { iteration: 1, calledTools: ["add_task", "list_tasks"] };
+  setGovernorLimitsForTests({ tools: 1 });
+  let writing = false;
+  let finishWrite = () => {};
+  let reads = 0;
+  tools.add_task = { ...real.add_task, handler: async () => {
+    await trackExternalWrite({ kind: "fixture", target: "fixture" }, () => {
+      writing = true;
+      return new Promise<void>(resolve => { finishWrite = resolve; });
+    });
+    return "Added.";
+  } };
+  tools.list_tasks = { ...real.list_tasks, handler: async () => { reads++; return "None."; } };
+  try {
+    const ctx = newTurnContext({ title: "fixture", chatId: owner });
+    const control = newTurnControl(78);
+    // The write has the only slot, and the read beside it waits for one.
+    const batch = stoppable(control, () => Promise.all([
+      dispatchTool({ id: "a", name: "add_task", input: { text: "fixture", tag: "work" }, execution: "client" }, turn, ctx),
+      dispatchTool({ id: "b", name: "list_tasks", input: {}, execution: "client" }, turn, ctx),
+    ]));
+    await until(() => writing);
+    assert(requestStop(78));
+    await sleep(20);
+    finishWrite();
+    const [write, read] = await batch;
+    assert.equal(write.content, "Added.", "a write under way is waited for, and its result kept");
+    assert.equal(write.status, "ok");
+    assert.equal(ctx.doneWrites.size, 1);
+    assert.equal(read.content, STOPPED_BEFORE_START, "a call still waiting says it was not run");
+    assert.equal(reads, 0);
+    const open = db.prepare("SELECT COUNT(*) AS n FROM agent_tasks WHERE state = 'working'").get() as { n: number };
+    assert.equal(open.n, 0, "and neither call is left open on record");
+  } finally {
+    Object.assign(tools, real);
+    setGovernorLimitsForTests(undefined);
+  }
+  console.log("PASS Stop while a tool waits its turn leaves the write beside it to finish and be recorded");
+}
+
 async function testBusyDeadline() {
   const dir = mkdtempSync(join(tmpdir(), "b07-contention-"));
   const lock = new Database(join(dir, "lock.db"));
@@ -224,3 +270,4 @@ await testDuplicateReminderTap();
 await testBusyDeadline();
 await testDrainAndDelivery();
 await testStopWhenInboxFull();
+await testStopWhileToolsWait();
