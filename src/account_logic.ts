@@ -12,7 +12,6 @@ export interface AccountFields {
   next_step: string;
   next_step_due: string | null;
   waiting_on: WaitingOn;
-  last_activity_at: string | null;
 }
 
 export interface AccountRecord extends AccountFields {
@@ -32,7 +31,6 @@ export function decodeAccount(row: {
   next_step: string;
   next_step_due: string | null;
   waiting_on: WaitingOn;
-  last_activity_at: string | null;
   created_at: string;
 }): AccountRecord {
   const relationship =
@@ -49,16 +47,25 @@ export function decodeAccount(row: {
     next_step: row.next_step,
     next_step_due: row.next_step_due,
     waiting_on: row.waiting_on,
-    last_activity_at: row.last_activity_at,
     created_at: row.created_at,
   };
 }
 
 export interface InteractionLine {
-  kind: "email" | "note";
+  kind: "email" | "meeting" | "note";
   date: string;
   dateMs: number;
   text: string;
+}
+
+/** What his work mail, work calendar and notes show about an account now (account_activity.ts). */
+export interface AccountActivity {
+  /** What already happened, newest first. */
+  interactions: InteractionLine[];
+  /** The next meeting with them on his calendar. */
+  nextMeeting?: InteractionLine;
+  /** Sources that couldn't be read. What they hold is unknown, which is not the same as nothing. */
+  unchecked: string[];
 }
 
 export interface OpenItemLine {
@@ -228,11 +235,20 @@ function headerInvolvesAccount(
   );
 }
 
+/** Aliases that are one person's address, for an account whose people write from a shared domain. */
+function addressAliases(account: AccountFields): string[] {
+  return account.aliases.map((item) => item.trim().toLowerCase()).filter((item) => item.includes("@"));
+}
+
 export function accountMatchesThread(
   account: AccountFields,
   headers: { from: string; to: string; subject: string; body?: string },
   _partner?: AccountFields | null,
 ): boolean {
+  const people = extractEmailAddresses(`${headers.from} ${headers.to}`);
+  if (addressAliases(account).some((address) => people.includes(address))) {
+    return true;
+  }
   if (account.relationship === "end_client") {
     if (accountMatchesEmail(account, headers.from) || accountMatchesEmail(account, headers.to)) {
       return true;
@@ -358,51 +374,81 @@ export function suggestedUpdateFromWrapUp(
   return { stage, next_step, waiting_on };
 }
 
-export function latestActivityIso(interactions: InteractionLine[]): string | null {
-  if (interactions.length === 0) {
-    return null;
-  }
-  const newest = [...interactions].sort((left, right) => right.dateMs - left.dateMs)[0];
-  if (!newest || !Number.isFinite(newest.dateMs) || newest.dateMs <= 0) {
-    return null;
-  }
-  return new Date(newest.dateMs).toISOString();
+const DAY_MS = 86_400_000;
+const INDIA_DATE = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" });
+
+/** The day in India, as YYYY-MM-DD. */
+export function istDate(ms: number): string {
+  return INDIA_DATE.format(ms);
 }
 
+export type AccountSilence =
+  | { state: "active" | "quiet"; days: number }
+  /** Every source was read and none of them has the account. */
+  | { state: "none" }
+  /** A source that couldn't be read may hold something newer. */
+  | { state: "unknown" };
+
+/** Whether an account has gone quiet. Something recent settles it whatever wasn't read; silence
+ *  only counts once every source was. */
+export function accountSilence(activity: AccountActivity, quietDays: number, now = Date.now()): AccountSilence {
+  const last = activity.interactions[0];
+  const days = last ? Math.max(0, Math.floor((now - last.dateMs) / DAY_MS)) : undefined;
+  if (days !== undefined && days < quietDays) {
+    return { state: "active", days };
+  }
+  if (activity.unchecked.length > 0) {
+    return { state: "unknown" };
+  }
+  return days === undefined ? { state: "none" } : { state: "quiet", days };
+}
+
+/** The last thing that happened with an account, or that it isn't known. */
+export function activityLabel(activity: AccountActivity): string {
+  const last = activity.interactions[0];
+  const unread = activity.unchecked.length > 0 ? ` (${activity.unchecked.join(" and ")} not checked)` : "";
+  if (last) {
+    return `last ${last.kind} ${last.date}${unread}`;
+  }
+  return unread ? `activity unknown${unread}` : "no activity found";
+}
+
+/** Most stale first: nothing found, then the oldest. Accounts nothing is known about come last. */
+export function byStaleness(left: AccountActivity, right: AccountActivity): number {
+  const rank = (activity: AccountActivity): number =>
+    activity.interactions[0]?.dateMs ?? (activity.unchecked.length > 0 ? Number.MAX_VALUE : 0);
+  return rank(left) - rank(right);
+}
+
+/** One account on a line. Its activity is shown only when it was read for this answer. */
 export function formatAccountListLine(
   account: AccountRecord,
   partnerName?: string,
+  activity?: AccountActivity,
 ): string {
   const stage = account.stage.trim() || "no stage";
-  const activity = account.last_activity_at
-    ? account.last_activity_at.slice(0, 10)
-    : "no activity";
   const rel =
     account.relationship === "end_client"
       ? `end client via ${partnerName || "partner"}`
       : "partner";
-  return `#${account.id} ${account.name} — ${rel} — ${stage} — last ${activity}`;
+  return `#${account.id} ${account.name} — ${rel} — ${stage}${activity ? ` — ${activityLabel(activity)}` : ""}`;
 }
 
-export function formatLinkedEndClientLine(account: AccountRecord): string {
+export function formatLinkedEndClientLine(account: AccountRecord, activity: AccountActivity): string {
   const stage = account.stage.trim() || "no stage";
-  const activity = account.last_activity_at
-    ? account.last_activity_at.slice(0, 10)
-    : "no activity";
   const next = account.next_step.trim() || "no next step";
-  return `• ${account.name} — ${stage} — last ${activity} — ${next}`;
+  return `• ${account.name} — ${stage} — ${activityLabel(activity)} — ${next}`;
 }
 
 export function formatAccountStatus(params: {
   account: AccountRecord;
-  interactions: InteractionLine[];
+  activity: AccountActivity;
   openItems: OpenItemLine[];
   viaPartnerName?: string;
-  linkedEndClients?: AccountRecord[];
+  linkedEndClients?: Array<{ account: AccountRecord; activity: AccountActivity }>;
 }): string {
-  const recent = [...params.interactions]
-    .sort((left, right) => right.dateMs - left.dateMs)
-    .slice(0, 3);
+  const { interactions, nextMeeting, unchecked } = params.activity;
+  const recent = interactions.slice(0, 3);
   const open =
     params.openItems.length > 0
       ? params.openItems
@@ -415,7 +461,9 @@ export function formatAccountStatus(params: {
       ? recent
           .map((item) => `• ${item.kind} ${item.date} — ${item.text}`)
           .join("\n")
-      : "• None";
+      : unchecked.length > 0
+        ? "• None in what could be read"
+        : "• None";
   const due = params.account.next_step_due
     ? ` (due ${params.account.next_step_due.slice(0, 10)})`
     : "";
@@ -434,7 +482,7 @@ export function formatAccountStatus(params: {
       ? [
           "",
           "End clients:",
-          ...params.linkedEndClients.map(formatLinkedEndClientLine),
+          ...params.linkedEndClients.map((item) => formatLinkedEndClientLine(item.account, item.activity)),
         ]
       : [];
   return [
@@ -447,6 +495,10 @@ export function formatAccountStatus(params: {
     "",
     "Last interactions:",
     threads,
+    ...(unchecked.length > 0
+      ? [`Couldn't be read just now: ${unchecked.join(" and ")}. Newer activity there wouldn't show here.`]
+      : []),
+    ...(nextMeeting ? [`Next meeting: ${nextMeeting.date} — ${nextMeeting.text}`] : []),
     "",
     "Open:",
     open,
@@ -454,35 +506,30 @@ export function formatAccountStatus(params: {
     `Suggested next step: ${suggestedNextStep({
       account: params.account,
       openItems: params.openItems,
-      interactions: params.interactions,
+      interactions,
     })}`,
   ].join("\n");
 }
 
-export function gmailQueryForAccount(
-  account: AccountFields,
-  _partner?: AccountFields | null,
-): string {
+/** The Gmail search for an account's mail: what accountMatchesThread accepts, as Gmail can ask for it.
+ *  A domain goes in without the "@", which also finds its subdomains. */
+export function gmailQueryForAccount(account: AccountFields): string {
   const parts: string[] = [];
+  for (const domain of account.email_domains.map(normalizeDomain).filter(Boolean)) {
+    parts.push(`from:${domain}`, `to:${domain}`, `cc:${domain}`);
+  }
+  for (const address of addressAliases(account)) {
+    parts.push(`from:${address}`, `to:${address}`, `cc:${address}`);
+  }
   if (account.relationship === "end_client") {
-    for (const domain of account.email_domains.map(normalizeDomain).filter(Boolean)) {
-      parts.push(`from:@${domain}`, `to:@${domain}`);
-    }
     for (const needle of accountNameNeedles(account)) {
       parts.push(`"${needle}"`);
     }
     return parts.join(" OR ");
   }
-  for (const domain of account.email_domains.map(normalizeDomain).filter(Boolean)) {
-    parts.push(`from:@${domain}`, `to:@${domain}`);
-  }
-  for (const alias of [...account.aliases, account.name]) {
-    const trimmed = alias.trim();
-    if (trimmed.includes("@")) {
-      parts.push(`from:${trimmed}`, `to:${trimmed}`);
-    } else if (trimmed.length >= 3) {
-      parts.push(`"${trimmed}"`);
-    }
+  // A partner's name counts in the people and the subject, not anywhere in the text.
+  for (const needle of accountNameNeedles(account)) {
+    parts.push(`from:"${needle}"`, `to:"${needle}"`, `cc:"${needle}"`, `subject:"${needle}"`);
   }
   return parts.join(" OR ");
 }

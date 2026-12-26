@@ -37,6 +37,7 @@ interface CallSlot {
   /** The records the confirmations are about, when the tool names them (provenance only). */
   resources?: string[];
   withdrawn?: string[];
+  incomplete?: boolean;
 }
 
 const callStatus = new AsyncLocalStorage<CallSlot>();
@@ -50,6 +51,15 @@ export function toolOutcome(status: ToolStatus, text: string): string {
   const slot = callStatus.getStore();
   if (slot) slot.status = status;
   return text;
+}
+
+/**
+ * Records, for the read running now, that one of its sources couldn't be read. Its result says
+ * so and still counts, but isn't kept for the next call, which may reach that source again.
+ */
+export function noteIncompleteRead(): void {
+  const slot = callStatus.getStore();
+  if (slot) slot.incomplete = true;
 }
 
 /**
@@ -102,10 +112,10 @@ function confirmationText(line: string): string {
  */
 export async function runToolCall<T>(
   run: () => T | Promise<T>,
-): Promise<{ value: T; status?: ToolStatus; confirmation?: string; confirmationResources?: string[]; withdrawn?: string[] }> {
+): Promise<{ value: T; status?: ToolStatus; confirmation?: string; confirmationResources?: string[]; withdrawn?: string[]; incomplete?: boolean }> {
   const slot: CallSlot = {};
   const value = await callStatus.run(slot, run);
-  return { value, status: slot.status, confirmation: slot.confirmations?.join("\n"), confirmationResources: slot.resources, withdrawn: slot.withdrawn };
+  return { value, status: slot.status, confirmation: slot.confirmations?.join("\n"), confirmationResources: slot.resources, withdrawn: slot.withdrawn, incomplete: slot.incomplete };
 }
 
 /**

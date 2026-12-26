@@ -193,8 +193,9 @@ normalized arguments, result, times, freshness class, source references and
 the agent that made them. The cache sits behind the dispatcher's allowlist and
 authorization, so a caller only sees results for tools it may call. Writes are
 never cached, a successful write clears that agent's changeable reads (mail,
-calendar, accounts, contacts), a read that opened a "which one?" question is
-not kept, and a tool call can pass `fresh: true`. Words like "again", "now" or
+calendar, accounts, contacts), a read that opened a "which one?" question or
+couldn't reach one of its sources is not kept, and a tool call can pass
+`fresh: true`. Words like "again", "now" or
 "latest" in Vishnu's message skip the cache for mail, calendar, accounts,
 contacts and builds.
 
@@ -232,6 +233,24 @@ rejected suggestion isn't repeated in the window.
 button, or the same request again within three minutes are tied to the
 previous turn's agent, model, route and tools. Ordinary follow-ups ("and
 also…", "no thanks") are not counted.
+
+## Account activity
+
+When something last happened with an account is read each time from his work mail,
+his work calendar and his meeting notes (`src/account_activity.ts`). It is used by
+`account_status`, `list_accounts`, the accounts panel and `accounts_needing_followup`.
+Nothing is saved, so no job has to refresh it and no model call is made. The old
+`accounts.last_activity_at` column stays in the table but nothing uses it.
+
+- Mail counts in either direction, drafts don't. A meeting counts once it has started,
+  when someone from outside his team is on it and he didn't decline.
+- A source that can't be read is named ("work email not checked"). Something recent
+  elsewhere still shows the account is active. Otherwise it is "can't tell", never quiet,
+  and `prepare_followups` is not given it.
+- An account with a meeting already booked in the next 60 days is reported apart and not
+  offered a follow-up.
+- One calendar read covers all accounts, and mail is searched once for each, five at a
+  time, within 25 seconds in all. What isn't read by then is "not checked".
 
 ## Build Agent
 

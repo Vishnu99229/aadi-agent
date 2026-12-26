@@ -304,7 +304,16 @@ export const emailAgent: SpecialistDefinition = {
         });
         const prospects = [...new Set([...named, ...fromSteps].map((name) => name.trim()).filter(Boolean))].slice(0, 10);
         if (prospects.length === 0) {
-          return { text: "No accounts need a follow-up.", output: { offered: [] } };
+          const unchecked = Object.values(ctx.dependencies).flatMap((dep) => {
+            const accounts = dep.output?.unchecked;
+            return Array.isArray(accounts) ? accounts.map((account) => String((account as { name?: unknown }).name ?? "")).filter(Boolean) : [];
+          });
+          return {
+            text: unchecked.length > 0
+              ? `No follow-ups offered. Whether these have gone quiet couldn't be checked: ${unchecked.join(", ")}.`
+              : "No accounts need a follow-up.",
+            output: { offered: [] },
+          };
         }
         const offered: Array<{ prospect: string; ok: boolean; result: string }> = [];
         for (const prospect of prospects) {

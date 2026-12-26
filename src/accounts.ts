@@ -7,89 +7,26 @@ import {
   getPendingAccountUpdate,
   getTasks,
   listActiveSalesSequences,
-  searchNotes,
   updateAccount,
   type AccountRecord as AccountRow,
-  type NoteRecord,
 } from "./db.js";
-import { loadGoogleAccounts } from "./google/auth.js";
-import { gmailClient } from "./google/mail.js";
+import { accountActivity, matchingNotes } from "./account_activity.js";
 import {
   accountMatchesEmail,
   accountMatchesText,
-  accountMatchesThread,
+  byStaleness,
   decodeAccount,
   endClientsOf,
   findAccountsInText,
   formatAccountListLine,
   formatAccountStatus,
-  gmailQueryForAccount,
   partnerFor,
   suggestedUpdateFromWrapUp,
   type AccountRecord,
-  type InteractionLine,
   type OpenItemLine,
   type WrapUpBits,
 } from "./account_logic.js";
-import { redactEmailCodes } from "./otp_redaction.js";
-
-function header(
-  headers: Array<{ name?: string | null; value?: string | null }> | undefined,
-  name: string,
-): string {
-  return (
-    headers?.find((item) => item.name?.toLowerCase() === name.toLowerCase())
-      ?.value ?? ""
-  );
-}
-
-function decodePartBody(data: string | null | undefined): string {
-  return data ? Buffer.from(data, "base64url").toString("utf8") : "";
-}
-
-function collectPlainText(part: {
-  mimeType?: string | null;
-  body?: { data?: string | null } | null;
-  parts?: unknown[] | null;
-}): string {
-  const chunks: string[] = [];
-  if (part.mimeType?.toLowerCase() === "text/plain" && part.body?.data) {
-    chunks.push(decodePartBody(part.body.data));
-  }
-  for (const child of part.parts ?? []) {
-    if (child && typeof child === "object") {
-      chunks.push(
-        collectPlainText(
-          child as {
-            mimeType?: string | null;
-            body?: { data?: string | null } | null;
-            parts?: unknown[] | null;
-          },
-        ),
-      );
-    }
-  }
-  return chunks.join("\n");
-}
-
-function matchTextFromMessage(
-  payload:
-    | {
-        mimeType?: string | null;
-        body?: { data?: string | null } | null;
-        parts?: Array<{
-          mimeType?: string | null;
-          body?: { data?: string | null } | null;
-          parts?: unknown[];
-        }> | null;
-      }
-    | null
-    | undefined,
-  snippet?: string | null,
-): string {
-  const plain = payload ? collectPlainText(payload) : "";
-  return `${snippet ?? ""}\n${plain}`;
-}
+import { noteIncompleteRead } from "./receipt.js";
 
 export function decodedAccounts(): AccountRecord[] {
   return getAccounts().map(decodeAccount);
@@ -98,20 +35,6 @@ export function decodedAccounts(): AccountRecord[] {
 export function decodedAccount(id: number): AccountRecord | undefined {
   const row = getAccount(id);
   return row ? decodeAccount(row) : undefined;
-}
-
-function noteDateMs(note: NoteRecord): number {
-  const ms = new Date(`${note.created_at.replace(" ", "T")}Z`).getTime();
-  return Number.isFinite(ms) ? ms : 0;
-}
-
-function matchingNotes(account: AccountRecord): NoteRecord[] {
-  return searchNotes("").filter((note) =>
-    accountMatchesText(
-      account,
-      `${note.title} ${note.people} ${note.content}`,
-    ),
-  );
 }
 
 function openItemsFor(account: AccountRecord): OpenItemLine[] {
@@ -157,100 +80,38 @@ function openItemsFor(account: AccountRecord): OpenItemLine[] {
   return items;
 }
 
-async function workEmailInteractions(
-  account: AccountRecord,
-  partner?: AccountRecord | null,
-): Promise<InteractionLine[]> {
-  const query = gmailQueryForAccount(account, partner);
-  if (!query) {
-    return [];
-  }
-  const work = (await loadGoogleAccounts()).find((item) => item.id === "work");
-  if (!work) {
-    return [];
-  }
-  const gmail = gmailClient(work);
-  const listed = await gmail.users.messages.list({
-    userId: "me",
-    q: query,
-    maxResults: 8,
-  });
-  const threads = new Map<string, InteractionLine>();
-  for (const message of listed.data.messages ?? []) {
-    if (!message.id) {
-      continue;
-    }
-    const response = await gmail.users.messages.get({
-      userId: "me",
-      id: message.id,
-      format: account.relationship === "end_client" ? "full" : "metadata",
-      metadataHeaders: ["From", "To", "Subject", "Date"],
-    });
-    const headers = response.data.payload?.headers;
-    const from = header(headers, "From");
-    const to = header(headers, "To");
-    const subject = header(headers, "Subject");
-    const date = header(headers, "Date");
-    const body =
-      account.relationship === "end_client"
-        ? matchTextFromMessage(response.data.payload, response.data.snippet)
-        : "";
-    if (!accountMatchesThread(account, { from, to, subject, body }, partner)) {
-      continue;
-    }
-    const threadId = response.data.threadId ?? message.id;
-    const dateMs = Date.parse(date);
-    threads.set(threadId, {
-      kind: "email",
-      date,
-      dateMs: Number.isFinite(dateMs) ? dateMs : 0,
-      text: redactEmailCodes(subject) || "(no subject)",
-    });
-    if (threads.size >= 3) {
-      break;
-    }
-  }
-  console.log(
-    `Account status mail search: account=${account.id}, threads=${threads.size}`,
-  );
-  return [...threads.values()];
-}
-
-function noteInteractions(account: AccountRecord): InteractionLine[] {
-  return matchingNotes(account).map((note) => ({
-    kind: "note" as const,
-    date: note.created_at.slice(0, 10),
-    dateMs: noteDateMs(note),
-    text: note.title,
-  }));
-}
-
-export function formatAccountsList(): string {
+/** Every account with when something last happened with it, most stale first. */
+export async function formatAccountsList(): Promise<string> {
   const accounts = decodedAccounts();
   if (accounts.length === 0) {
     return "No accounts tracked yet.";
   }
-  return accounts
+  const activity = await accountActivity(accounts);
+  if ([...activity.values()].some((item) => item.unchecked.length > 0)) {
+    noteIncompleteRead();
+  }
+  return [...accounts]
+    .sort((left, right) => byStaleness(activity.get(left.id)!, activity.get(right.id)!))
     .map((account) =>
-      formatAccountListLine(account, partnerFor(account, accounts)?.name),
+      formatAccountListLine(account, partnerFor(account, accounts)?.name, activity.get(account.id)),
     )
     .join("\n");
 }
 
-/** Where an account stands, from its mail and notes. It only reads: the saved account is never changed. */
+/** Where an account stands, from his mail, calendar and notes. It only reads: the saved account is never changed. */
 export async function buildAccountStatus(account: AccountRecord): Promise<string> {
   const all = decodedAccounts();
-  const partner = partnerFor(account, all);
-  const emails = await workEmailInteractions(account, partner);
-  const notes = noteInteractions(account);
-  const interactions = [...emails, ...notes];
-  const fresh = decodedAccount(account.id) ?? account;
+  const endClients = endClientsOf(account, all);
+  const activity = await accountActivity([account, ...endClients], (item) => (item.id === account.id ? 3 : 1));
+  if ([...activity.values()].some((item) => item.unchecked.length > 0)) {
+    noteIncompleteRead();
+  }
   return formatAccountStatus({
-    account: fresh,
-    interactions,
+    account: decodedAccount(account.id) ?? account,
+    activity: activity.get(account.id)!,
     openItems: openItemsFor(account),
-    viaPartnerName: partner?.name,
-    linkedEndClients: endClientsOf(fresh, all),
+    viaPartnerName: partnerFor(account, all)?.name,
+    linkedEndClients: endClients.map((item) => ({ account: item, activity: activity.get(item.id)! })),
   });
 }
 

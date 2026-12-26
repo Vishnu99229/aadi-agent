@@ -20,6 +20,7 @@ import { setGoogleAccountForTests } from "../src/google/auth.ts";
 import { setCompleteForTests, type CompleteParams, type ToolCall } from "../src/llm.ts";
 import { newEmailTurn, withEmailTurn } from "../src/email_outcomes.ts";
 import { CHECK_BEFORE_RETRY } from "../src/turns.ts";
+import { daysFromNow, fakeMeeting, useFakeWork, type FakeMail } from "./fake_work.ts";
 import { modelReply, nextMessageId } from "./fakes.ts";
 
 // The scenarios reuse message ids with different fixture content. Real email
@@ -248,15 +249,27 @@ passed.push("E: conflict -> input-required -> unrelated message -> answer resume
 // =====================================================================
 // Scenario B: Sales + Email
 // =====================================================================
-const days = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString();
+const mail: FakeMail[] = [];
 const seed = (name: string, waitingOn: "me" | "them", quietDays: number) => {
-  const account = createAccount({ name, stage: "proposal", waitingOn });
-  db.prepare(`UPDATE accounts SET last_activity_at = ? WHERE id = ?`).run(days(quietDays), account.id);
+  const domain = `${name.toLowerCase()}.example`;
+  const account = createAccount({ name, stage: "proposal", waitingOn, emailDomains: JSON.stringify([domain]) });
+  mail.push({ id: `m-${domain}`, from: `Someone <someone@${domain}>`, to: "me@epicode.in", subject: "Proposal", at: daysFromNow(-quietDays) });
+  // What an earlier release saved. Nothing reads it now, so it can't hide or invent silence.
+  db.prepare(`UPDATE accounts SET last_activity_at = ? WHERE id = ?`).run(new Date(daysFromNow(quietDays > 7 ? 0 : -90)).toISOString(), account.id);
 };
 seed("Acme", "them", 10);
 seed("Globex", "them", 2);
 seed("Initech", "me", 30);
 seed("Umbrella", "them", 21);
+seed("Hooli", "them", 40);
+seed("Stark", "them", 25);
+useFakeWork({
+  mail,
+  events: [
+    fakeMeeting(daysFromNow(-3), "Pricing call", ["ceo@hooli.example"]),
+    fakeMeeting(daysFromNow(5), "Demo", ["cto@stark.example"]),
+  ],
+});
 fixtures = { start_sequence: (input) => `Sequence card posted for ${String(input.prospect)}. Waiting for Vishnu's Start tap.` };
 const askB = "Get the Sales and Email agents to start follow-up sequences for the accounts that haven't replied in a week";
 script = [
@@ -285,7 +298,38 @@ assert(!names().some((name) => /send|draft_new|draft_reply/.test(name)), `Sales 
 const wfB = tasksOf(lastWorkflow().workflow_id);
 assert(wfB[0]!.agent_id === "sales" && wfB[1]!.agent_id === "email" && wfB.every((task) => task.state === "completed"), "Sales task then Email task, both completed");
 assert(getAgent("sales")!.manifest.tools.every((tool) => !/sequence|send|draft/.test(tool)), "the Sales Agent has no sending or sequence tool of its own");
-passed.push("B: Sales Agent picks the quiet accounts, Email Agent offers the sequences; nothing is sent without a tap");
+passed.push("B: Sales Agent picks the quiet accounts from mail and meetings as they are now, Email Agent offers the sequences; nothing is sent without a tap");
+
+// B2: with mail unreadable, nobody is called quiet and no follow-up is offered.
+useFakeWork({ mail, mailDown: true });
+script = [
+  {
+    tools: [
+      {
+        name: "delegate_tasks",
+        input: {
+          title: "Follow up quiet accounts",
+          owner_request: "Get the Sales and Email agents to start follow-up sequences",
+          tasks: [
+            { key: "quiet", agent: "sales", capability: "accounts_needing_followup", input: { quiet_days: 7 } },
+            { key: "followups", agent: "email", capability: "prepare_followups", input: {}, depends_on: ["quiet"] },
+          ],
+        },
+      },
+    ],
+  },
+  (params) => {
+    const result = params.messages.at(-1);
+    const heard = result?.role === "tool" ? result.content : "";
+    assert(/can't tell whether it is quiet/.test(heard) && /couldn't be checked/.test(heard), `both steps say it couldn't be checked: ${heard.slice(0, 300)}`);
+    assert(!/No accounts need a follow-up|quiet \d+ days/.test(heard), "and neither calls anyone quiet or up to date");
+    return { text: "I couldn't read your work mail, so I can't say who has gone quiet." };
+  },
+];
+await say(askB);
+assert(called("start_sequence").length === 0, "no follow-up is offered on a guess");
+useFakeWork(undefined);
+passed.push("B2: mail that can't be read is not silence");
 
 // =====================================================================
 // Scenario C: Knowledge + Operations

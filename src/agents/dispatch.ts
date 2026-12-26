@@ -562,6 +562,8 @@ async function runCall(
   const tracksRecovery = hasEmailRecovery(call.name);
   const observation: EmailToolObservation = { writes: [], recoveryTool: tracksRecovery ? call.name : undefined };
   let stubbed = false;
+  /** One of the read's sources couldn't be read (noteIncompleteRead). */
+  let partial = false;
   // A test stand-in that throws is simulating a crash, not a tool error: it is
   // recorded like any failure and then thrown on, as it always was.
   let crash: { error: unknown } | undefined;
@@ -588,7 +590,7 @@ async function runCall(
       executionId: operationId, operation: call.name, resource: null, source: "tool",
       origin: turnConfirmation ? `telegram:${turnConfirmation.chatId}:${turnConfirmation.messageId}` : ctx.correlationId ?? currentCorrelation() ?? null,
     };
-    const { value: content, status, confirmation, confirmationResources, withdrawn } = intercepted !== undefined ? { value: intercepted, status: undefined, confirmation: undefined, confirmationResources: undefined, withdrawn: undefined } : await runToolCall(() =>
+    const { value: content, status, confirmation, confirmationResources, withdrawn, incomplete } = intercepted !== undefined ? { value: intercepted, status: undefined, confirmation: undefined, confirmationResources: undefined, withdrawn: undefined, incomplete: undefined } : await runToolCall(() =>
       withExecutionScope(execution, () => withEmailTurn(ctx.emailTurn, () =>
         observeEmailTool(observation, () => {
           if (!repeatable && ctx.emailTurn.uncertain) {
@@ -606,6 +608,7 @@ async function runCall(
       )),
     );
     outcome = { content, status: status ?? legacyToolStatus(content) };
+    partial = incomplete === true;
     if (confirmation && outcome.status === "ok") {
       outcome.confirmation = confirmation;
       if (confirmationResources?.length) outcome.confirmationResources = confirmationResources;
@@ -707,7 +710,8 @@ async function runCall(
     }
   }
   // A read that asked Vishnu "which one?" opened a question; its answer isn't a reusable result.
-  if (ok && cacheable && !contactQuestionAsked(askChat, askMark)) {
+  // Neither is one that couldn't read all its sources: the next call may.
+  if (ok && cacheable && !partial && !contactQuestionAsked(askChat, askMark)) {
     try {
       cachePut(call.name, input, outcome.content, ctx.actor);
     } catch (error) {

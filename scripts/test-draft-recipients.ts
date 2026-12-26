@@ -25,7 +25,6 @@ const accounts: AccountRecord[] = [
     next_step: "",
     next_step_due: null,
     waiting_on: "me",
-    last_activity_at: null,
     created_at: "",
   },
 ];

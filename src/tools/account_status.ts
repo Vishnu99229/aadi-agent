@@ -6,7 +6,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "account_status",
   description:
-    "Status of one Epicode deal from work mail and notes. Does not change stage or next step.",
+    "Status of one Epicode deal from work mail, work calendar meetings and notes, read now. It names a source that couldn't be read: what happened there is unknown, not nothing. Does not change stage or next step.",
   inputSchema: {
     type: "object",
     properties: {
