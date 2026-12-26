@@ -19,6 +19,8 @@ export interface ToolOwnership {
   retry: RetryPolicy;
   /** A read with nothing private in it, which another agent may ask for. */
   remoteExposed?: boolean;
+  /** A read that also saves what it read among his documents. */
+  keepsCopy?: boolean;
 }
 
 interface Registration {
@@ -59,7 +61,7 @@ export function registerAgent(
   handle: AgentHandle,
   options: {
     /** The tools this agent owns. Each tool has exactly one owner. */
-    ownedTools?: ReadonlyArray<{ name: string; effect: CapabilityEffect; retry: RetryPolicy; remoteExposed?: boolean }>;
+    ownedTools?: ReadonlyArray<{ name: string; effect: CapabilityEffect; retry: RetryPolicy; remoteExposed?: boolean; keepsCopy?: boolean }>;
   } = {},
 ): void {
   const id = handle.manifest.id;
@@ -79,6 +81,7 @@ export function registerAgent(
       effect: tool.effect,
       retry: tool.retry,
       remoteExposed: tool.remoteExposed === true && tool.effect === "read",
+      ...(tool.keepsCopy ? { keepsCopy: true } : {}),
     });
   }
   agents.set(id, { handle });
@@ -107,6 +110,15 @@ export function listAgentIds(): AgentId[] {
 
 export function toolOwnership(tool: string): ToolOwnership | undefined {
   return toolOwners.get(tool);
+}
+
+/**
+ * Whether a tool may run in a read-only task: it is declared a read and leaves nothing behind
+ * in his records. A tool nobody owns, or that saves a copy of what it read, may not.
+ */
+export function onlyReads(tool: string): boolean {
+  const ownership = toolOwners.get(tool);
+  return ownership?.effect === "read" && ownership.keepsCopy !== true;
 }
 
 export function ownedTools(id: AgentId): string[] {

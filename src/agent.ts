@@ -30,7 +30,6 @@ import type { UsageTask } from "./usage.js";
 import { memoryContextBlock } from "./memory.js";
 import { recentUploadLine } from "./recent_upload.js";
 import {
-  SPECIALIST_ONLY_TOOLS,
   TOOL_ORDER,
   tools as customTools,
   type ToolTurn,
@@ -48,7 +47,7 @@ import {
   type TurnContext,
 } from "./agents/dispatch.js";
 import { specialistFor } from "./agents/index.js";
-import { toolOwnership } from "./agents/registry.js";
+import { onlyReads, toolOwnership } from "./agents/registry.js";
 import { AgentTaskError } from "./agents/types.js";
 import type { ReactionSession } from "./contextual_react.js";
 import { legacyToolStatus, toolSucceeded, type ToolReceipt, type ToolStatus } from "./receipt.js";
@@ -101,11 +100,6 @@ export type ModelTask =
   | "background"
   | "vision";
 const MAX_ITERATIONS = 8;
-
-/** The meta tool Aadi uses to hand a whole turn to one specialist (agents/orchestrator.ts). */
-export const HAND_OFF_TOOL = "hand_off_to_agent";
-/** Aadi's own meta tools for handing out work. A specialist the turn was handed to has none. */
-const ORCHESTRATION_TOOLS = [HAND_OFF_TOOL, "delegate_tasks", "continue_task", "cancel_task"] as const;
 
 const COMMAND_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "send_email",
@@ -182,14 +176,6 @@ export { setToolInterceptorForTests } from "./agents/dispatch.js";
 export interface MetaToolResult {
   content: string;
   isError?: boolean;
-  /** Give the loop Aadi's own prompt and every tool from here on. */
-  widen?: boolean;
-  /**
-   * Aadi handed the whole turn to one specialist (hand_off_to_agent): the loop
-   * carries on as that agent, with its prompt, model setting and tools, plus
-   * these meta tools (handing the turn back). The reverse of widen.
-   */
-  narrow?: { agentId: string; metaTools: readonly MetaTool[] };
   /** End the loop now with this as the reply. */
   stop?: string;
   /**
@@ -202,9 +188,9 @@ export interface MetaToolResult {
 }
 
 /**
- * A tool the loop's caller carries out itself: handing work to other agents,
- * asking for more input, or handing the turn back to Aadi. These are never part
- * of TOOL_ORDER, so the cached tool prefix is unchanged.
+ * A tool the loop's caller carries out itself: handing work to other agents, or
+ * asking for more input. These are never part of TOOL_ORDER, so the cached tool
+ * prefix is unchanged.
  */
 export interface MetaTool {
   definition: Extract<LlmTool, { type: "function" }>;
@@ -242,9 +228,6 @@ export interface RunReport {
   context?: ContextMeasure;
   /** The run ended with a checked answer and no failed tool. */
   succeeded?: boolean;
-  widened: boolean;
-  /** Aadi handed this turn to a specialist, which answered it. */
-  handedOffTo?: string;
   stopped?: string;
   /** The stop was "which person do you mean?": Vishnu's answer re-runs his request. */
   contactQuestion?: boolean;
@@ -261,7 +244,6 @@ export function newRunReport(): RunReport {
     outputTokens: 0,
     servedModels: [],
     fallbacks: 0,
-    widened: false,
     tools: [],
   };
 }
@@ -277,6 +259,8 @@ export interface DelegationContext {
   budgetUsd?: number;
   /** Shared by every goal loop of the workflow: calls, spend and time. */
   meter?: { reserve(): string | undefined; add(costUsd: number): void };
+  /** The task may only read: the loop is offered, and the dispatcher runs, no tool that keeps or changes anything. */
+  readOnly?: boolean;
 }
 
 function sendIntentContext(confirmation: SendConfirmation | undefined): string {
@@ -292,8 +276,6 @@ function sendIntentContext(confirmation: SendConfirmation | undefined): string {
 interface ToolScope {
   turnContext: TurnContext;
   meta: Map<string, MetaTool>;
-  widen: () => void;
-  narrow: (target: { agentId: string; metaTools: readonly MetaTool[] }) => void;
   stop: (reply: string) => void;
   /** Records tools that ran on this loop's behalf inside a delegated job. */
   credit: (runs: readonly WorkflowToolRun[]) => void;
@@ -367,12 +349,6 @@ async function runTool(
     }
     try {
       const result = await meta.handler(call.input, turn);
-      if (result.widen) {
-        state.widen();
-      }
-      if (result.narrow) {
-        state.narrow(result.narrow);
-      }
       if (result.stop !== undefined) {
         state.stop(result.stop);
       }
@@ -881,7 +857,7 @@ async function runAgentLoop(
   if (options.agentId && !specialist) {
     throw new Error(`Unknown agent: ${options.agentId}`);
   }
-  // Aadi's own prompt is read only when Aadi's loop runs (or a specialist hands back).
+  // Aadi's own prompt is read only when Aadi's loop runs.
   const readAadiPrompt = async (): Promise<string> => (await readFile(promptUrl, "utf8")).trim();
   const report = options.report;
   if (report) {
@@ -891,13 +867,13 @@ async function runAgentLoop(
   // other run on an agent's own models: the specialist's, or Aadi's for documents
   // and forwards. Nothing else is ever used.
   const modelAgentId = options.modelAgent ?? specialist?.definition.id ?? "aadi";
-  let resolved: ResolvedAgentModel = options.modelRole
+  const resolved: ResolvedAgentModel = options.modelRole
     ? resolveJobModel(options.modelRole, { tier: options.modelTier })
     : resolveAgentModel(modelAgentId, { tier: options.modelTier });
   const routeFor = (value: ResolvedAgentModel): ModelRoute => ({ agentId: value.agentId, models: value.models });
-  let route = routeFor(resolved);
+  const route = routeFor(resolved);
   /** What the run asked for first: the route's first model key. */
-  let primaryKey: string = local ? `local:${local.model.model}` : (route.models[0]?.key ?? resolved.primaryRole);
+  const primaryKey: string = local ? `local:${local.model.model}` : (route.models[0]?.key ?? resolved.primaryRole);
   if (report) {
     report.backend = primaryKey;
     report.modelAgent = resolved.agentId;
@@ -953,15 +929,10 @@ async function runAgentLoop(
     history = await historyForAgent(options.skipHistory === true,
       config.compactToolHistoryEnabled && !specialist && !options.toolNames && !local);
   }
-  // Read now, while it matches what Aadi was given: the window a hand-off narrows to.
-  const handOffWindow = !specialist && historyLoaded && options.metaTools?.some((tool) => tool.definition.name === HAND_OFF_TOOL)
-    ? specialistWindow()
-    : undefined;
   const memories = await memoriesPending;
   saveTurnOpening(userText, saveUserMessage, saveAssistantMessage);
   // records: what ran in each turn of the window (turnRecordsContext), for Aadi with the full
-  // call log (toolRecordsContext). A specialist, also after a hand-off, has references instead
-  // of that log.
+  // call log (toolRecordsContext). A specialist has references instead of that log.
   const dynamicContext = (summary: string, refs: readonly string[], records = ""): string => [
       `Current date and time in ${TIME_ZONE}: ${formatCurrentTime()}`,
       // The standing instructions (delivery, send on command, documents) are in the cached
@@ -994,37 +965,30 @@ async function runAgentLoop(
   };
 
   const messages: LlmMessage[] = storedToLlmMessages(history.messages, history.earlier);
-  /** How many of the messages are earlier conversation, before this turn's own message. */
-  let historyCount = messages.length;
   messages.push({ role: "user", content: userText });
 
   const collectedText: string[] = [];
   const task = options.task ?? "chat";
   const startedAt = Date.now();
-  let effort = resolved.effort;
+  const effort = resolved.effort;
   const toolsUsed = new Set<string>();
   const guardText = options.guardText ?? userText;
   const defaults = defaultToolNames(config.sendOnCommandEnabled);
-  const ownScope: readonly string[] | undefined =
-    options.toolNames ??
-    (specialist
-      ? [
-          ...defaults.filter((name) => specialist.toolNames().includes(name)),
-          // Tools only this specialist is offered (Aadi's own list doesn't have them).
-          ...SPECIALIST_ONLY_TOOLS.filter((name) => specialist.toolNames().includes(name)),
-        ]
-      : undefined);
+  const fullScope: readonly string[] | undefined =
+    options.toolNames ?? (specialist ? defaults.filter((name) => specialist.toolNames().includes(name)) : undefined);
+  // A read-only task is offered only tools that read, and the dispatcher refuses any other
+  // (turnContext.allowed): the limit is code's, not the model's.
+  const readOnlyTask = options.delegation?.readOnly === true;
+  const ownScope = readOnlyTask ? (fullScope ?? defaults).filter(onlyReads) : fullScope;
   // On the laptop model only the agent's own read tools are offered or run.
   const scopedNames: readonly string[] | undefined =
     local && ownScope ? ownScope.filter((name) => local.readTools.has(name)) : ownScope;
   const metaTools = new Map((options.metaTools ?? []).map((tool) => [tool.definition.name, tool]));
   const metaDefinitions: LlmTool[] = (options.metaTools ?? []).map((tool) => tool.definition);
   // What a local run may call: its read tools, and the task plumbing (report_result,
-  // request_input). Handing the turn back to Aadi, or anything else, reruns it on cloud.
-  const localAllowed = local
-    ? new Set([...(scopedNames ?? []), ...[...metaTools.keys()].filter((name) => name !== "escalate_to_aadi")])
-    : undefined;
-  let activeTools: LlmTool[] = [
+  // request_input). Anything else reruns it on cloud.
+  const localAllowed = local ? new Set([...(scopedNames ?? []), ...metaTools.keys()]) : undefined;
+  const activeTools: LlmTool[] = [
     ...(scopedNames
       ? scopedNames.map((name) => {
           const tool = customTools[name];
@@ -1054,9 +1018,11 @@ async function runAgentLoop(
     allowed: scopedNames ? new Set(scopedNames) : undefined,
     notAllowedMessage: options.toolNames
       ? undefined
-      : specialist
-        ? `That tool belongs to another agent. Call escalate_to_aadi if the request needs it.`
-        : undefined,
+      : readOnlyTask
+        ? "Not done: this task is read-only, or the tool belongs to another agent. Report what you found, and name anything that should be changed as a next step for Aadi."
+        : specialist
+          ? "That tool belongs to another agent. Say in your answer what is still needed."
+          : undefined,
     parentTaskId: options.delegation?.parentTaskId,
     workflowId: options.delegation?.workflowId,
     correlationId: options.delegation?.correlationId,
@@ -1067,20 +1033,9 @@ async function runAgentLoop(
   // ends on it, so the model can't go on and pick someone itself.
   const askChatId = (options.delegation?.grant?.confirmation ?? options.sendConfirmation)?.chatId;
   const contactMark = contactQuestionMark(askChatId);
-  let widened = false;
-  let narrowTarget: { agentId: string; metaTools: readonly MetaTool[] } | undefined;
-  /** The specialist whose prompt, model and tools the loop runs with now. */
-  let activeSpecialist = specialist;
-  let aadiPrompt: string | undefined;
   const allowedTools: ToolScope = {
     turnContext,
     meta: metaTools,
-    widen: () => {
-      widened = true;
-    },
-    narrow: (target) => {
-      narrowTarget = target;
-    },
     stop: (reply) => {
       stoppedReply = reply;
     },
@@ -1107,91 +1062,6 @@ async function runAgentLoop(
         });
       }
     },
-  };
-  /** A specialist that needs another domain hands the turn back to Aadi. */
-  const widenToAadi = async (): Promise<void> => {
-    if (!activeSpecialist || turnContext.allowed === undefined || options.delegation || options.toolNames) {
-      return;
-    }
-    const handedBack = activeSpecialist;
-    activeSpecialist = undefined;
-    aadiPrompt ??= await readAadiPrompt();
-    system.cacheable = cacheablePrompt(aadiPrompt, undefined);
-    // Aadi carries on with Aadi's own model, as on any of Aadi's turns.
-    if (route) {
-      resolved = resolveAgentModel("aadi");
-      route = routeFor(resolved);
-      primaryKey = route.models[0]?.key ?? resolved.primaryRole;
-      effort = resolved.effort;
-      if (report) {
-        report.modelAgent = "aadi";
-      }
-    }
-    // Back with Aadi for the rest of the turn: no second hand-off.
-    metaTools.delete("escalate_to_aadi");
-    metaTools.delete(HAND_OFF_TOOL);
-    activeTools = [
-      ...toolDefinitions,
-      ...[...metaTools.values()].map((tool) => tool.definition),
-    ];
-    turnContext.allowed = undefined;
-    turnContext.actor = "aadi";
-    if (report) {
-      report.widened = true;
-    }
-    console.log(`agent routing: ${handedBack.definition.id} handed the turn back to Aadi`);
-  };
-  /**
-   * Aadi handed the whole turn to one specialist, from its own reading of his message
-   * (hand_off_to_agent). Nothing in his wording chooses the agent. The loop keeps the
-   * conversation it has and goes on with that agent's prompt, model setting and tools.
-   */
-  const narrowToSpecialist = async (target: { agentId: string; metaTools: readonly MetaTool[] }): Promise<boolean> => {
-    const next = specialistFor(target.agentId);
-    if (!next || activeSpecialist || turnContext.allowed !== undefined || options.delegation || options.toolNames || local) {
-      return false;
-    }
-    activeSpecialist = next;
-    system.cacheable = cacheablePrompt(await next.prompt(), next);
-    // The specialist works from its own bounded window, as on a turn it took directly:
-    // the earlier conversation is swapped for it; this turn's message and the hand-off stay.
-    if (handOffWindow) {
-      const window = storedToLlmMessages(handOffWindow.messages);
-      messages.splice(0, historyCount, ...window);
-      historyCount = window.length;
-      system.dynamic = dynamicContext(handOffWindow.summary, handOffWindow.refs, handOffWindow.records);
-      if (report) {
-        report.context = handOffWindow.measure;
-      }
-    }
-    resolved = resolveAgentModel(next.definition.id, { tier: options.modelTier });
-    route = routeFor(resolved);
-    primaryKey = route.models[0]?.key ?? resolved.primaryRole;
-    effort = resolved.effort;
-    const scope = [
-      ...defaults.filter((name) => next.toolNames().includes(name)),
-      ...SPECIALIST_ONLY_TOOLS.filter((name) => next.toolNames().includes(name)),
-    ];
-    // Aadi's orchestration tools stay with Aadi; a turn-level one (answer_in_writing) stays.
-    for (const name of ORCHESTRATION_TOOLS) {
-      metaTools.delete(name);
-    }
-    for (const tool of target.metaTools) {
-      metaTools.set(tool.definition.name, tool);
-    }
-    activeTools = [
-      ...scope.map((name) => customTools[name]!.definition),
-      ...[...metaTools.values()].map((tool) => tool.definition),
-    ];
-    turnContext.allowed = new Set(scope);
-    turnContext.actor = next.definition.id;
-    turnContext.notAllowedMessage = "That tool belongs to another agent. Call escalate_to_aadi if the request needs it.";
-    if (report) {
-      report.modelAgent = next.definition.id;
-      report.handedOffTo = next.definition.id;
-    }
-    console.log(`agent routing: Aadi handed the turn to ${next.definition.id}`);
-    return true;
   };
   let succeeded = false;
   let formatRetryUsed = false;
@@ -1384,7 +1254,7 @@ async function runAgentLoop(
       // Checked before anything runs: a write the laptop model reaches for is never made by it.
       const outside = response.toolCalls.find((call) => !localAllowed.has(call.name));
       if (outside) {
-        const ownWrite = activeSpecialist?.definition.tools.some((tool) => tool.name === outside.name && tool.effect !== "read");
+        const ownWrite = specialist?.definition.tools.some((tool) => tool.name === outside.name && tool.effect !== "read");
         throw new LocalRunAbort(ownWrite ? "memory" : "tool", outside.name);
       }
     }
@@ -1469,15 +1339,6 @@ async function runAgentLoop(
         }
       } else {
         toolResults.push(...await Promise.all(clientToolCalls.map(call => runTool(call, turn, allowedTools))));
-      }
-      if (widened) {
-        widened = false;
-        await widenToAadi();
-      }
-      if (narrowTarget) {
-        const target = narrowTarget;
-        narrowTarget = undefined;
-        await narrowToSpecialist(target);
       }
       for (let i = 0; i < clientToolCalls.length; i += 1) {
         const call = clientToolCalls[i]!;

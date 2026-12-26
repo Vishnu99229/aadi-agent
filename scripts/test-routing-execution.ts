@@ -99,8 +99,8 @@ log("- orchestration: every turn enters Aadi's loop with its context, an email o
   const opened = await turn("Remove Dorothy from the reseller meeting tomorrow.", 9002);
   const revise = await turn(REVISE_INVITE, 9003);
   check(closed?.kind === "aadi" && opened?.kind === "aadi" && revise?.kind === "aadi", "no email open, an email open, a revision: each enters Aadi (no pre-route)");
-  check(offered.every((names) => ["change_meeting_attendees", "list_events", "update_draft", "hand_off_to_agent", "delegate_tasks"].every((name) => names.includes(name))),
-    "each turn offers the calendar tools, update_draft, hand_off_to_agent and delegate_tasks");
+  check(offered.every((names) => ["change_meeting_attendees", "list_events", "update_draft", "prepare_build", "delegate_tasks"].every((name) => names.includes(name)) && !names.includes("hand_off_to_agent")),
+    "each turn offers the calendar tools, update_draft, the build tools and delegate_tasks, and no hand-off");
   const SUBJECT = "Availability tomorrow for a 30-min meeting";
   check(!contexts[0]!.includes(SUBJECT) && contexts[1]!.includes(SUBJECT) && contexts[2]!.includes(SUBJECT), "the open email is in Aadi's context only while it is open (records, not words)");
   setCompleteForTests(undefined);

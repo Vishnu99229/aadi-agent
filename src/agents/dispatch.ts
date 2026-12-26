@@ -369,7 +369,7 @@ export async function dispatchTool(
       recordEmailRecovery(ctx.emailTurn, emailRecoveryUpdate);
     }
     const outcome: ToolOutcome = { content, status: "refused", isError: true, emailRecovery: recovery, executionId: operationId, emailRecoveryUpdate };
-    // On record, so the same operation allowed later (another agent's tool, after a hand-off) resolves it.
+    // On record, so the same operation allowed later (by Aadi, after a step was refused it) resolves it.
     recordExecution(ctx, toolExecution(operationId, call.name, key, input, outcome.status));
     noteWorkflowToolRun(ctx, { tool: call.name, ok: false, ...outcome });
     return outcome;

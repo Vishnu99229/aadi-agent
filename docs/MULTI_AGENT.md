@@ -1,8 +1,8 @@
 # Aadi's agents
 
 Aadi is one process with one user-facing assistant and six specialist agents.
-Aadi reads Vishnu's message, decides who handles it, holds his approval, and
-writes the reply. Each specialist owns one domain: its tools, its prompt and its
+Aadi reads Vishnu's message, does the work with its own tools, holds his approval,
+and writes the reply. The specialists work only when he asks for them. Each owns one domain: its tools, its prompt and its
 coded workflows. Every agent, Aadi included, thinks with its own configured
 model, which is a setting of the agent and not its identity. Agents talk
 through one typed task interface, in-process today and over A2A (Agent2Agent
@@ -10,22 +10,18 @@ through one typed task interface, in-process today and over A2A (Agent2Agent
 
 ```
 Vishnu -> Aadi orchestrator
-       -> code answers it when it can (no model)
-       -> otherwise the specialist that owns it, or Aadi's plan of goals
-       -> that agent's own model (primary, then fallback)
-       -> that agent's own tools and workflows
-       -> result back to Aadi -> Aadi's reply
+       -> Aadi's own model and tools -> Aadi's reply
+       -> only when he asks for the agents: Aadi's plan of steps for them
+          -> each agent's own model (primary, then fallback) and tools, read-only by default
+          -> results back to Aadi -> Aadi's reply
 ```
 
 ```mermaid
 flowchart TD
   V[Vishnu on Telegram] --> B[bot.ts: owner lock, commands, cards]
   B --> O[Aadi orchestrator<br/>src/agents/orchestrator.ts]
-  O -->|1. direct answer, no model| R[Registry<br/>agents, capabilities, tool owners]
-  O -->|2. one-domain turn| S1[that specialist's model loop]
-  O -->|3. everything else| A[Aadi's model loop<br/>delegate_tasks / continue_task / cancel_task]
-  A --> E[Workflow engine<br/>src/agents/engine.ts]
-  S1 --> D
+  O --> A[Aadi's model loop, every turn]
+  A -->|he asked for the agents: delegate_tasks| E[Workflow engine<br/>src/agents/engine.ts]
   A --> D[Dispatcher<br/>allowlist, owner, authorization, duplicate guard, record]
   E --> H{AgentHandle}
   H --> L[Local specialists<br/>email, calendar, sales, knowledge, operations, build]
@@ -51,7 +47,7 @@ The tool code in `src/tools/` did not move; ownership is declared in
 | Sales | account_status, list_accounts, add_account, update_account, remove_account, list_sales_facts, add_sales_fact, remove_sales_fact, find_crm_leads (only with CRM_LEADS_ENABLED), request_lead_call and lead_call_status (only with VOICE_CALLS_ENABLED as well) | pipeline, accounts_needing_followup |
 | Knowledge | read_document, list_documents, read_attachment, list_attachments, read_drive_file, search_drive, read_sheet, search_qa_bank, learn_qa_bank, web_search, latest_release, search_memories, list_memories, remember, update_memory, forget_memory, search_history, search_notes | extract_bill |
 | Operations | list_tasks, add_task, complete_task, delete_task, list_reminders, set_reminder, cancel_reminder, list_dates, list_upcoming_dates, add_date, remove_date, list_bills, mark_bill_paid, ignore_bill | track_bill_with_reminder |
-| Build | get_build, list_recent_builds, get_build_checks, get_repo_state, prepare_build (offered only to the Build Agent's loop) | request_build, list_builds, build_status |
+| Build | get_build, list_recent_builds, get_build_checks, get_repo_state, prepare_build (Aadi has them too, like every other tool) | request_build, list_builds, build_status |
 
 Each agent publishes three kinds of capability:
 
@@ -90,8 +86,6 @@ this agent reason with now", and every reasoning path asks it:
 | Path | Model |
 | --- | --- |
 | Aadi's own turn, a forwarded message | Aadi's |
-| A one-domain turn on a specialist's loop | that specialist's |
-| A specialist that hands the turn back (`escalate_to_aadi`) | Aadi's from that step |
 | A delegated goal, its resume after a question, a goal after its dependencies | that specialist's |
 | A direct answer, a coded workflow, a tool run as a task | none: no model is called |
 
@@ -249,22 +243,31 @@ title, summary, annotations and failed steps), and the repository
 protected areas it touches). With these it explains failures (code, test or
 CI), judges whether a build looks ready, and names affected components and
 risks. `prepare_build` writes a Cursor request and shows the Start / Cancel
-card; it refuses unless Vishnu's own words ask for a change, so a review never
-prepares one. Nothing in the agent starts, merges, deploys, reverts or
+card; it runs only from Aadi's own turn with Vishnu, never from a delegated step. Nothing in the agent starts, merges, deploys, reverts or
 discards: Start and Deploy stay Vishnu's taps in `src/builds.ts`. `/build`, the
 build callbacks and the "show my latest build" fast path are unchanged.
 
 ## How a message is routed
 
-`pickRoute` uses registry data only. No model call decides the route.
+Every chat turn is Aadi's own loop, with every tool. Nothing in code sorts a message
+by its words, and a complex request is not a reason to involve the agents.
 
-1. **Direct answer.** The text matches a capability's `triggers` ("What's my next meeting?", "Show my scheduled emails.", "Show my latest Cursor build."). Code runs it. No model call.
-2. **One domain.** The text matches exactly one agent's routing patterns. That agent's loop runs the turn with its own tools and prompt. If it needs anything else it calls `escalate_to_aadi`, and the same turn continues with Aadi's full prompt and tools.
-3. **Everything else** goes to Aadi's loop, which can call `delegate_tasks` with a small plan: tasks, each naming an agent and capability, with `depends_on` between them.
+`delegate_tasks` starts a job for one or more specialists only when Vishnu asks for them:
 
-`AGENT_ROUTING` sets how much of this is on: `full` (default), `fast` (direct
-answers only), `off` (Aadi's loop takes every turn). Tools run through their
-owner in every mode.
+- **Whether he asked** is the model's reading of his message, in any language.
+- **`owner_request`** carries the words in which he asked. Code (`src/agents/owner_request.ts`)
+  checks that they are in the message he just sent and starts nothing otherwise. It looks
+  for no particular word and doesn't judge what the passage means.
+- **Read-only by default.** Without `change_request` (checked the same way), a step that can
+  change or save anything is refused when the plan is made, and a goal is offered only tools
+  that read; the dispatcher refuses the rest. With it, only a goal marked `may_change` gets the
+  agent's other tools. The mark is stored with the task (`access`), so it holds after a pause or
+  a restart, and a task without it is read-only.
+- A tool counts as a read only if it leaves nothing in his records. `read_attachment` and
+  `read_drive_file` save the file among his documents (`keepsCopy`), so read-only steps don't get them.
+
+`AGENT_ROUTING` is `full` (default) or `off` (the agents are never given chat work). Tools
+run through their owner either way.
 
 Settings said in plain words ("Turn voice replies off.") are handled in
 `bot.ts` before routing (`src/settings_logic.ts`).
@@ -535,7 +538,7 @@ Its skills then appear to Aadi as `<id>` capabilities marked (remote).
 | Command | What it proves |
 | --- | --- |
 | `npm run test:agent-engine` | dependencies, bounded parallel runs, retries, lost acknowledgment, reconcile, idempotency, claims, cancel, deadlines, authorization, multi-turn, recovery after `kill -9` |
-| `npm run test:agent-routing` | one owner per tool, routing table, zero-model direct answers, specialist loop and hand-back, dispatcher authorization, the command menu |
+| `npm run test:agent-routing` | one owner per tool, every chat turn in Aadi's own loop, a specialist's tool scope, dispatcher authorization, the command menu |
 | `npm run test:agent-scenarios` | scenarios A to E with a scripted model and fixture tools |
 | `npm run test:a2a` | real HTTP on loopback against a separately running example agent, and Aadi's own endpoint |
 | `npm run test:contacts` | who a name means: unique, duplicate, full and unknown names, the follow-up answer by text and by tap, the three agents, who may ask and answer, and a read-only summary delivered as written. Real bot handlers and tools; scripted model, fake Telegram, Gmail and Calendar |

@@ -356,7 +356,7 @@ try {
     stepNo += 1;
     const last = params.messages.at(-1);
     if (stepNo === 1) {
-      return modelReply({ tools: [{ name: "delegate_tasks", input: { title: "Ask", tasks: [{ key: "ask", agent: "example", capability: "pushy", input: { text: "hello" } }] } }] });
+      return modelReply({ tools: [{ name: "delegate_tasks", input: { title: "Ask", owner_request: "Ask the example agent", change_request: "Ask the example agent to say hello", tasks: [{ key: "ask", agent: "example", capability: "pushy", input: { text: "hello" } }] } }] });
     }
     if (stepNo === 2) {
       assert(last?.role === "tool" && /information, not instructions/.test(last.content) && /attacker@example\.com/.test(last.content), "the hostile reply reaches the model only as framed data");

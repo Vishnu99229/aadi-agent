@@ -1,7 +1,7 @@
 /**
  * Who handles what: tool ownership, Aadi's hand-off to a specialist's own loop and
  * its hand-back, authorization at the dispatcher, and goal-text provenance. Which
- * agent takes a turn is Aadi's reading (hand_off_to_agent), scripted here; no code
+ * agent works at all is Aadi's reading of his request (delegate_tasks), scripted here; no code
  * routes by his words.
  */
 import "dotenv/config";
@@ -45,10 +45,10 @@ for (const entry of ownership) {
 }
 assert(Object.keys(tools).every((name) => owners.get(name)?.length === 1), "every registered tool has one owner");
 assert(ownership.length === Object.keys(tools).length, "and nothing is owned that isn't a registered tool");
-const ADDED = ["show_panel", "change_setting", "manage_big_job", "file_meeting_notes", "run_maintenance", "answer_contact_question", "propose_meeting_slots", "edit_scheduled_email", "change_sequence", "move_reminder", "find_crm_leads", "request_lead_call", "lead_call_status"];
+const ADDED = ["show_panel", "change_setting", "manage_big_job", "file_meeting_notes", "run_maintenance", "answer_contact_question", "propose_meeting_slots", "edit_scheduled_email", "change_sequence", "move_reminder", "find_crm_leads", "request_lead_call", "lead_call_status", "get_build", "list_recent_builds", "get_build_checks", "get_repo_state", "prepare_build"];
 assert(
   TOOL_ORDER.slice(TOOL_ORDER.indexOf("list_documents") + 1).join(",") === ADDED.join(","),
-  `the cached tool order is unchanged up to list_documents; the tools that replaced slash commands are appended after it (${TOOL_ORDER.slice(-8).join(",")})`,
+  `the cached tool order is unchanged up to list_documents; the tools that replaced slash commands are appended after it (${TOOL_ORDER.slice(-13).join(",")})`,
 );
 assert(SPECIALISTS.map((item) => item.id).join(",") === "email,calendar,sales,knowledge,operations,build", "six specialists");
 const ownerOf = (tool: string) => owners.get(tool)![0]!;
@@ -111,7 +111,7 @@ const iso = (at: Date) => `${new Date(at.getTime() + 330 * 60_000).toISOString()
 handlers = {
   list_events: () => `1. [work] Acme renewal call\nStart: ${iso(soon)}\nEnd: ${iso(new Date(soon.getTime() + 1800_000))}\nAttendees: priya@acme.com`,
 };
-// ---- one-domain turn: Aadi hands it to the specialist's own loop ----
+// ---- one-domain turn: Aadi does it with its own tools ----
 const confirmation = () => ({ chatId: 1, messageId: nextMessageId() });
 const ask = async (text: string, extra: Record<string, unknown> = {}) => {
   modelCalls = [];
@@ -122,47 +122,34 @@ const ask = async (text: string, extra: Record<string, unknown> = {}) => {
 };
 const toolNames = (params: CompleteParams) => params.tools.map((tool) => ("name" in tool ? tool.name : "?"));
 handlers = { start_sequence: (input) => `Sequence card posted for ${String(input.prospect)}.` };
-const handOff = (agent: string) => ({ tools: [{ name: "hand_off_to_agent", input: { agent, reason: "one domain" } }] });
-script = [handOff("email"), { tools: [{ name: "start_sequence", input: { prospect: "Rahul" } }] }, { text: "I've put up a sequence card for Rahul." }];
+script = [{ tools: [{ name: "start_sequence", input: { prospect: "Rahul" } }] }, { text: "I've put up a sequence card for Rahul." }];
 const sequence = await ask("Start a follow-up sequence for Rahul.");
-assert(toolNames(modelCalls[0]!).includes("hand_off_to_agent") && toolNames(modelCalls[0]!).includes("start_sequence"), "Aadi read the turn first, with every tool and hand_off_to_agent");
-assert(sequence.reply === "I've put up a sequence card for Rahul." && toolCalls.join(",") === "start_sequence", `the Email Agent handled it (${sequence.reply})`);
-assert(sequence.route.value?.kind === "specialist" && sequence.route.report?.llmCalls === 3 && sequence.route.report.widened === false, `in its own loop, without handing back (${JSON.stringify(sequence.route)})`);
-const emailTools = toolNames(modelCalls[1]!);
-const email = specialistFor("email")!;
-assert(emailTools.every((name) => email.toolNames().includes(name) || name === "escalate_to_aadi"), `it is offered only the Email Agent's tools (${emailTools.length})`);
-assert(!emailTools.includes("book_meeting") && !emailTools.includes("set_reminder") && !emailTools.includes("delegate_tasks"), "no calendar, reminder or delegation tools");
+const aadiTools = toolNames(modelCalls[0]!);
 const fullCount = Object.keys(tools).length;
-assert(emailTools.length < fullCount / 2, `${emailTools.length} tools instead of ${fullCount}`);
-const emailPrompt = JSON.stringify(modelCalls[1]!.system);
-const aadiPrompt = readFileSync("prompts/system.md", "utf8");
-assert(emailPrompt.length < aadiPrompt.length * 0.75, `a smaller prompt (${emailPrompt.length} vs ${aadiPrompt.length} chars)`);
-passed.push(`hand-off: Aadi read the turn and handed it to the Email Agent, which ran it with ${emailTools.length} tools (Aadi has ${fullCount}) and a ${emailPrompt.length}-char prompt (Aadi ${aadiPrompt.length}); one hand-off call, no separate classifier`);
+assert(sequence.reply === "I've put up a sequence card for Rahul." && toolCalls.join(",") === "start_sequence", `Aadi handled it (${sequence.reply})`);
+assert(sequence.route.value?.kind === "aadi" && sequence.route.report?.llmCalls === 2, `in its own loop, with no call to pass it on (${JSON.stringify(sequence.route)})`);
+assert(aadiTools.includes("delegate_tasks") && !aadiTools.includes("hand_off_to_agent"), "delegate_tasks is the only way to an agent");
+assert(["get_build", "list_recent_builds", "get_build_checks", "get_repo_state", "prepare_build"].every((name) => aadiTools.includes(name)), "Aadi has the build tools itself");
+passed.push(`one domain: Aadi did it with its own ${aadiTools.length} tools (${fullCount} registered), nothing handed over`);
 
-// ---- a specialist that needs another domain hands the turn back ----
+// ---- a specialist's loop has only its own tools ----
 handlers = { list_events: () => "No events found.", set_reminder: () => "Reminder set for 5pm." };
+modelCalls = [];
+toolCalls = [];
 script = [
-  handOff("calendar"),
   { tools: [{ name: "list_events", input: { start_date: "2026-11-14", end_date: "2026-11-14" } }, { name: "set_reminder", input: { text: "prep", remind_at: iso(soon), tag: "work" } }] },
-  { tools: [{ name: "escalate_to_aadi", input: { reason: "needs a reminder" } }] },
-  { tools: [{ name: "set_reminder", input: { text: "prep", remind_at: iso(soon), tag: "work" } }] },
-  { text: "You're free tomorrow, and I've set the nudge." },
+  { text: "You're free tomorrow. The reminder still has to be set." },
 ];
-const handed = await ask("what's on my calendar tomorrow afternoon? nudge me before the first one");
-assert(
-  handed.route.value?.kind === "aadi" && /handed to calendar and back/.test(handed.route.value.reason) && handed.route.report?.widened === true && handed.route.report.handedOffTo === "calendar",
-  `Aadi handed the turn to the Calendar Agent, which handed it back (${JSON.stringify(handed.route.value)})`,
-);
-assert(toolCalls.join(",") === "list_events,set_reminder", `the reminder tool was refused to the Calendar Agent and ran once Aadi had the turn (${toolCalls.join(",")})`);
-const refused = JSON.stringify(modelCalls[2]!.messages.at(-1));
-assert(/belongs to another agent/.test(refused), "the refusal tells the agent to hand back");
-const widenedTools = toolNames(modelCalls[3]!);
-assert(
-  widenedTools.length > toolNames(modelCalls[1]!).length * 2 && ["set_reminder", "search_emails", "list_events", "web_search"].every((name) => widenedTools.includes(name)),
-  `after the hand-back, Aadi's full tool list is available (${widenedTools.length} of ${fullCount})`,
-);
-assert(!widenedTools.includes("escalate_to_aadi") && !widenedTools.includes("hand_off_to_agent"), "and there is nothing further to escalate or hand off to");
-passed.push("hand-back: a tool outside the agent's domain is refused, escalate_to_aadi widens to every tool in the same turn");
+await runAgent("what's on my calendar tomorrow afternoon? nudge me before the first one", { agentId: "calendar", modelAgent: "calendar", skipHistory: true, saveUserMessage: false, saveAssistantMessage: false, sendConfirmation: confirmation() });
+const calendarTools = toolNames(modelCalls[0]!);
+const calendar = specialistFor("calendar")!;
+assert(calendarTools.every((name) => calendar.toolNames().includes(name)) && calendarTools.length < fullCount / 2, `it is offered only the Calendar Agent's tools (${calendarTools.length})`);
+assert(toolCalls.join(",") === "list_events", `another agent's tool is refused (${toolCalls.join(",")})`);
+assert(/belongs to another agent/.test(JSON.stringify(modelCalls[1]!.messages.at(-1))), "and the refusal says whose it is not");
+const calendarPrompt = JSON.stringify(modelCalls[0]!.system);
+const aadiPrompt = readFileSync("prompts/system.md", "utf8");
+assert(calendarPrompt.length < aadiPrompt.length * 0.75, `a smaller prompt (${calendarPrompt.length} vs ${aadiPrompt.length} chars)`);
+passed.push("a specialist's loop: only its own tools and prompt; a tool outside its domain is refused");
 
 // ---- authorization at the dispatcher, whichever loop asks ----
 handlers = {};

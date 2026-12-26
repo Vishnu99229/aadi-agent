@@ -395,19 +395,18 @@ const lastToolResult = (call: CompleteParams) => JSON.stringify(call.messages.at
 
 github(lumen(history));
 script = [
-  { tools: [{ name: "hand_off_to_agent", input: { agent: "knowledge", reason: "a release lookup" } }] },
   { tools: [{ name: "web_search", input: { query: "latest Lumen protocol release", release_lookup: true } }] },
   { tools: [{ name: "latest_release", input: { project: "Lumen protocol", repo: "lumenproto/lumen" } }] },
   { text: "The latest stable release of the Lumen protocol is v1.0.1, published 28 May 2026. It is a patch on the 1.x line; the latest major release is v1.0.0 (12 March 2026)." },
 ];
 const turn = await ask("Search the web for the latest Lumen protocol release");
-assert(turn.route?.kind === "specialist" && turn.route.agentId === "knowledge", "Aadi handed the turn to the Knowledge Agent");
-assert(modelCalls[1]!.tools.some((tool) => "name" in tool && tool.name === "latest_release"), "which was offered latest_release");
-assert(/RELEASE QUESTION/.test(lastToolResult(modelCalls[2]!)) && /lumenproto\/lumen/.test(lastToolResult(modelCalls[2]!)), "after searching it was told to check the release list");
-assert(/Latest stable release: v1\.0\.1, published 28 May 2026/.test(lastToolResult(modelCalls[3]!)), "the release list gave it the answer");
+assert(turn.route?.kind === "aadi", "Aadi kept the turn");
+assert(modelCalls[0]!.tools.some((tool) => "name" in tool && tool.name === "latest_release"), "and was offered latest_release");
+assert(/RELEASE QUESTION/.test(lastToolResult(modelCalls[1]!)) && /lumenproto\/lumen/.test(lastToolResult(modelCalls[1]!)), "after searching it was told to check the release list");
+assert(/Latest stable release: v1\.0\.1, published 28 May 2026/.test(lastToolResult(modelCalls[2]!)), "the release list gave it the answer");
 assert(turn.reply.includes("https://github.com/lumenproto/lumen/releases/tag/v1.0.1") && turn.reply.includes("CHANGELOG.md"), `the reply cites the official release page and changelog (${turn.reply.slice(-200)})`);
 assert(!turn.reply.includes(blog.url) && !turn.reply.includes(news.url), "and not the articles it did not use");
-ok("the turn: \"Search the web for the latest … release\" → Aadi hands off to Knowledge → web_search → latest_release → an answer citing the official release page and changelog, not the articles");
+ok("the turn: \"Search the web for the latest … release\" → web_search → latest_release → an answer citing the official release page and changelog, not the articles");
 
 github(lumen(history));
 script = [

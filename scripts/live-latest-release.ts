@@ -39,7 +39,7 @@ const picked = route.value;
 console.log("\n=== question ===");
 console.log(question);
 console.log("\n=== route ===");
-console.log(picked?.kind === "specialist" ? `${picked.agentId} agent` : `aadi (${picked?.kind === "aadi" ? picked.reason : "direct"})`);
+console.log(`aadi (${picked?.reason ?? "unknown"})`);
 console.log("\n=== tools called ===");
 console.log(
   (route.report?.tools ?? []).map((entry) => `${entry.owner}.${entry.tool}${entry.ok ? "" : " (failed)"}`).join(", ") || "none",

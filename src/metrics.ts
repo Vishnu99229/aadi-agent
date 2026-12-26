@@ -419,7 +419,7 @@ export function recordTurn(input: TurnRecordInput): number | undefined {
         input.chatId ?? null,
         input.route,
         input.path,
-        JSON.stringify(unique([input.agentId, ...(report?.widened ? ["aadi"] : []), ...goals.agents])),
+        JSON.stringify(unique([input.agentId, ...goals.agents])),
         JSON.stringify(unique([...(report?.servedModels ?? []), ...goals.models])),
         (report?.fallbacks ?? 0) + goals.fallbacks,
         (report?.llmCalls ?? 0) + goals.calls,

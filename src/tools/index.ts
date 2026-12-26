@@ -296,14 +296,8 @@ export const TOOL_ORDER = [
   "find_crm_leads",
   "request_lead_call",
   "lead_call_status",
-] as const;
-
-/**
- * Tools only a specialist's own loop is offered. They are not in TOOL_ORDER, so
- * Aadi's tool list and its cached prefix are unchanged: Aadi reaches them by
- * routing the turn to that specialist or delegating a goal to it.
- */
-export const SPECIALIST_ONLY_TOOLS = [
+  // Aadi's own code, once reached only through the Build Agent. prepare_build posts a card;
+  // nothing starts, merges or deploys without his tap.
   "get_build",
   "list_recent_builds",
   "get_build_checks",
@@ -353,7 +347,7 @@ function withRetryOfOption(name: string, tool: RegisteredTool): RegisteredTool {
 }
 
 export const tools: Record<string, RegisteredTool> = Object.fromEntries(
-  [...TOOL_ORDER, ...SPECIALIST_ONLY_TOOLS].map((name) => [
+  TOOL_ORDER.map((name) => [
     name,
     withRetryOfOption(name, withFreshOption(name, modules[name])),
   ]),

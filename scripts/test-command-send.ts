@@ -4435,8 +4435,11 @@ await expectCancelled("delete_task", async (row) => {
   const routing = settings.agentRouting;
   const createDraft = gmail.users.drafts.create;
   settings.agentRouting = "full";
+  /** His message, which delegate_tasks must quote. */
+  let asked = "";
   const runDelegatedTurn = (journal: ReturnType<typeof newEmailTurn>, ownerText: string) => {
     const confirmation = { chatId: config.ownerTelegramId, messageId: 250_000 + nextTurn() };
+    asked = ownerText;
     return withEmailTurn(journal, () => runOwnerTurn(ownerText, {
       ownerText, guardText: ownerText, chatId: confirmation.chatId, sendConfirmation: confirmation,
       skipHistory: true,
@@ -4447,6 +4450,8 @@ await expectCancelled("delete_task", async (row) => {
       name: "delegate_tasks",
       input: {
         title: "Draft the project notes",
+        owner_request: asked,
+        change_request: asked,
         tasks: drafts.map((input, index) => ({ key: `draft-${index}`, agent: "email", capability: "draft_new_email", input })),
       },
     }],
@@ -4479,7 +4484,7 @@ await expectCancelled("delete_task", async (row) => {
       }
       return modelReply({ text: "The first draft is ready for review." });
     };
-    await runDelegatedTurn(journal, "Draft the two independent project notes");
+    await runDelegatedTurn(journal, "Have the email agent draft the two independent project notes");
     assert(draftsCreated.length === before + 1 && journal.recoveries.size === 1 &&
       !journal.recoveries.has(firstId!) && journal.recoveries.has(secondId!),
       "a verified delegated retry clears its linked failure and leaves the independent one recorded");
@@ -4509,7 +4514,7 @@ await expectCancelled("delete_task", async (row) => {
         "the meta-tool refuses the attempted retry before delegating it");
       return modelReply({ text: "Gmail did not confirm the draft. Check Gmail before another attempt." });
     };
-    await runDelegatedTurn(uncertain, "Draft another project note");
+    await runDelegatedTurn(uncertain, "Have the email agent draft another project note");
     assert(iteration >= 3 && attempts === 1 && uncertain.uncertain && uncertain.recoveries.get(uncertainId!)?.read_only === true,
       "the original uncertain delegated write stays unresolved through an attempted linked retry");
   } finally {

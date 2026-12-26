@@ -43,8 +43,8 @@ const emails = (header: string | undefined) => parseAddressList(header ?? "").ma
 const authored = (draftId: string) => (gmailDrafts.get(draftId)?.body ?? "").split("\n\n-- \n")[0]!;
 
 /**
- * One owner turn. The model makes the planned tool calls (handing the turn to Aadi first if
- * its agent lacks them), optionally repeats them once after seeing the results, then replies.
+ * One owner turn. The model makes the planned tool calls, optionally repeats them once after
+ * seeing the results, then replies.
  */
 async function turn(words: string, plan: Plan, options: { repeat?: boolean; forwarded?: boolean; replyTo?: number } = {}) {
   const results: string[] = [];
@@ -53,9 +53,6 @@ async function turn(words: string, plan: Plan, options: { repeat?: boolean; forw
   const step = (call: ModelCall): Step => {
     const planned = plan(call);
     if (typeof planned === "string") return { text: planned };
-    if (!planned.every((tool) => call.tools.includes(tool.name))) {
-      return { tools: [{ name: "escalate_to_aadi", input: { reason: `needs ${planned.map((tool) => tool.name).join(", ")}` } }] };
-    }
     rounds += 1;
     return { tools: planned };
   };
@@ -64,10 +61,6 @@ async function turn(words: string, plan: Plan, options: { repeat?: boolean; forw
     return step(call);
   });
   setAfterTools((out, call) => {
-    if (out.some((result) => result.startsWith("You are now Aadi"))) {
-      given = call;
-      return step(call);
-    }
     results.push(...out);
     return options.repeat && rounds === 1 ? step(call) : { text: out.join("\n") };
   });

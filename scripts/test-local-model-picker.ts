@@ -26,6 +26,7 @@ import { runOwnerTurn, type Route } from "../src/agents/orchestrator.ts";
 import { getRecentMessages, getSetting, setSetting } from "../src/db.ts";
 import { LOCAL_ROLE, MODEL_ROLES } from "../src/model_settings.ts";
 import { setCompleteForTests, type CompleteParams, type CompleteResult } from "../src/llm.ts";
+import { onlyReads } from "../src/agents/registry.ts";
 import { initMetrics } from "../src/metrics.ts";
 import { MODEL_AGENT_IDS, resolveAgentModel } from "../src/models/agent_models.ts";
 import {
@@ -321,42 +322,16 @@ await withOllama([{ content: "Jeff prefers mornings." }], async (url, bodies) =>
   const done = await delegate({ agentId: "knowledge", capability: "goal", input: { goal }, grant: ownerGrant(goal) });
   assert(done.state === "completed" && /^Jeff prefers mornings\./.test(done.text ?? "") && !ANNOTATION.test(done.text ?? ""), `a delegated read answers locally, with no footer (${JSON.stringify(done.text)})`);
   const offered = (bodies[0]?.tools ?? []).map((tool) => tool.function.name);
-  assert(READ_TOOLS.every((name) => offered.includes(name)) && offered.includes("report_result") && !offered.includes("escalate_to_aadi"), `with its read tools and the task tools (${offered.join(",")})`);
+  assert(READ_TOOLS.every((name) => offered.includes(name) === onlyReads(name)) && offered.includes("report_result"), `with the read tools that save nothing and the task tools (${offered.join(",")})`);
   assert(!offered.some((name) => ["save_memory", "update_memory", "forget_memory", "learn_qa_bank", "ignore_item"].includes(name)), "and no write tool");
   assert(cloudCalls.length === 0, "no cloud call");
 });
 passed.push("delegated goal: Knowledge's read goal runs on the laptop with only read and task tools");
 
-// ---------------------------------------------------------------- Aadi hands off to local Knowledge; escalate_to_aadi reruns on cloud
-{
-  const text = "Search my Drive for the pricing deck";
-  await withOllama([{ tools: [{ name: "escalate_to_aadi", arguments: { reason: "needs email" } }] }], async (url, bodies) => {
-    setLocalAgentModelConfigForTests({ model: MODEL, url });
-    cloudCalls = [];
-    toolLog.length = 0;
-    // Aadi reads the turn first (cloud) and hands it to Knowledge, which is on the laptop.
-    cloudPlay = (params) => (params.route?.agentId === "aadi"
-      ? modelReply({ tools: [{ name: "hand_off_to_agent", input: { agent: "knowledge", reason: "a Drive lookup" } }] })
-      : undefined);
-    const out: { value?: Route } = {};
-    const reply = await runOwnerTurn(text, {
-      ownerText: text, guardText: text, chatId: CHAT, route: out,
-      sendConfirmation: { chatId: CHAT, messageId: 7700 }, saveUserMessage: false, saveAssistantMessage: false,
-    });
-    cloudPlay = undefined;
-    assert(cloudCalls[0]?.agent === "aadi" && cloudCalls[0].tools.includes("hand_off_to_agent"), "Aadi read the turn first, with hand_off_to_agent");
-    assert(out.value?.kind === "specialist" && out.value.agentId === "knowledge", `a one-domain Knowledge turn (${JSON.stringify(out.value)})`);
-    assert(bodies.length === 1 && (bodies[0]?.tools ?? []).some((tool) => tool.function.name === "escalate_to_aadi"), "the hand-off reran the turn on the laptop, which was offered escalate_to_aadi and called it");
-    assert(reply === "Cloud answer.", `the turn reran on cloud, with no note in the reply (${JSON.stringify(reply)})`);
-    assert(cloudCalls[1]?.agent === "knowledge" && cloudCalls[1].tools.includes("escalate_to_aadi") && cloudCalls[1].tools.includes("save_memory"), "as Knowledge with its normal tools, which can hand back to Aadi");
-  });
-}
-passed.push("hand-off to a laptop-model specialist: Aadi's loop stops and the turn reruns as Knowledge on the laptop; escalate_to_aadi reruns it on Knowledge's cloud model");
-
 // ---------------------------------------------------------------- a job with a local step: logged, never in the reply
 {
   const LINE = `(includes a step answered by ${MODEL}, local)`;
-  const text = "Find what we know about Jeff's call times and judge whether Northwind is worth a first conversation.";
+  const text = "Have the agents find what we know about Jeff's call times and judge whether Northwind is worth a first conversation.";
   const knowledgeStep = (key: string, goal: string) => ({ key, agent: "knowledge", capability: "goal", goal, complexity: "light" });
   const salesStep = { key: "northwind", agent: "sales", capability: "goal", goal: "Judge whether Northwind is worth a first conversation.", complexity: "light" };
   /** Aadi hands out the job, then answers from its results; Sales answers on cloud. */
@@ -364,7 +339,7 @@ passed.push("hand-off to a laptop-model specialist: Aadi's loop stops and the tu
     if (params.route?.agentId === "aadi") {
       return params.messages.some((message) => message.role === "tool")
         ? modelReply({ text: "Summary for Vishnu." })
-        : modelReply({ tools: [{ name: "delegate_tasks", input: { title: "Jeff and Northwind", tasks } }] });
+        : modelReply({ tools: [{ name: "delegate_tasks", input: { title: "Jeff and Northwind", owner_request: "Have the agents find what we know", tasks } }] });
     }
     return params.route?.agentId === "sales" ? modelReply({ text: "Sales finding: Northwind is worth a call." }) : undefined;
   };

@@ -9,7 +9,6 @@ import {
   listActiveSalesSequences,
   searchNotes,
   updateAccount,
-  updateAccountActivity,
   type AccountRecord as AccountRow,
   type NoteRecord,
 } from "./db.js";
@@ -25,7 +24,6 @@ import {
   formatAccountListLine,
   formatAccountStatus,
   gmailQueryForAccount,
-  latestActivityIso,
   partnerFor,
   suggestedUpdateFromWrapUp,
   type AccountRecord,
@@ -239,16 +237,13 @@ export function formatAccountsList(): string {
     .join("\n");
 }
 
+/** Where an account stands, from its mail and notes. It only reads: the saved account is never changed. */
 export async function buildAccountStatus(account: AccountRecord): Promise<string> {
   const all = decodedAccounts();
   const partner = partnerFor(account, all);
   const emails = await workEmailInteractions(account, partner);
   const notes = noteInteractions(account);
   const interactions = [...emails, ...notes];
-  const activity = latestActivityIso(interactions);
-  if (activity) {
-    updateAccountActivity(account.id, activity);
-  }
   const fresh = decodedAccount(account.id) ?? account;
   return formatAccountStatus({
     account: fresh,

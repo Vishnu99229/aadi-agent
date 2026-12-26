@@ -499,8 +499,8 @@ function uniqueFuzzyCorrection(query: string): string | undefined {
  * Resolves a name or address to a person. An address is taken as it is. A name
  * is matched on first name or full name, whatever the capitals and spacing.
  * Exactly one match is "one"; more than one is "many", for Vishnu to choose.
- * One match is saved as a contact unless `remember` is false, which a mail search
- * passes: looking for mail is not a reason to keep, or rewrite, a contact.
+ * One match is saved as a contact unless `remember` is false, which a mail search and
+ * resolve_contact pass: looking someone up is not a reason to keep, or rewrite, a contact.
  */
 export async function resolveContact(
   query: string,
