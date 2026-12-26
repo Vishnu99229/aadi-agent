@@ -7,24 +7,42 @@ import {
 } from "../google/auth.js";
 import { gmailClient, gmailDraftIds } from "../google/mail.js";
 import { gmailDraftApproval } from "../approval_state.js";
+import { nameTokens } from "../command_logic.js";
 import { describeContact, nameKey, peopleNamedInQuery, rewriteQuery, type Contact, type NamedInQuery } from "../contact_logic.js";
 import { askWhichContact, type UnresolvedContact } from "../contact_questions.js";
 import { resolveForSearch } from "../contacts.js";
 import type { ToolTurn } from "./index.js";
 import { headerPeople, noteShownPeople } from "../conversation_people.js";
+import { fromClause, senderCheck, withoutPlainName, withSender, type SenderFilter } from "../gmail_query.js";
 import { redactEmailCodes } from "../otp_redaction.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "search_emails",
   description:
-    'Search personal and work Gmail. Returns metadata and snippets, not full bodies. One-time and sign-in codes come back as [redacted]: he reads those in Gmail himself. Gmail query syntax, e.g. "is:unread newer_than:1d". Omit account to search both mailboxes. For mail from or to a person, put their name as Vishnu said it in from: or to: (from:hardik, from:"hardik singh"): the name is resolved to that one person\'s address, and if several people share it Vishnu is asked which one. A company, brand or service is not a person: write it in from: the same way and list it in organizations, so mail from all its senders is searched. The result starts with what was really searched (Gmail query, mailboxes, and whether each name was narrowed to one contact\'s addresses); an empty result says only that nothing matched that search. If a name was narrowed to a contact he did not mean, search again with it in organizations. If a closest_contact is given and he plainly meant that person, search again with their address.',
+    'Search personal and work Gmail. Returns metadata and snippets, not full bodies. One-time and sign-in codes come back as [redacted]: he reads those in Gmail himself. Omit account to search both mailboxes. Who an email is from goes in sender. What it says or is about, its dates, labels and recipients go in query, in Gmail query syntax, e.g. "is:unread newer_than:1d": a name there matches every email that mentions it, whoever sent it. A person in sender, or a name in from: or to: (to:hardik, to:"hardik singh"), is resolved to that one person\'s address, and if several people share it Vishnu is asked which one. The result starts with what was really searched: the Gmail query, the mailboxes, sender_filter (whether who sent the mail was checked), whether each name was narrowed to one contact\'s addresses, and any argument that had no effect. An empty result says only that nothing matched that search. candidate_senders, when given, are a sample of senders who share only part of the name. They are not matches: judge from each name and address whether one is who he means. A sample never shows that a company sent nothing. If a name was narrowed to a contact he did not mean, search again with it as an organization. If a closest_contact is given and he plainly meant that person, search again with their address.',
   inputSchema: {
     type: "object",
     properties: {
       query: {
         type: "string",
-        description: "A Gmail search query using Gmail search operators.",
+        description:
+          "Everything but who it is from, in Gmail search operators: words in the email, subject:, dates, to:, labels. Leave it out when sender is enough. Use from: here only for several senders at once.",
+      },
+      sender: {
+        type: "object",
+        description:
+          "Who the mail is from, whenever he asks for mail from someone, however he puts it. Not for mail that only mentions them. Don't repeat the name in query.",
+        properties: {
+          name: { type: "string", description: "The name as he said it, or an exact address or domain." },
+          kind: {
+            type: "string",
+            enum: ["person", "organization"],
+            description:
+              "person: one human being, resolved to their own address. organization: a company, brand, service or team; mail from every sender with that name is searched.",
+          },
+        },
+        required: ["name", "kind"],
       },
       max_results: {
         type: "number",
@@ -41,10 +59,9 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
         type: "array",
         items: { type: "string" },
         description:
-          "Names in this query's from:, to: or cc: that mean a company, brand or service rather than a person, spelled as in the query. They are searched as written. Never list a person here.",
+          "Only for names in query's own to:, cc: or from: that mean a company, brand or service rather than a person, spelled as there. They are searched as written. It filters nothing by itself: for mail from a company, use sender. Never list a person here.",
       },
     },
-    required: ["query"],
   },
 };
 
@@ -155,20 +172,157 @@ export interface SearchedName {
   closest_contact?: string;
 }
 
-/** What was really searched: the query Gmail ran, where, and what became of each name. */
+/** An argument the search was given that changed nothing in it. */
+export interface UnusedArgument {
+  argument: string;
+  value?: string;
+  reason: string;
+}
+
+/** What was really searched: the query Gmail ran, where, whether it checked who sent the mail,
+ *  what became of each name, and what it was given and did not use. */
 export interface SearchScope {
   gmail_query: string;
   mailboxes: string[];
   max_per_mailbox: number;
+  sender_filter: SenderFilter;
+  matched_on: string;
   names?: SearchedName[];
+  unused_arguments?: UnusedArgument[];
+}
+
+/** A sender who shares words of the organization's name. Never a match by itself. */
+export interface CandidateSender {
+  from: string;
+  account: LoadedGoogleAccount["id"];
+  /** The words of the name this sender carries. */
+  matched_words: string[];
+  emails_seen: number;
+  latest: string;
+}
+
+/** What a bounded look for candidate senders read. Always a sample: it can suggest who an
+ *  organization writes as, and never shows that it sent nothing. */
+export interface CandidateSenders {
+  sample_only: true;
+  note: string;
+  searched?: string[];
+  /** Searches that matched more emails than were read. */
+  more_emails_not_read?: string[];
+  words_not_tried?: string[];
+  /** The name, when query repeated it as plain words: not a condition of these searches. */
+  repeated_name_left_out?: string;
+  senders?: CandidateSender[];
+  senders_not_listed?: number;
 }
 
 type FoundEmail = Awaited<ReturnType<typeof searchAccount>>[number];
 
 /** The names the model marked as organizations, as keys that ignore order, case and spacing. */
 function organizationKeys(value: unknown): Set<string> {
-  const names = Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-  return new Set(names.map(nameKey).filter(Boolean));
+  return new Set(listedNames(value).map(nameKey).filter(Boolean));
+}
+
+function listedNames(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.trim() !== "") : [];
+}
+
+interface Sender {
+  name: string;
+  kind: "person" | "organization";
+  /** The from: clause its name makes. */
+  clause: string;
+}
+
+/** The sender argument, or undefined when none was given. One that can't be read is refused:
+ *  searching without it would look like a search for that sender. */
+function senderOf(value: unknown): Sender | undefined {
+  if (value === undefined || value === null) return undefined;
+  const { name, kind } = (typeof value === "object" ? value : {}) as { name?: unknown; kind?: unknown };
+  const clause = typeof name === "string" ? fromClause(name) : "";
+  if (!clause || (kind !== "person" && kind !== "organization")) {
+    throw new Error('Nothing was searched: sender needs a name and a kind, "person" or "organization".');
+  }
+  return { name: (name as string).trim(), kind, clause };
+}
+
+/** The arguments this tool reads. fresh belongs to the dispatcher's cache. */
+const KNOWN_ARGUMENTS: ReadonlySet<string> = new Set(["query", "sender", "organizations", "account", "max_results", "fresh"]);
+const MAX_UNUSED_LISTED = 8;
+
+/** How far the search for candidate senders goes: a few words of the name, a few recent
+ *  emails for each in each mailbox, read for their From and Date only. */
+const CANDIDATE_WORDS = 3;
+const CANDIDATE_EMAILS = 8;
+const CANDIDATE_SENDERS = 10;
+
+/**
+ * When an organization's whole name finds nothing, who carries one word of it. `conditions` is
+ * the rest of the search as Gmail ran it, with the people in it already resolved, and every
+ * one of them still applies. A company can write under another name than the one he uses. Code can't
+ * tell such a sender from a stranger who shares a word, so they are listed for the model to
+ * judge, apart from the emails, and never counted as found. They are not recorded as people
+ * shown in the chat either. Undefined when the name has no second word to try.
+ */
+async function candidateSenders(accounts: LoadedGoogleAccount[], name: string, conditions: string): Promise<CandidateSenders | undefined> {
+  const rest = withoutPlainName(conditions, name);
+  // An address or a domain is exact: its parts are not words of a name.
+  const words = [...new Set(/\s/.test(name) && !name.includes("@") ? nameTokens(name) : [])];
+  if (words.length < 2) return undefined;
+  const searches = words.slice(0, CANDIDATE_WORDS).map((word) => ({ word, query: withSender(`from:${word}`, rest) }));
+  const notRead = new Set<string>();
+  const senders = new Map<string, CandidateSender & { ids: Set<string>; at: number }>();
+  // Not "no such sender": the other conditions may be what ruled their mail out.
+  const nothing = `No email from a sender with the whole name "${name}" met this search's conditions.`;
+  try {
+    // One word at a time, so the reads never go out as one large burst.
+    for (const { word, query } of searches) {
+      await Promise.all(accounts.map(async (account) => {
+        const gmail = gmailClient(account);
+        // One more than is read, to know whether there were more.
+        const listed = (await gmail.users.messages.list({ userId: "me", q: query, maxResults: CANDIDATE_EMAILS + 1 })).data.messages ?? [];
+        if (listed.length > CANDIDATE_EMAILS) notRead.add(`${query} (${account.id})`);
+        await Promise.all(listed.slice(0, CANDIDATE_EMAILS).map(async (message) => {
+          const { data } = await gmail.users.messages.get({
+            userId: "me",
+            id: message.id!,
+            format: "metadata",
+            metadataHeaders: ["From", "Date"],
+          });
+          const from = header(data.payload?.headers, "From");
+          const latest = header(data.payload?.headers, "Date");
+          const at = Number(data.internalDate) || Date.parse(latest) || 0;
+          const key = `${account.id} ${headerPeople(from)[0]?.email ?? from.toLowerCase()}`;
+          const sender = senders.get(key) ?? { from, account: account.id, matched_words: [], emails_seen: 0, latest, ids: new Set<string>(), at };
+          if (!sender.matched_words.includes(word)) sender.matched_words.push(word);
+          sender.ids.add(String(message.id));
+          if (at > sender.at) Object.assign(sender, { from, latest, at });
+          senders.set(key, sender);
+        }));
+      }));
+    }
+  } catch (error) {
+    console.error(`search_emails: candidate senders not read (${error instanceof Error ? error.name : "UnknownError"})`);
+    return { sample_only: true, note: `${nothing} Looking for senders who share part of the name did not complete, so whether there are any is unknown.` };
+  }
+  const coverage = {
+    searched: searches.map(({ query }) => query),
+    ...(notRead.size > 0 ? { more_emails_not_read: [...notRead] } : {}),
+    ...(words.length > CANDIDATE_WORDS ? { words_not_tried: words.slice(CANDIDATE_WORDS) } : {}),
+    ...(rest !== conditions ? { repeated_name_left_out: name } : {}),
+  };
+  const absence = "It may write under a name that shares none of these words, so this does not show that it sent nothing.";
+  if (senders.size === 0) {
+    return { sample_only: true, note: `${nothing} The searches listed here, for one word of it each, found none either. ${absence}`, ...coverage };
+  }
+  const ranked = [...senders.values()].sort((left, right) => right.matched_words.length - left.matched_words.length || right.at - left.at);
+  return {
+    sample_only: true,
+    note: `Candidates from a sample, not confirmed matches. ${nothing} These senders share only its matched_words and may be unrelated: judge from each name and address whether one is who he means. Only the ${CANDIDATE_EMAILS} most recent emails for each word and mailbox were read: emails_seen is not a total, and a sender missing here may still have written. ${absence} To see a sender's emails, search again with that address as sender.`,
+    ...coverage,
+    senders: ranked.slice(0, CANDIDATE_SENDERS).map(({ ids, at: _at, ...sender }) => ({ ...sender, emails_seen: ids.size })),
+    ...(ranked.length > CANDIDATE_SENDERS ? { senders_not_listed: ranked.length - CANDIDATE_SENDERS } : {}),
+  };
 }
 
 /** The search itself, for the tool and for search_everywhere: the mail and its scope, or the
@@ -176,15 +330,18 @@ function organizationKeys(value: unknown): Set<string> {
 export async function findEmails(
   input: unknown,
   turn?: ToolTurn,
-): Promise<{ question: string } | { scope: SearchScope; emails: FoundEmail[] }> {
+): Promise<{ question: string } | { scope: SearchScope; emails: FoundEmail[]; candidates?: CandidateSenders }> {
   const values = input as {
     query?: unknown;
+    sender?: unknown;
     max_results?: unknown;
     account?: unknown;
     organizations?: unknown;
   };
-  if (typeof values.query !== "string" || !values.query.trim()) {
-    throw new Error("query must be a non-empty Gmail search query.");
+  const sender = senderOf(values.sender);
+  const conditions = typeof values.query === "string" ? values.query.trim() : "";
+  if ((!conditions && !sender) || (typeof values.query !== "string" && (values.query ?? undefined) !== undefined)) {
+    throw new Error("query must be a non-empty Gmail search query, or left out when sender is given.");
   }
 
   const requestedMax =
@@ -202,22 +359,34 @@ export async function findEmails(
   // and several are Vishnu's to choose between on his own turn. A company or brand is
   // nobody's address: it stays as written, whether the model says so or the match shows it.
   const ownTurn = turn?.confirmation !== undefined && Boolean(turn.userText?.trim());
-  const resolved: Array<{ named: NamedInQuery; contact: Contact }> = [];
+  const inSender: Array<{ named: NamedInQuery; contact: Contact }> = [];
+  const inConditions: Array<{ named: NamedInQuery; contact: Contact }> = [];
   let unknown: { name: string; resolution: UnresolvedContact } | undefined;
   const organizations = organizationKeys(values.organizations);
   const names: SearchedName[] = [];
   const asWritten = (name: string, reason: string, closest?: Contact): void => {
     names.push({ name, searched_as: "as_written", reason, ...(closest ? { closest_contact: describeContact(closest) } : {}) });
   };
-  for (const named of peopleNamedInQuery(values.query)) {
-    if (organizations.has(nameKey(named.name))) {
+  const usedOrganizations = new Set<string>();
+  if (sender?.kind === "organization") {
+    usedOrganizations.add(nameKey(sender.name));
+    asWritten(sender.name, "an organization, so mail from every sender with this name was searched");
+  }
+  // The sender's own kind says how it is taken; organizations is about the query's names.
+  const namedPeople = [
+    ...(sender?.kind === "person" ? peopleNamedInQuery(sender.clause) : []).map((named) => ({ named, isSender: true })),
+    ...peopleNamedInQuery(conditions).map((named) => ({ named, isSender: false })),
+  ];
+  for (const { named, isSender } of namedPeople) {
+    if (!isSender && organizations.has(nameKey(named.name))) {
+      usedOrganizations.add(nameKey(named.name));
       asWritten(named.name, "listed in organizations");
       continue;
     }
     const resolution = await resolveForSearch(named.name);
     if (resolution.kind === "one") {
       const { name, emails } = resolution.contact;
-      resolved.push({ named, contact: resolution.contact });
+      (isSender ? inSender : inConditions).push({ named, contact: resolution.contact });
       names.push({ name: named.name, searched_as: "one_contact", ...(name ? { contact: name } : {}), addresses: emails });
     } else if (resolution.kind === "as_written") {
       asWritten(
@@ -239,7 +408,8 @@ export async function findEmails(
       asWritten(named.name, "no contact by this name");
     }
   }
-  const query = rewriteQuery(values.query, resolved).trim();
+  const searchedConditions = rewriteQuery(conditions, inConditions).trim();
+  const query = withSender(rewriteQuery(sender?.clause ?? "", inSender), searchedConditions);
 
   const emails = (
     await Promise.all(
@@ -259,13 +429,33 @@ export async function findEmails(
   for (const email of emails) {
     noteShownPeople(turn, headerPeople(email.from, email.to, email.cc), email.draft ? "draft" : "email", String(email.id ?? ""));
   }
+  const unused = [
+    ...listedNames(values.organizations)
+      .filter((name) => !usedOrganizations.has(nameKey(name)))
+      .map((name): UnusedArgument => ({
+        argument: "organizations",
+        value: name.slice(0, 80),
+        reason: "it is not a name in this query's from:, to: or cc:, so it filtered nothing. For mail from a company, use sender.",
+      })),
+    ...Object.keys(values)
+      .filter((key) => !KNOWN_ARGUMENTS.has(key))
+      .map((key): UnusedArgument => ({ argument: key.slice(0, 40), reason: "search_emails has no such argument, so it was ignored." })),
+    ...((values.max_results ?? undefined) !== undefined && !Number.isFinite(values.max_results)
+      ? [{ argument: "max_results", reason: `it is not a number, so the default of ${maxResults} was used.` }]
+      : []),
+  ].slice(0, MAX_UNUSED_LISTED);
   const scope: SearchScope = {
     gmail_query: query,
     mailboxes: accounts.map((account) => account.id),
     max_per_mailbox: maxResults,
+    ...senderCheck(query),
     ...(names.length > 0 ? { names } : {}),
+    ...(unused.length > 0 ? { unused_arguments: unused } : {}),
   };
-  return { scope, emails };
+  const candidates = emails.length === 0 && sender?.kind === "organization"
+    ? await candidateSenders(accounts, sender.name, searchedConditions)
+    : undefined;
+  return { scope, emails, ...(candidates ? { candidates } : {}) };
 }
 
 export async function handler(input: unknown, turn?: ToolTurn): Promise<string> {
@@ -276,7 +466,12 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   // The scope comes first and with an empty result too: "none" only ever means none within it.
   // An empty search is still a list, so a caller can tell it from one that didn't run.
   return JSON.stringify(
-    { search: found.scope, ...(found.emails.length === 0 ? { result: "No emails matched this search." } : {}), emails: found.emails },
+    {
+      search: found.scope,
+      ...(found.emails.length === 0 ? { result: "No emails matched this search." } : {}),
+      emails: found.emails,
+      ...(found.candidates ? { candidate_senders: found.candidates } : {}),
+    },
     null,
     2,
   );

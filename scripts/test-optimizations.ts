@@ -258,6 +258,11 @@ await delegate({ agentId: "sales", capability: "account_status", input: { name: 
 assert(statusRuns === 2, "after an update the account is read again");
 // Gmail: only address-only searches are reused; the model's fresh argument asks for the current state.
 assert(!isCacheable("search_emails", { query: "from:hardik" }) && isCacheable("search_emails", { query: "from:hardik@pinnacle.in" }), "a search that names a person isn't cached; an address is");
+assert(
+  !isCacheable("search_emails", { query: "newer_than:7d", sender: { name: "Hardik", kind: "person" } }) &&
+    isCacheable("search_emails", { query: "newer_than:7d", sender: { name: "hardik@pinnacle.in", kind: "person" } }),
+  "the same holds for the sender argument",
+);
 let searchRuns = 0;
 handlers = { search_emails: () => `Found ${(searchRuns += 1)} message(s).` };
 const mailGrant = owner("show mail from hardik@pinnacle.in");

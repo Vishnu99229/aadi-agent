@@ -334,9 +334,27 @@ It is used in three places:
 
 | Where | One | Several | Nobody |
 | --- | --- | --- | --- |
-| `search_emails` (a name in `from:`, `to:` or `cc:`) | the name is swapped for the address | on Vishnu's own turn: asks, searches nothing | searched as written; if that finds nothing and the name is nowhere in his mail, asks |
+| `search_emails` (a person in `sender`, or a name in `from:`, `to:` or `cc:`) | the name is swapped for the address | on Vishnu's own turn: asks, searches nothing | searched as written; if that finds nothing and the name is nowhere in his mail, asks |
 | `resolve_contact` (shared tool) | returns name, address, company | asks | asks, or says it is a company |
 | `email.check_reply` (workflow) | checks that address | the task pauses as `input-required` and resumes with the answer | searched as written |
+
+**Who sent it, or what it says** (`search_emails`): `sender` is `{ name, kind }`
+and code builds the `from:` filter from it. A `person` is resolved as above. An
+`organization` is searched as written, across all its senders. A name in
+`query` as plain words is a content search. The result's `search` says which
+one ran:
+
+- `sender_filter`: `applied`, `partial` (`from:` is only one alternative of an
+  `OR`) or `none`, worked out from the query Gmail ran (`src/gmail_query.ts`).
+- `unused_arguments`: what the call gave that changed nothing.
+- `candidate_senders` (beside `search`): only when an organization of two or
+  more words finds nothing. Senders with one word of the name under every other
+  condition of the search as Gmail ran it, resolved people included. Only the
+  name itself is left out, where `query` repeats it as plain words
+  (`repeated_name_left_out`). It is a sample (`sample_only`): at most 3 words
+  and 8 emails per word and mailbox, read for From and Date, and it says what
+  was not read or tried. The model judges them; they are never in `emails` and
+  never show that a company sent nothing.
 
 **Asking** (`src/contact_questions.ts`): the tool opens a question for the chat
 and the loop that called it stops, so the reply is the question itself ("Which
