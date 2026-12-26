@@ -121,6 +121,8 @@ passed.push("the same rule covers fold-summary input, embedding text and memory"
     // Four digits that look like a year.
     ["Your ChatGPT code is 2024", "", "2024"],
     ["2019 is your login code", "", "2019"],
+    ["This code 2024 expires in 10 minutes", "", "2024"],
+    ["The following code 2024 signs you in", "", "2024"],
     ["Your verification code is:\n\n2026\n\nIt expires in 10 minutes.", "", "2026"],
     ["To log in, key in 2024 as the OTP", "", "2024"],
     ["Your OTP dated 13 Dec 2026 is 2031", "", "2031"],
@@ -138,6 +140,7 @@ passed.push("the same rule covers fold-summary input, embedding text and memory"
     ["Your code review for PR 10456 is done", "", ["10456"]],
     ["Your booking confirmation code: ABC123", "", ["ABC123"]],
     ["Your booking confirmation code: 482913", "Your booking", ["482913"]],
+    ["The International Building Code 2024 applies", "", ["2024"]],
     ["Reservation confirmation code\n482913\nCheck-in 14:00", "", ["482913"]],
     ["Your OTP was used on 13 Dec 2026. Your PIN was last changed in 2024.", "", ["2026", "2024"]],
     ["Your verification code expired.\n\n© 2026\nAcme", "Your verification code", ["2026"]],

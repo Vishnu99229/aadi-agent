@@ -105,6 +105,8 @@ const MAIL_BEFORE_GLUE = beforeGlue(MAIL_CODE_WORD);
 const PLAIN_CODE = String.raw`(?:your|this|the|enter|use)\s+(?:[\p{L}\p{N}&.'’-]+\s+){0,3}?codes?`;
 /** Codes that are not for signing in. */
 const OTHER_CODE = /\b(?:(?:bookings?|reservations?|orders?|tickets?|flights?|hotels?)(?:\s+confirmation)?|promo\w*|coupon|discount|offer|voucher|gift|referral|invite|pin|postal|post|zip|area|country|std|isd|dial\w*|dress|source|product|item|hsn|sac|ifsc|swift|branch|sort|bar|qr|merchant|error|status|tax|gst|colou?r)\s+codes?$/iu;
+/** A published code named with its year ("the Building Code 2024"). "This code 2024" gives a code. */
+const LAW_CODE = /^(?:the|this)\s.*\b(?:building|residential|electrical|fire|plumbing|mechanical|energy|labou?r|penal|criminal|civil|bankruptcy|insolvency)\s+codes?$/iu;
 const JOIN = String.raw`[\s:=*"'“”\-–—]*(?:is\b[\s:=*"'“”\-–—]*)?`;
 const PLAIN_THEN_TOKEN = new RegExp(String.raw`(?<![\p{L}\p{N}])(${PLAIN_CODE})(${JOIN})(${TOKEN})`, "giu");
 const TOKEN_THEN_PLAIN = new RegExp(String.raw`(${TOKEN})(?=\s+is\s+(${PLAIN_CODE})(?![\p{L}]))`, "giu");
@@ -156,8 +158,7 @@ export function redactEmailCodes(text: string, subject = ""): string {
         : whole)
     .replace(WORD_THEN_TOKEN, (_whole: string, lead: string) => `${lead}${REDACTED_CODE}`)
     .replace(PLAIN_THEN_TOKEN, (whole: string, word: string, join: string, token: string) =>
-      // "The building code 2024" names an edition; "this code: 2024" gives a code.
-      OTHER_CODE.test(word) || (/^(?:the|this)\s/i.test(word) && !/\S/.test(join) && /^(?:19|20)\d{2}$/.test(token)) ? whole : `${word}${join}${REDACTED_CODE}`)
+      OTHER_CODE.test(word) || (LAW_CODE.test(word) && !/\S/.test(join) && /^(?:19|20)\d{2}$/.test(token)) ? whole : `${word}${join}${REDACTED_CODE}`)
     .replace(TOKEN_THEN_PLAIN, (token: string, _token: string, word: string) =>
       OTHER_CODE.test(word) ? token : REDACTED_CODE);
   out = redactBeside(out, MAIL_CODE_WORD_RE, MAIL_BEFORE_GLUE);
