@@ -8,7 +8,7 @@ import { buildSummarizerInput, redactAllSecrets } from "../src/chat_history.ts";
 import type { StoredMessage } from "../src/db.ts";
 import { redactForEmbed } from "../src/embeddings.ts";
 import { isSensitiveMemoryText } from "../src/memory_logic.ts";
-import { hasOtpCode, redactOtpCodes } from "../src/otp_redaction.ts";
+import { hasOtpCode, redactEmailCodes, redactOtpCodes } from "../src/otp_redaction.ts";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) {
@@ -78,6 +78,8 @@ const UNCHANGED = [
   "Pincode: 560038",
   "We grew 4500% in 2026",
   "The meeting is at 3pm",
+  "One-time setup fee: 50000, then 7500 a month",
+  "OTP sent for your card ending 9333 on 13 Dec 2026",
 ];
 for (const text of UNCHANGED) {
   assert(redactOtpCodes(text) === text, `"${text}" is untouched by the OTP rule (${redactOtpCodes(text)})`);
@@ -101,6 +103,54 @@ passed.push(`${UNCHANGED.length} plain-number texts untouched: phone numbers, �
   assert(!isSensitiveMemoryText("Pinnacle invoice INV-48213 is due 21 Nov 2026"), "but still stores a plain fact with numbers");
 }
 passed.push("the same rule covers fold-summary input, embedding text and memory");
+
+// ---------------------------------------------------------------- emails (redactEmailCodes)
+{
+  // [text, subject, the code]
+  const hidden: Array<[string, string, string]> = [
+    ["482913 is the OTP for the transaction of INR 1999.00 at SHOP using your Bank Card ending 9333. This OTP is valid for 11:02.", "", "482913"],
+    ["Your verification code is:\n\n482913\n\nIt expires in 10 minutes.\n© 2026 Acme", "", "482913"],
+    ["Enter this code to sign in:\n\n482 913\n\nThis code expires in 10 minutes", "", "482 913"],
+    ["Your sign-in code is 482913", "", "482913"],
+    ["482913 is your Instagram code", "", "482913"],
+    ["Your ChatGPT code is 482913", "", "482913"],
+    ["Dear Customer, Greetings! 482913 is", "OTP For online Ecom Transaction", "482913"],
+    ["Hello, 482913 This expires in 5 minutes", "Your verification code", "482913"],
+    ["Use this one below.\n4 8 2 9 1 3\nThanks", "Your login code", "4 8 2 9 1 3"],
+    ["Your login code: XK49-2PQ7", "", "XK49-2PQ7"],
+    // Four digits that look like a year.
+    ["Your ChatGPT code is 2024", "", "2024"],
+    ["2019 is your login code", "", "2019"],
+    ["This code 2024 expires in 10 minutes", "", "2024"],
+    ["The following code 2024 signs you in", "", "2024"],
+    ["Your verification code is:\n\n2026\n\nIt expires in 10 minutes.", "", "2026"],
+    ["To log in, key in 2024 as the OTP", "", "2024"],
+    ["Your OTP dated 13 Dec 2026 is 2031", "", "2031"],
+  ];
+  for (const [text, subject, code] of hidden) {
+    const out = redactEmailCodes(text, subject);
+    assert(!out.includes(code) && out.includes("[redacted]"), `email ${JSON.stringify(text)} -> ${JSON.stringify(out)}`);
+  }
+  // [text, subject, what must stay]
+  const kept: Array<[string, string, string[]]> = [
+    ["482913 is the OTP for the transaction of INR 1999.00 using Card ending 9333, valid for 11:02.", "OTP", ["1999.00", "9333", "11:02"]],
+    ["OTP for your card ending 9333 is 482913 for Rs 4500 on 13-12-2026", "", ["9333", "4500", "13-12-2026"]],
+    ["Rs. 1999.00 debited from Card ending 9333 on 13 Dec, 2026 at 11:00:13. Ref no 482913. Never share your OTP.", "", ["1999.00", "9333", "2026", "11:00:13", "482913"]],
+    ["Order number:\n48213\nTotal:\n4500\nUse your security code when asked", "", ["48213", "4500"]],
+    ["Your code review for PR 10456 is done", "", ["10456"]],
+    ["Your booking confirmation code: ABC123", "", ["ABC123"]],
+    ["Your booking confirmation code: 482913", "Your booking", ["482913"]],
+    ["The International Building Code 2024 applies", "", ["2024"]],
+    ["Reservation confirmation code\n482913\nCheck-in 14:00", "", ["482913"]],
+    ["Your OTP was used on 13 Dec 2026. Your PIN was last changed in 2024.", "", ["2026", "2024"]],
+    ["Your verification code expired.\n\n© 2026\nAcme", "Your verification code", ["2026"]],
+  ];
+  for (const [text, subject, parts] of kept) {
+    const out = redactEmailCodes(text, subject);
+    for (const part of parts) assert(out.includes(part), `email keeps "${part}" (${JSON.stringify(out)})`);
+  }
+}
+passed.push("emails: codes on their own line, under a telling subject or in sign-in wording go; amounts, dates, references and card endings stay");
 
 console.log(passed.map((line) => `  ok  ${line}`).join("\n"));
 console.log("test-otp-redaction: ok");

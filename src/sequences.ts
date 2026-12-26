@@ -111,6 +111,7 @@ import {
 import { NOT_SHOWN_TO_HIM, toolOutcome } from "./receipt.js";
 import { isAnswer, nextSendWindow, type InboundFact } from "./sequence_rules.js";
 import { resolveProspectTimezone, zoneDisplay, zoneLabel } from "./sequence_timezone.js";
+import { redactEmailCodes } from "./otp_redaction.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 const DETECT_INTERVAL_MS = 30 * 60 * 1000;
@@ -406,8 +407,8 @@ export async function classifySalesPitch(
     .sort((left, right) => Number(left.internalDate ?? 0) - Number(right.internalDate ?? 0))
     .map((message) => ({
       from: messageHeader(message, "From"),
-      subject: messageHeader(message, "Subject"),
-      body: message.payload ? plainTextBody(message.payload) : "",
+      subject: redactEmailCodes(messageHeader(message, "Subject")),
+      body: message.payload ? redactEmailCodes(plainTextBody(message.payload), messageHeader(message, "Subject")) : "",
     }));
   const result = await completeBackground({
     role: JOB.followupPitch,

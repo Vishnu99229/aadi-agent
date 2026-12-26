@@ -26,6 +26,7 @@ import { noticeStillDue, postScheduledNotice } from "./telegram_notice.js";
 import { getGoogleAccount, GOOGLE_ACCOUNT_CONFIGS, loadGoogleAccounts, type GoogleAccountId } from "./google/auth.js";
 import { gmailClient, plainTextBody } from "./google/mail.js";
 import { completeBackground } from "./llm.js";
+import { redactEmailCodes } from "./otp_redaction.js";
 import { stripSensitive } from "./sensitive.js";
 import { loadFollowupSelfAddresses } from "./mail_helpers.js";
 import { extractBillDeterministic } from "./bill_extract.js";
@@ -246,11 +247,12 @@ async function readCandidate(gmail: gmail_v1.Gmail, accountId: string, id: strin
     return undefined;
   }
   const headers = response.data.payload?.headers;
+  const subject = header(headers, "Subject");
   return {
     messageId: id,
     threadId,
-    subject: header(headers, "Subject"),
-    snippet: stripSensitive(response.data.snippet ?? ""),
+    subject: redactEmailCodes(subject),
+    snippet: stripSensitive(redactEmailCodes(response.data.snippet ?? "", subject)),
     fromHeader: header(headers, "From"),
     toHeader: header(headers, "To"),
     ccHeader: header(headers, "Cc"),
@@ -358,7 +360,7 @@ async function readBillContent(candidate: BillCandidate): Promise<string> {
       gmailClient(account).users.messages.get({ userId: "me", id: candidate.messageId, format: "full" }),
     );
     const text = message.data.payload ? plainTextBody(message.data.payload) : "";
-    return stripSensitive(text).replace(/\s+/g, " ").trim().slice(0, MAX_CONTENT_CHARS);
+    return stripSensitive(redactEmailCodes(text, candidate.subject)).replace(/\s+/g, " ").trim().slice(0, MAX_CONTENT_CHARS);
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.warn(`Bill scan: could not read content of one message on ${candidate.account} (${errorType}).`);

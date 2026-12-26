@@ -11,6 +11,7 @@ import {
   messageHeader,
 } from "../gmail_attachments.js";
 import { toolOutcome } from "../receipt.js";
+import { redactEmailCodes } from "../otp_redaction.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -85,7 +86,7 @@ export async function handler(input: unknown): Promise<string> {
     return toolOutcome("refused", "That attachment is over 25 MB, so I skipped it.");
   }
 
-  const subject = messageHeader(resolved.message, "Subject");
+  const subject = redactEmailCodes(messageHeader(resolved.message, "Subject"));
   const result = await ingestDocumentBytes({
     fileName: chosen.filename,
     mimeType: chosen.mimeType,

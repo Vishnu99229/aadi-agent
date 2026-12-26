@@ -15,6 +15,7 @@ import {
 import { cleanDraftBody } from "./sequence_writer.js";
 import { isNameFromAddress } from "./address_list.js";
 import { stripSensitive } from "./sensitive.js";
+import { redactEmailCodes } from "./otp_redaction.js";
 
 const THREAD_MESSAGE_CHARS = 4000;
 const THREAD_TOTAL_CHARS = 12000;
@@ -80,8 +81,13 @@ function clip(text: string, max: number): string {
   return clean.length <= max ? clean : `${clean.slice(0, max)}…`;
 }
 
+/** An email's subject and text as the writer model may see them, without one-time codes. */
+function subjectOf(message: gmail_v1.Schema$Message): string {
+  return redactEmailCodes(messageHeader(message, "Subject"));
+}
+
 function bodyOf(message: gmail_v1.Schema$Message): string {
-  return message.payload ? plainTextBody(message.payload) : "";
+  return message.payload ? redactEmailCodes(plainTextBody(message.payload), messageHeader(message, "Subject")) : "";
 }
 
 async function threadBlock(gmail: gmail_v1.Gmail, threadId: string): Promise<string> {
@@ -91,7 +97,7 @@ async function threadBlock(gmail: gmail_v1.Gmail, threadId: string): Promise<str
     .sort((left, right) => Number(left.internalDate ?? 0) - Number(right.internalDate ?? 0))
     .map(
       (message) =>
-        `From: ${messageHeader(message, "From")}\nSubject: ${messageHeader(message, "Subject")}\n${clip(bodyOf(message), THREAD_MESSAGE_CHARS)}`,
+        `From: ${messageHeader(message, "From")}\nSubject: ${subjectOf(message)}\n${clip(bodyOf(message), THREAD_MESSAGE_CHARS)}`,
     )
     .join("\n---\n")
     .slice(-THREAD_TOTAL_CHARS);
@@ -115,7 +121,7 @@ async function recentMailLines(
       format: "metadata",
       metadataHeaders: ["Subject"],
     });
-    lines.push(`Subject: ${messageHeader(data, "Subject")}\n${clip(data.snippet ?? "", 200)}`);
+    lines.push(`Subject: ${subjectOf(data)}\n${clip(redactEmailCodes(data.snippet ?? "", messageHeader(data, "Subject")), 200)}`);
   }
   return lines.join("\n---\n") || "(none)";
 }

@@ -5,6 +5,7 @@ import { gmailClient, gmailDraftIds, resolveGmailMessage } from "../google/mail.
 import { gmailDraftApproval } from "../approval_state.js";
 import type { ToolTurn } from "./index.js";
 import { headerPeople, noteShownPeople } from "../conversation_people.js";
+import { redactEmailCodes } from "../otp_redaction.js";
 
 const BODY_LIMIT = 3000;
 
@@ -12,7 +13,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "read_email",
   description:
-    "Read one Gmail message by id from search_emails. Returns headers and a cleaned body (quoted replies stripped, 3000-character cap).",
+    "Read one Gmail message by id from search_emails. Returns headers and a cleaned body (quoted replies stripped, 3000-character cap). One-time and sign-in codes come back as [redacted]: he reads those in Gmail himself.",
   inputSchema: {
     type: "object",
     properties: {
@@ -158,8 +159,10 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     plainParts.length > 0
       ? plainParts.join("\n")
       : htmlToText(htmlParts.join("\n"));
-  const body = truncate(removeQuotedReplies(rawBody));
   const headers = payload.headers;
+  const subject = header(headers, "Subject");
+  // One-time codes never leave this tool; redacted before the cut, which could drop the word beside one.
+  const body = truncate(redactEmailCodes(removeQuotedReplies(rawBody), subject));
   const cc = header(headers, "Cc");
   const record = { account: account.id, id: message.id ?? values.id.trim(), sent: message.labelIds?.includes("SENT") === true };
   // The people on it (headers only, never the body) are who a name can mean next.
@@ -182,7 +185,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     `From: ${header(headers, "From")}`,
     `To: ${header(headers, "To")}`,
     ...(cc ? [`Cc: ${cc}`] : []),
-    `Subject: ${header(headers, "Subject")}`,
+    `Subject: ${redactEmailCodes(subject)}`,
     `Date: ${header(headers, "Date")}`,
     "",
     body || "(No plain-text body found.)",

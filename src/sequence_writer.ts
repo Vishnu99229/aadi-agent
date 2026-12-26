@@ -25,6 +25,7 @@ import { salesFactsText } from "./sales_facts.js";
 import { SEQUENCE_STEPS } from "./sequence_logic.js";
 import { slotInProspectHours } from "./sequence_rules.js";
 import { slotDisplayZone } from "./sequence_timezone.js";
+import { redactEmailCodes } from "./otp_redaction.js";
 
 export const SLOTS_TOKEN = "{{SLOTS}}";
 const OFFER_MINUTES = 20;
@@ -306,8 +307,13 @@ function threadMessages(thread: gmail_v1.Schema$Thread): gmail_v1.Schema$Message
     .sort((left, right) => Number(left.internalDate ?? 0) - Number(right.internalDate ?? 0));
 }
 
+/** An email's subject and text as the writer model may see them, without one-time codes. */
+function subjectOf(message: gmail_v1.Schema$Message): string {
+  return redactEmailCodes(messageHeader(message, "Subject"));
+}
+
 function bodyOf(message: gmail_v1.Schema$Message): string {
-  return message.payload ? plainTextBody(message.payload) : "";
+  return message.payload ? redactEmailCodes(plainTextBody(message.payload), messageHeader(message, "Subject")) : "";
 }
 
 export interface StepContext {
@@ -343,7 +349,7 @@ async function otherEmailLines(
       metadataHeaders: ["Subject"],
     });
     lines.push(
-      `Subject: ${messageHeader(message.data, "Subject")}\n${clip(message.data.snippet ?? "", 200)}`,
+      `Subject: ${subjectOf(message.data)}\n${clip(redactEmailCodes(message.data.snippet ?? "", messageHeader(message.data, "Subject")), 200)}`,
     );
   }
   return lines.join("\n---\n") || "(none)";
@@ -366,7 +372,7 @@ export async function gatherStepContext(
   }
   const blocks = messages.map(
     (message) =>
-      `From: ${messageHeader(message, "From")}\nSubject: ${messageHeader(message, "Subject")}\n${clip(bodyOf(message), THREAD_MESSAGE_CHARS)}`,
+      `From: ${messageHeader(message, "From")}\nSubject: ${subjectOf(message)}\n${clip(bodyOf(message), THREAD_MESSAGE_CHARS)}`,
   );
   const vishnuText = messages
     .filter((message) => message.labelIds?.includes("SENT"))

@@ -12,12 +12,13 @@ import { askWhichContact, type UnresolvedContact } from "../contact_questions.js
 import { resolveContact } from "../contacts.js";
 import type { ToolTurn } from "./index.js";
 import { headerPeople, noteShownPeople } from "../conversation_people.js";
+import { redactEmailCodes } from "../otp_redaction.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "search_emails",
   description:
-    'Search personal and work Gmail. Returns metadata and snippets, not full bodies. Gmail query syntax, e.g. "is:unread newer_than:1d". Omit account to search both mailboxes. For mail from or to a person, put their name as Vishnu said it in from: or to: (from:hardik, from:"hardik singh"): the name is resolved to that one person\'s address, and if several people share it Vishnu is asked which one.',
+    'Search personal and work Gmail. Returns metadata and snippets, not full bodies. One-time and sign-in codes come back as [redacted]: he reads those in Gmail himself. Gmail query syntax, e.g. "is:unread newer_than:1d". Omit account to search both mailboxes. For mail from or to a person, put their name as Vishnu said it in from: or to: (from:hardik, from:"hardik singh"): the name is resolved to that one person\'s address, and if several people share it Vishnu is asked which one.',
   inputSchema: {
     type: "object",
     properties: {
@@ -87,6 +88,7 @@ async function searchAccount(
         metadataHeaders: ["From", "To", "Cc", "Subject", "Date"],
       });
       const headers = response.data.payload?.headers;
+      const subject = header(headers, "Subject");
 
       return {
         account: account.id,
@@ -97,9 +99,10 @@ async function searchAccount(
         from: header(headers, "From"),
         to: header(headers, "To"),
         cc: header(headers, "Cc"),
-        subject: header(headers, "Subject"),
+        // One-time codes never leave this tool: not to the model, the saved result or a log.
+        subject: redactEmailCodes(subject),
         date: header(headers, "Date"),
-        snippet: response.data.snippet ?? "",
+        snippet: redactEmailCodes(response.data.snippet ?? "", subject),
       };
     }),
   );

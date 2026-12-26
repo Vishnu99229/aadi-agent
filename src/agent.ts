@@ -6,6 +6,7 @@ import { resolveAgentModel, resolveJobModel, type ReasoningTier, type ResolvedAg
 import type { LocalAgentModel } from "./models/local_agent_models.js";
 import { completeOnLocalModel, LocalModelUnavailable } from "./local_agent_backend.js";
 import { historyForSpecialist, type ContextMeasure } from "./agents/context.js";
+import { withoutStoredCodes } from "./reply_context.js";
 import { readFile } from "node:fs/promises";
 import { JOB, noModelMessage } from "./model_settings.js";
 import { contactQuestionAsked, contactQuestionMark } from "./contact_questions.js";
@@ -691,7 +692,7 @@ async function historyForAgent(skipHistory: boolean, keepCalls = false): Promise
   return {
     summary,
     ...(earlier ? { earlier } : {}),
-    messages: stubLongToolOutputs(kept),
+    messages: withoutStoredCodes(stubLongToolOutputs(kept)),
     // From the stored rows: their ids are what the log points to, and a stub has none.
     // Calls on one email draft are grouped under it, with its state on record now.
     records: [toolRecordsContext(kept, draftOnRecord), turnLog].filter(Boolean).join("\n"),
@@ -934,7 +935,7 @@ async function runAgentLoop(
     const compressStarted = Date.now();
     const storedUntil = Number(getSetting(CONVERSATION_SUMMARY_UNTIL_KEY) ?? 0);
     // The stored rows: references come from them before any stub (historyForSpecialist).
-    const recent = getRecentMessages(historyLimits().keepMax).filter((message) => message.id > storedUntil);
+    const recent = withoutStoredCodes(getRecentMessages(historyLimits().keepMax).filter((message) => message.id > storedUntil));
     return historyForSpecialist(options.guardText ?? userText, recent, getSetting(CONVERSATION_SUMMARY_KEY) ?? "", compressStarted,
       executionEvidenceFor(recent.map((message) => message.id)));
   };
