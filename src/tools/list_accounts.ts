@@ -5,7 +5,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "list_accounts",
   description:
-    "List tracked Epicode deals, most stale first. Each line: id, name, partner/end-client, stage, and the last work email, meeting or note with them, read now. \"Not checked\" means that source couldn't be read, not that nothing happened.",
+    "List tracked Epicode deals, most stale first. Each line: id, name, partner/end-client, stage, who is waiting on whom, next step, the last work email, meeting or note with them and their next meeting, read now. \"Not fully checked\" means that source couldn't be read to the end, not that nothing happened.",
   inputSchema: {
     type: "object",
     properties: {},

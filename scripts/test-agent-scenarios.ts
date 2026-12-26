@@ -288,12 +288,18 @@ script = [
       },
     ],
   },
-  { text: "Two accounts have been quiet for over a week: Umbrella and Acme. I've put up a Start card for each." },
+  (params) => {
+    const result = params.messages.at(-1);
+    const heard = result?.role === "tool" ? result.content : "";
+    assert(/Stark[^\n]*meeting ahead: \S+ \(Demo\)/.test(heard), `the meeting ahead is said with the account's card: ${heard.slice(0, 400)}`);
+    assert(/Hooli/.test(heard) && /Globex/.test(heard), "the ones with recent activity are reported too, not dropped");
+    return { text: "Three accounts have been quiet for over a week: Stark, Umbrella and Acme. I've put up a Start card for each." };
+  },
 ];
 const replyB = await say(askB);
-assert(/Umbrella and Acme/.test(replyB), `the reply stands (it was not replaced by a "not run" notice): ${replyB}`);
+assert(/Stark, Umbrella and Acme/.test(replyB), `the reply stands (it was not replaced by a "not run" notice): ${replyB}`);
 const started = called("start_sequence").map((call) => String(call.input.prospect));
-assert(started.join(",") === "Umbrella,Acme", `only the accounts waiting on them and quiet 7+ days, most silent first: ${started.join(",")}`);
+assert(started.join(",") === "Stark,Umbrella,Acme", `the accounts waiting on them and quiet 7+ days, most silent first, a meeting ahead or not: ${started.join(",")}`);
 assert(!names().some((name) => /send|draft_new|draft_reply/.test(name)), `Sales chose; only the Email Agent's sequence tool ran: ${names().join(",")}`);
 const wfB = tasksOf(lastWorkflow().workflow_id);
 assert(wfB[0]!.agent_id === "sales" && wfB[1]!.agent_id === "email" && wfB.every((task) => task.state === "completed"), "Sales task then Email task, both completed");

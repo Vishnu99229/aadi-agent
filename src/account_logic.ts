@@ -52,7 +52,7 @@ export function decodeAccount(row: {
 }
 
 export interface InteractionLine {
-  kind: "email" | "meeting" | "note";
+  kind: "email sent" | "email received" | "meeting" | "note";
   date: string;
   dateMs: number;
   text: string;
@@ -60,11 +60,13 @@ export interface InteractionLine {
 
 /** What his work mail, work calendar and notes show about an account now (account_activity.ts). */
 export interface AccountActivity {
-  /** What already happened, newest first. */
+  /** The last thing that happened, whenever that was. */
+  last?: InteractionLine;
+  /** Everything that happened in the time asked about, newest first. */
   interactions: InteractionLine[];
-  /** The next meeting with them on his calendar. */
-  nextMeeting?: InteractionLine;
-  /** Sources that couldn't be read. What they hold is unknown, which is not the same as nothing. */
+  /** The meetings ahead with them on his calendar, soonest first. */
+  upcoming: InteractionLine[];
+  /** Sources that weren't read to the end. What else they hold is unknown, which is not the same as nothing. */
   unchecked: string[];
 }
 
@@ -392,7 +394,7 @@ export type AccountSilence =
 /** Whether an account has gone quiet. Something recent settles it whatever wasn't read; silence
  *  only counts once every source was. */
 export function accountSilence(activity: AccountActivity, quietDays: number, now = Date.now()): AccountSilence {
-  const last = activity.interactions[0];
+  const { last } = activity;
   const days = last ? Math.max(0, Math.floor((now - last.dateMs) / DAY_MS)) : undefined;
   if (days !== undefined && days < quietDays) {
     return { state: "active", days };
@@ -403,24 +405,27 @@ export function accountSilence(activity: AccountActivity, quietDays: number, now
   return days === undefined ? { state: "none" } : { state: "quiet", days };
 }
 
-/** The last thing that happened with an account, or that it isn't known. */
+/** The last thing that happened with an account, or that it isn't known, and the next meeting. */
 export function activityLabel(activity: AccountActivity): string {
-  const last = activity.interactions[0];
-  const unread = activity.unchecked.length > 0 ? ` (${activity.unchecked.join(" and ")} not checked)` : "";
-  if (last) {
-    return `last ${last.kind} ${last.date}${unread}`;
-  }
-  return unread ? `activity unknown${unread}` : "no activity found";
+  const { last, upcoming: [next], unchecked } = activity;
+  const unread = unchecked.length > 0 ? ` (${unchecked.join(" and ")} not fully checked)` : "";
+  const happened = last ? `last ${last.kind} ${last.date}` : unread ? "activity unknown" : "no activity found";
+  return `${happened}${unread}${next ? `, next meeting ${next.date} (${next.text})` : ""}`;
 }
 
 /** Most stale first: nothing found, then the oldest. Accounts nothing is known about come last. */
 export function byStaleness(left: AccountActivity, right: AccountActivity): number {
   const rank = (activity: AccountActivity): number =>
-    activity.interactions[0]?.dateMs ?? (activity.unchecked.length > 0 ? Number.MAX_VALUE : 0);
+    activity.last?.dateMs ?? (activity.unchecked.length > 0 ? Number.MAX_VALUE : 0);
   return rank(left) - rank(right);
 }
 
-/** One account on a line. Its activity is shown only when it was read for this answer. */
+function dueLabel(account: AccountRecord): string {
+  return account.next_step_due ? ` (due ${account.next_step_due.slice(0, 10)})` : "";
+}
+
+/** One account on a line. With its activity, read for this answer, all that bears on what it
+ *  needs next; without it, only which account it is. */
 export function formatAccountListLine(
   account: AccountRecord,
   partnerName?: string,
@@ -431,7 +436,18 @@ export function formatAccountListLine(
     account.relationship === "end_client"
       ? `end client via ${partnerName || "partner"}`
       : "partner";
-  return `#${account.id} ${account.name} — ${rel} — ${stage}${activity ? ` — ${activityLabel(activity)}` : ""}`;
+  return [
+    `#${account.id} ${account.name}`,
+    rel,
+    stage,
+    ...(activity
+      ? [
+          `waiting on ${account.waiting_on}`,
+          `next step: ${account.next_step.trim() || "none"}${dueLabel(account)}`,
+          activityLabel(activity),
+        ]
+      : []),
+  ].join(" — ");
 }
 
 export function formatLinkedEndClientLine(account: AccountRecord, activity: AccountActivity): string {
@@ -446,27 +462,26 @@ export function formatAccountStatus(params: {
   openItems: OpenItemLine[];
   viaPartnerName?: string;
   linkedEndClients?: Array<{ account: AccountRecord; activity: AccountActivity }>;
+  /** The days the request is about, as YYYY-MM-DD. Without them: the whole history. */
+  since?: string;
+  until?: string;
 }): string {
-  const { interactions, nextMeeting, unchecked } = params.activity;
-  const recent = interactions.slice(0, 3);
+  const { last, interactions, upcoming, unchecked } = params.activity;
+  const line = (item: InteractionLine): string => `${item.kind} ${item.date} — ${item.text}`;
+  const span = [params.since ? `since ${params.since}` : "", params.until ? `up to ${params.until}` : ""].filter(Boolean).join(" ");
   const open =
     params.openItems.length > 0
       ? params.openItems
-          .slice(0, 8)
           .map((item) => `• ${item.kind}: ${item.text}`)
           .join("\n")
       : "• None";
-  const threads =
-    recent.length > 0
-      ? recent
-          .map((item) => `• ${item.kind} ${item.date} — ${item.text}`)
-          .join("\n")
-      : unchecked.length > 0
-        ? "• None in what could be read"
-        : "• None";
-  const due = params.account.next_step_due
-    ? ` (due ${params.account.next_step_due.slice(0, 10)})`
-    : "";
+  const happened =
+    interactions.length > 0
+      ? interactions.map((item) => `• ${line(item)}`)
+      : [
+          unchecked.length > 0 ? "• None in what could be read" : "• None",
+          ...(last ? [`Last before that: ${line(last)}`] : []),
+        ];
   const via =
     params.account.relationship === "end_client"
       ? `Via partner: ${params.viaPartnerName || "unknown"}`
@@ -489,16 +504,16 @@ export function formatAccountStatus(params: {
     `${params.account.name} — ${params.account.stage.trim() || "no stage"}`,
     via,
     ...(people ? [people] : []),
-    `Next step: ${params.account.next_step.trim() || "none"}${due}`,
+    `Next step: ${params.account.next_step.trim() || "none"}${dueLabel(params.account)}`,
     `Waiting on: ${params.account.waiting_on}`,
     ...linked,
     "",
-    "Last interactions:",
-    threads,
+    `Interactions${span ? ` ${span}` : ", whole history"}:`,
+    ...happened,
     ...(unchecked.length > 0
-      ? [`Couldn't be read just now: ${unchecked.join(" and ")}. Newer activity there wouldn't show here.`]
+      ? [`Couldn't be fully read just now: ${unchecked.join(" and ")}. Other activity there wouldn't show here.`]
       : []),
-    ...(nextMeeting ? [`Next meeting: ${nextMeeting.date} — ${nextMeeting.text}`] : []),
+    ...(upcoming.length > 0 ? ["", "Meetings ahead:", ...upcoming.map((item) => `• ${item.date} — ${item.text}`)] : []),
     "",
     "Open:",
     open,

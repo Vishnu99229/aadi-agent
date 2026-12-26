@@ -19,7 +19,13 @@ export interface FakeMail {
 export interface FakeWork {
   mail?: FakeMail[];
   events?: calendar_v3.Schema$Event[];
+  /** The occurrences of a repeating event, by its id. */
+  occurrences?: Record<string, calendar_v3.Schema$Event[]>;
+  /** Messages on a page of search results; all of them without it. */
+  pageSize?: number;
   mailDown?: boolean;
+  /** The search fails from this page on (the first is 0). */
+  mailDownFrom?: number;
   calendarDown?: boolean;
 }
 
@@ -48,11 +54,20 @@ export function useFakeWork(work: FakeWork | undefined): { searches: string[] } 
   setGmailClientForTests(() => ({
     users: {
       messages: {
-        list: async ({ q = "" }: gmail_v1.Params$Resource$Users$Messages$List) => {
-          if (work.mailDown) throw new Error("gmail is down");
+        list: async ({ q = "", pageToken }: gmail_v1.Params$Resource$Users$Messages$List) => {
+          const page = Number(pageToken ?? 0);
+          if (work.mailDown || page >= (work.mailDownFrom ?? Infinity)) throw new Error("gmail is down");
           searches.push(q);
-          const terms = /^\((.*)\) -in:drafts$/.exec(q)![1]!.split(" OR ");
-          return { data: { messages: mail.filter((item) => !item.draft && terms.some((term) => termFinds(term, item))).map(({ id }) => ({ id })) } };
+          const [, any, before] = /^\((.*)\) -in:drafts(?: before:(\d+))?$/.exec(q)!;
+          const hits = mail.filter((item) =>
+            !item.draft && (!before || item.at < Number(before) * 1000) && any!.split(" OR ").some((term) => termFinds(term, item)));
+          const size = work.pageSize ?? Math.max(1, hits.length);
+          return {
+            data: {
+              messages: hits.slice(page * size, (page + 1) * size).map(({ id, threadId }) => ({ id, threadId: threadId ?? id })),
+              nextPageToken: hits.length > (page + 1) * size ? String(page + 1) : undefined,
+            },
+          };
         },
         get: async ({ id }: gmail_v1.Params$Resource$Users$Messages$Get) => {
           const item = mail.find((entry) => entry.id === id)!;
@@ -81,6 +96,15 @@ export function useFakeWork(work: FakeWork | undefined): { searches: string[] } 
       list: async () => {
         if (work.calendarDown) throw new Error("calendar is down");
         return { data: { items: work.events ?? [] } };
+      },
+      instances: async ({ eventId = "", timeMin, timeMax }: calendar_v3.Params$Resource$Events$Instances) => {
+        const at = (event: calendar_v3.Schema$Event) => Date.parse(event.start?.dateTime ?? "");
+        return {
+          data: {
+            items: (work.occurrences?.[eventId] ?? []).filter((event) =>
+              (!timeMin || at(event) >= Date.parse(timeMin)) && (!timeMax || at(event) < Date.parse(timeMax))),
+          },
+        };
       },
     },
   }) as never);

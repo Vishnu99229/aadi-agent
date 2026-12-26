@@ -242,15 +242,21 @@ his work calendar and his meeting notes (`src/account_activity.ts`). It is used 
 Nothing is saved, so no job has to refresh it and no model call is made. The old
 `accounts.last_activity_at` column stays in the table but nothing uses it.
 
+- `account_status` covers the timeframe the caller gives (`since`, `until`), chosen from the
+  request: every thread, meeting and note in it, and the last one before it when it holds
+  none. Without one it covers the whole history. The lists look for the last thing that
+  happened, however long ago.
+- There is no limit on accounts, emails opened, pages or how far back or ahead it looks, and
+  no time limit of its own. Each Google request has its own timeout, at most eight run at once,
+  and the turn or job it runs in still has its limits.
 - Mail counts in either direction, drafts don't. A meeting counts once it has started,
-  when someone from outside his team is on it and he didn't decline.
-- A source that can't be read is named ("work email not checked"). Something recent
-  elsewhere still shows the account is active. Otherwise it is "can't tell", never quiet,
-  and `prepare_followups` is not given it.
-- An account with a meeting already booked in the next 60 days is reported apart and not
-  offered a follow-up.
-- One calendar read covers all accounts, and mail is searched once for each, five at a
-  time, within 25 seconds in all. What isn't read by then is "not checked".
+  when someone from outside his team is on it and he didn't decline. Repeating events are
+  read as one event, then by occurrence only for the accounts they are with.
+- A source that couldn't be read to the end is named ("work email not fully checked"), and what
+  was read is kept. Something recent still shows the account is active. Otherwise it is "can't
+  tell", never quiet, and `prepare_followups` is not given it.
+- A meeting ahead is reported with the account and never leaves it out. The Sales Agent weighs
+  it with the rest when it is given a goal; `accounts_needing_followup` is a plain check.
 
 ## Build Agent
 

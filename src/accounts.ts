@@ -10,7 +10,7 @@ import {
   updateAccount,
   type AccountRecord as AccountRow,
 } from "./db.js";
-import { accountActivity, matchingNotes } from "./account_activity.js";
+import { accountActivity, matchingNotes, NEWEST_ONLY, WHOLE_HISTORY, type Timeframe } from "./account_activity.js";
 import {
   accountMatchesEmail,
   accountMatchesText,
@@ -20,6 +20,7 @@ import {
   findAccountsInText,
   formatAccountListLine,
   formatAccountStatus,
+  istDate,
   partnerFor,
   suggestedUpdateFromWrapUp,
   type AccountRecord,
@@ -98,11 +99,12 @@ export async function formatAccountsList(): Promise<string> {
     .join("\n");
 }
 
-/** Where an account stands, from his mail, calendar and notes. It only reads: the saved account is never changed. */
-export async function buildAccountStatus(account: AccountRecord): Promise<string> {
+/** Where an account stands and all that happened with it in the timeframe, from his mail, calendar
+ *  and notes. It only reads: the saved account is never changed. */
+export async function buildAccountStatus(account: AccountRecord, frame: Timeframe = WHOLE_HISTORY): Promise<string> {
   const all = decodedAccounts();
   const endClients = endClientsOf(account, all);
-  const activity = await accountActivity([account, ...endClients], (item) => (item.id === account.id ? 3 : 1));
+  const activity = await accountActivity([account, ...endClients], (item) => (item.id === account.id ? frame : NEWEST_ONLY));
   if ([...activity.values()].some((item) => item.unchecked.length > 0)) {
     noteIncompleteRead();
   }
@@ -112,6 +114,8 @@ export async function buildAccountStatus(account: AccountRecord): Promise<string
     openItems: openItemsFor(account),
     viaPartnerName: partnerFor(account, all)?.name,
     linkedEndClients: endClients.map((item) => ({ account: item, activity: activity.get(item.id)! })),
+    since: Number.isFinite(frame.since) ? istDate(frame.since) : undefined,
+    until: frame.until === undefined ? undefined : istDate(frame.until - 1),
   });
 }
 

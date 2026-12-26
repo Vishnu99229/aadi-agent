@@ -13,6 +13,7 @@ ensureTestEnv();
 
 const {
   accountSilence,
+  istDate,
   accountMatchesEmail,
   accountMatchesText,
   accountMatchesThread,
@@ -38,6 +39,7 @@ const {
   getAccount,
   getAccounts,
 } = await import("../src/db.ts");
+const { handler: accountStatusTool } = await import("../src/tools/account_status.ts");
 const { buildAccountStatus, decodedAccount } = await import("../src/accounts.ts");
 const { daysFromNow, fakeMeeting, useFakeWork } = await import("./fake_work.ts");
 
@@ -141,7 +143,7 @@ function testMatchingAndStatus(): void {
       text: "SLIC KYC working session",
     },
     {
-      kind: "email" as const,
+      kind: "email received" as const,
       date: "2026-10-10",
       dateMs: Date.parse("2026-10-10T10:00:00+05:30"),
       text: "KYC timeline",
@@ -154,10 +156,10 @@ function testMatchingAndStatus(): void {
   ];
   const status = formatAccountStatus({
     account: { ...account, stage: "discussion", next_step: "", waiting_on: "nobody" },
-    activity: { interactions, unchecked: [] },
+    activity: { last: interactions[0], interactions, upcoming: [], unchecked: [] },
     openItems,
   });
-  assert(status.includes("Last interactions:"), "has interactions");
+  assert(status.includes("Interactions, whole history:"), "has interactions");
   assert(status.includes("KYC timeline"), "email thread line");
   assert(status.includes("sequence:"), "an active sales sequence is an open item");
   assert(status.includes("promised:"), "promised item");
@@ -177,13 +179,13 @@ function testMatchingAndStatus(): void {
     }).includes("No suggested next step"),
     "do not invent a next step",
   );
-  const line = formatAccountListLine(account, undefined, { interactions, unchecked: [] });
+  const line = formatAccountListLine(account, undefined, { last: interactions[0], interactions, upcoming: [], unchecked: [] });
   assert(line.includes(account.name) && line.includes("last note 2026-10-12"), "list line");
   assert(!/activity|last /.test(formatAccountListLine(account)), "a line whose activity wasn't read claims none");
 
   // Silence is only known when every source was read.
   const now = Date.parse("2026-10-20T10:00:00+05:30");
-  const silence = (unchecked: string[], quietDays: number, found = interactions) => accountSilence({ interactions: found, unchecked }, quietDays, now);
+  const silence = (unchecked: string[], quietDays: number, found = interactions) => accountSilence({ last: found[0], interactions: found, upcoming: [], unchecked }, quietDays, now);
   assert(silence([], 5).state === "quiet" && silence([], 9).state === "active", "quiet once the days have passed");
   assert(silence(["work email"], 5).state === "unknown", "an unread source could hold something newer");
   assert(silence(["work calendar"], 9).state === "active", "something recent settles it whatever wasn't read");
@@ -354,11 +356,11 @@ function testPartnerEndClientModel(): void {
   );
   const partnerStatus = formatAccountStatus({
     account: { ...partner, people: ["Hardik Singh"] },
-    activity: { interactions: [], unchecked: [] },
+    activity: { interactions: [], upcoming: [], unchecked: [] },
     openItems: [],
-    linkedEndClients: [{ account: eternal, activity: { interactions: [], unchecked: ["work email"] } }],
+    linkedEndClients: [{ account: eternal, activity: { interactions: [], upcoming: [], unchecked: ["work email"] } }],
   });
-  assert(partnerStatus.includes("activity unknown (work email not checked)"), "an end client that couldn't be checked says so");
+  assert(partnerStatus.includes("activity unknown (work email not fully checked)"), "an end client that couldn't be checked says so");
   assert(partnerStatus.includes("People: Hardik Singh"), "people are display-only");
   assert(partnerStatus.includes("Relationship: partner"), "partner label");
   assert(partnerStatus.includes("End clients:"), "lists end clients");
@@ -368,12 +370,13 @@ function testPartnerEndClientModel(): void {
     activity: {
       interactions: [
         {
-          kind: "email",
+          kind: "email received",
           date: "2026-10-10",
           dateMs: Date.parse("2026-10-10T10:00:00+05:30"),
           text: "Eternal voice panel deal",
         },
       ],
+      upcoming: [],
       unchecked: [],
     },
     openItems: [],
@@ -408,11 +411,45 @@ async function testLiveActivity(): Promise<void> {
     ],
   });
   const read = await status();
-  const threads = read.split("Last interactions:")[1]!;
+  const threads = read.split("whole history:")[1]!;
   assert(threads.indexOf("Rollout review") < threads.indexOf("Re: Rollout"), "meetings and mail together, newest first");
-  assert(!threads.includes("• email") || threads.match(/• email/g)!.length === 1, "a thread counts once, by its newest message, a Cc included");
+  assert(threads.match(/• email sent/g)?.length === 1 && !threads.includes("email received"), "a thread counts once, by its newest message, a Cc included, with who wrote it");
   assert(!/Cancelled sync|Declined by them|Prepare for|Unsent idea/.test(read), "a cancelled or declined meeting, his own block and a draft are not activity");
-  assert(/Next meeting: \S+ — Go-live check/.test(read), "the next meeting is named");
+  assert(/Meetings ahead:\n• \S+ — Go-live check/.test(read), "the meeting ahead is named");
+
+  // It reads as far as the question needs: every page, every thread, any distance back or ahead.
+  const lookalike = (n: number) => ({ id: `x${n}`, from: "news@notlive-stage8.example", subject: `Digest ${n}`, at: daysFromNow(-1 - n) });
+  const threadsOf = (count: number, firstDay: number) =>
+    Array.from({ length: count }, (_, n) => ({ id: `d${n}`, from: guest, subject: `Topic ${n}.`, at: daysFromNow(-firstDay - n) }));
+  useFakeWork({ mail: [...Array.from({ length: 90 }, (_, n) => lookalike(n)), ...threadsOf(1, 900)], pageSize: 20 });
+  assert((await status()).includes("Topic 0."), "found behind ninety messages that aren't theirs, on the fifth page, years back");
+  useFakeWork({
+    mail: threadsOf(60, 1),
+    pageSize: 25,
+    events: [
+      fakeMeeting(daysFromNow(-700), "First meeting", [guest]),
+      fakeMeeting(daysFromNow(200), "Yearly review", [guest]),
+      fakeMeeting(daysFromNow(-800), "Weekly call", [guest], { id: "weekly", recurrence: ["RRULE:FREQ=WEEKLY"] }),
+    ],
+    occurrences: {
+      weekly: [-14, -7, 7, 14].map((day) =>
+        fakeMeeting(daysFromNow(day), "Weekly call", [guest], { id: `weekly_${day}`, ...(day === 7 ? { status: "cancelled" } : {}) })),
+    },
+  });
+  const day = (offset: number) => istDate(daysFromNow(offset));
+  const whole = await accountStatusTool({ name: `${NAME} Live` });
+  assert(whole.match(/• email received/g)?.length === 60 && whole.includes("First meeting") && whole.includes("Yearly review"), "all of it, not the latest few");
+  assert(whole.match(/• meeting \S+ — Weekly call/g)?.length === 2, "a repeating meeting counts for each time it took place");
+  assert(whole.includes(`${day(14)} — Weekly call (repeats)`) && !whole.includes(day(7)), "and ahead for the next time it is on");
+  const month = await accountStatusTool({ name: `${NAME} Live`, since: day(-30), until: day(-20) });
+  assert(month.includes(`Interactions since ${day(-30)} up to ${day(-20)}:`) && month.match(/• email received/g)?.length === 11, "only the period asked about");
+  assert(!month.includes("Yearly review") && !month.includes("First meeting"), "and nothing outside it");
+  useFakeWork({ mail: threadsOf(1, 400) });
+  const quietPeriod = await accountStatusTool({ name: `${NAME} Live`, since: day(-30) });
+  assert(quietPeriod.includes("• None\nLast before that: email received") && quietPeriod.includes("Topic 0."), "an empty period still says what came last");
+  useFakeWork({ mail: threadsOf(50, 1), pageSize: 25, mailDownFrom: 1 });
+  const half = await status();
+  assert(half.match(/• email received/g)?.length === 25 && half.includes("Couldn't be fully read just now: work email."), "what was read before a failure is kept, and the rest is said to be missing");
 
   // Matching that must not miss anyone: an address alias, a subdomain, a name only in an HTML mail.
   const only = async (fields: Parameters<typeof addAccount>[0], mail: Parameters<typeof useFakeWork>[0]) => {
@@ -441,11 +478,11 @@ async function testLiveActivity(): Promise<void> {
 
   useFakeWork({ mailDown: true, events: [fakeMeeting(daysFromNow(-30), "Kick-off", [guest])] });
   const partial = await status();
-  assert(partial.includes("Kick-off") && partial.includes("Couldn't be read just now: work email."), "what was read is given, and what wasn't is named");
+  assert(partial.includes("Kick-off") && partial.includes("Couldn't be fully read just now: work email."), "what was read is given, and what wasn't is named");
   useFakeWork(undefined);
   const none = await status();
   assert(none.includes("None in what could be read") && none.includes("work email and work calendar"), "with Google unreachable it doesn't claim nothing happened");
-  assert((await listAccounts({})).includes("activity unknown (work email and work calendar not checked)"), "nor does the list");
+  assert((await listAccounts({})).includes("activity unknown (work email and work calendar not fully checked)"), "nor does the list");
   assert(JSON.stringify(getAccounts()) === saved, "none of it changed a saved account");
 }
 

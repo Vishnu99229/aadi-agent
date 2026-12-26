@@ -37,7 +37,7 @@ export const salesAgent: SpecialistDefinition = {
   capabilities: [
     {
       name: "pipeline",
-      description: "Every tracked account on one line each, most stale first: stage and when something last happened with it.",
+      description: "Every tracked account on one line each, most stale first: stage, who is waiting on whom, next step, when something last happened with it and the next meeting.",
       kind: "workflow",
       effect: "read",
       retry: "safe",
@@ -52,7 +52,7 @@ export const salesAgent: SpecialistDefinition = {
     {
       name: "accounts_needing_followup",
       description:
-        "The accounts where Epicode is waiting on the other side and nothing has happened for a while, from his work mail, work calendar and notes as they are now. Returns each account's name, stage and days of silence, and names apart the ones that couldn't be checked.",
+        "A plain check, without judgment: of the accounts where Epicode is waiting on the other side, which had no work mail, meeting or note for a while, as things are now. Returns each one's stage, next step, days of silence and next meeting, and apart from them the recently active ones and the ones that couldn't be checked. When who deserves a follow-up has to be weighed, give this agent a goal instead: it looks into the accounts and says why.",
       kind: "workflow",
       effect: "read",
       retry: "safe",
@@ -60,7 +60,7 @@ export const salesAgent: SpecialistDefinition = {
       inputSchema: {
         type: "object",
         properties: {
-          quiet_days: { type: "integer", description: "Days without activity that count as quiet. Defaults to 5." },
+          quiet_days: { type: "integer", description: "Days without activity that count as quiet for this request. 5 when he doesn't say and nothing suggests another." },
         },
         additionalProperties: false,
       },
@@ -85,35 +85,41 @@ export const salesAgent: SpecialistDefinition = {
         const checked = waiting.map((account) => {
           const found = activity.get(account.id)!;
           const silence = accountSilence(found, quietDays, now);
+          const meeting = found.upcoming[0];
           return {
             state: silence.state,
-            name: account.name,
-            stage: account.stage,
-            next_step: account.next_step,
-            silent_days: silence.state === "quiet" ? silence.days : undefined,
-            last_activity: activityLabel(found),
-            next_meeting: found.nextMeeting?.date,
+            days: "days" in silence ? silence.days : Number.MAX_VALUE,
+            facts: {
+              name: account.name,
+              stage: account.stage,
+              next_step: account.next_step,
+              ...(account.next_step_due ? { next_step_due: account.next_step_due } : {}),
+              ...(silence.state === "quiet" ? { silent_days: silence.days } : {}),
+              last_activity: activityLabel({ ...found, upcoming: [] }),
+              ...(meeting ? { next_meeting: `${meeting.date} (${meeting.text})` } : {}),
+            },
           };
         });
-        const silent = checked
-          .filter((account) => account.state === "quiet" || account.state === "none")
-          .sort((left, right) => (right.silent_days ?? 9999) - (left.silent_days ?? 9999));
-        // A meeting already booked with them is the follow-up; an account that couldn't be
-        // checked is not a quiet one. Neither goes to the step that offers follow-ups.
-        const quiet = silent.filter((account) => !account.next_meeting).map(({ state: _state, next_meeting: _next, ...account }) => account);
-        const booked = silent.filter((account) => account.next_meeting).map(({ name, next_meeting }) => ({ name, next_meeting }));
-        const unchecked = checked.filter((account) => account.state === "unknown").map(({ name, last_activity }) => ({ name, last_activity }));
-        const lines = [
-          ...quiet.map((account) =>
-            `${account.name} (${account.stage || "no stage"}): ${
-              account.silent_days === undefined ? "no email, meeting or note found" : `quiet ${account.silent_days} days, ${account.last_activity}`
-            }`),
-          ...booked.map((account) => `${account.name}: quiet, but a meeting is booked for ${account.next_meeting}, so not counted.`),
-          ...unchecked.map((account) => `${account.name}: can't tell whether it is quiet, ${account.last_activity}.`),
-        ];
+        checked.sort((left, right) => right.days - left.days);
+        const inState = (...states: string[]) => checked.filter((item) => states.includes(item.state)).map((item) => item.facts);
+        // Every waiting account is in one of these. A meeting ahead is a fact about it, not a
+        // reason to leave it out; only silence that couldn't be established is kept apart.
+        const quiet = inState("quiet", "none");
+        const active = inState("active");
+        const unchecked = inState("unknown");
+        const line = (account: (typeof quiet)[number], what: string): string =>
+          `${account.name} (${account.stage || "no stage"}): ${[what, account.last_activity, account.next_meeting ? `next meeting ${account.next_meeting}` : ""].filter(Boolean).join(", ")}`;
         return {
-          text: lines.length > 0 ? lines.join("\n") : `Every account waiting on a reply had activity in the last ${quietDays} days.`,
-          output: { accounts: quiet, ...(booked.length > 0 ? { booked } : {}), ...(unchecked.length > 0 ? { unchecked } : {}) },
+          text: [
+            ...quiet.map((account) => line(account, account.silent_days === undefined ? "" : `quiet ${account.silent_days} days`)),
+            ...active.map((account) => line(account, `active in the last ${quietDays} days`)),
+            ...unchecked.map((account) => line(account, "can't tell whether it is quiet")),
+          ].join("\n"),
+          output: {
+            accounts: quiet,
+            ...(active.length > 0 ? { recently_active: active } : {}),
+            ...(unchecked.length > 0 ? { unchecked } : {}),
+          },
         };
       },
     },

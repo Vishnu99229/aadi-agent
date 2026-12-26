@@ -296,18 +296,19 @@ export const emailAgent: SpecialistDefinition = {
       },
       handler: async (input, ctx) => {
         const named = Array.isArray(input.prospects) ? input.prospects.map(String) : [];
-        const fromSteps = Object.values(ctx.dependencies).flatMap((dep) => {
-          const accounts = dep.output?.accounts;
+        const accountsIn = (key: string) => Object.values(ctx.dependencies).flatMap((dep) => {
+          const accounts = dep.output?.[key];
           return Array.isArray(accounts)
-            ? accounts.map((account) => String((account as { name?: unknown }).name ?? "")).filter(Boolean)
+            ? accounts.map((account) => account as { name?: unknown; next_meeting?: unknown }).filter((account) => String(account.name ?? "").trim())
             : [];
         });
-        const prospects = [...new Set([...named, ...fromSteps].map((name) => name.trim()).filter(Boolean))].slice(0, 10);
+        const fromSteps = accountsIn("accounts");
+        const prospects = [...new Set([...named, ...fromSteps.map((account) => String(account.name))].map((name) => name.trim()).filter(Boolean))];
+        // Said with its card, so he decides with it in view.
+        const meetings = new Map(fromSteps.flatMap((account) =>
+          typeof account.next_meeting === "string" ? [[String(account.name).trim(), account.next_meeting] as const] : []));
         if (prospects.length === 0) {
-          const unchecked = Object.values(ctx.dependencies).flatMap((dep) => {
-            const accounts = dep.output?.unchecked;
-            return Array.isArray(accounts) ? accounts.map((account) => String((account as { name?: unknown }).name ?? "")).filter(Boolean) : [];
-          });
+          const unchecked = accountsIn("unchecked").map((account) => String(account.name));
           return {
             text: unchecked.length > 0
               ? `No follow-ups offered. Whether these have gone quiet couldn't be checked: ${unchecked.join(", ")}.`
@@ -324,7 +325,9 @@ export const emailAgent: SpecialistDefinition = {
           }
         }
         return {
-          text: offered.map((item) => `${item.prospect}: ${item.result}`).join("\n"),
+          text: offered
+            .map((item) => `${item.prospect}: ${item.result}${meetings.has(item.prospect) ? ` They have a meeting ahead: ${meetings.get(item.prospect)}.` : ""}`)
+            .join("\n"),
           output: { offered },
           nextAction: "Await Vishnu's Start tap on each card.",
         };

@@ -3829,6 +3829,11 @@ export function searchNotes(
     .all(pattern, pattern, pattern) as NoteRecord[];
 }
 
+/** Every note, newest first. */
+export function allNotes(): NoteRecord[] {
+  return db.prepare(`SELECT ${NOTE_COLUMNS} FROM notes ORDER BY created_at DESC, id DESC`).all() as NoteRecord[];
+}
+
 export type AttachmentAlertStatus = "pending" | "reviewed" | "ignored";
 
 export interface AttachmentAlertRecord {
