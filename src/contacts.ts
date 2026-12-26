@@ -286,13 +286,14 @@ function knownSightings(tokens: readonly string[]): Sighting[] {
   return sightings;
 }
 
-/** The person he picked the last time this name was asked about, while that still stands. */
-export function chosenContact(query: string): Contact | undefined {
+/** The person he picked the last time this name was asked about, while that still stands
+ *  (an hour, unless a caller asks for older picks). */
+export function chosenContact(query: string, maxAgeMs = CHOICE_MS): Contact | undefined {
   const key = nameKey(query);
   if (!key) {
     return undefined;
   }
-  const saved = getContactChoice(key, new Date(Date.now() - CHOICE_MS).toISOString());
+  const saved = getContactChoice(key, new Date(Math.max(0, Date.now() - maxAgeMs)).toISOString());
   if (!saved) {
     return undefined;
   }
@@ -563,52 +564,31 @@ export async function resolveContact(
   return resolution;
 }
 
-/** True when any mail at all carries this name, whatever else a query asked for. */
-export async function nameAppearsInMail(accounts: readonly LoadedGoogleAccount[], name: string): Promise<boolean> {
-  const found = await Promise.all(
-    accounts.map(async (account) => {
-      const result = await gmailClient(account).users.messages.list({
-        userId: "me",
-        q: `from:(${name}) OR to:(${name}) OR cc:(${name})`,
-        maxResults: 1,
-      });
-      return (result.data.messages ?? []).length > 0;
-    }),
-  );
-  return found.some(Boolean);
-}
-
-/** Vishnu tied this name to one of these addresses himself: his answer to "which one?", a
- *  contact he confirmed under this name, or something he told Aadi. */
+/** Vishnu tied this name to one of these addresses himself: whom he picked or sent to by
+ *  exactly this name, at any time, or something he told Aadi. A saved contact's aliases don't
+ *  count: a lookup can add a near spelling to them. */
 function tiedByOwner(query: string, contact: Contact): boolean {
-  const key = nameKey(query);
+  const has = (email: string): boolean => contact.emails.includes(email.toLowerCase());
   return (
-    chosenContact(query) !== undefined ||
-    listCanonicalContacts().some(
-      (row) =>
-        row.confirmed &&
-        aliasesOf(row).includes(key) &&
-        contactFromCanonical(row)?.emails.some((email) => contact.emails.includes(email)),
-    ) ||
-    knownSightings(nameTokens(query)).some((sighting) => sighting.matched && contact.emails.includes(sighting.email))
+    chosenContact(query, Number.POSITIVE_INFINITY)?.emails.some(has) === true ||
+    knownSightings(nameTokens(query)).some((sighting) => sighting.matched && has(sighting.email))
   );
 }
 
 /** A name in a mail search: as resolveContact has it, or "as_written" when its one match
- *  doesn't stand for everyone the name means. */
-export type SearchResolution = ContactResolution | { kind: "as_written" };
+ *  isn't shown to be who the name means. `closest` is a contact spelled differently, for the
+ *  model to weigh: the search is not narrowed to them. */
+export type SearchResolution = ContactResolution | { kind: "as_written"; closest?: Contact };
 
 /**
  * Whose mail a name in a search means. Narrowing a search to one contact's addresses hides
  * all other mail under that name, so the one match has to be that person: tied to the name
- * by Vishnu, a prospect, someone he meets, or a mailbox that carries their own name. A
- * display name alone is not enough, as with a company's billing mailbox. A corrected
- * spelling is used only when no mail carries the name as he wrote it. Saves nothing.
+ * by Vishnu, or carrying the name as written and a prospect, someone he meets, or a mailbox
+ * with their own name. A display name alone is not enough, as with a company's billing
+ * mailbox, and neither is a similar spelling: a company nobody has written from yet can be
+ * two letters away from a person. Saves nothing.
  */
-export async function resolveForSearch(
-  query: string,
-  accounts?: readonly LoadedGoogleAccount[],
-): Promise<SearchResolution> {
+export async function resolveForSearch(query: string): Promise<SearchResolution> {
   const resolution = await resolveContact(query, { remember: false });
   if (resolution.kind !== "one" || addressIn(query)) {
     return resolution;
@@ -618,8 +598,7 @@ export async function resolveForSearch(
     return resolution;
   }
   if (!carriesName(contact, query)) {
-    const written = await nameAppearsInMail(accounts ?? (await connectedAccounts()), query);
-    return written ? { kind: "as_written" } : resolution;
+    return { kind: "as_written", closest: contact };
   }
   const isPerson =
     contact.sources.includes("calendar") ||

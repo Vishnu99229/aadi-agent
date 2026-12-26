@@ -7,9 +7,9 @@ import {
 } from "../google/auth.js";
 import { gmailClient, gmailDraftIds } from "../google/mail.js";
 import { gmailDraftApproval } from "../approval_state.js";
-import { nameKey, peopleNamedInQuery, rewriteQuery, type Contact, type NamedInQuery } from "../contact_logic.js";
+import { describeContact, nameKey, peopleNamedInQuery, rewriteQuery, type Contact, type NamedInQuery } from "../contact_logic.js";
 import { askWhichContact, type UnresolvedContact } from "../contact_questions.js";
-import { nameAppearsInMail, resolveForSearch } from "../contacts.js";
+import { resolveForSearch } from "../contacts.js";
 import type { ToolTurn } from "./index.js";
 import { headerPeople, noteShownPeople } from "../conversation_people.js";
 import { redactEmailCodes } from "../otp_redaction.js";
@@ -18,7 +18,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "search_emails",
   description:
-    'Search personal and work Gmail. Returns metadata and snippets, not full bodies. One-time and sign-in codes come back as [redacted]: he reads those in Gmail himself. Gmail query syntax, e.g. "is:unread newer_than:1d". Omit account to search both mailboxes. For mail from or to a person, put their name as Vishnu said it in from: or to: (from:hardik, from:"hardik singh"): the name is resolved to that one person\'s address, and if several people share it Vishnu is asked which one. A company, brand or service is not a person: write it in from: the same way and list it in organizations, so mail from all its senders is searched. The result starts with what was really searched (Gmail query, mailboxes, and whether each name was narrowed to one contact\'s addresses); an empty result says only that nothing matched that search. If a name was narrowed to a contact he did not mean, search again with it in organizations.',
+    'Search personal and work Gmail. Returns metadata and snippets, not full bodies. One-time and sign-in codes come back as [redacted]: he reads those in Gmail himself. Gmail query syntax, e.g. "is:unread newer_than:1d". Omit account to search both mailboxes. For mail from or to a person, put their name as Vishnu said it in from: or to: (from:hardik, from:"hardik singh"): the name is resolved to that one person\'s address, and if several people share it Vishnu is asked which one. A company, brand or service is not a person: write it in from: the same way and list it in organizations, so mail from all its senders is searched. The result starts with what was really searched (Gmail query, mailboxes, and whether each name was narrowed to one contact\'s addresses); an empty result says only that nothing matched that search. If a name was narrowed to a contact he did not mean, search again with it in organizations. If a closest_contact is given and he plainly meant that person, search again with their address.',
   inputSchema: {
     type: "object",
     properties: {
@@ -129,13 +129,30 @@ async function searchAccount(
   });
 }
 
+/** True when any mail at all carries this name, whatever the rest of the query asked for. */
+async function nameAppearsInMail(accounts: LoadedGoogleAccount[], name: string): Promise<boolean> {
+  const found = await Promise.all(
+    accounts.map(async (account) => {
+      const result = await gmailClient(account).users.messages.list({
+        userId: "me",
+        q: `from:(${name}) OR to:(${name}) OR cc:(${name})`,
+        maxResults: 1,
+      });
+      return (result.data.messages ?? []).length > 0;
+    }),
+  );
+  return found.some(Boolean);
+}
+
 /** How one name in from:/to:/cc: was searched, so a narrowed search is never taken for a full one. */
-interface SearchedName {
+export interface SearchedName {
   name: string;
   searched_as: "one_contact" | "as_written";
   contact?: string;
   addresses?: string[];
   reason?: string;
+  /** A saved contact with a similar spelling. Their mail was not searched for. */
+  closest_contact?: string;
 }
 
 /** What was really searched: the query Gmail ran, where, and what became of each name. */
@@ -189,21 +206,27 @@ export async function findEmails(
   let unknown: { name: string; resolution: UnresolvedContact } | undefined;
   const organizations = organizationKeys(values.organizations);
   const names: SearchedName[] = [];
-  const asWritten = (name: string, reason: string): void => {
-    names.push({ name, searched_as: "as_written", reason });
+  const asWritten = (name: string, reason: string, closest?: Contact): void => {
+    names.push({ name, searched_as: "as_written", reason, ...(closest ? { closest_contact: describeContact(closest) } : {}) });
   };
   for (const named of peopleNamedInQuery(values.query)) {
     if (organizations.has(nameKey(named.name))) {
       asWritten(named.name, "listed in organizations");
       continue;
     }
-    const resolution = await resolveForSearch(named.name, accounts);
+    const resolution = await resolveForSearch(named.name);
     if (resolution.kind === "one") {
       const { name, emails } = resolution.contact;
       resolved.push({ named, contact: resolution.contact });
       names.push({ name: named.name, searched_as: "one_contact", ...(name ? { contact: name } : {}), addresses: emails });
     } else if (resolution.kind === "as_written") {
-      asWritten(named.name, "not clearly one person, so mail from every sender with this name was searched");
+      asWritten(
+        named.name,
+        resolution.closest
+          ? "no contact by this name; the closest one is spelled differently"
+          : "not clearly one person, so mail from every sender with this name was searched",
+        resolution.closest,
+      );
     } else if (resolution.kind === "many") {
       if (ownTurn) {
         return { question: askWhichContact(turn ?? {}, named.name, resolution) };
@@ -251,7 +274,10 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     return found.question;
   }
   // The scope comes first and with an empty result too: "none" only ever means none within it.
-  return found.emails.length === 0
-    ? `No emails found in this search: ${JSON.stringify(found.scope)}`
-    : JSON.stringify({ search: found.scope, emails: found.emails }, null, 2);
+  // An empty search is still a list, so a caller can tell it from one that didn't run.
+  return JSON.stringify(
+    { search: found.scope, ...(found.emails.length === 0 ? { result: "No emails matched this search." } : {}), emails: found.emails },
+    null,
+    2,
+  );
 }

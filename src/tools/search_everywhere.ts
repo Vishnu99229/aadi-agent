@@ -239,8 +239,9 @@ async function driveSource(query: string, words: readonly string[]): Promise<Sou
   };
 }
 
-/** `narrowed` collects each name searched as one contact's addresses only, for the note. */
-async function gmailSearch(query: string, narrowed: Set<string>): Promise<EmailHit[]> {
+/** `scopeNotes` collects what became of a name: searched as one contact only, or a similar
+ *  contact that was not searched. */
+async function gmailSearch(query: string, scopeNotes: Set<string>): Promise<EmailHit[]> {
   if (seams.gmail) {
     return seams.gmail(query);
   }
@@ -251,7 +252,9 @@ async function gmailSearch(query: string, narrowed: Set<string>): Promise<EmailH
   }
   for (const item of found.scope.names ?? []) {
     if (item.searched_as === "one_contact") {
-      narrowed.add(`"${item.name}" was searched only as ${(item.addresses ?? []).join(", ")}`);
+      scopeNotes.add(`"${item.name}" was searched only as ${(item.addresses ?? []).join(", ")}`);
+    } else if (item.closest_contact) {
+      scopeNotes.add(`no contact is called "${item.name}"; the closest, not searched, is ${item.closest_contact}`);
     }
   }
   return found.emails;
@@ -286,11 +289,11 @@ async function gmailSource(query: string, person: string | undefined): Promise<S
   const who = person ? (/\s/.test(person) ? `"${person}"` : person) : "";
   const attempts = person ? [`from:${who} ${query}`, `to:${who} ${query}`, query] : [query];
   let emails: EmailHit[] = [];
-  const narrowed = new Set<string>();
+  const scopeNotes = new Set<string>();
   const tried: string[] = [];
   for (const attempt of attempts) {
     tried.push(attempt);
-    emails = await gmailSearch(attempt, narrowed);
+    emails = await gmailSearch(attempt, scopeNotes);
     if (emails.length > 0) {
       break;
     }
@@ -300,7 +303,7 @@ async function gmailSource(query: string, person: string | undefined): Promise<S
   let note = person ? (emails.length > 0 ? `tried ${list}; matched by "${used}"` : `tried ${list}: none matched`) : undefined;
   if (person && used !== attempts[0]) {
     // He didn't say it in mail. The closest thing: every thread with that person, and whether they replied.
-    const [fromThem, toThem] = await Promise.all([gmailSearch(`from:${who}`, narrowed), gmailSearch(`to:${who}`, narrowed)]);
+    const [fromThem, toThem] = await Promise.all([gmailSearch(`from:${who}`, scopeNotes), gmailSearch(`to:${who}`, scopeNotes)]);
     const withThem = threads([...fromThem, ...toThem]);
     const closest =
       withThem.length === 0
@@ -311,8 +314,8 @@ async function gmailSource(query: string, person: string | undefined): Promise<S
             .join(", ")}; ${messages(toThem)} to ${person}, ${messages(fromThem)} from ${person}${fromThem.length === 0 ? " (no reply from them)" : ""}`;
     note = `${note}. Closest: ${closest}`;
   }
-  if (narrowed.size > 0) {
-    note = `${note ? `${note}. ` : ""}Scope: ${[...narrowed].join("; ")}`;
+  if (scopeNotes.size > 0) {
+    note = `${note ? `${note}. ` : ""}Scope: ${[...scopeNotes].join("; ")}`;
   }
   const grouped = threads(emails);
   return {
