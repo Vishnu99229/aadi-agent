@@ -2534,11 +2534,10 @@ export interface SearchableEmbedding {
   vector: Buffer;
 }
 
-/** Messages up to `lastId`, with their vectors. */
+/** Every message that has a vector of this model. */
 export function listSearchableEmbeddings(
   model: string,
   scheme: string,
-  lastId: number,
 ): SearchableEmbedding[] {
   return db
     .prepare(
@@ -2547,10 +2546,9 @@ export function listSearchableEmbeddings(
        JOIN messages m ON m.id = e.message_id
        WHERE e.model = ?
          AND e.scheme = ?
-         AND e.vector IS NOT NULL
-         AND e.message_id <= ?`,
+         AND e.vector IS NOT NULL`,
     )
-    .all(model, scheme, lastId) as SearchableEmbedding[];
+    .all(model, scheme) as SearchableEmbedding[];
 }
 
 export function insertMessageEmbedding(row: {

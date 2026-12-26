@@ -249,7 +249,7 @@ Self-scheduling `setTimeout`, Asia/Kolkata. Last success in `job_runs`. Catch-up
 | Document expiry | daily | Deletes `documents` older than 7 days |
 | Approval expiry | hourly | Draft cards 3h; create-event cards 24h |
 
-`runMessageEmbed` redacts with `redactAllSecrets`, caps at `TOOL_STUB_MIN_CHARS`, and skips text shorter than `EMBED_MIN_CHARS` (`skip_reason` `short`, null vector). Stored text is `documentEmbedText` (`title: none | text: …`). Queries use `queryEmbedText` (`task: search result | query: …`). `searchHistory` scores only the current `EMBED_MODEL` and `EMBED_SCHEME`, covers the messages already folded into the summary (every later one is in the window word for word), and returns `SEARCH_HISTORY_NO_MATCH` when nothing reaches `SEARCH_HISTORY_MIN_SCORE` (0.68). The tool is `search_history`, last in `TOOL_ORDER`.
+`runMessageEmbed` redacts with `redactAllSecrets`, caps at `TOOL_STUB_MIN_CHARS`, and skips text shorter than `EMBED_MIN_CHARS` (`skip_reason` `short`, null vector). Stored text is `documentEmbedText` (`title: none | text: …`). Queries use `queryEmbedText` (`task: search result | query: …`). `searchHistory` scores only the current `EMBED_MODEL` and `EMBED_SCHEME`, covers the whole chat (for the `search_history` tool, matches after the summary boundary, which are in the window already, come on top of its limit), and returns `SEARCH_HISTORY_NO_MATCH` when nothing reaches `SEARCH_HISTORY_MIN_SCORE` (0.68). The tool is `search_history`, last in `TOOL_ORDER`.
 
 ---
 

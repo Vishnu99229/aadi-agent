@@ -9,7 +9,6 @@ import {
   redactAllSecrets,
 } from "./chat_history.js";
 import {
-  CONVERSATION_SUMMARY_UNTIL_KEY,
   embeddingIndexCounts,
   insertMessageEmbedding,
   listMessagesAwaitingEmbedding,
@@ -126,9 +125,13 @@ export interface HistoryHit {
   snippet: string;
 }
 
-/** Scores the messages that have been folded into the running summary. Whoever searches has every
- *  later one word for word already. Does not write. */
-export async function scoreHistory(query: string, limit: number): Promise<HistoryHit[]> {
+/**
+ * The closest messages of the whole chat, best first. Does not write. A caller that has the
+ * conversation itself says from where (`seenAfter`): matches later than that come on top of
+ * `limit`, so they never take the place of older ones, and are still there for a model that had
+ * to be given less of the conversation (context_window.ts).
+ */
+export async function scoreHistory(query: string, limit: number, seenAfter = Infinity): Promise<HistoryHit[]> {
   const redacted = redactForEmbed(query.trim());
   const model = embedModel();
   if (!redacted || !model || (!config.geminiApiKey && !batchEmbedForTests)) {
@@ -142,8 +145,9 @@ export async function scoreHistory(query: string, limit: number): Promise<Histor
   if (!queryVector) {
     return [];
   }
-  const foldedUntil = Number(getSetting(CONVERSATION_SUMMARY_UNTIL_KEY) ?? 0);
-  const rows = listSearchableEmbeddings(model, embedScheme(model), foldedUntil);
+  // The message he is asking in may be indexed by now. It is not what he is looking for.
+  const asked = query.trim().toLowerCase();
+  const rows = listSearchableEmbeddings(model, embedScheme(model)).filter((row) => row.content.trim().toLowerCase() !== asked);
   const ranked = rows
     .map((row) => ({
       messageId: row.message_id,
@@ -155,11 +159,14 @@ export async function scoreHistory(query: string, limit: number): Promise<Histor
     }))
     .filter((hit) => hit.snippet.length > 0)
     .sort((a, b) => b.score - a.score);
-  return ranked.slice(0, Math.max(0, limit));
+  const most = Math.max(0, limit);
+  const older = ranked.filter((hit) => hit.messageId <= seenAfter).slice(0, most);
+  const seen = ranked.filter((hit) => hit.messageId > seenAfter).slice(0, most);
+  return seen.length === 0 ? older : [...older, ...seen].sort((a, b) => b.score - a.score);
 }
 
-export async function searchHistory(query: string, limit: number): Promise<string> {
-  const hits = await scoreHistory(query, limit);
+export async function searchHistory(query: string, limit: number, seenAfter?: number): Promise<string> {
+  const hits = await scoreHistory(query, limit, seenAfter);
   const matched = hits.filter((hit) => hit.score >= SEARCH_HISTORY_MIN_SCORE);
   console.log(
     `search_history: status=${matched.length > 0 ? "ok" : "no_match"} hits=${matched.length}`,

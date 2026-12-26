@@ -1,7 +1,7 @@
 import type { LlmTool } from "../llm.js";
 import { config } from "../config.js";
 import { redactAllSecrets } from "../chat_history.js";
-import { listDocuments, searchNotes, searchRelevantMessages } from "../db.js";
+import { CONVERSATION_SUMMARY_UNTIL_KEY, getSetting, listDocuments, searchNotes, searchRelevantMessages } from "../db.js";
 import { scoreHistory, SEARCH_HISTORY_MIN_SCORE, type HistoryHit } from "../embeddings.js";
 import { searchDriveFiles, type DriveSearchHit } from "../google/drive.js";
 import { MEMORY_SEARCH_MIN_SCORE, retrieveMemories, unavailableReason } from "../memory_retrieval.js";
@@ -163,10 +163,10 @@ async function historySource(query: string, words: readonly string[], ownQuestio
   const ranked = rank(keyword, (row) => row.content, words);
   let semantic: HistoryHit[] = [];
   let note: string | undefined;
-  const meaning = seams.semanticHistory ?? (config.geminiApiKey ? (text: string) => scoreHistory(text, 8) : undefined);
+  const meaning = seams.semanticHistory ?? (config.geminiApiKey ? (text: string) => scoreHistory(text, 8, Number(getSetting(CONVERSATION_SUMMARY_UNTIL_KEY) ?? 0)) : undefined);
   if (meaning) {
     try {
-      semantic = (await meaning(query)).filter((hit) => hit.score >= SEARCH_HISTORY_MIN_SCORE && !NEGATIVE_LOOKUP.test(hit.snippet));
+      semantic = (await meaning(query)).filter((hit) => hit.score >= SEARCH_HISTORY_MIN_SCORE && hit.snippet.trim().toLowerCase() !== own && !NEGATIVE_LOOKUP.test(hit.snippet));
     } catch {
       note = "search by meaning failed; words only";
     }

@@ -1,13 +1,11 @@
 import {
   clearMessages,
-  CONVERSATION_SUMMARY_UNTIL_KEY,
   db,
   getRecentMessages,
   insertMessageEmbedding,
   listMessagesAwaitingEmbedding,
   listSearchableEmbeddings,
   saveMessage,
-  setSetting,
 } from "../src/db.ts";
 import {
   blobToFloats,
@@ -19,6 +17,7 @@ import {
   documentEmbedText,
   floatsToBlob,
   runMessageEmbed,
+  scoreHistory,
   searchHistory,
   setBatchEmbedForTests,
 } from "../src/embeddings.ts";
@@ -48,12 +47,6 @@ function latestId(): number {
     throw new Error("expected a message");
   }
   return row.id;
-}
-
-/** Folds everything so far into the summary: search covers what has left the live window. */
-function leaveLiveWindow(): void {
-  setSetting(CONVERSATION_SUMMARY_UNTIL_KEY, String(latestId()));
-  saveMessage("user", "a later turn, still inside the live window");
 }
 
 async function testRedactedEmbedAndSkippedTools(): Promise<void> {
@@ -93,7 +86,6 @@ async function testSearchRedactsAndIgnoresOtherModels(): Promise<void> {
     "other-model-marker should not appear in search results at all",
   );
   const otherId = latestId();
-  leaveLiveWindow();
   insertMessageEmbedding({
     messageId: keptId,
     createdAt: "2026-10-01 12:00:00",
@@ -119,11 +111,29 @@ async function testSearchRedactsAndIgnoresOtherModels(): Promise<void> {
   assert(!output.includes("other-model-marker"), "other model row was returned");
 }
 
+/** A caller without the conversation finds what was just said; for one that has it, that never displaces older chat. */
+async function testNewestMessages(): Promise<void> {
+  clearMessages();
+  const ids = ["the older pricing decision was made on a Monday", "the newer pricing decision moved it to Tuesday"].map((text, index) => {
+    saveMessage("user", text);
+    const messageId = latestId();
+    insertMessageEmbedding({
+      messageId, createdAt: `2026-10-0${index + 1} 12:00:00`, model: EMBED_MODEL, scheme: EMBED_SCHEME, dims: EMBED_DIMS,
+      vector: floatsToBlob(axis(0)), skipReason: null,
+    });
+    return messageId;
+  });
+  setBatchEmbedForTests(async () => ({ vectors: [axis(0)], tokens: 1 }));
+  const all = await scoreHistory("pricing decision", 5);
+  assert(all.length === 2, `the newest messages are searched as well (${all.length})`);
+  const inWindow = await scoreHistory("pricing decision", 1, ids[0]);
+  assert(ids.every((id) => inWindow.some((hit) => hit.messageId === id)), "one already in the window comes on top of the limit");
+}
+
 async function testNoMatch(): Promise<void> {
   clearMessages();
   saveMessage("user", "This old note is about a completely different topic entirely");
   const keptId = latestId();
-  leaveLiveWindow();
   insertMessageEmbedding({
     messageId: keptId,
     createdAt: "2026-09-01 00:00:00",
@@ -171,7 +181,7 @@ async function testModelChangeReindex(): Promise<void> {
     embeddingProgressLine() === `Re-index: 0 of 4 re-indexed. Search uses only ${NEW_MODEL} vectors meanwhile.`,
     `progress line ${embeddingProgressLine()}`,
   );
-  assert(listSearchableEmbeddings(NEW_MODEL, NEW_SCHEME, latestId()).length === 0, "search uses no old-model vectors meanwhile");
+  assert(listSearchableEmbeddings(NEW_MODEL, NEW_SCHEME).length === 0, "search uses no old-model vectors meanwhile");
 
   seen.length = 0;
   const second = await runMessageEmbed();
@@ -183,7 +193,7 @@ async function testModelChangeReindex(): Promise<void> {
   const vectors = after.filter((row) => row.vector !== null);
   assert(vectors.length === 3 && vectors.every((row) => blobToFloats(row.vector!)[1] === 1), "with the new model's vectors");
   assert(after.filter((row) => row.skip_reason === "short").length === 1, "the short one is marked again, for the new model");
-  assert(listSearchableEmbeddings(NEW_MODEL, NEW_SCHEME, latestId()).length === 3, "search finds the re-indexed messages");
+  assert(listSearchableEmbeddings(NEW_MODEL, NEW_SCHEME).length === 3, "search finds the re-indexed messages");
   assert(listMessagesAwaitingEmbedding(10, { model: NEW_MODEL, scheme: NEW_SCHEME }).length === 0, "nothing is left to re-index");
   const finished = embeddingProgress();
   assert(finished?.stale === 0 && finished.done === 4 && finished.total === 4, `progress at the end ${JSON.stringify(finished)}`);
@@ -195,6 +205,7 @@ async function main(): Promise<void> {
   try {
     await testRedactedEmbedAndSkippedTools();
     await testSearchRedactsAndIgnoresOtherModels();
+    await testNewestMessages();
     await testNoMatch();
     await testModelChangeReindex();
     console.log("test-message-embeddings: ok");
