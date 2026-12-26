@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { addOneMonthYmd } from "./bill_cycle.js";
 import { sameConversation } from "./subject_logic.js";
+import { SHOWN_DRAFT_MARK } from "./reply_context.js";
 import { assertTestSeam } from "./test_seam.js";
 import { isNameFromAddress, parseAddressList } from "./address_list.js";
 import { appRoot, defaultDbPath } from "./paths.js";
@@ -2194,7 +2195,7 @@ export function userMessageSavedAfter(id: number): boolean {
 
 /** The header of a draft shown to him for approval, as recorded in the conversation. */
 export function shownDraftHeader(draftId: string): string {
-  return `[Draft shown to Vishnu for approval · draft ${draftId}`;
+  return `${SHOWN_DRAFT_MARK} · draft ${draftId}`;
 }
 
 /**

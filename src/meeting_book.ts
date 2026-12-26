@@ -89,7 +89,7 @@ import {
   type AutoBookGateInput,
   type SchedulingSendGateInput,
 } from "./security/auto_book.js";
-import { redactEmailCodes } from "./otp_redaction.js";
+import { REDACTED_CODE, redactEmailCodes } from "./otp_redaction.js";
 
 export interface MeetingTestHooks {
   detect?: (input: {
@@ -140,6 +140,7 @@ export const PERSONAL_DOMAINS = new Set([
 interface CardPayload {
   fromEmail: string;
   fromName: string;
+  /** Without one-time codes: it is stored, shown and given to a model. Send with threadSubjectFor. */
   subject: string;
   ccEmails: string[];
   kind: MeetingKind;
@@ -410,7 +411,9 @@ function parseCard(raw: string | undefined): CardPayload | undefined {
     return undefined;
   }
   try {
-    return JSON.parse(raw) as CardPayload;
+    const card = JSON.parse(raw) as CardPayload;
+    // A card stored before subjects were redacted still holds the raw one.
+    return { ...card, subject: redactEmailCodes(card.subject ?? "") };
   } catch {
     return undefined;
   }
@@ -746,6 +749,22 @@ async function handOverThread(input: {
   );
 }
 
+/**
+ * The subject a reply needs to stay in its Gmail thread. Only a card whose subject had a code
+ * taken out differs from it: the real one is then read from the thread, used for that send and
+ * kept nowhere else. Throws when it can't be read, since a changed subject would leave the thread.
+ */
+async function threadSubjectFor(card: CardPayload): Promise<string> {
+  if (!card.subject.includes(REDACTED_CODE)) {
+    return card.subject;
+  }
+  const { subject } = await latestThreadHeaders(card.threadId);
+  if (!subject) {
+    throw new Error("thread_subject_unavailable");
+  }
+  return subject;
+}
+
 async function sendAutoEmail(input: {
   kind: "proposal" | "clarify";
   api: Api;
@@ -761,6 +780,14 @@ async function sendAutoEmail(input: {
     return undefined;
   }
   if (countMeetingAutoSendsToday(input.now) >= config.autoSendDailyCap) {
+    return undefined;
+  }
+  let threadSubject: string;
+  try {
+    threadSubject = await threadSubjectFor(input.card);
+  } catch (error) {
+    const errorType = error instanceof Error ? error.name : "UnknownError";
+    console.log(`Meeting auto-send skipped: thread subject unavailable (${errorType})`);
     return undefined;
   }
   const opening =
@@ -829,7 +856,7 @@ async function sendAutoEmail(input: {
     account: sendImpl ? undefined : await workAccount(),
     threadId: input.card.threadId,
     to: input.card.fromEmail,
-    subject: input.card.subject,
+    subject: threadSubject,
     inReplyTo: input.card.inReplyTo || `<${input.card.messageId}@mail>`,
     references: input.card.references,
   });
@@ -1021,11 +1048,12 @@ async function queueProposalDraft(
     draftId = created.draftId;
     threadId = created.threadId;
   } else {
+    const subject = await threadSubjectFor(card);
     const created = await createThreadReplyDraft({
       account,
       threadId: card.threadId,
       to: card.fromEmail,
-      subject: /^re\s*:/i.test(card.subject) ? card.subject : `Re: ${card.subject}`,
+      subject: /^re\s*:/i.test(subject) ? subject : `Re: ${subject}`,
       inReplyTo: card.inReplyTo,
       references: card.references,
       body,
@@ -1356,7 +1384,7 @@ async function processReplyOnProposal(input: {
     }
     const nearHint = custom ? formatIstDateSafe(custom.start) : null;
     const card = cardFromProposal(input.proposal, {
-      subject: messageHeader(input.message, "Subject") || "Meeting",
+      subject: redactEmailCodes(messageHeader(input.message, "Subject")) || "Meeting",
       messageId: input.message.id ?? input.proposal.sent_message_id,
       inReplyTo: messageHeader(input.message, "Message-ID"),
       references: messageHeader(input.message, "References"),
@@ -1404,7 +1432,7 @@ async function processReplyOnProposal(input: {
       return;
     }
     const card = cardFromProposal(input.proposal, {
-      subject: messageHeader(input.message, "Subject") || "Meeting",
+      subject: redactEmailCodes(messageHeader(input.message, "Subject")) || "Meeting",
       messageId: input.message.id ?? input.proposal.sent_message_id,
       inReplyTo: messageHeader(input.message, "Message-ID"),
       references: messageHeader(input.message, "References"),
@@ -1779,7 +1807,7 @@ export async function processInboundMeetingMessage(
   const card: CardPayload = {
     fromEmail,
     fromName: senderDisplay(fromHeader),
-    subject,
+    subject: redactEmailCodes(subject),
     ccEmails: parseAddressList(messageHeader(message, "Cc")),
     kind: detection.kind,
     windowHint: detection.window_hint,
@@ -1846,7 +1874,7 @@ export async function processInboundMeetingMessage(
       api,
       card,
       slots,
-      bodySource: { subject, body: bodyText },
+      bodySource: { subject: card.subject, body: bodyText },
       now,
       threadStatus: "proposed",
     });
@@ -2158,7 +2186,7 @@ export async function handleMeetingBookCallback(
       await ctx.answerCallbackQuery("No free slots.");
       return true;
     }
-    await sendAutoEmail({
+    const created = await sendAutoEmail({
       kind: "proposal",
       api: ctx.api,
       card,
@@ -2167,7 +2195,7 @@ export async function handleMeetingBookCallback(
       now: new Date(),
       threadStatus: "proposed",
     });
-    await ctx.answerCallbackQuery("Slots sent.");
+    await ctx.answerCallbackQuery(created ? "Slots sent." : "Not sent. Please reply from Gmail.");
     return true;
   }
   const ignore = /^meet:ignore:(\d+)$/.exec(data);
@@ -2288,7 +2316,7 @@ export async function handleMeetingBookCallback(
       const last = [...(thread.data.messages ?? [])].at(-1);
       card.inReplyTo = header(last?.payload?.headers, "Message-ID");
       card.references = header(last?.payload?.headers, "References");
-      card.subject = header(last?.payload?.headers, "Subject") || card.subject;
+      card.subject = redactEmailCodes(header(last?.payload?.headers, "Subject")) || card.subject;
     }
     await queueProposalDraft(card, parseSlots(proposal.slots), proposalDraftBody(card, parseSlots(proposal.slots)));
     await ctx.answerCallbackQuery("Draft ready.");

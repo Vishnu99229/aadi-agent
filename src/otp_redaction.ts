@@ -8,6 +8,9 @@
  * part of a longer number is never a code. Pure: no imports, so it can run anywhere.
  */
 
+/** What stands in a code's place. */
+export const REDACTED_CODE = "[redacted]";
+
 /** OTP, one-time password/code (a "one-time" fee is not one), passcode, verification / security / auth / login code, PIN, 2FA. */
 const CODE_WORD = String.raw`(?:otps?|one[-\s]?time[-\s]+(?:\p{L}+[-\s]+)?(?:password|passcode|pass|pin|code|key|token)s?|pass[-\s]?codes?|verification\s+codes?|verify\s+codes?|security\s+codes?|auth(?:entication)?\s+codes?|2fa(?:\s+codes?)?|two[-\s]factor(?:\s+codes?)?|login\s+codes?|pins?(?!\s*-?\s*codes?(?![\p{L}])))`;
 
@@ -50,11 +53,19 @@ function followsCodeWord(text: string, start: number, ends: readonly number[]): 
   });
 }
 
-/** The year of a written date ("13 Dec 2026", "Dec 13, 2026"): never a code. */
-const DATE_BEFORE = /\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\p{L}*\.?,?\s+(?:\d{1,2}(?:st|nd|rd|th)?,?\s+)?$/iu;
+/**
+ * What comes right before a real year: a month ("13 Dec 2026", "Dec 13, 2026", "Dec-2026"), a
+ * word that takes a year ("since 2024", but not "key in 2024"), or a copyright mark. A number
+ * that only looks like a year has none of these and is treated like any other code.
+ */
+const YEAR_BEFORE = new RegExp(
+  String.raw`(?:(?<!\p{L})(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?,?[\s'’-]+(?:\d{1,2}(?:st|nd|rd|th)?,?\s+)?` +
+    String.raw`|(?<!\p{L})(?:(?<!(?:key|type|punch|enter|fill|put|log|sign)(?:ed|ing)?\s+)in|since|during|until|till|year|copyright|fy)\s+|(?<!\p{L})fy|(?:©|\(c\))\s*)$`,
+  "iu",
+);
 
 function isDateYear(text: string, start: number, token: string): boolean {
-  return isYear(token) && DATE_BEFORE.test(text.slice(Math.max(0, start - 24), start));
+  return /^(?:19|20)\d{2}$/.test(token) && YEAR_BEFORE.test(text.slice(Math.max(0, start - 32), start));
 }
 
 function redactBeside(text: string, words: RegExp, glue: RegExp): string {
@@ -66,7 +77,7 @@ function redactBeside(text: string, words: RegExp, glue: RegExp): string {
     !isCardTail(text, offset, token) &&
     !isDateYear(text, offset, token) &&
     (followsCodeWord(text, offset, ends) || glue.test(text.slice(offset + token.length)))
-      ? "[redacted]"
+      ? REDACTED_CODE
       : token,
   );
 }
@@ -83,15 +94,17 @@ export function hasOtpCode(text: string): boolean {
 
 // ---------------------------------------------------------------- email
 
+/** "Booking confirmation code": his reference for a booking, not a code for signing in. */
+const BOOKING = String.raw`(?:bookings?|reservations?|orders?|tickets?|flights?|hotels?)`;
 /** Code names that are common in sign-in emails, on top of CODE_WORD. */
-const MAIL_CODE_WORD = String.raw`(?:${CODE_WORD}|(?:sign[-\s]?in|log[-\s]?in|access|confirmation|activation|device|temporary|single[-\s]?use)\s+codes?)`;
+const MAIL_CODE_WORD = String.raw`(?:${CODE_WORD}|(?:sign[-\s]?in|log[-\s]?in|access|(?<!${BOOKING}\s+)confirmation|activation|device|temporary|single[-\s]?use)\s+codes?)`;
 const MAIL_CODE_WORD_RE = new RegExp(String.raw`(?<![\p{L}\p{N}])${MAIL_CODE_WORD}(?![\p{L}])`, "giu");
 const MAIL_BEFORE_GLUE = beforeGlue(MAIL_CODE_WORD);
 
 /** "your ChatGPT code", "use this code": a code only when the digits are right beside it. */
 const PLAIN_CODE = String.raw`(?:your|this|the|enter|use)\s+(?:[\p{L}\p{N}&.'’-]+\s+){0,3}?codes?`;
 /** Codes that are not for signing in. */
-const OTHER_CODE = /\b(?:promo\w*|coupon|discount|offer|voucher|gift|referral|invite|pin|postal|post|zip|area|country|std|isd|dial\w*|dress|source|product|item|hsn|sac|ifsc|swift|branch|sort|bar|qr|merchant|error|status|tax|gst|colou?r)\s+codes?$/iu;
+const OTHER_CODE = /\b(?:(?:bookings?|reservations?|orders?|tickets?|flights?|hotels?)(?:\s+confirmation)?|promo\w*|coupon|discount|offer|voucher|gift|referral|invite|pin|postal|post|zip|area|country|std|isd|dial\w*|dress|source|product|item|hsn|sac|ifsc|swift|branch|sort|bar|qr|merchant|error|status|tax|gst|colou?r)\s+codes?$/iu;
 const JOIN = String.raw`[\s:=*"'“”\-–—]*(?:is\b[\s:=*"'“”\-–—]*)?`;
 const PLAIN_THEN_TOKEN = new RegExp(String.raw`(?<![\p{L}\p{N}])(${PLAIN_CODE})(${JOIN})(${TOKEN})`, "giu");
 const TOKEN_THEN_PLAIN = new RegExp(String.raw`(${TOKEN})(?=\s+is\s+(${PLAIN_CODE})(?![\p{L}]))`, "giu");
@@ -111,10 +124,6 @@ const NEAR_CODE_RE = new RegExp(String.raw`(?<![\p{L}\p{N}])(?:${MAIL_CODE_WORD}
 const OTHER_LABEL = /(?:\b(?:amount|total|subtotal|balance|order|invoice|booking|reference|ref|pnr|txn|transaction|account|a\/c|phone|mobile|id|no|number|(?:pin|zip|postal)\s*code)\.?|#)\s*[:#]?\s*$/iu;
 const STANDING_AFTER = 200;
 const STANDING_BEFORE = 80;
-
-function isYear(token: string): boolean {
-  return /^(?:19|20)\d{2}$/.test(token);
-}
 
 /** On a line of its own, or a sentence of its own where the line breaks are gone (a Gmail preview). */
 function standsAlone(text: string, start: number, end: number): boolean {
@@ -143,13 +152,14 @@ export function redactEmailCodes(text: string, subject = ""): string {
   let out = text
     .replace(WORD_THEN_MIXED, (whole: string, lead: string, token: string) =>
       /[A-Z]/.test(token) && (/\d/.test(token) || /^[A-Z]{3,5}-[A-Z]{3,5}$/.test(token)) && token.length >= 5 && !/^X+\d{4}$/.test(token)
-        ? `${lead}[redacted]`
+        ? `${lead}${REDACTED_CODE}`
         : whole)
-    .replace(WORD_THEN_TOKEN, (_whole: string, lead: string) => `${lead}[redacted]`)
+    .replace(WORD_THEN_TOKEN, (_whole: string, lead: string) => `${lead}${REDACTED_CODE}`)
     .replace(PLAIN_THEN_TOKEN, (whole: string, word: string, join: string, token: string) =>
-      OTHER_CODE.test(word) || isYear(token) ? whole : `${word}${join}[redacted]`)
+      // "The building code 2024" names an edition; "this code: 2024" gives a code.
+      OTHER_CODE.test(word) || (/^(?:the|this)\s/i.test(word) && !/\S/.test(join) && /^(?:19|20)\d{2}$/.test(token)) ? whole : `${word}${join}${REDACTED_CODE}`)
     .replace(TOKEN_THEN_PLAIN, (token: string, _token: string, word: string) =>
-      OTHER_CODE.test(word) || isYear(token) ? token : "[redacted]");
+      OTHER_CODE.test(word) ? token : REDACTED_CODE);
   out = redactBeside(out, MAIL_CODE_WORD_RE, MAIL_BEFORE_GLUE);
   const mentions = signInMentions(out);
   const aboutCode = signInMentions(subject).length > 0;
@@ -159,16 +169,16 @@ export function redactEmailCodes(text: string, subject = ""): string {
   const source = out;
   return source.replace(STANDING_RE, (token: string, offset: number) => {
     const end = offset + token.length;
-    if (isYear(token) || isCardTail(source, offset, token) || OTHER_LABEL.test(source.slice(Math.max(0, offset - 30), offset))) {
+    if (isDateYear(source, offset, token) || isCardTail(source, offset, token) || OTHER_LABEL.test(source.slice(Math.max(0, offset - 30), offset))) {
       return token;
     }
     // A preview can be cut right after "482913 is", so the subject alone settles that one.
     if (aboutCode && /^\s+is(?![\p{L}])/iu.test(source.slice(end, end + 6))) {
-      return "[redacted]";
+      return REDACTED_CODE;
     }
     const near = aboutCode || mentions.some((mention) =>
       (offset >= mention.end && offset - mention.end <= STANDING_AFTER) ||
       (mention.start >= end && mention.start - end <= STANDING_BEFORE));
-    return near && standsAlone(source, offset, end) ? "[redacted]" : token;
+    return near && standsAlone(source, offset, end) ? REDACTED_CODE : token;
   });
 }

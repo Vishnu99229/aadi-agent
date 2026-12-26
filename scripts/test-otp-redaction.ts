@@ -118,6 +118,12 @@ passed.push("the same rule covers fold-summary input, embedding text and memory"
     ["Hello, 482913 This expires in 5 minutes", "Your verification code", "482913"],
     ["Use this one below.\n4 8 2 9 1 3\nThanks", "Your login code", "4 8 2 9 1 3"],
     ["Your login code: XK49-2PQ7", "", "XK49-2PQ7"],
+    // Four digits that look like a year.
+    ["Your ChatGPT code is 2024", "", "2024"],
+    ["2019 is your login code", "", "2019"],
+    ["Your verification code is:\n\n2026\n\nIt expires in 10 minutes.", "", "2026"],
+    ["To log in, key in 2024 as the OTP", "", "2024"],
+    ["Your OTP dated 13 Dec 2026 is 2031", "", "2031"],
   ];
   for (const [text, subject, code] of hidden) {
     const out = redactEmailCodes(text, subject);
@@ -131,6 +137,10 @@ passed.push("the same rule covers fold-summary input, embedding text and memory"
     ["Order number:\n48213\nTotal:\n4500\nUse your security code when asked", "", ["48213", "4500"]],
     ["Your code review for PR 10456 is done", "", ["10456"]],
     ["Your booking confirmation code: ABC123", "", ["ABC123"]],
+    ["Your booking confirmation code: 482913", "Your booking", ["482913"]],
+    ["Reservation confirmation code\n482913\nCheck-in 14:00", "", ["482913"]],
+    ["Your OTP was used on 13 Dec 2026. Your PIN was last changed in 2024.", "", ["2026", "2024"]],
+    ["Your verification code expired.\n\n© 2026\nAcme", "Your verification code", ["2026"]],
   ];
   for (const [text, subject, parts] of kept) {
     const out = redactEmailCodes(text, subject);
