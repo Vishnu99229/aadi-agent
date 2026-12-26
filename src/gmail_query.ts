@@ -29,15 +29,60 @@ export function fromClause(name: string): string {
   return words.length === 0 ? "" : words.length === 1 ? `from:${words[0]}` : `from:(${words.join(" ")})`;
 }
 
-/** The query without this name where it stands as plain words. A name inside an operator
- *  (subject:"…") or a bracket is left alone. */
+/** The query's terms at its top level, as written. A quoted phrase, a bracketed group and an
+ *  operator with its value are one term each; one that is never closed runs to the end. */
+function topLevelTerms(query: string): string[] {
+  const terms: string[] = [];
+  let term = "";
+  let depth = 0;
+  let quoted = false;
+  for (const char of query) {
+    if (!quoted && depth === 0 && /\s/.test(char)) {
+      if (term) terms.push(term);
+      term = "";
+      continue;
+    }
+    term += char;
+    if (char === '"') quoted = !quoted;
+    else if (!quoted && /[({]/.test(char)) depth += 1;
+    else if (!quoted && /[)}]/.test(char) && depth > 0) depth -= 1;
+  }
+  if (term) terms.push(term);
+  return terms;
+}
+
+/** Terms whose neighbours belong to them: a joining word, a minus on its own, or an operator
+ *  written apart from its value ("subject: …"). */
+const BINDS = /^(?:OR|AND|AROUND.*|[-+])$|^\||[:|]$/;
+
+/**
+ * The query without this name where it only stands as plain words of its own. Everything else
+ * is kept exactly: a quoted phrase, an operator's value, a bracketed group, an excluded word,
+ * and a name joined to something by OR are conditions, not a repeat of the name.
+ */
 export function withoutPlainName(query: string, name: string): string {
-  const words = nameWords(name).map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  if (words.length === 0) return query.trim();
-  return query
-    .replace(new RegExp(`(^|\\s)"?${words.join("\\s+")}"?(?=\\s|$)`, "gi"), "$1")
-    .replace(/\s+/g, " ")
-    .trim();
+  const words = nameWords(name).map((word) => word.toLowerCase());
+  const terms = topLevelTerms(query);
+  const kept: string[] = [];
+  for (let index = 0; index < terms.length; ) {
+    const end = index + words.length;
+    const isName = words.length > 0 && words.every((word, offset) => terms[index + offset]?.toLowerCase() === word);
+    if (isName && !terms.slice(Math.max(0, index - 1), end + 1).some((term) => BINDS.test(term))) {
+      index = end;
+    } else {
+      kept.push(terms[index]!);
+      index += 1;
+    }
+  }
+  return kept.length === terms.length ? query : kept.join(" ");
+}
+
+/** A from: clause with the rest of a search, both required. Conditions with an OR of their own
+ *  are bracketed, so it can never make the sender one of its alternatives. */
+export function withSender(clause: string, conditions: string): string {
+  if (!clause || !conditions) return clause || conditions;
+  const joined = topLevelTerms(conditions).some((term) => term === "OR" || (!term.startsWith('"') && term.includes("|")));
+  return joined ? `${clause} (${conditions})` : `${clause} ${conditions}`;
 }
 
 /**

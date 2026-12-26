@@ -29,7 +29,7 @@ import {
 } from "../src/contacts.ts";
 import { createAccount, createMemory, db } from "../src/db.ts";
 import { setGoogleAccountForTests, type LoadedGoogleAccount } from "../src/google/auth.ts";
-import { fromClause, senderFilterOf, withoutPlainName } from "../src/gmail_query.ts";
+import { fromClause, senderFilterOf, withoutPlainName, withSender } from "../src/gmail_query.ts";
 import { setGmailClientForTests } from "../src/google/mail.ts";
 import { setCompleteForTests, type CompleteParams } from "../src/llm.ts";
 import { FORWARDED_TOOLS, TOOL_ORDER, tools } from "../src/tools/index.ts";
@@ -802,13 +802,39 @@ for (const [query, filter] of [
   assert(senderFilterOf(query) === filter, `${query}: ${senderFilterOf(query)}, expected ${filter}`);
 }
 assert(fromClause('Solstice "India" OR (x)') === "from:(Solstice India or x)" && fromClause("  -(  ") === "" && fromClause("a@x.com, b@x.com") === "from:(a@x.com OR b@x.com)", "a name never brings Gmail syntax with it");
+for (const [query, rest] of [
+  ['newer_than:7d Solstice India subject:"Solstice India"', 'newer_than:7d subject:"Solstice India"'],
+  ["Solstice India", ""],
+  // Conditions, not a repeat of the name: kept exactly.
+  ['"Solstice India"', '"Solstice India"'],
+  ['"the great  Solstice India sale"', '"the great  Solstice India sale"'],
+  ["subject:(new Solstice India store)", "subject:(new Solstice India store)"],
+  ["subject: Solstice India", "subject: Solstice India"],
+  ["to:(the Solstice India team) refund", "to:(the Solstice India team) refund"],
+  ["{refund Solstice India}", "{refund Solstice India}"],
+  ["Solstice India OR refund", "Solstice India OR refund"],
+  ["refund | Solstice India", "refund | Solstice India"],
+  ["-Solstice India", "-Solstice India"],
+  ['"an open quote Solstice India', '"an open quote Solstice India'],
+] as const) {
+  assert(withoutPlainName(query, "solstice india") === rest, `${query}: ${withoutPlainName(query, "solstice india")}`);
+}
 assert(
-  withoutPlainName('newer_than:7d Solstice India subject:"Solstice India"', "solstice india") === 'newer_than:7d subject:"Solstice India"',
-  "only plain words are the repeated name",
+  withSender("from:a", "invoice OR receipt") === "from:a (invoice OR receipt)" && withSender("from:a", 'to:(b OR c) "x | y"') === 'from:a to:(b OR c) "x | y"' &&
+    withSender("", "a OR b") === "a OR b" && withSender("from:a", "") === "from:a",
+  "an OR in the conditions never makes the sender an alternative, and a query without a sender is left alone",
 );
 interface Checked extends Scoped {
   search: Scoped["search"] & { sender_filter: string; unused_arguments?: Array<{ argument: string; value?: string }> };
-  candidate_senders?: { note: string; senders?: Array<{ from: string; matched_words: string[]; emails_seen: number }> };
+  candidate_senders?: {
+    sample_only: boolean;
+    note: string;
+    searched?: string[];
+    more_emails_not_read?: string[];
+    words_not_tried?: string[];
+    repeated_name_left_out?: string;
+    senders?: Array<{ from: string; matched_words: string[]; emails_seen: number }>;
+  };
 }
 const checked = async (input: Record<string, unknown>): Promise<Checked> => (await scoped(input)) as Checked;
 // A shop that signs as "Solstice.in", a stranger who shares the other word, and a bank alert that mentions the shop.
@@ -828,6 +854,33 @@ assert(
     "Solstice.in <ship@solstice.example>:solstice|Fly India <news@flyindia.example>:india" && /not confirmed/.test(org.candidate_senders!.note),
   `senders with one word are candidates, and a mention is not one (${JSON.stringify(org.candidate_senders)})`,
 );
+assert(
+  org.candidate_senders!.sample_only && org.candidate_senders!.repeated_name_left_out === "Solstice India" && !org.candidate_senders!.more_emails_not_read &&
+    /does not show that it sent nothing/.test(org.candidate_senders!.note),
+  "candidates say they are a sample, and which words were left out",
+);
+// Every other condition stays, as Gmail ran it: people resolved, phrases and OR untouched.
+const narrowed = await checked({ query: 'to:priya "Solstice India sale" (invoice OR receipt)', sender: { name: "Solstice India Retail Group", kind: "organization" } });
+assert(
+  narrowed.search.gmail_query === 'from:(Solstice India Retail Group) to:(priya@acme.com) "Solstice India sale" (invoice OR receipt)' &&
+    narrowed.candidate_senders!.searched!.join("|") ===
+      ["solstice", "india", "retail"].map((word) => `from:${word} to:(priya@acme.com) "Solstice India sale" (invoice OR receipt)`).join("|"),
+  `candidate searches keep every condition (${JSON.stringify(narrowed.candidate_senders)})`,
+);
+assert(
+  narrowed.candidate_senders!.words_not_tried!.join() === "group" && !narrowed.candidate_senders!.senders && !narrowed.candidate_senders!.repeated_name_left_out &&
+    /does not show that it sent nothing/.test(narrowed.candidate_senders!.note),
+  "none found is still a sample, with the word not tried",
+);
+const bulk = Array.from({ length: 9 }, (_, index) => ({ id: `n${index}`, from: "Fly India <news@flyindia.example>", to: ME, subject: "Fares", snippet: "Sale", at: ago(3 + index) }));
+mailbox.push(...bulk);
+const crowded = await checked({ query: "newer_than:30d", sender: { name: "Solstice India", kind: "organization" } });
+assert(
+  crowded.candidate_senders!.more_emails_not_read!.join() === "from:india newer_than:30d (work)" &&
+    crowded.candidate_senders!.senders!.find((item) => /flyindia/.test(item.from))!.emails_seen === 8,
+  `what was not read is stated (${JSON.stringify(crowded.candidate_senders)})`,
+);
+mailbox.splice(-bulk.length);
 const mention = await checked({ query: "newer_than:7d Solstice India", organizations: ["Solstice India"] });
 assert(
   idsOf(mention) === "s3" && mention.search.sender_filter === "none" && mention.search.unused_arguments![0]!.value === "Solstice India" && !mention.candidate_senders,

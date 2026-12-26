@@ -348,9 +348,13 @@ one ran:
   `OR`) or `none`, worked out from the query Gmail ran (`src/gmail_query.ts`).
 - `unused_arguments`: what the call gave that changed nothing.
 - `candidate_senders` (beside `search`): only when an organization of two or
-  more words finds nothing. Senders with one word of the name under the same
-  conditions, at most 3 words and 8 emails per word and mailbox, read for From
-  and Date. The model judges them; they are never in `emails`.
+  more words finds nothing. Senders with one word of the name under every other
+  condition of the search as Gmail ran it, resolved people included. Only the
+  name itself is left out, where `query` repeats it as plain words
+  (`repeated_name_left_out`). It is a sample (`sample_only`): at most 3 words
+  and 8 emails per word and mailbox, read for From and Date, and it says what
+  was not read or tried. The model judges them; they are never in `emails` and
+  never show that a company sent nothing.
 
 **Asking** (`src/contact_questions.ts`): the tool opens a question for the chat
 and the loop that called it stops, so the reply is the question itself ("Which
