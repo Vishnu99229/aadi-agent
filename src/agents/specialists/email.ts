@@ -1,6 +1,6 @@
 import { whichQuestion, type Contact } from "../../contact_logic.js";
 import { addressIn } from "../../command_logic.js";
-import { resolveContact } from "../../contacts.js";
+import { resolveForSearch } from "../../contacts.js";
 import { buttonRows, extractFields } from "../helpers.js";
 import { JOB } from "../../model_settings.js";
 import type { CapabilityContext, SpecialistDefinition, Stoppable } from "../specialist.js";
@@ -17,8 +17,9 @@ interface FoundEmail {
 
 function parseEmails(raw: string): FoundEmail[] {
   try {
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? (parsed as FoundEmail[]) : [];
+    const parsed = JSON.parse(raw) as { emails?: unknown } | null;
+    const emails = Array.isArray(parsed) ? parsed : parsed?.emails;
+    return Array.isArray(emails) ? (emails as FoundEmail[]) : [];
   } catch {
     return [];
   }
@@ -47,7 +48,7 @@ async function senderFor(person: string, ctx: CapabilityContext): Promise<string
     }
     throw new InputRequiredSignal({ question: whichQuestion(person, offered), from: "user", fields: WHO_FIELDS });
   }
-  const resolution = await resolveContact(person);
+  const resolution = await resolveForSearch(person);
   if (resolution.kind === "one") {
     return resolution.contact.emails.join(" OR ");
   }
@@ -55,7 +56,7 @@ async function senderFor(person: string, ctx: CapabilityContext): Promise<string
     ctx.checkpoint.set(WHO_CHECKPOINT, resolution.options);
     throw new InputRequiredSignal({ question: numberedWhich(person, resolution.options), from: "user", fields: WHO_FIELDS });
   }
-  // Nobody known by that name: search for it as written.
+  // Nobody known by that name, or no one person it stands for: search for it as written.
   return person;
 }
 

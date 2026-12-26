@@ -5,8 +5,10 @@ import { addressIn, isAutomatedAddress, nameTokens } from "./command_logic.js";
 import { config } from "./config.js";
 import {
   accountPeopleMatching,
+  carriesName,
   companyNamed,
   contactsFrom,
+  mailboxCarriesFirstName,
   nameKey,
   namesFuzzyEqual,
   preferOrganization,
@@ -496,10 +498,12 @@ function uniqueFuzzyCorrection(query: string): string | undefined {
  * Resolves a name or address to a person. An address is taken as it is. A name
  * is matched on first name or full name, whatever the capitals and spacing.
  * Exactly one match is "one"; more than one is "many", for Vishnu to choose.
+ * One match is saved as a contact unless `remember` is false, which a mail search
+ * passes: looking for mail is not a reason to keep, or rewrite, a contact.
  */
 export async function resolveContact(
   query: string,
-  options: { skipFuzzy?: boolean } = {},
+  options: { skipFuzzy?: boolean; remember?: boolean } = {},
 ): Promise<ContactResolution> {
   const accounts = decodedAccounts();
   const typed = addressIn(query);
@@ -542,17 +546,85 @@ export async function resolveContact(
     `contacts: lookup kind=${resolution.kind} matches=${resolution.kind === "many" ? resolution.options.length : resolution.kind === "one" ? 1 : 0} ms=${Date.now() - startedAt}`,
   );
   if (resolution.kind === "one") {
-    rememberCanonical(query, resolution.contact, false);
+    if (options.remember !== false) {
+      rememberCanonical(query, resolution.contact, false);
+    }
     return resolution;
   }
   if (resolution.kind === "none" && !options.skipFuzzy) {
     const corrected = uniqueFuzzyCorrection(query);
     if (corrected && corrected.toLowerCase() !== query.trim().toLowerCase()) {
-      return resolveContact(corrected, { skipFuzzy: true });
+      return resolveContact(corrected, { ...options, skipFuzzy: true });
     }
   }
   if (resolution.kind === "none" && people.length > 0) {
     return { kind: "none", knownAs: `${people[0]!.name} (${people[0]!.account.name})` };
   }
   return resolution;
+}
+
+/** True when any mail at all carries this name, whatever else a query asked for. */
+export async function nameAppearsInMail(accounts: readonly LoadedGoogleAccount[], name: string): Promise<boolean> {
+  const found = await Promise.all(
+    accounts.map(async (account) => {
+      const result = await gmailClient(account).users.messages.list({
+        userId: "me",
+        q: `from:(${name}) OR to:(${name}) OR cc:(${name})`,
+        maxResults: 1,
+      });
+      return (result.data.messages ?? []).length > 0;
+    }),
+  );
+  return found.some(Boolean);
+}
+
+/** Vishnu tied this name to one of these addresses himself: his answer to "which one?", a
+ *  contact he confirmed under this name, or something he told Aadi. */
+function tiedByOwner(query: string, contact: Contact): boolean {
+  const key = nameKey(query);
+  return (
+    chosenContact(query) !== undefined ||
+    listCanonicalContacts().some(
+      (row) =>
+        row.confirmed &&
+        aliasesOf(row).includes(key) &&
+        contactFromCanonical(row)?.emails.some((email) => contact.emails.includes(email)),
+    ) ||
+    knownSightings(nameTokens(query)).some((sighting) => sighting.matched && contact.emails.includes(sighting.email))
+  );
+}
+
+/** A name in a mail search: as resolveContact has it, or "as_written" when its one match
+ *  doesn't stand for everyone the name means. */
+export type SearchResolution = ContactResolution | { kind: "as_written" };
+
+/**
+ * Whose mail a name in a search means. Narrowing a search to one contact's addresses hides
+ * all other mail under that name, so the one match has to be that person: tied to the name
+ * by Vishnu, a prospect, someone he meets, or a mailbox that carries their own name. A
+ * display name alone is not enough, as with a company's billing mailbox. A corrected
+ * spelling is used only when no mail carries the name as he wrote it. Saves nothing.
+ */
+export async function resolveForSearch(
+  query: string,
+  accounts?: readonly LoadedGoogleAccount[],
+): Promise<SearchResolution> {
+  const resolution = await resolveContact(query, { remember: false });
+  if (resolution.kind !== "one" || addressIn(query)) {
+    return resolution;
+  }
+  const { contact } = resolution;
+  if (tiedByOwner(query, contact)) {
+    return resolution;
+  }
+  if (!carriesName(contact, query)) {
+    const written = await nameAppearsInMail(accounts ?? (await connectedAccounts()), query);
+    return written ? { kind: "as_written" } : resolution;
+  }
+  const isPerson =
+    contact.sources.includes("calendar") ||
+    contact.sources.includes("relationship") ||
+    listSequenceProspects().some((prospect) => contact.emails.includes(prospect.email.toLowerCase())) ||
+    mailboxCarriesFirstName(contact);
+  return isPerson ? resolution : { kind: "as_written" };
 }

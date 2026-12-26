@@ -711,12 +711,52 @@ taskQueries = [];
 passed.push('workflow: check_reply for "Hardik" pauses the task with the same question and, on option 2 (Epicode), checks from:(hardik@epicode.com) only');
 
 // =====================================================================
+// 8b. Companies and brands, the scope of a search, and saving nothing
+// =====================================================================
+forget();
+const savedContacts = () => (db.prepare("SELECT COUNT(*) AS n FROM canonical_contacts").get() as { n: number }).n;
+interface Scoped {
+  search: { gmail_query: string; mailboxes: string[]; names?: Array<{ name: string; searched_as: string; addresses?: string[] }> };
+  emails: Array<{ id: string }>;
+}
+const scoped = async (input: Record<string, unknown>): Promise<Scoped> =>
+  JSON.parse(await tools.search_emails!.handler({ account: "work", ...input }, { iteration: 1, calledTools: ["search_emails"] })) as Scoped;
+const idsOf = (found: Scoped) => found.emails.map((email) => email.id).sort().join(",");
+// A brand with one billing mailbox under its display name, and shop mail from a bulk sender.
+mailbox.push(
+  { id: "b1", from: "Solstice Cloud Services <invoicing@scs.example>", to: ME, subject: "Invoice", snippet: "Your invoice", at: ago(30) },
+  { id: "b2", from: "Solstice Shop <shipment@solstice.example>", to: ME, subject: "Shipped", snippet: "On its way", at: ago(1), listUnsubscribe: "<mailto:off@solstice.example>" },
+);
+clearContactCacheForTests();
+const brand = await scoped({ query: "from:solstice" });
+assert(brand.search.gmail_query === "from:solstice" && idsOf(brand) === "b1,b2", `a brand is not narrowed to its billing mailbox (${JSON.stringify(brand.search)})`);
+assert(brand.search.names![0]!.searched_as === "as_written" && brand.search.mailboxes.join() === "work", "the scope says so, with the mailbox searched");
+// The same with the contact an earlier release saved under the brand's name.
+db.prepare(
+  `INSERT INTO canonical_contacts (name_key, display_name, emails_json, company, aliases_json, sources_json, confirmed, updated_at)
+   VALUES ('cloud services solstice', 'Solstice Cloud Services', '["invoicing@scs.example"]', 'Scs', '["solstice"]', '["gmail"]', 0, ?)`,
+).run(new Date().toISOString());
+assert(idsOf(await scoped({ query: "from:solstice" })) === "b1,b2", "a contact saved earlier under the brand's name does not narrow it either");
+forget();
+const person = await scoped({ query: "from:priya" });
+assert(person.search.gmail_query === "from:(priya@acme.com)" && person.search.names![0]!.addresses!.join() === "priya@acme.com", "a person still becomes their address, and the scope shows it");
+const listed = await scoped({ query: "from:priya", organizations: ["Priya"] });
+assert(listed.search.gmail_query === "from:priya", "a name listed in organizations is searched as written");
+const empty = await tools.search_emails!.handler({ query: "from:priya subject:nothinglikethis", account: "work" }, { iteration: 1, calledTools: ["search_emails"] });
+assert(empty.startsWith("No emails found in this search:") && empty.includes("priya@acme.com"), "an empty result states its scope");
+assert(savedContacts() === 0, `a search saves no contact (${savedContacts()})`);
+mailbox.splice(-2);
+clearContactCacheForTests();
+passed.push("companies: a brand is searched as written, a person by address; every result states its scope; no search saves a contact");
+
+// =====================================================================
 // 9. Who may ask, and who may answer
 // =====================================================================
 forget();
 reset([]);
 const offTurn = await tools.search_emails!.handler({ query: "from:hardik", account: "work" }, { iteration: 1, calledTools: ["search_emails"] });
-assert(offTurn.startsWith("[") && !hasOpenContactQuestion(CHAT), "a background or forwarded search is left as it was and opens no question");
+const offTurnResult = JSON.parse(offTurn) as { search: { names: Array<{ searched_as: string }> }; emails: unknown[] };
+assert(offTurnResult.emails.length > 0 && offTurnResult.search.names[0]!.searched_as === "as_written" && !hasOpenContactQuestion(CHAT), "a background or forwarded search is left as it was and opens no question");
 const cantAsk = askWhichContact({}, "Hardik", hardik);
 assert(/^Not looked up/.test(cantAsk) && /Ask Vishnu/.test(cantAsk) && contactQuestionAsked(CHAT, 0) === undefined, "off his own turn the tool only reports; it can't open a question for him");
 passed.push("authorization: only Vishnu's own turn opens a question; background and forwarded searches are unchanged and can't ask on his behalf");

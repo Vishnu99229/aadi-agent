@@ -249,6 +249,29 @@ function samePerson(contact: Contact, name: string, email: string): boolean {
     incomingLast.every((word) => knownLast.includes(word));
 }
 
+/** True when every word asked for is really in this contact's name, company or addresses,
+ *  so the match is not a guess at a misspelling. */
+export function carriesName(contact: Contact, query: string): boolean {
+  const words = nameTokens(`${contact.name} ${contact.company ?? ""} ${contact.emails.join(" ")}`);
+  return nameTokens(query).every((token) => words.includes(token));
+}
+
+/**
+ * True when an address is a mailbox of the person it is shown as: the part before the @ has
+ * their first name ("Priya Nair <priya.n@…>", "Selvaraj V <selva@…>"). A display name alone
+ * doesn't say so: a company's billing or statements mailbox shows the company's name, and
+ * that company also writes from other addresses.
+ */
+export function mailboxCarriesFirstName(contact: Contact): boolean {
+  const first = firstName(contact.name);
+  return contact.emails.some((email) => {
+    const words = nameTokens(localPart(email));
+    return first
+      ? words.some((word) => word === first || (first.length >= 3 && word.includes(first)) || (word.length >= 3 && first.startsWith(word)))
+      : words.length > 0;
+  });
+}
+
 /** Prefer people whose company or domain matches an organization word he used. */
 export function preferOrganization(
   contacts: readonly Contact[],
