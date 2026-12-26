@@ -121,12 +121,11 @@ console.log("- contract: the evidence fields and the edit mode the model is offe
   check(/needs no new_email_intent/.test(recreation.description ?? ""), "the recreation contract says it needs no new_email_intent");
   check(/sent \(status sent, not discarded\)/.test(props.new_email_intent?.description ?? "") && /Not for recreating a discarded draft/.test(props.new_email_intent?.description ?? ""),
     "new_email_intent is reserved for a recipient on the most recent sent email");
-  // Aadi's alone: a delegated task has neither his message nor the chat the draft was shown in.
-  for (const file of ["prompts/system.md"]) {
+  for (const file of ["prompts/system.md", "prompts/agents/email.md"]) {
     const prompt = readFileSync(file, "utf8");
     check(prompt.includes("recreate_discarded_draft with its draft_id and his whole current message, copied unchanged") &&
       prompt.includes("do not put names he did not type now into new_email_intent") && prompt.includes("a recreation needs no new_email_intent") &&
-      prompt.includes("or you are unsure he wants it now, ask him before writing anything"), `${file}: the shared recreation instruction names the right evidence and says to ask when unsure`);
+      /or you are unsure he wants it now, ask him(?: \(request_input\))? before writing anything/.test(prompt), `${file}: the shared recreation instruction names the right evidence and says to ask when unsure`);
   }
   const update = updateDraftDefinition.inputSchema.properties as Record<string, { type?: string; description?: string }>;
   check(update.body_edits?.type === "array" && /Everything outside those passages stays exactly as it is/.test(update.body_edits.description ?? ""),

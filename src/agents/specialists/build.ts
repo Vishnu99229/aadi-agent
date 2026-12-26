@@ -22,7 +22,7 @@ export const buildAgent: SpecialistDefinition = {
     { name: "list_recent_builds", effect: "read", retry: "safe" },
     { name: "get_build_checks", effect: "read", retry: "safe" },
     { name: "get_repo_state", effect: "read", retry: "safe" },
-    { name: "prepare_build", effect: "draft", retry: "never", aadiOnly: true },
+    { name: "prepare_build", effect: "draft", retry: "never" },
   ],
   sharedTools: ["get_current_time", "list_ignored", "ignore_item", "resume_item"],
   capabilities: [

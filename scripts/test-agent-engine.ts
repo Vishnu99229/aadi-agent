@@ -170,7 +170,7 @@ const chain = await startWorkflow({
   title: "chain",
   origin: "chat",
   tasks: [
-    { key: "use", agentId: "lab", capability: "use", actions: ["use"], input: {}, dependsOn: ["find"] },
+    { key: "use", agentId: "lab", capability: "use", input: {}, dependsOn: ["find"] },
     { key: "find", agentId: "lab", capability: "find", input: { value: "7" } },
   ],
 });
@@ -208,7 +208,7 @@ assert(broken.state === "failed" && count("broken") === 1, "a real bug is not re
 passed.push("transient read failures retry with capped exponential backoff; bugs and exhausted retries fail");
 
 // ---- a send whose acknowledgment was lost is never sent again ----
-const sent = await delegate({ agentId: "lab", capability: "send_once", actions: ["send_once"], input: {}, grant: owner(), maxAttempts: 5 });
+const sent = await delegate({ agentId: "lab", capability: "send_once", input: {}, grant: owner(), maxAttempts: 5 });
 assert(sent.state === "failed" && sent.error?.code === "uncertain_outcome", `it fails as uncertain (${sent.state} ${sent.error?.code})`);
 assert(count("send_once") === 1 && getTask(sent.taskId)!.attempts === 1, "and ran exactly once despite 5 allowed attempts");
 assert(/may or may not have happened/.test(sent.error?.message ?? ""), "the error says to check before repeating");
@@ -216,13 +216,13 @@ passed.push("lost acknowledgment on a send: reported uncertain, not re-sent");
 
 // ---- reconcile: look before trying again ----
 reconcileVerdict = "done";
-const booked = await delegate({ agentId: "lab", capability: "book_once", actions: ["book_once"], input: {}, grant: owner(), maxAttempts: 3 });
+const booked = await delegate({ agentId: "lab", capability: "book_once", input: {}, grant: owner(), maxAttempts: 3 });
 assert(booked.state === "completed" && count("book_once") === 1, `already done: completed without a second run (${booked.state}, ran ${count("book_once")})`);
 reconcileVerdict = "not_done";
-const rebooked = await delegate({ agentId: "lab", capability: "book_once", actions: ["book_once"], input: {}, grant: owner(), maxAttempts: 3 });
+const rebooked = await delegate({ agentId: "lab", capability: "book_once", input: {}, grant: owner(), maxAttempts: 3 });
 assert(rebooked.state === "completed" && /second try/.test(rebooked.text ?? "") && count("book_once") === 3, "not done: run again");
 reconcileVerdict = "unknown";
-const unsure = await delegate({ agentId: "lab", capability: "book_once", actions: ["book_once"], input: {}, grant: owner(), maxAttempts: 3 });
+const unsure = await delegate({ agentId: "lab", capability: "book_once", input: {}, grant: owner(), maxAttempts: 3 });
 assert(unsure.state === "failed" && unsure.error?.code === "uncertain_outcome" && count("book_once") === 4, "can't tell: stop and report");
 passed.push("reconcile policy: done -> no rerun, not done -> rerun, unknown -> stop");
 
@@ -233,7 +233,7 @@ const blocked = await startWorkflow({
   origin: "chat",
   tasks: [
     { key: "find", agentId: "lab", capability: "broken", input: {} },
-    { key: "use", agentId: "lab", capability: "use", actions: ["use"], input: {}, dependsOn: ["find"] },
+    { key: "use", agentId: "lab", capability: "use", input: {}, dependsOn: ["find"] },
     { key: "other", agentId: "lab", capability: "find", input: {} },
   ],
 });
@@ -246,8 +246,8 @@ passed.push("dependency failure stops dependents only");
 // ---- the same request twice does the work once ----
 const nowBefore = count("send_now");
 const grant = owner();
-const one = await delegate({ agentId: "lab", capability: "send_now", actions: ["send_now"], input: {}, grant, idempotencyKey: "send:msg-1" });
-const two = await delegate({ agentId: "lab", capability: "send_now", actions: ["send_now"], input: {}, grant, idempotencyKey: "send:msg-1" });
+const one = await delegate({ agentId: "lab", capability: "send_now", input: {}, grant, idempotencyKey: "send:msg-1" });
+const two = await delegate({ agentId: "lab", capability: "send_now", input: {}, grant, idempotencyKey: "send:msg-1" });
 assert(one.state === "completed" && two.state === "completed" && two.taskId === one.taskId, "the second call returns the first task");
 assert(count("send_now") === nowBefore + 1, "the work ran once");
 passed.push("idempotency key: a repeated request returns the first result, work runs once");
@@ -288,7 +288,7 @@ passed.push("deadline enforced, no retry after it");
     const run = foreground.run(() => startWorkflow({
       title: "Deferred write deadline", origin: "chat", grant: owner(), durable: true, deferred: true,
       tasks: [
-        { key: "send", agentId: "lab", capability: "held_write", actions: ["held_write"], input: {} },
+        { key: "send", agentId: "lab", capability: "held_write", input: {} },
         { key: "after", agentId: "lab", capability: "find", input: {}, dependsOn: ["send"] },
       ],
     }));
@@ -319,7 +319,7 @@ passed.push("deadline enforced, no retry after it");
     await runOwnerTurn(async () => {
       const run = startWorkflow({
         title: "Deferred shutdown", origin: "chat", grant: owner(), durable: true, deferred: true,
-        tasks: [{ key: "send", agentId: "lab", capability: "drain_probe", actions: ["drain_probe"], input: {} }],
+        tasks: [{ key: "send", agentId: "lab", capability: "drain_probe", input: {} }],
       });
       assert(activeJobWork().length > 0, "shutdown tracks a detached workflow");
       setLifecyclePhaseForTests("draining");
@@ -341,27 +341,27 @@ const nobody = await delegate({ agentId: "ghost", capability: "find", input: {} 
 assert(nobody.state === "rejected" && nobody.error?.code === "unknown_agent", "an unknown agent is rejected");
 const nothing = await delegate({ agentId: "lab", capability: "teleport", input: {} });
 assert(nothing.state === "rejected" && nothing.error?.code === "unknown_capability", "an unknown capability is rejected");
-const badInput = await delegate({ agentId: "lab", capability: "ask", actions: ["ask"], input: { topic: 5 } });
+const badInput = await delegate({ agentId: "lab", capability: "ask", input: { topic: 5 } });
 assert(badInput.state === "rejected" && badInput.error?.code === "invalid_input", "input that breaks the contract is rejected");
 passed.push("depth limit, unknown agent/capability and invalid input are rejected");
 
 // ---- authorization ----
 const sentBefore = count("send_now");
-const noGrant = await delegate({ agentId: "lab", capability: "send_now", actions: ["send_now"], input: {} });
+const noGrant = await delegate({ agentId: "lab", capability: "send_now", input: {} });
 assert(noGrant.state === "auth-required" && noGrant.error?.code === "not_authorized", `no approval: waits for one (${noGrant.state})`);
-const fromForward = await delegate({ agentId: "lab", capability: "send_now", actions: ["send_now"], input: {}, grant: issueGrant({ source: "forwarded" }) });
+const fromForward = await delegate({ agentId: "lab", capability: "send_now", input: {}, grant: issueGrant({ source: "forwarded" }) });
 assert(fromForward.state === "rejected", "a forwarded message is refused");
 const fromAgent = await delegate({ agentId: "lab", capability: "find", input: {}, grant: issueGrant({ source: "remote_agent" }) });
 assert(fromAgent.state === "rejected", "another agent can't use a capability that isn't opened to it");
 const expired = issueGrant({ source: "owner_chat", ownerText: "send it" });
 revokeGrant(expired.ref);
-const afterRevoke = await delegate({ agentId: "lab", capability: "send_now", actions: ["send_now"], input: {}, grant: expired });
+const afterRevoke = await delegate({ agentId: "lab", capability: "send_now", input: {}, grant: expired });
 assert(afterRevoke.state === "auth-required", "an approval that has ended no longer authorizes anything");
 assert(count("send_now") === sentBefore, "none of those ran");
 const approved = await continueTask(noGrant.taskId, {}, owner());
 assert(approved?.state === "completed" && approved.taskId === noGrant.taskId && count("send_now") === sentBefore + 1, "with Vishnu's approval the same task goes ahead");
 const secret = issueGrant({ source: "owner_chat", ownerText: "the secret words of the owner" });
-await delegate({ agentId: "lab", capability: "send_now", actions: ["send_now"], input: {}, grant: secret });
+await delegate({ agentId: "lab", capability: "send_now", input: {}, grant: secret });
 const dump = JSON.stringify(
   ["agent_tasks", "agent_workflows", "agent_checkpoints", "agent_task_events", "agent_conversation_messages"].map((table) => {
     try {
@@ -377,7 +377,7 @@ assert(grantCountForTests() > 0, "approvals live in memory only");
 passed.push("authorization: external work needs Vishnu's own turn; the grant is never stored");
 
 // ---- pausing for input, then the same task continues ----
-const asked = await delegate({ agentId: "lab", capability: "ask", actions: ["ask"], input: { topic: "renewal" }, grant: owner(), durable: true });
+const asked = await delegate({ agentId: "lab", capability: "ask", input: { topic: "renewal" }, grant: owner(), durable: true });
 assert(asked.state === "input-required" && asked.inputRequired?.question === "Which account?", `the task pauses with its question (${asked.state})`);
 const askedRow = getTask(asked.taskId)!;
 const waitingOn = (taskId: string) =>
@@ -395,11 +395,11 @@ const events = listTaskEvents(asked.taskId).map((event) => `${event.from_state}>
 assert(events.join(" ").includes("working>input-required") && events.join(" ").includes("input-required>submitted") && events.at(-1) === "working>completed", `every transition is on record (${events.join(", ")})`);
 const turns = db.prepare(`SELECT COUNT(*) AS n FROM agent_conversation_messages WHERE context_id = ?`).get(asked.contextId) as { n: number };
 assert(turns.n >= 4, "the conversation with the agent is kept under one context");
-const abandoned = await delegate({ agentId: "lab", capability: "ask", actions: ["ask"], input: { topic: "old" }, grant: owner(), durable: true });
+const abandoned = await delegate({ agentId: "lab", capability: "ask", input: { topic: "old" }, grant: owner(), durable: true });
 assert(expirePausedTasks(new Date(Date.now() + 2 * 24 * 3600 * 1000)) === 0, "a paused task is kept for a while");
 assert(expirePausedTasks(new Date(Date.now() + 4 * 24 * 3600 * 1000)) >= 1 && getTask(abandoned.taskId)!.state === "canceled", "and dropped if nobody answers");
 assert(waitingOn(abandoned.taskId).map((row) => row.state).join(",") === "expired", "with its wait closed as expired");
-const needsHim = await delegate({ agentId: "lab", capability: "send_now", actions: ["send_now"], input: {}, durable: true });
+const needsHim = await delegate({ agentId: "lab", capability: "send_now", input: {}, durable: true });
 assert(needsHim.state === "auth-required" && waitingOn(needsHim.taskId)[0]?.kind === "authorization", `work that needs Vishnu waits for him, on record (${needsHim.state})`);
 await cancelTask(needsHim.taskId);
 assert(waitingOn(needsHim.taskId).map((row) => row.state).join(",") === "denied", "and dropping it closes the wait");

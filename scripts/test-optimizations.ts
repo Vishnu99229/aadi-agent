@@ -246,7 +246,7 @@ await delegate({ agentId: "sales", capability: "account_status", input: { name: 
 await delegate({ agentId: "sales", capability: "account_status", input: { name: "Pinnacle" }, grant });
 assert(statusRuns === 1, "an account lookup is reused");
 assert(!isCacheable("add_task") && !isCacheable("send_email") && !isCacheable("update_account"), "writes are never cacheable");
-await delegate({ agentId: "sales", capability: "update_account", actions: ["update_account"], input: { name: "Pinnacle", stage: "won" }, grant: owner("mark pinnacle won") });
+await delegate({ agentId: "sales", capability: "update_account", input: { name: "Pinnacle", stage: "won" }, grant: owner("mark pinnacle won") });
 await delegate({ agentId: "sales", capability: "account_status", input: { name: "Pinnacle" }, grant });
 assert(statusRuns === 2, "after an update the account is read again");
 // Gmail: only address-only searches are reused; the model's fresh argument asks for the current state.

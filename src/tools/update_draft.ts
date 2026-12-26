@@ -2,12 +2,13 @@ import type { LlmTool } from "../llm.js";
 import { randomUUID } from "node:crypto";
 import {
   draftChange,
-  draftIsScheduled,
   lockedScheduleForDraft,
+  openSchedulesForDraft,
   scheduleSyncNotice,
   syncBoundSchedules,
   syncDraftRecipient,
   tooLateText,
+  unauthorizedScheduleChange,
   type ScheduleSync,
 } from "../action_context.js";
 import { DRAFT_REPLACED, queueDraftApproval } from "../approvals.js";
@@ -122,13 +123,10 @@ function safeHeader(value: string): string {
   return value.replace(/[\r\n]+/g, " ").trim();
 }
 
-function unavailableDraft(draftId: string, account: GoogleAccountId, delegated: boolean): string | undefined {
+function unavailableDraft(draftId: string, account: GoogleAccountId, turn: ToolTurn | undefined): string | undefined {
   const linked = { account, draftId };
-  // Being given a draft to revise is no permission to change what goes out without his tap.
-  if (delegated && draftIsScheduled(draftId, account)) return noteEmailFailure(new EmailOperationError(
-    "Not changed: this draft is scheduled to go out by itself, so only Aadi changes it, on Vishnu's own message. Report the change it needs.",
-    "not_authorized", linked,
-  ));
+  const unauthorized = unauthorizedScheduleChange(openSchedulesForDraft(draftId, account), turn);
+  if (unauthorized) return noteEmailFailure(new EmailOperationError(`Not changed: ${unauthorized}`, "not_authorized", linked));
   const locked = lockedScheduleForDraft(draftId, account);
   const closed = recordedClosedEmail(linked);
   if (locked) return noteEmailFailure(new EmailOperationError(tooLateText(locked),
@@ -215,7 +213,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   // The email this draft was scheduled as may already be going out, or gone. Its history
   // stays as sent: say so before reading or changing the draft.
   if (hintedAccount) {
-    const unavailable = unavailableDraft(draftId, hintedAccount, turn?.delegated === true);
+    const unavailable = unavailableDraft(draftId, hintedAccount, turn);
     if (unavailable) return unavailable;
   }
   const { account, draft: existing } = await emailProviderRead(
@@ -226,7 +224,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
       throw error;
     }), "I couldn't read the Gmail draft. No edit was attempted.", { draftId, account: hintedAccount },
   );
-  const unavailable = unavailableDraft(draftId, account.id, turn?.delegated === true);
+  const unavailable = unavailableDraft(draftId, account.id, turn);
   if (unavailable) return unavailable;
   const gmail = gmailClient(account);
   const message = existing.message;
@@ -319,7 +317,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     current.signed ? await emailProviderRead(() => signatureHtmlFor(account),
       "I couldn't read the mailbox signature. No edit was attempted.", { draftId, account: account.id, recipient: to }) : "",
   );
-  const beforeWrite = unavailableDraft(draftId, account.id, turn?.delegated === true);
+  const beforeWrite = unavailableDraft(draftId, account.id, turn);
   if (beforeWrite) return beforeWrite;
   const writeThreadId = leavesThread ? null : threadId;
   noteEmailTarget("update_draft", {

@@ -12,7 +12,7 @@ through one typed task interface, in-process today and over A2A (Agent2Agent
 Vishnu -> Aadi orchestrator
        -> Aadi's own model and tools -> Aadi's reply
        -> only when he asks for the agents: Aadi's plan of steps for them
-          -> each agent's own model (primary, then fallback) and tools, read-only by default
+          -> each agent's own model (primary, then fallback), prompt and tools, working on its own
           -> results back to Aadi -> Aadi's reply
 ```
 
@@ -150,8 +150,8 @@ work for a fast, correct answer. Deterministic code goes first wherever it can
 do the job reliably.
 
 **Typed messages** (`src/agents/protocol.ts`). The engine hands each agent an
-`AgentMessage` object: goal, references, constraints, compact dependency
-results, expected output, priority, deadline and an authorization *reference*.
+`AgentMessage` object: goal, references, constraints, the results of earlier
+steps, expected output, priority, deadline and an authorization *reference*.
 Inside the process it is never serialized to travel; its JSON size is only
 measured. Results come back as `AgentResult`: status, summary, data,
 confidence, references, suggested next steps. A goal loop can end with
@@ -170,14 +170,13 @@ workflow the engine passes a finished step's result straight to the steps that
 depend on it, with no Aadi model call in between, and runs independent steps
 side by side.
 
-**Context compression** (`src/agents/context.ts`), all in code, no model call:
+**Context** (`src/agents/context.ts`, `src/agents/job_brief.ts`), all in code, no model call:
 
-- a delegated goal gets its typed message, with earlier steps as summary,
-  data and references instead of their raw text and tool traces;
-- a specialist's own turn gets no chat history for a request that stands on
-  its own, and only the previous exchange (clipped, earlier tool output turned
-  into references) when the request plainly follows on from it; plus the
-  sentences of the running summary that share a word with the request;
+- a goal of a job he asked for gets what "What each agent is told" lists below, the
+  same shared part for every agent of the job, read once;
+- earlier steps reach the next agent whole: conclusions, data, references and next
+  steps, without tool traces. Only a raw tool result over 24,000 characters is cut,
+  and it says how much is missing;
 - Aadi keeps its full window.
 
 Original and compressed context tokens, and the time spent compressing, are
@@ -243,7 +242,7 @@ title, summary, annotations and failed steps), and the repository
 protected areas it touches). With these it explains failures (code, test or
 CI), judges whether a build looks ready, and names affected components and
 risks. `prepare_build` writes a Cursor request and shows the Start / Cancel
-card; it runs only from Aadi's own turn with Vishnu, never from a delegated step. Nothing in the agent starts, merges, deploys, reverts or
+card; it runs only on Vishnu's own message, in Aadi's turn or in a job he asked for. Nothing in the agent starts, merges, deploys, reverts or
 discards: Start and Deploy stay Vishnu's taps in `src/builds.ts`. `/build`, the
 build callbacks and the "show my latest build" fast path are unchanged.
 
@@ -258,26 +257,54 @@ by its words, and a complex request is not a reason to involve the agents.
 - **`owner_request`** carries the words in which he asked. Code (`src/agents/owner_request.ts`)
   checks that they are in the message he just sent and starts nothing otherwise. It looks
   for no particular word and doesn't judge what the passage means.
-- **Read-only by default.** A step can change something only through the exact actions named for
-  it in `allow`, each with his words asking for it (`src/agents/step_actions.ts`). `draft_new_email`
-  allows that tool and nothing else: not `update_draft`, not the calendar.
-- **The quote is provenance.** Code checks that the words are in his current message. They never
-  decide what may run: the action's name does, and the model judges whether he asked for it.
-- **What can be given.** A goal: its agent's tools that draft or write Aadi's own records, at most
-  three. A fixed capability: only itself, and while it runs only the tools it declares in `uses`.
-  Tools that act outside Aadi (send, book, move, cancel, delete), and those marked `aadiOnly`
-  (removing or ending a record, memory, running sequences, `prepare_build`), are never given to a
-  step: Aadi does them on his message. Two kinds of step reach outside, each only when itself
-  named: `book_confirmed_meeting` and a remote agent's skill.
-- **Where it holds** (`src/agents/task_scope.ts`). The actions are stored with the task, in the same
-  transaction, and the engine puts them in force around every run of it: the first, a retry, the
-  one after his answer, and recovery after a restart. The dispatcher checks them on every tool call
-  made meanwhile, whichever loop or capability made it, and a task started from inside another
-  can only have fewer. A task with none on record can only read. An agent can't write the record.
-- **Files.** In a delegated step `read_attachment` and `read_drive_file` return the text and keep
-  nothing: no document, upload, review or cached result. In Aadi's own turn they save the file as before.
-- **Prompts.** A goal is told only about tools it has. A prompt line that names a tool the task
-  lacks is left out, and `[with: tool_a, tool_b]` at the start of a line keeps it for tasks given one of those.
+- **How the work is done** is the agent's to decide. It has all its tools and may prepare and
+  change what its task needs, in its own domain. Aadi describes the outcome, not the steps.
+
+**What each agent is told.** Its goal, the limits he set and what a good answer contains; why Aadi
+hands it over (`reason`), what he wants out of it (`objective`), what Aadi already knows
+(`background`), and what the other steps do; his complete message, with the message he replied to;
+the recent conversation (up to 30 messages and about 16,000 characters), the summary of what came
+before it and what ran in it; the memories that bear on his message; and what is open now (drafts,
+approvals, the meeting or email being worked on). The brief is stored with the task. The
+conversation, memories and current state are read again for each run, so nothing he had forgotten
+in between comes back, and a goal that goes on after his answer also sees what was said since.
+
+**What still needs him.** The checks that apply to Aadi's own calls apply to an agent's:
+
+- An email or follow-up sequence an agent prepares leaves a Send, Confirm or Start card. Confirming
+  a draft in the chat, changing or resuming a sequence, lead calls and offering meeting slots work
+  only in his own chat turn with Aadi.
+- `prepare_build` shows its Start card, and the memory tools keep all their rules. An agent can use
+  them only while his own message is live (`forOwner`), so not after a restart.
+- **A scheduled email goes out without another tap.** An agent can change, move or cancel one only
+  with his authorization for that exact email: `scheduled_changes` on `delegate_tasks` or
+  `continue_task`, its number and his words, which code checks are in his current message. That
+  covers every way to do it: `edit_scheduled_email`, `cancel_scheduled_send`, `update_draft` or
+  `discard_pending_draft` on the draft it was scheduled from, and closing its task. Without it the
+  call is refused before anything is touched, and the agent can ask him.
+
+**When he asks for no changes** (`no_changes`, `src/agents/task_scope.ts`), the whole job only reads:
+
+- The rule is stored with every step, in the same transaction, and read from there on each check:
+  the first run, a retry, the run after his answer, and recovery after a restart. An agent can't
+  write that record. One that can't be read counts as "no changes".
+- The dispatcher refuses every tool that isn't a read, whichever loop or capability made the call,
+  and work started from inside a step is under the same rule. A step that can't be kept to reading
+  (a fixed capability that writes, a remote agent) is not planned, and would not start.
+- `"everything"` holds Aadi's own turn to reading as well, from the calls made together with that
+  one on, and nothing is auto-saved to memory from the message. `"agents"` is for a message that
+  also asks Aadi itself for a change. The rule can be added to a waiting job, never taken off.
+
+**Duplicates.** The identical change is made once per job: a second agent, or a goal that starts
+over after his answer, gets the first result with a note. In memory, so for this process only.
+
+**Files.** In a job `read_attachment` and `read_drive_file` return the text and keep nothing, unless
+the agent passes `keep` because the task needs the file saved. Under `no_changes` nothing is kept.
+
+**Remote agents** get only the goal, constraints, input and expected output Aadi writes for them,
+and only when his message asks for that agent (`remote_request`, checked like `owner_request`). His
+message, the conversation, memories, records and other agents' results are never attached, and
+one-time codes, passwords, keys and account numbers are taken out of what is sent.
 
 `AGENT_ROUTING` is `full` (default) or `off` (the agents are never given chat work). Tools
 run through their owner either way.
@@ -462,7 +489,7 @@ chosen today.
 - At boot, and every minute until it succeeds, Aadi fetches the agent card from that URL, keeps only HTTP+JSON interfaces on the same origin, and registers each skill as a capability. Redirects are refused. The token is sent to that origin only.
 - Nothing in a card is trusted: skill text is capped and only shown to the model as a description, and every remote skill counts as acting outside Aadi, so it needs Vishnu's own turn.
 - A delegated task becomes an A2A task. The remote `taskId` is stored on the local task and the conversation's `contextId` is reused, so a follow-up goes to the same remote task. Streaming is used when the card offers it, otherwise a blocking send.
-- A task is sent as a small structured message: a text part with the goal and a data part `{ skill, input, task: { goal, constraints, relevant_input, expected_output, correlation_id, deadline } }`. No grant, token or chat history.
+- A task is sent as a small structured message: a text part with the goal and a data part `{ skill, input, task: { goal, constraints, relevant_input, expected_output, correlation_id, deadline } }`. No grant, token or chat history, and nothing another agent found.
 - After a lost stream or a restart Aadi never sends the request again: it resubscribes to the task when the agent streams, waits for a push when one was arranged, and otherwise reads the status with backoff. If the request may or may not have arrived, the task ends as `uncertain_outcome`.
 - What the agent says back is framed as information. It can't authorize anything: every send, booking, deletion or deploy still needs Vishnu's own turn and the gates in `src/security/`.
 
@@ -531,8 +558,8 @@ delegation, each agent's model and the A2A endpoint's state.
 
 **In this process**
 
-1. Create `src/agents/specialists/<id>.ts` exporting a `SpecialistDefinition`: `id`, `name`, `description`, `promptFile`, `tools` (each with `effect` and `retry`, and `aadiOnly` for a change no step may be given), and `capabilities` (coded workflows with an input schema, a handler, and in `uses` the tools they run).
-2. Add `prompts/agents/<id>.md` with what only this agent needs to know. A line that names a tool shows only in tasks that have it; start a rule for a changing tool with `[with: tool]`.
+1. Create `src/agents/specialists/<id>.ts` exporting a `SpecialistDefinition`: `id`, `name`, `description`, `promptFile`, `tools` (each with `effect` and `retry`), and `capabilities` (coded workflows with an input schema and a handler).
+2. Add `prompts/agents/<id>.md` with what only this agent needs to know. Name only tools it has.
 3. Add the definition to `SPECIALISTS` in `src/agents/index.ts`.
 
 That is all. The orchestrator, engine and dispatcher have no per-agent code:
@@ -561,7 +588,7 @@ Its skills then appear to Aadi as `<id>` capabilities marked (remote).
 | `npm run test:agent-models` | registry, per-agent primary and fallback, Auto, unavailable and paused providers, settings persisted across a real restart, the model on every reasoning path and on none of the fast paths, identity unchanged when the model changes, provider fallback after a tool ran, all six goal loops, the Build Agent's own review, measurements, the settings screen |
 | `npm run test:model-adapters` | OpenAI (Responses), Claude, Gemini, DeepSeek and Kimi adapters against local stand-ins for each API; provider state kept per provider; route fallback on auth errors, missing keys and images |
 | `npm run test:a2a-v1` | card discovery, per-client credentials, HTTP+JSON, SSE states, a dropped stream resumed by task id without re-running, a repeated message not re-run, tasks kept across a restart, push for a long task, the structured outgoing message, a hostile remote reply, private skills refused, the log |
-| `npm run test:optimizations` | references and their permissions, the typed protocol and report_result, context compression, the shared cache (reuse, TTL, fresh, invalidation, writes never cached), the scheduler's priority queue and background hold, the global goal-loop cap, circuit breakers with one probe, corrections, recommendations with Accept/Reject, a parallel workflow with direct handoffs, and the report |
+| `npm run test:optimizations` | references and their permissions, the typed protocol and report_result, whole findings between agents, the shared cache (reuse, TTL, fresh, invalidation, writes never cached), the scheduler's priority queue and background hold, the global goal-loop cap, circuit breakers with one probe, corrections, recommendations with Accept/Reject, a parallel workflow with direct handoffs, and the report |
 | `npm run live:models` | asks each provider with a key for its model list and checks every registry id; no completion, nothing spent |
 
 All the `test:` suites above are part of `npm test`.

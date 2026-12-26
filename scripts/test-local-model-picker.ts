@@ -26,7 +26,6 @@ import { runOwnerTurn, type Route } from "../src/agents/orchestrator.ts";
 import { getRecentMessages, getSetting, setSetting } from "../src/db.ts";
 import { LOCAL_ROLE, MODEL_ROLES } from "../src/model_settings.ts";
 import { setCompleteForTests, type CompleteParams, type CompleteResult } from "../src/llm.ts";
-import { onlyReads } from "../src/agents/registry.ts";
 import { initMetrics } from "../src/metrics.ts";
 import { MODEL_AGENT_IDS, resolveAgentModel } from "../src/models/agent_models.ts";
 import {
@@ -322,7 +321,7 @@ await withOllama([{ content: "Jeff prefers mornings." }], async (url, bodies) =>
   const done = await delegate({ agentId: "knowledge", capability: "goal", input: { goal }, grant: ownerGrant(goal) });
   assert(done.state === "completed" && /^Jeff prefers mornings\./.test(done.text ?? "") && !ANNOTATION.test(done.text ?? ""), `a delegated read answers locally, with no footer (${JSON.stringify(done.text)})`);
   const offered = (bodies[0]?.tools ?? []).map((tool) => tool.function.name);
-  assert(READ_TOOLS.every((name) => offered.includes(name) === onlyReads(name)) && offered.includes("report_result"), `with the read tools and the task tools (${offered.join(",")})`);
+  assert(READ_TOOLS.every((name) => offered.includes(name)) && offered.includes("report_result"), `with its read tools and the task tools (${offered.join(",")})`);
   assert(!offered.some((name) => ["save_memory", "update_memory", "forget_memory", "learn_qa_bank", "ignore_item"].includes(name)), "and no write tool");
   assert(cloudCalls.length === 0, "no cloud call");
 });

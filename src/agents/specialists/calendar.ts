@@ -83,7 +83,6 @@ export const calendarAgent: SpecialistDefinition = {
       effect: "read",
       retry: "safe",
       usesLlm: false,
-      uses: ["list_events"],
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
       examples: ["What's my next meeting?", "When is my next call?"],
       handler: async (_input, ctx) => {
@@ -114,7 +113,6 @@ export const calendarAgent: SpecialistDefinition = {
       effect: "read",
       retry: "safe",
       usesLlm: false,
-      uses: ["list_events"],
       inputSchema: {
         type: "object",
         properties: {
@@ -151,7 +149,6 @@ export const calendarAgent: SpecialistDefinition = {
       effect: "external",
       retry: "never",
       usesLlm: false,
-      uses: ["list_events", "book_meeting", "create_meeting"],
       inputSchema: {
         type: "object",
         properties: {

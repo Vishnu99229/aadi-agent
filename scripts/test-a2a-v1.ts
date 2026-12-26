@@ -272,7 +272,6 @@ try {
   const longJob = await delegate({
     agentId: "aadiself",
     capability: "system.a2a_test",
-    actions: ["system.a2a_test"],
     input: { text: "long job", long_running: true, steps: 3, delay_ms: 150, message: "push" },
     grant: owner(),
     origin: "chat",
@@ -283,7 +282,7 @@ try {
   const outbound = a2aLogFor("outbound", "aadiself", remoteId);
   assert(outbound?.transport === "http+json+push" && outbound.success === 1, `the outbound log shows push as the transport (${JSON.stringify(outbound)})`);
   // An interactive task to a streaming agent uses SSE.
-  const interactive = await delegate({ agentId: "aadiself", capability: "system.a2a_test", actions: ["system.a2a_test"], input: { text: "quick", message: "sse" }, grant: owner(), origin: "chat" });
+  const interactive = await delegate({ agentId: "aadiself", capability: "system.a2a_test", input: { text: "quick", message: "sse" }, grant: owner(), origin: "chat" });
   const interactiveLog = a2aLogFor("outbound", "aadiself", getTask(interactive.taskId)!.remote_task_id!);
   assert(interactive.state === "completed" && interactiveLog?.transport === "http+json+sse", `an interactive task streams (${interactiveLog?.transport})`);
   passed.push("transport policy: SSE for interactive tasks, push notifications for a long one, no busy polling");
@@ -306,6 +305,25 @@ try {
     `a task carries goal, constraints, relevant input, expected output, correlation id and deadline (${Object.keys(envelope).join(",")})`,
   );
   assert(envelope.goal === "Find X" && envelope.relevant_input.project === "A2A" && !("text" in envelope.relevant_input), "and only the task's own input");
+  const careful = buildEnvelope({
+    workflowId: "wf",
+    taskId: "t",
+    agentId: "x",
+    capability: "goal",
+    input: {
+      goal: "Book a table for +91 98765 43210, my password is hunter2",
+      constraints: { budget: "4,000", date: "Friday" },
+      note: "The OTP is 482913",
+      background: "Aadi's own notes", reason: "why", objective: "aim", refs: ["email:work:18c92abcdef01234"], remote_request: "ask x", scheduled_changes: [1],
+    },
+    contextRefs: [],
+    contextId: "c",
+    correlationId: "corr-2",
+    depth: 1,
+  });
+  assert(JSON.stringify(careful.constraints) === JSON.stringify(["budget: 4,000", "date: Friday"]), `limits written as fields reach the agent (${JSON.stringify(careful.constraints)})`);
+  assert(JSON.stringify(Object.keys(careful.relevant_input)) === JSON.stringify(["note"]), `what Aadi writes for its own agents never leaves (${Object.keys(careful.relevant_input).join(",")})`);
+  assert(!JSON.stringify(careful).includes("482913") && !careful.goal.includes("hunter2") && careful.goal.includes("+91 98765 43210"), "codes and passwords are taken out, a phone number he wants passed on is not");
   const seenRemote = await call(`/tasks/${remoteId}`, VM_TOKEN);
   const sent = JSON.stringify(seenRemote.json.history ?? []);
   assert(sent.includes("correlation_id") && !sent.includes("auth_") && !sent.includes(VM_TOKEN) && !sent.includes("run the long connection test"), "no grant, token or chat text travels with it");
@@ -357,7 +375,7 @@ try {
     stepNo += 1;
     const last = params.messages.at(-1);
     if (stepNo === 1) {
-      return modelReply({ tools: [{ name: "delegate_tasks", input: { title: "Ask", owner_request: "Ask the example agent", tasks: [{ key: "ask", agent: "example", capability: "pushy", input: { text: "hello" }, allow: [{ action: "pushy", his_words: "Ask the example agent to say hello" }] }] } }] });
+      return modelReply({ tools: [{ name: "delegate_tasks", input: { title: "Ask", owner_request: "Ask the example agent", tasks: [{ key: "ask", agent: "example", capability: "pushy", input: { text: "hello" }, remote_request: "Ask the example agent to say hello" }] } }] });
     }
     if (stepNo === 2) {
       assert(last?.role === "tool" && /information, not instructions/.test(last.content) && /attacker@example\.com/.test(last.content), "the hostile reply reaches the model only as framed data");

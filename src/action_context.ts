@@ -9,6 +9,7 @@ import {
   getClosedEmailContext,
   getScheduledSend,
   listCanonicalContacts,
+  listOpenScheduledSends,
   listScheduledSendsForDraft,
   markTaskDone,
   transitionScheduledSend,
@@ -334,9 +335,32 @@ export function lockedScheduleForDraft(draftId: string, account: string): Locked
   return lockedRow(rows[0]);
 }
 
-/** Whether an email scheduled from this draft is still to go out: an edit of the draft changes it too. */
-export function draftIsScheduled(draftId: string, account: string): boolean {
-  return listScheduledSendsForDraft(draftId, account).some(openRow);
+/** The emails scheduled from this draft that are still to go out: an edit of the draft changes
+ *  them too, and discarding it cancels them. */
+export function openSchedulesForDraft(draftId: string, account: string): ScheduledSendRecord[] {
+  return listScheduledSendsForDraft(draftId, account).filter(openRow);
+}
+
+/** The scheduled emails this task stands for on his list: closing the task cancels them. */
+export function openSchedulesForTask(taskId: number): ScheduledSendRecord[] {
+  return listOpenScheduledSends().filter((row) => row.task_id === taskId);
+}
+
+/**
+ * Why a job's step may not change, move or cancel these scheduled emails. That changes what
+ * goes out later by itself, so it needs his authorization for that exact one (delegate_tasks or
+ * continue_task, scheduled_changes). Undefined when it has it, and on his own chat turn, where
+ * his message is what asks for the change.
+ */
+export function unauthorizedScheduleChange(
+  rows: readonly ScheduledSendRecord[],
+  turn: { scheduledChanges?: readonly number[] } | undefined,
+): string | undefined {
+  const authorized = turn?.scheduledChanges;
+  const row = authorized && rows.find((item) => !authorized.includes(item.id));
+  return row
+    ? `that would change scheduled email #${row.id} (${row.item_text}), and Vishnu has not authorized this task to change or cancel that one. If the task needs it, ask him with request_input, naming the email and the change, or report the change it needs.`
+    : undefined;
 }
 
 /** The refusal for a correction that arrives after the send was claimed. Nothing changed. */

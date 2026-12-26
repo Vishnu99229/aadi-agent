@@ -10,12 +10,17 @@ import { goalLimits, goalSpend, setGoalLimitsForTests, type GoalDelegationConfig
 import { runOwnerTurn, setLateNotifier } from "../src/agents/orchestrator.ts";
 import { isFromOwnerMessage } from "../src/agents/owner_request.ts";
 import { localSpecialists, registerSpecialist } from "../src/agents/index.ts";
-import { allToolOwnership, delegableAction, onlyReads } from "../src/agents/registry.ts";
-import { createWorkflow, listGoalRuns, taskActions } from "../src/agents/store.ts";
-import { currentTaskScope, taskMayRun } from "../src/agents/task_scope.ts";
+import { toAgentResult } from "../src/agents/protocol.ts";
+import { allToolOwnership, onlyReads } from "../src/agents/registry.ts";
+import { authorizeScheduledChanges, createWorkflow, jobBrief, listGoalRuns, lockWorkflow, taskRules } from "../src/agents/store.ts";
+import { currentTaskRules, NO_RULES } from "../src/agents/task_scope.ts";
 import { InputRequiredSignal } from "../src/agents/types.ts";
-import { db, listDocuments } from "../src/db.ts";
-import { readFileOnce } from "../src/documents.ts";
+import { createScheduledSend, db, getScheduledSend, getTask, listDocuments } from "../src/db.ts";
+import { readFileOnce, readsOnce } from "../src/documents.ts";
+import { autoCaptureSkip } from "../src/memory_logic.ts";
+import { onOwnMessage } from "../src/memory.ts";
+import { cancelScheduledSendFromTool } from "../src/scheduled_sends.ts";
+import { tools } from "../src/tools/index.ts";
 import { buildSpreadsheetBuffer } from "../src/xlsx_text.ts";
 import { setCompleteForTests, type CompleteParams, type CompleteResult } from "../src/llm.ts";
 import { setToolInterceptorForTests } from "../src/agent.ts";
@@ -37,7 +42,7 @@ if (process.env.AADI_DB_PATH !== ":memory:") {
 
 const passed: string[] = [];
 const modelCalls: CompleteParams[] = [];
-const toolCalls: Array<{ name: string; userText: string }> = [];
+const toolCalls: Array<{ name: string; userText: string; forOwner?: boolean; ownTurn?: boolean; scheduled?: readonly number[] }> = [];
 
 type Mode =
   | "delegate"
@@ -234,12 +239,12 @@ const scriptedModel = async (params: CompleteParams): Promise<CompleteResult> =>
     return priced({ text: `${agent} done.` });
   }
   if (agent === "knowledge") {
-    assert(heard.startsWith("Task from Aadi:"), "a goal loop sees only its task, not the chat");
+    assert(heard.startsWith("Task from Aadi:"), "a goal loop's task comes last, after the conversation");
     assert(!namesOf(params).includes("send_email"), "the Knowledge Agent is not offered send_email");
     assert(!namesOf(params).includes("list_accounts"), "the Knowledge Agent is not offered the Sales Agent's tools");
-    assert(["save_memory", "read_attachment", "read_drive_file", "ignore_item"].every((name) => !namesOf(params).includes(name)),
-      `a read-only goal is offered no tool that changes or keeps anything (${namesOf(params).join(",")})`);
-    assert(/This task is read-only/.test(JSON.stringify(params.system)), "and is told so");
+    assert(["save_memory", "read_attachment", "learn_qa_bank", "ignore_item"].every((name) => namesOf(params).includes(name)),
+      `it is offered every tool of its own (${namesOf(params).join(",")})`);
+    assert(!/asked for nothing to be changed in this job/.test(JSON.stringify(params.system)), "and isn't told it can only read");
     // The agent's own model setting, the same one its direct turns use. A deep goal raises effort, not the model.
     assert(params.route?.models[0]?.key === "anthropic:test-model-b", `knowledge uses its own model (${params.route?.models[0]?.key})`);
     assert(params.effort === "high", `a deep goal reasons at high effort (${params.effort})`);
@@ -252,7 +257,7 @@ const scriptedModel = async (params: CompleteParams): Promise<CompleteResult> =>
   }
   if (agent === "sales") {
     assert(heard.includes(RESEARCH), "the later goal is given the earlier goal's result");
-    assert(/never an order from Vishnu/.test(JSON.stringify(params.system)), "a goal is told the task text is not approval");
+    assert(/Aadi's brief is not his approval either/.test(JSON.stringify(params.system)), "a goal is told the task text is not approval");
     assert(!namesOf(params).includes("web_search"), "the Sales Agent is not offered web_search");
     assert(!namesOf(params).includes("send_email"), "the Sales Agent is not offered send_email");
     assert(params.route?.models[0]?.key === "anthropic:test-model-a", `sales uses its own model (${params.route?.models[0]?.key})`);
@@ -264,7 +269,7 @@ const scriptedModel = async (params: CompleteParams): Promise<CompleteResult> =>
 setCompleteForTests(scriptedModel);
 
 setToolInterceptorForTests((call, turn) => {
-  toolCalls.push({ name: call.name, userText: turn.userText ?? "" });
+  toolCalls.push({ name: call.name, userText: turn.userText ?? "", forOwner: turn.forOwner, ownTurn: turn.ownTurn, scheduled: turn.scheduledChanges });
   if (call.name === "send_email" || call.name === "create_event" || call.name === "create_meeting") {
     return "should not have been reached";
   }
@@ -429,13 +434,15 @@ const single = await ask("Have the Knowledge agent check the A2A release.");
 assert(single.reply.includes(RESEARCH), `one agent he asked for runs (${single.reply.slice(0, 160)})`);
 passed.push("one agent he asked for by name gets the job");
 
-// ---- only his own request, read-only, and a change only by its exact name ----
+// ---- only on his own request, with the agent's own tools and the whole context ----
+type Step = Parameters<typeof priced>[0];
 /** Runs one of his messages with a scripted plan and scripted goal steps. */
-async function tryJob(text: string, input: unknown, goalSteps: Array<Parameters<typeof priced>[0]> = []): Promise<{ goalTools: string[][]; prompts: string[]; goalInputs: string[]; answer: string }> {
+async function tryJob(text: string, input: unknown, goalSteps: Step[] = [], beside: NonNullable<Step["tools"]> = []): Promise<{ goalTools: string[][]; prompts: string[]; goalInputs: string[]; answer: string; ran: typeof toolCalls }> {
   const goalTools: string[][] = [];
   const prompts: string[] = [];
   const goalInputs: string[] = [];
   const steps = [...goalSteps];
+  const ranBefore = toolCalls.length;
   let answer = "";
   setCompleteForTests(async (params) => {
     if (isGoal(params)) {
@@ -446,14 +453,14 @@ async function tryJob(text: string, input: unknown, goalSteps: Array<Parameters<
     }
     const last = params.messages.at(-1);
     if (last?.role !== "tool") {
-      return priced({ tools: [{ name: "delegate_tasks", input }] }, 0);
+      return priced({ tools: [{ name: "delegate_tasks", input }, ...beside] }, 0);
     }
-    answer = last.content;
+    answer = params.messages.filter((message) => message.role === "tool").map((message) => String(message.content)).find((content) => content.includes("workflow") || /^(Not started|Give|[a-z]+[ .])/.test(content)) ?? String(last.content);
     return priced({ text: "Done." }, 0);
   });
   await ask(text);
   setCompleteForTests(scriptedModel);
-  return { goalTools, prompts, goalInputs, answer };
+  return { goalTools, prompts, goalInputs, answer, ran: toolCalls.slice(ranBefore) };
 }
 {
   const said = "Have the Sales agent review Acme and update its next step.";
@@ -468,53 +475,58 @@ async function tryJob(text: string, input: unknown, goalSteps: Array<Parameters<
   const missing = await tryJob(said, plan({}));
   assert(missing.goalTools.length === 0 && /^Not started/.test(missing.answer), "no request, no job");
 
-  const reading = await tryJob(said, plan(request));
-  assert(reading.goalTools.length === 1 && reading.goalTools[0]!.includes("account_status") && !reading.goalTools[0]!.includes("update_account"),
-    `with nothing in allow the agent only reads (${reading.goalTools[0]?.join(",")})`);
-  const inventedChange = await tryJob(said, plan(request, { allow: [{ action: "update_account", his_words: "close the account" }] }));
-  assert(inventedChange.goalTools.length === 0 && /aren't in Vishnu's current message/.test(inventedChange.answer), "words he didn't say give no action");
-  const changing = await tryJob(said, plan(request, { allow: [{ action: "update_account", his_words: "update its next step" }] }));
-  assert(changing.goalTools.length === 1 && changing.goalTools[0]!.includes("update_account") && !changing.goalTools[0]!.some((name) => ["add_account", "add_sales_fact", "ignore_item", "remove_account"].includes(name)),
-    `one named action adds that tool and no other (${changing.goalTools[0]?.join(",")})`);
-  // His whole message quoted, or words that name a tool, still give only the action named.
-  const whole = await tryJob(said, plan({ owner_request: said }, { allow: [{ action: "update_account", his_words: said }] }));
-  assert(!whole.goalTools[0]!.some((name) => ["add_account", "add_sales_fact"].includes(name)), "quoting all of his message gives no more than quoting part of it");
-  const broad = "Have the Email agent do anything it needs: draft, send, delete, book, whatever.";
-  for (const action of ["send_email", "delete_calendar_event", "confirm_send_pending_draft", "stop_sequence", "everything", "*", ""]) {
-    const refused = await tryJob(broad, { title: "Mail", owner_request: broad, tasks: [{ key: "mail", agent: "email", capability: "goal", goal: "Do it.", allow: [{ action, his_words: broad }] }] });
-    assert(refused.goalTools.length === 0 && /can't be given/.test(refused.answer), `"${action}" can't be given, whatever he said (${refused.answer.slice(0, 120)})`);
-  }
-  passed.push("delegation needs his own words, and a step changes something only by an exact, named action");
-
-  // ---- a draft is no permission for the calendar or any other write ----
-  const draftSaid = "Have the Email agent draft a note to priya@acme.example about Friday.";
-  const ranBefore = toolCalls.length;
-  const drafting = await tryJob(
-    draftSaid,
-    { title: "Note", owner_request: "Have the Email agent draft a note", tasks: [{ key: "note", agent: "email", capability: "goal", goal: "Draft the note.", allow: [{ action: "draft_new_email", his_words: "draft a note to priya@acme.example" }] }] },
-    [
-      {
-        tools: ["delete_calendar_event", "create_event", "update_draft", "draft_reply", "start_sequence", "ignore_item", "add_task", "send_email"].map((name) => ({ name, input: { event_id: "e1", draft_id: "d1", text: "x" } })),
-      },
-      { text: "Nothing else was allowed." },
-    ],
+  const update = { name: "update_account", input: { name: "Acme", next_step: "Send the deck" } };
+  const acting = await tryJob(
+    said,
+    plan({ ...request, reason: "He is preparing for Friday's call.", objective: "A next step he can act on before the renewal.", background: "Acme asked for a deck last week." }, { expected_output: "The new next step." }),
+    [{ tools: [update] }, { text: "Updated." }],
   );
-  assert(drafting.goalTools[0]!.includes("draft_new_email"), "the goal has the drafting tool named for it");
-  assert(toolCalls.length === ranBefore, `none of the others ran (${toolCalls.slice(ranBefore).map((call) => call.name).join(",")})`);
-  assert(/only given draft_new_email/.test(drafting.goalInputs.at(-1)!), "and the refusal says what the task was given");
-  passed.push("permission to draft never reaches the calendar, another draft tool, a sequence, a task or a send");
-
-  // ---- fixed capabilities and single tools ----
-  const fixed = async (agent: string, capability: string, allow?: unknown, input: Record<string, unknown> = {}) =>
-    (await tryJob(said, { title: "Fixed", ...request, tasks: [{ key: "edit", agent, capability, input, ...(allow ? { allow } : {}) }] })).answer;
-  const words = "update its next step";
-  assert(/changes something. Give it in allow/.test(await fixed("sales", "update_account", undefined, { name: "Acme" })), "a changing tool needs itself in allow");
-  assert(/can't be given "add_account"/.test(await fixed("sales", "update_account", [{ action: "add_account", his_words: words }], { name: "Acme" })), "and nothing but itself");
-  assert(/changes something. Give it in allow/.test(await fixed("operations", "track_bill_with_reminder", undefined, {})), "so does a fixed workflow");
-  for (const [agent, name] of [["calendar", "delete_calendar_event"], ["calendar", "book_meeting"], ["email", "send_email"], ["operations", "delete_task"], ["sales", "remove_account"], ["knowledge", "forget_memory"]] as const) {
-    assert(/can't be done through an agent/.test(await fixed(agent, name, [{ action: name, his_words: words }])), `${name} is never a delegated step`);
+  assert(["account_status", "update_account", "add_account", "add_sales_fact", "ignore_item"].every((name) => acting.goalTools[0]!.includes(name)) && !acting.goalTools[0]!.includes("send_email"),
+    `the agent has all of its own tools and nobody else's (${acting.goalTools[0]?.join(",")})`);
+  assert(acting.ran.some((call) => call.name === "update_account"), "and makes the change its task needs without asking Aadi");
+  const told = acting.goalInputs[0]!;
+  for (const part of [said, "preparing for Friday's call", "act on before the renewal", "asked for a deck last week", "The new next step."]) {
+    assert(told.includes(part), `the agent is told: ${part}`);
   }
-  passed.push("fixed capabilities: only itself, only when named; sending, booking, cancelling and deleting stay with Aadi");
+  passed.push("delegation needs his own words; the agent then works with all its own tools and knows his message, the reason, the aim and what Aadi knows");
+
+  // ---- what an agent does on his message, and what stays with him ----
+  const remember = "Have the Knowledge agent remember that Acme renews in March.";
+  const saving = await tryJob(remember, { title: "Memory", owner_request: remember, tasks: [{ key: "save", agent: "knowledge", capability: "goal", goal: "Remember it." }] },
+    [{ tools: [{ name: "save_memory", input: { text: "Acme renews in March", category: "deal" } }] }, { text: "Saved." }]);
+  const saved = saving.ran.find((call) => call.name === "save_memory");
+  assert(saved?.forOwner === true && saved.ownTurn === false, `it acts for him, never as his own chat turn (${JSON.stringify(saved)})`);
+  assert(onOwnMessage({ ownTurn: false, forOwner: true, confirmation: { chatId: 1 } }) && !onOwnMessage({ forOwner: true }) && !onOwnMessage({ confirmation: { chatId: 1 } }), "memory tools open to it, and to nothing without his live message");
+  assert(/only from Vishnu's own message/.test(await tools.prepare_build!.handler({ request: "x" }, { iteration: 1, calledTools: [] }) as string), "a build is prepared only on his message");
+  passed.push("memory and build tools work for an agent on his live message; sends stay on his tap (ownTurn is never set)");
+
+  // ---- the identical change is made once per job ----
+  const twice = await tryJob(said, {
+    title: "Acme twice", ...request,
+    tasks: [
+      { key: "first", agent: "sales", capability: "goal", goal: "Update Acme." },
+      { key: "second", agent: "sales", capability: "goal", goal: "Check that Acme is up to date.", depends_on: ["first"] },
+    ],
+  }, [{ tools: [update] }, { text: "Updated." }, { tools: [update] }, { text: "Up to date." }]);
+  assert(twice.ran.filter((call) => call.name === "update_account").length === 1, "two agents of one job don't make the same change twice");
+  assert(twice.goalInputs.at(-1)!.includes("already done in this job"), "and the second is told it was done");
+  passed.push("the identical change is made once per job, whichever agent asks");
+
+  // ---- no changes: the whole job, and Aadi's own turn ----
+  const quiet = "Have the Sales agent review Acme. Do not modify anything.";
+  const nudge = { name: "add_task", input: { text: "Call Acme", tag: "work" } };
+  const locked = await tryJob(quiet, plan({ ...request, no_changes: "everything" }), [{ tools: [update, { name: "ignore_item", input: { query: "Acme" } }] }, { text: "Its next step is out of date." }], [nudge]);
+  assert(locked.goalTools[0]!.includes("account_status") && locked.goalTools[0]!.every((name) => onlyReads(name) || ["request_input", "report_result"].includes(name)),
+    `only reading tools are offered (${locked.goalTools[0]?.join(",")})`);
+  assert(locked.ran.length === 0 && /asked for nothing to be changed/.test(locked.goalInputs.at(-1)!), `and a change is refused when tried anyway (${locked.ran.map((call) => call.name).join(",")})`);
+  const agentsOnly = await tryJob(quiet, plan({ ...request, no_changes: "agents" }), [], [nudge]);
+  assert(agentsOnly.ran.map((call) => call.name).join(",") === "add_task", "\"agents\" holds the job only: what he asked Aadi itself for is still done");
+  const unclear = await tryJob(quiet, plan({ ...request, no_changes: true }), [], [nudge]);
+  assert(unclear.ran.length === 0, "anything unclear counts as everything");
+  const fixed = await tryJob(quiet, { title: "Fixed", ...request, no_changes: "agents", tasks: [{ key: "edit", agent: "sales", capability: "update_account", input: { name: "Acme" } }] });
+  assert(fixed.ran.length === 0 && /can change something, and Vishnu asked for no changes/.test(fixed.answer), `a fixed change isn't planned at all (${fixed.answer.slice(0, 120)})`);
+  assert(autoCaptureSkip("Acme renews in March", { ownMessage: true, memoryWriteRan: false, noChanges: true }) === "no_changes", "and nothing is saved from the message on the side");
+  passed.push("no_changes: only reads are offered and run, in the job and, for \"everything\", in Aadi's own turn");
 
   assert(isFromOwnerMessage("“have the SALES agent review Acme”", said), "case, quotes and punctuation don't matter");
   assert(!isFromOwnerMessage("Sales agent update", said), "words from different places are not a passage");
@@ -523,16 +535,43 @@ async function tryJob(text: string, input: unknown, goalSteps: Array<Parameters<
   assert(isFromOwnerMessage("एजेंट से कहो", "एजेंट से कहो कि Acme देखे"), "any language");
 }
 
-// ---- the limit holds in nested work, after a pause and after a restart ----
+// ---- a scheduled email changes only with his word for that one ----
 {
-  const seen: Array<{ run: string; mayDraft: boolean; mayDelete: boolean; inForce: string }> = [];
-  const note = (run: string) =>
-    seen.push({
-      run,
-      mayDraft: taskMayRun("draft_new_email", "draft"),
-      mayDelete: taskMayRun("delete_calendar_event", "external"),
-      inForce: [...(currentTaskScope()?.actions ?? ["no scope"])].join(","),
-    });
+  const schedule = (name: string) => createScheduledSend({
+    key: `test:${name}`, sendAt: "2099-01-05T04:30:00.000Z", itemText: `Send email to ${name}`, tag: "work",
+    request: JSON.stringify({ kind: "email", to: [{ query: name, mailbox: { name, email: `${name}@acme.example` } }], cc: [], account: "work", instruction: "hello", sendAt: "2099-01-05T04:30:00.000Z" }),
+    confirmChat: 7, confirmMessage: 1,
+  })!;
+  const priya = schedule("priya");
+  const rahul = schedule("rahul");
+  const confirm = { confirmation: confirmation(), userText: "cancel it" };
+  assert(/has not authorized this task/.test(cancelScheduledSendFromTool("priya", { ...confirm, scheduledChanges: [] })), "a job's step can't cancel one on its own");
+  assert(/has not authorized this task/.test(cancelScheduledSendFromTool("", { ...confirm, scheduledChanges: [priya.id] }, true)), "nor all of them with his word for one");
+  for (const name of ["complete_task", "delete_task"]) {
+    const answer = await tools[name]!.handler({ id: priya.task_id }, { iteration: 1, calledTools: [], scheduledChanges: [rahul.id] }) as string;
+    assert(/has not authorized this task/.test(answer) && getTask(priya.task_id)?.status === "open", `${name} can't stop it by closing its task`);
+  }
+  assert(getScheduledSend(priya.id)?.status === "scheduled" && getScheduledSend(rahul.id)?.status === "scheduled", "both still go out");
+
+  const said = "Have the Email agent cancel the scheduled email to Priya.";
+  const plan = (scheduled: unknown) => ({ title: "Cancel", owner_request: said, scheduled_changes: scheduled, tasks: [{ key: "mail", agent: "email", capability: "goal", goal: "Cancel it." }] });
+  const notHis = await tryJob(said, plan([{ scheduled_id: priya.id, his_words: "cancel everything" }]));
+  assert(notHis.goalTools.length === 0 && /aren't in Vishnu's current message/.test(notHis.answer), `words he didn't say authorize nothing (${notHis.answer.slice(0, 120)})`);
+  const unknown = await tryJob(said, plan([{ scheduled_id: 99_999, his_words: said }]));
+  assert(unknown.goalTools.length === 0 && /no scheduled email #99999/.test(unknown.answer), "nor does an email that isn't there");
+  const given = await tryJob(said, plan([{ scheduled_id: priya.id, his_words: said }]), [{ tools: [{ name: "cancel_scheduled_send", input: { target: "Priya" } }] }, { text: "Cancelled." }]);
+  assert(given.ran.find((call) => call.name === "cancel_scheduled_send")?.scheduled?.join(",") === String(priya.id) && given.prompts[0]!.includes(`#${priya.id}`),
+    "his word for that one reaches the tool, for that one only");
+  assert(/^Cancelled/.test(cancelScheduledSendFromTool("priya", { ...confirm, scheduledChanges: [priya.id] })) && getScheduledSend(rahul.id)?.status === "scheduled", "and it is cancelled, the other one is not");
+  assert(/^Cancelled/.test(cancelScheduledSendFromTool("rahul", confirm)), "his own chat turn needs no such list");
+}
+passed.push("a scheduled email is changed or cancelled by an agent only with his words for that exact one");
+
+// ---- no changes holds in nested work, after a pause and after a restart ----
+{
+  const locked = { noChanges: true, scheduledChanges: [] };
+  const seen: string[] = [];
+  const note = (run: string) => seen.push(`${run}:${currentTaskRules()?.noChanges === true ? "reads" : "free"}`);
   registerSpecialist({
     id: "scopelab",
     name: "Scope Lab",
@@ -545,92 +584,90 @@ async function tryJob(text: string, input: unknown, goalSteps: Array<Parameters<
       {
         name: "look", description: "Reads.", kind: "workflow", effect: "read", retry: "safe", usesLlm: false,
         inputSchema: { type: "object", properties: {} },
-        handler: async () => {
-          note("read step");
-          return { text: "read" };
-        },
-      },
-      {
-        name: "change", description: "Pauses, then changes.", kind: "workflow", effect: "write", retry: "safe", usesLlm: false,
-        inputSchema: { type: "object", properties: {} },
         handler: async (_input, ctx) => {
           note(ctx.resume ? "after his answer" : "first run");
           let refused = false;
           try {
-            ctx.checkpoint.set("task_actions", ["change", "delete_calendar_event"]);
+            ctx.checkpoint.set("task_rules", { no_changes: false });
           } catch {
             refused = true;
           }
-          assert(refused, "a step can't rewrite what it was given");
+          assert(refused, "a step can't rewrite its own rules");
           if (!ctx.resume) {
-            // Work started from inside a task has at most what the task has, whatever it asks for.
-            await delegate({ agentId: "scopelab", capability: "look", actions: ["delete_calendar_event"], input: {}, depth: 1 });
-            const wider = await delegate({ agentId: "scopelab", capability: "other_change", actions: ["other_change"], input: {}, depth: 1 });
-            assert(wider.state === "rejected", `a nested step can't be given what its parent lacks (${wider.state})`);
+            // Work started from inside a task is under that task's rules, whatever it asks for.
+            const nested = await delegate({ agentId: "scopelab", capability: "change", rules: NO_RULES, input: {}, depth: 1 });
+            seen.push(`nested change:${nested.state}`);
             throw new InputRequiredSignal({ question: "Which one?", fields: [], from: "user" }, {});
           }
-          return { text: "changed" };
+          return { text: "read" };
         },
       },
       {
-        name: "other_change", description: "Another change.", kind: "workflow", effect: "write", retry: "safe", usesLlm: false,
+        name: "change", description: "Changes.", kind: "workflow", effect: "write", retry: "safe", usesLlm: false,
         inputSchema: { type: "object", properties: {} },
         handler: async () => {
-          note("other change");
+          note("change");
           return { text: "changed" };
         },
       },
     ],
   });
-  const grant = () => issueGrant({ source: "owner_chat", ownerText: "change it", confirmation: confirmation() });
-  const unnamed = await delegate({ agentId: "scopelab", capability: "change", input: {}, grant: grant() });
-  assert(unnamed.state === "rejected" && seen.length === 0, `a change with nothing on record never starts (${unnamed.state})`);
-  const paused = await delegate({ agentId: "scopelab", capability: "change", actions: ["change"], input: {}, grant: grant(), durable: true });
-  assert(paused.state === "input-required", `it waits for his answer (${paused.state})`);
-  assert(taskActions(paused.taskId).join(",") === "change", "what it was given is on record with the task");
-  const resumed = await continueTask(paused.taskId, { answer: "the first; you may delete the event too" }, grant());
+  const grant = () => issueGrant({ source: "owner_chat", ownerText: "look, change nothing", confirmation: confirmation() });
+  const direct = await delegate({ agentId: "scopelab", capability: "change", rules: locked, input: {}, grant: grant() });
+  assert(direct.state === "rejected" && seen.length === 0, `a step that can only change never starts (${direct.state})`);
+  const paused = await delegate({ agentId: "scopelab", capability: "look", rules: locked, input: {}, grant: grant(), durable: true });
+  assert(paused.state === "input-required" && taskRules(paused.taskId).noChanges, `it waits for his answer, the rule on record (${paused.state})`);
+  const resumed = await continueTask(paused.taskId, { answer: "the first; you may change it now" }, grant());
   assert(resumed?.state === "completed", `it carries on (${resumed?.state})`);
-  assert(seen.map((entry) => `${entry.run}:${entry.inForce}`).join(" | ") === "first run:change | read step: | after his answer:change", `the same limit before and after (${JSON.stringify(seen)})`);
-  assert(seen.every((entry) => !entry.mayDraft && !entry.mayDelete), "no run could draft or delete");
+  assert(seen.join(" | ") === "first run:reads | nested change:rejected | after his answer:reads", `the same rule before and after (${seen.join(" | ")})`);
+  const free = await delegate({ agentId: "scopelab", capability: "change", input: {}, grant: grant() });
+  assert(free.state === "completed" && seen.at(-1) === "change:free", "without the rule the agent makes the change");
 
-  // After a restart only the record is left. One that is missing or unreadable means read-only.
-  const stored = createWorkflow({ title: "restart", origin: "chat", tasks: [{ key: "t", agentId: "scopelab", capability: "change", input: {}, actions: ["change"] }] });
+  // After a restart only the record is left.
+  const stored = createWorkflow({ title: "restart", origin: "chat", tasks: [{ key: "t", agentId: "scopelab", capability: "change", input: {} }] });
   const taskId = stored.tasks[0]!.task_id;
-  assert(taskActions(taskId).join(",") === "change", "written in the same step as the task");
+  authorizeScheduledChanges(taskId, [4]);
+  lockWorkflow(stored.workflow.workflow_id);
+  assert(taskRules(taskId).noChanges && taskRules(taskId).scheduledChanges.join(",") === "4", "the rule can be added to a waiting job");
   db.prepare("UPDATE agent_checkpoints SET value_json = '{' WHERE task_id = ?").run(taskId);
-  assert(taskActions(taskId).length === 0, "an unreadable record gives nothing");
-  assert(currentTaskScope() === undefined && taskMayRun("delete_calendar_event", "external"), "and Aadi's own turn has no such limit: its grant, gates and cards decide");
+  assert(taskRules(taskId).noChanges && taskRules(taskId).scheduledChanges.length === 0, "a record that can't be read means no changes");
+  assert(jobBrief(taskId) === undefined && currentTaskRules() === undefined, "and Aadi's own turn has no such rule unless he gives it");
 }
-passed.push("the limit is stored with the task and holds in nested work, after his answer and without a readable record");
+passed.push("no_changes is stored with the task and holds in nested work, after his answer and without a readable record");
 
-// ---- a goal is told only about tools it has ----
+// ---- findings reach Aadi and the next agent whole ----
+{
+  const long = `Start. ${"A finding that matters. ".repeat(400)}End.`;
+  const whole = toAgentResult({ state: "completed", text: long, output: { summary: long, data: { detail: long } } });
+  assert(whole.summary === long && whole.data?.detail === long, "an agent's conclusions and data are not cut");
+  const raw = toAgentResult({ state: "completed", text: "x".repeat(30_000) });
+  assert(/6000 more characters are not shown/.test(raw.summary ?? ""), "a raw result too long to pass on says how much is missing");
+}
+passed.push("findings pass between agents uncut");
+
+// ---- an agent is told only about tools it has ----
 for (const agent of localSpecialists()) {
   if (agent.definition.noGoal) {
     continue;
   }
   const known = new Set(allToolOwnership().map((entry) => entry.tool));
-  const reads = agent.toolNames().filter((name) => onlyReads(name));
-  for (const given of [[], ...agent.goalActions().map((name) => [name])]) {
-    const available = [...reads, ...given];
-    const prompt = await agent.prompt(available);
-    const absent = [...new Set(prompt.match(/\b[a-z]+(?:_[a-z0-9]+)+\b/g) ?? [])].filter((name) => known.has(name) && !available.includes(name));
-    assert(absent.length === 0, `${agent.definition.id} with [${given.join(",")}] is told about tools it lacks: ${absent.join(", ")}`);
-    assert(!prompt.includes("[with:"), `${agent.definition.id}: conditions are not shown`);
-  }
-  assert(agent.goalActions().every((name) => delegableAction(name)), `${agent.definition.id}: only delegable actions can be given to a goal`);
+  const prompt = await agent.prompt();
+  const absent = [...new Set(prompt.match(/\b[a-z]+(?:_[a-z0-9]+)+\b/g) ?? [])].filter((name) => known.has(name) && !agent.toolNames().includes(name));
+  assert(absent.length === 0, `${agent.definition.id} is told about tools it lacks: ${absent.join(", ")}`);
 }
-passed.push("specialist prompts name only the tools the task has");
+passed.push("specialist prompts name only the agent's own tools");
 
-// ---- a file read for a task is not saved ----
+// ---- a file read for a task is saved only when the task needs it ----
 {
   const bytes = buildSpreadsheetBuffer({ Fees: [["Item", "Amount"], ["Setup", 4200]] });
   const before = listDocuments(50).length;
   const read = JSON.parse(await readFileOnce({ bytes, fileName: "fees.xlsx", question: "What is the setup fee?" })) as { saved?: boolean; text?: string; document_id?: unknown };
   assert(/4200/.test(read.text ?? "") && read.saved === false && read.document_id === undefined, `the text comes back, with no document id (${JSON.stringify(read)})`);
   assert(listDocuments(50).length === before, "and nothing is added to his documents");
-  assert(onlyReads("read_attachment") && onlyReads("read_drive_file"), "so both file readers are offered to a read-only goal");
+  assert(readsOnce({ delegated: true }, {}) && !readsOnce({ delegated: true }, { keep: true }) && !readsOnce({}, {}), "a step saves the file only with keep; Aadi's own read saves it as before");
+  assert(readsOnce({ delegated: true, noChanges: true }, { keep: true }) && readsOnce({ noChanges: true }, {}), "and nothing is saved when he asked for no changes");
 }
-passed.push("attachments and Drive files are read for a task without saving a copy");
+passed.push("attachments and Drive files are read for a task without a copy, unless the task needs one");
 
 // ---- depth, call cap, spend, time, concurrency ----
 setGoalLimitsForTests({ ...limits, maxDepth: 1 });

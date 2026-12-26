@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { db } from "../db.js";
+import type { JobBrief } from "./job_brief.js";
+import { NO_RULES, type TaskRules } from "./task_scope.js";
 import {
   isTerminal,
   type AgentTaskResult,
@@ -292,8 +294,10 @@ export interface NewTask {
   budgetUsd?: number;
   /** Continue an existing agent conversation instead of opening a new one. */
   contextId?: string;
-  /** What the task may change, by exact name (task_scope.ts). None: it can only read. */
-  actions?: readonly string[];
+  /** What Vishnu fixed for the job (task_scope.ts). Omitted: nothing. */
+  rules?: TaskRules;
+  /** For a goal of a job he asked for: what the agent is told besides its own goal (job_brief.ts). */
+  brief?: JobBrief;
 }
 
 export interface CreatedWorkflow {
@@ -396,7 +400,10 @@ export function createWorkflow(input: {
          VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(context_id) DO UPDATE SET updated_at = excluded.updated_at`,
       ).run(contextId, task.agentId, workflowId, at, at);
-      setCheckpoint(taskId, TASK_ACTIONS, task.actions ?? []);
+      saveTaskRules(taskId, task.rules ?? NO_RULES);
+      if (task.brief) {
+        setCheckpoint(taskId, JOB_BRIEF, task.brief);
+      }
       recordEvent(taskId, null, "submitted", "created");
     }
     for (const task of input.tasks) {
@@ -916,13 +923,58 @@ export function setCheckpoint(taskId: string, name: string, value: unknown): voi
   ).run(taskId, name, JSON.stringify(value ?? null), nowIso());
 }
 
-/** Written once, with the task. An agent can't write it (engine.ts buildEnv). */
-export const TASK_ACTIONS = "task_actions";
+const TASK_RULES = "task_rules";
+const JOB_BRIEF = "job_brief";
+/** Written by code, with the task or on his later word. An agent can't write them (engine.ts buildEnv). */
+export const RESERVED_CHECKPOINTS: ReadonlySet<string> = new Set([TASK_RULES, JOB_BRIEF]);
 
-/** What a task was given to change when it was planned. Anything missing or unreadable is nothing. */
-export function taskActions(taskId: string): string[] {
-  const stored = getCheckpoint<unknown>(taskId, TASK_ACTIONS);
-  return Array.isArray(stored) ? stored.filter((name): name is string => typeof name === "string") : [];
+function saveTaskRules(taskId: string, rules: TaskRules): void {
+  setCheckpoint(taskId, TASK_RULES, { no_changes: rules.noChanges, scheduled_changes: rules.scheduledChanges });
+}
+
+/** What he fixed for the task's job. None on record (a task older than this) is no limit; one
+ *  that can't be read is taken as "no changes". */
+export function taskRules(taskId: string): TaskRules {
+  const row = db
+    .prepare(`SELECT value_json FROM agent_checkpoints WHERE task_id = ? AND name = ?`)
+    .get(taskId, TASK_RULES) as { value_json: string } | undefined;
+  if (!row) {
+    return NO_RULES;
+  }
+  const stored = getCheckpoint<{ no_changes?: unknown; scheduled_changes?: unknown }>(taskId, TASK_RULES);
+  return {
+    noChanges: stored?.no_changes !== false,
+    scheduledChanges: Array.isArray(stored?.scheduled_changes)
+      ? stored.scheduled_changes.filter((id): id is number => Number.isSafeInteger(id))
+      : [],
+  };
+}
+
+/** He asked for no changes: from now on every step of the job only reads. Never undone. */
+export function lockWorkflow(workflowId: string): void {
+  for (const task of listWorkflowTasks(workflowId)) {
+    saveTaskRules(task.task_id, { ...taskRules(task.task_id), noChanges: true });
+  }
+}
+
+/** Scheduled emails he authorized a waiting task to change, added to those it has. */
+export function authorizeScheduledChanges(taskId: string, ids: readonly number[]): void {
+  const rules = taskRules(taskId);
+  saveTaskRules(taskId, { ...rules, scheduledChanges: [...new Set([...rules.scheduledChanges, ...ids])] });
+}
+
+/** What Aadi told the agent about the job. Undefined for a task that isn't part of one. */
+export function jobBrief(taskId: string): JobBrief | undefined {
+  const stored = getCheckpoint<JobBrief>(taskId, JOB_BRIEF);
+  return stored && typeof stored.request === "string" ? stored : undefined;
+}
+
+/** The tool calls a task made, oldest first, as their own records hold them. */
+export function toolCallsOf(taskId: string): Array<{ tool: string; state: TaskState; preview: string }> {
+  const rows = db
+    .prepare(`SELECT * FROM agent_tasks WHERE parent_task_id = ? AND inline = 1 ORDER BY rowid`)
+    .all(taskId) as TaskRecord[];
+  return rows.map((row) => ({ tool: row.capability, state: row.state, preview: parseTaskResult(row)?.text ?? "" }));
 }
 
 export function getCheckpoint<T = unknown>(taskId: string, name: string): T | undefined {

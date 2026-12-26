@@ -106,16 +106,24 @@ export interface ToolTurn {
   /** Set only by the agent loop on the model's own tool calls. The command-guarantee
    *  fallback, workflows and other code paths never set it. */
   modelCalled?: boolean;
-  /** Set only by dispatch: the call is made inside a delegated task. A file read there keeps
-   *  nothing, and a draft there can't change an email that is already scheduled. */
+  /** Set only by dispatch: the call is made inside a job's step. A file read there is kept
+   *  only when the step asks for that. */
   delegated?: boolean;
+  /** Set only by dispatch: one of Aadi's own agents, on his own live message. It stands in for
+   *  ownTurn where his message is what counts (memories, a build card), never for a send. */
+  forOwner?: boolean;
+  /** Set only by dispatch: he asked for nothing to be changed, so only reads run. */
+  noChanges?: boolean;
+  /** Set only by dispatch, inside a job's step: the scheduled emails, by id, he authorized the
+   *  job to change. Undefined on any other turn. */
+  scheduledChanges?: readonly number[];
   /** Telegram context for the current user message (react only). */
   ctx?: { react: (emoji: string) => Promise<unknown> };
 }
 
 export interface RegisteredTool {
   definition: Extract<LlmTool, { type: "function" }>;
-  /** How a delegated task is offered it, when it works differently there (ToolTurn.delegated). */
+  /** How a job's step is offered it, when it works differently there (ToolTurn.delegated). */
   taskDefinition?: Extract<LlmTool, { type: "function" }>;
   handler: (input: unknown, turn: ToolTurn) => string | Promise<string>;
 }

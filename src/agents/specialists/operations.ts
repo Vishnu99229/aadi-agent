@@ -27,12 +27,12 @@ export const operationsAgent: SpecialistDefinition = {
     { name: "list_bills", effect: "read", retry: "safe" },
     { name: "add_task", effect: "write", retry: "never" },
     { name: "complete_task", effect: "write", retry: "never" },
-    { name: "delete_task", effect: "write", retry: "never", aadiOnly: true },
+    { name: "delete_task", effect: "write", retry: "never" },
     { name: "set_reminder", effect: "write", retry: "never" },
-    { name: "cancel_reminder", effect: "write", retry: "never", aadiOnly: true },
+    { name: "cancel_reminder", effect: "write", retry: "never" },
     { name: "move_reminder", effect: "write", retry: "never" },
     { name: "add_date", effect: "write", retry: "never" },
-    { name: "remove_date", effect: "write", retry: "never", aadiOnly: true },
+    { name: "remove_date", effect: "write", retry: "never" },
     { name: "mark_bill_paid", effect: "write", retry: "never" },
     { name: "ignore_bill", effect: "write", retry: "never" },
   ],
@@ -52,7 +52,6 @@ export const operationsAgent: SpecialistDefinition = {
       effect: "write",
       retry: "never",
       usesLlm: false,
-      uses: ["set_reminder"],
       inputSchema: {
         type: "object",
         properties: {

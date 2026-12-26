@@ -53,7 +53,7 @@ import { noteEmailNotice, oneLine, recordEmailOutcome, scheduleLineKind, schedul
 import { receiptText, textWithReceipt, wholeSpan, type ComposedText, type ExecutionRef } from "./provenance.js";
 import { editPresented, present } from "./receipt_delivery.js";
 import { NOT_SHOWN_TO_HIM, toolOutcome } from "./receipt.js";
-import { applyToSchedule, getPendingAction, savePendingAction, scheduledEmailCopy, scheduleSyncNotice } from "./action_context.js";
+import { applyToSchedule, getPendingAction, savePendingAction, scheduledEmailCopy, scheduleSyncNotice, unauthorizedScheduleChange } from "./action_context.js";
 import { addressIn } from "./command_logic.js";
 
 const TYPED_ADDRESS = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
@@ -452,7 +452,7 @@ function matchesTarget(row: ScheduledSendRecord, words: readonly string[]): bool
 /** Cancels a scheduled send the model read he means: by target, or every one with `all`. */
 export function cancelScheduledSendFromTool(
   target: string,
-  turn: Pick<ToolTurn, "confirmation" | "userText">,
+  turn: Pick<ToolTurn, "confirmation" | "userText" | "scheduledChanges">,
   all = false,
 ): string {
   allowOwnerChatCancelScheduledSend(turn.confirmation);
@@ -477,6 +477,8 @@ export function cancelScheduledSendFromTool(
   if (matched.length > 1 && !everything) {
     return toolOutcome("refused", `Nothing cancelled yet: "${target}" matches more than one. Ask Vishnu which:\n${listOpen(matched)}`);
   }
+  const unauthorized = unauthorizedScheduleChange(matched, turn);
+  if (unauthorized) return toolOutcome("refused", `Nothing cancelled: ${unauthorized}`);
   const cancelled: ScheduledSendRecord[] = [];
   const missed = inProgress.map(scheduleResultLine);
   for (const row of matched) {
@@ -512,7 +514,7 @@ export function cancelScheduledSendFromTool(
  */
 export async function editScheduledSendFromTool(
   input: ScheduledEditInput,
-  turn: Pick<ToolTurn, "confirmation" | "userText">,
+  turn: Pick<ToolTurn, "confirmation" | "userText" | "scheduledChanges">,
 ): Promise<string> {
   const effects: ScheduledEditEffects = {};
   const result = await runScheduledEdit(input, turn, effects);
@@ -543,7 +545,7 @@ async function showHeldTime(id: number): Promise<void> {
 
 async function runScheduledEdit(
   input: ScheduledEditInput,
-  turn: Pick<ToolTurn, "confirmation" | "userText">,
+  turn: Pick<ToolTurn, "confirmation" | "userText" | "scheduledChanges">,
   effects: ScheduledEditEffects,
 ): Promise<string> {
   const first = editScheduledSend(input, turn, effects);
@@ -579,7 +581,7 @@ interface ScheduledEditInput {
 /** The edit itself, or the thread it must read first when the greeting check needs names. */
 function editScheduledSend(
   input: ScheduledEditInput,
-  turn: Pick<ToolTurn, "confirmation" | "userText">,
+  turn: Pick<ToolTurn, "confirmation" | "userText" | "scheduledChanges">,
   effects: ScheduledEditEffects,
   threadNames?: Map<string, string[]>,
 ): string | { account: CommandRequest["account"]; threadId: string } {
@@ -613,6 +615,8 @@ function editScheduledSend(
     return toolOutcome("refused", `Nothing changed yet: "${input.target}" matches more than one. Ask Vishnu which:\n${list(matched)}`);
   }
   const row = matched[0]!;
+  const unauthorized = unauthorizedScheduleChange([row], turn);
+  if (unauthorized) return toolOutcome("refused", `Nothing changed: ${unauthorized}`);
   const request = requestOf(row) as CommandRequest & { draftId?: string };
   const emails = (slots: readonly RecipientSlot[] | undefined) => (slots ?? []).flatMap((slot) => slot.mailbox?.email ? [slot.mailbox.email.toLowerCase()] : []);
   const same = (left: readonly string[], right: readonly string[]) => [...left].sort().join(",") === [...right].sort().join(",");

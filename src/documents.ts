@@ -201,7 +201,16 @@ async function extractFileText(
 /** As much of a file's text as one read hands over (the same as read_document). */
 const READ_ONCE_CHARS = 12_000;
 
-/** One read of a file's text that keeps nothing, as the tool result a delegated task gets. */
+/**
+ * Whether a file read hands over the text without saving the file: in a job's step unless the
+ * step asks to keep it, and always when he asked for nothing to be changed.
+ */
+export function readsOnce(turn: { delegated?: boolean; noChanges?: boolean } | undefined, input: unknown): boolean {
+  const keep = (input as { keep?: unknown } | null | undefined)?.keep === true;
+  return turn?.noChanges === true || (turn?.delegated === true && !keep);
+}
+
+/** One read of a file's text that keeps nothing, as a job's step gets it. */
 export function readOnceResult(params: {
   fileName: string;
   text: string;
@@ -223,7 +232,7 @@ export function readOnceResult(params: {
 }
 
 /**
- * Reads a file for a delegated task: the same extraction as ingestDocumentBytes, but its text
+ * Reads a file without saving it (readsOnce): the same extraction as ingestDocumentBytes, but its text
  * goes back in the result and nothing is kept. No document row, recent-upload entry, review
  * or summary is made, so there is no document id to read again.
  */

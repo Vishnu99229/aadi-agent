@@ -5,7 +5,7 @@ import { earlierCalls, NO_EARLIER_CALLS, recordableArguments, type EarlierCalls 
 import { resolveAgentModel, resolveJobModel, type ReasoningTier, type ResolvedAgentModel } from "./models/agent_models.js";
 import type { LocalAgentModel } from "./models/local_agent_models.js";
 import { completeOnLocalModel, LocalModelUnavailable } from "./local_agent_backend.js";
-import { historyForSpecialist, type ContextMeasure } from "./agents/context.js";
+import type { ContextMeasure } from "./agents/context.js";
 import { withoutStoredCodes } from "./reply_context.js";
 import { readFile } from "node:fs/promises";
 import { JOB, noModelMessage } from "./model_settings.js";
@@ -48,7 +48,8 @@ import {
 } from "./agents/dispatch.js";
 import { specialistFor } from "./agents/index.js";
 import { onlyReads, toolOwnership } from "./agents/registry.js";
-import { notGivenMessage } from "./agents/task_scope.js";
+import { conversationWindow, MEMORY_SEARCH_FAILED, type SharedContext } from "./agents/job_brief.js";
+import { currentTaskRules, NO_CHANGES_MESSAGE } from "./agents/task_scope.js";
 import { AgentTaskError } from "./agents/types.js";
 import type { ReactionSession } from "./contextual_react.js";
 import { legacyToolStatus, toolSucceeded, type ToolReceipt, type ToolStatus } from "./receipt.js";
@@ -148,7 +149,7 @@ const SEND_ON_COMMAND_NOTE =
 function standingInstructions(agent: ReturnType<typeof specialistFor>): string {
   return [
     "Report a delivery as new only after a send succeeded in this turn. When a mail lookup shows an earlier delivery, answer about that message and its date.",
-    // Aadi's alone: an agent's loop is only ever a delegated task, which has none of these tools.
+    // Aadi's alone: in an agent's task the same tools leave a card for his tap (prompts/agents/email.md).
     config.sendOnCommandEnabled && !agent
       ? SEND_ON_COMMAND_NOTE
       : "",
@@ -197,6 +198,9 @@ export interface MetaToolResult {
 export interface MetaTool {
   definition: Extract<LlmTool, { type: "function" }>;
   handler: (input: unknown, turn: ToolTurn) => Promise<MetaToolResult> | MetaToolResult;
+  /** Whether a call says he wants nothing changed, by the turn itself too: the turn then only
+   *  reads, from the calls made together with this one on, whatever becomes of the call. */
+  locksTurn?: (input: unknown) => boolean;
 }
 
 /** Filled in by runAgent so the caller can see what the turn did and cost. */
@@ -222,6 +226,8 @@ export interface RunReport {
   firstModelMs?: number;
   /** Tool calls the dispatcher refused for lack of authorization. */
   authRefused?: number;
+  /** He asked for nothing to be changed, by the turn itself too (MetaTool.locksTurn). */
+  noChanges?: boolean;
   /** Time spent queued in the global scheduler (model and tool slots). */
   queueMs?: number;
   /** Tool calls answered from the shared result cache. */
@@ -261,9 +267,9 @@ export interface DelegationContext {
   budgetUsd?: number;
   /** Shared by every goal loop of the workflow: calls, spend and time. */
   meter?: { reserve(): string | undefined; add(costUsd: number): void };
-  /** What the task may change, by exact tool name. None: the loop is offered, and the
-   *  dispatcher runs, only tools that read. */
-  actions?: readonly string[];
+  /** The conversation and memories every agent of the job reads. Without it (a goal nobody
+   *  asked for in the chat), the loop has the task and what it can find itself. */
+  shared?: SharedContext;
 }
 
 function sendIntentContext(confirmation: SendConfirmation | undefined): string {
@@ -895,41 +901,34 @@ async function runAgentLoop(
   const defaults = defaultToolNames(config.sendOnCommandEnabled);
   const fullScope: readonly string[] | undefined =
     options.toolNames ?? (specialist ? defaults.filter((name) => specialist.toolNames().includes(name)) : undefined);
-  // A delegated task is offered the tools that read and the exact actions it was given, and
-  // the dispatcher refuses any other (turnContext.allowed): the limit is code's, not the model's.
-  const given = options.delegation ? new Set(options.delegation.actions) : undefined;
-  const ownScope = given ? (fullScope ?? defaults).filter((name) => onlyReads(name) || given.has(name)) : fullScope;
-  const basePrompt = specialist ? await specialist.prompt(ownScope) : await readAadiPrompt();
+  // An agent has all its tools. In a job he asked not to change anything, only those that read:
+  // the dispatcher refuses the others there anyway (task_scope.ts).
+  const readOnly = options.delegation !== undefined && currentTaskRules()?.noChanges === true;
+  const ownScope = readOnly ? (fullScope ?? defaults).filter(onlyReads) : fullScope;
+  const basePrompt = specialist ? await specialist.prompt() : await readAadiPrompt();
   // An agent that can't open an uploaded document isn't told which ones there are.
   const recentUpload = !specialist || ownScope?.includes("read_document") ? recentUploadLine() : null;
   // Read before this turn is saved, so the recent turns are the ones before his message;
   // the query embedding overlaps loading history and never fails the turn. Only the active
   // conversation steers the search: nothing from before the history boundary.
-  const memoriesPending = memoryContextBlock(
+  const shared = options.delegation?.shared;
+  const memoriesPending = shared ? Promise.resolve(shared.memories) : memoryContextBlock(
     userText,
     getActiveRecentMessages(6).filter((message) => !message.tool_name),
     options.sendConfirmation,
   ).catch((error: unknown) => {
     console.error(`memory-retrieval: failed (${error instanceof Error ? error.name : "UnknownError"}).`);
-    return "Memory search failed for this message, so saved memories weren't searched. If he asks about something saved, say memory search is degraded.";
+    return MEMORY_SEARCH_FAILED;
   });
   // A specialist's own turn gets the same bounded recent window whatever the request
   // says, with earlier tool output as references. Aadi keeps its full folded window.
   let history: { summary: string; messages: StoredMessage[]; records?: string; earlier?: EarlierCalls };
   let historyRefs: string[] = [];
-  /** A specialist's bounded window, read before this turn's own message is saved. */
-  const specialistWindow = () => {
-    const compressStarted = Date.now();
-    const storedUntil = Number(getSetting(CONVERSATION_SUMMARY_UNTIL_KEY) ?? 0);
-    // The stored rows: references come from them before any stub (historyForSpecialist).
-    const recent = withoutStoredCodes(getRecentMessages(historyLimits().keepMax).filter((message) => message.id > storedUntil));
-    return historyForSpecialist(options.guardText ?? userText, recent, getSetting(CONVERSATION_SUMMARY_KEY) ?? "", compressStarted,
-      executionEvidenceFor(recent.map((message) => message.id)));
-  };
   const historyLoaded = !options.delegation && options.skipHistory !== true;
   const deletionsAtStart = memoryDeletionCount();
-  if (specialist && historyLoaded) {
-    const compressed = specialistWindow();
+  if (specialist && (shared || historyLoaded)) {
+    // Read before this turn's own message is saved; a job's agents get what was read for the job.
+    const compressed = shared?.history ?? conversationWindow(options.guardText ?? userText);
     history = { summary: compressed.summary, messages: compressed.messages, records: compressed.records };
     historyRefs = compressed.refs;
     if (report) {
@@ -1023,8 +1022,8 @@ async function runAgentLoop(
     allowed: scopedNames ? new Set(scopedNames) : undefined,
     notAllowedMessage: options.toolNames
       ? undefined
-      : given
-        ? notGivenMessage(given)
+      : readOnly
+        ? NO_CHANGES_MESSAGE
         : specialist
           ? "That tool belongs to another agent. Say in your answer what is still needed."
           : undefined,
@@ -1326,9 +1325,13 @@ async function runAgentLoop(
       // tool messages are serialized by the Claude adapter as one user message
       // containing every matching tool_result block. Calls that depend on an
       // earlier result are left for the model to request on a later iteration.
+      if (clientToolCalls.some((call) => metaTools.get(call.name)?.locksTurn?.(call.input))) {
+        turnContext.noChanges = true;
+      }
       const turn: ToolTurn = {
         iteration,
         calledTools: clientToolCalls.map((call) => call.name),
+        noChanges: turnContext.noChanges,
         confirmation: options.sendConfirmation,
         userText: options.guardText ?? userText,
         ctx: options.ctx,
@@ -1487,6 +1490,7 @@ async function runAgentLoop(
     if (report) {
       report.tools = turnContext.trace;
       report.authRefused = turnContext.refused;
+      report.noChanges = turnContext.noChanges;
       report.cacheHits = turnContext.cacheHits;
       report.succeeded = succeeded;
     }

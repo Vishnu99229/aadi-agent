@@ -2,6 +2,7 @@ import { checkpointDiscard } from "../discard_evidence.js";
 import type { LlmTool } from "../llm.js";
 import { discardPendingDraftByText } from "../approvals.js";
 import { forgetShownDraftContent } from "../db.js";
+import { openSchedulesForDraft, unauthorizedScheduleChange } from "../action_context.js";
 import type { ToolTurn } from "./index.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
@@ -37,6 +38,12 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   if (!draftId) {
     checkpointDiscard({ status: "refused" });
     return "Not discarded: pass draft_id from the pending-draft list in your context.";
+  }
+  const scheduled = (["work", "personal"] as const).flatMap((account) => openSchedulesForDraft(draftId, account));
+  const unauthorized = unauthorizedScheduleChange(scheduled, turn);
+  if (unauthorized) {
+    checkpointDiscard({ status: "refused" });
+    return `Not discarded: ${unauthorized}`;
   }
   const result = await discardPendingDraftByText(turn.confirmation, draftId);
   if (result.ok && values.forget_content === true) {

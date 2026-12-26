@@ -130,7 +130,7 @@ const planA = {
         owner_request: "Have the agents check if Armaan replied",
         tasks: [
           { key: "reply", agent: "email", capability: "check_reply", input: { person: "Armaan", about: "meeting" } },
-          { key: "book", agent: "calendar", capability: "book_confirmed_meeting", input: { attendees: ["Armaan"] }, allow: [{ action: "book_confirmed_meeting", his_words: "book it if he confirmed a time" }], depends_on: ["reply"] },
+          { key: "book", agent: "calendar", capability: "book_confirmed_meeting", input: { attendees: ["Armaan"] }, depends_on: ["reply"] },
         ],
       },
     },
@@ -179,13 +179,12 @@ const forwarded = issueGrant({ source: "forwarded" });
 const fromForward = await delegate({
   agentId: "calendar",
   capability: "book_confirmed_meeting",
-  actions: ["book_confirmed_meeting"],
   input: { attendees: ["Armaan"], start_time: TIME },
   grant: forwarded,
 });
 assert(fromForward.state === "rejected" && fromForward.error?.code === "not_authorized", "a forwarded message can't book");
 toolCalls = [];
-const noGrant = await delegate({ agentId: "calendar", capability: "create_meeting", actions: ["create_meeting"], input: { person: "Armaan", start_time: TIME } });
+const noGrant = await delegate({ agentId: "calendar", capability: "create_meeting", input: { person: "Armaan", start_time: TIME } });
 assert(noGrant.state === "auth-required" && called("create_meeting").length === 0, "nor can work with no approval behind it");
 passed.push("A: forwarded content and unapproved work cannot book");
 
@@ -270,7 +269,7 @@ script = [
           owner_request: "Get the Sales and Email agents to start follow-up sequences",
           tasks: [
             { key: "quiet", agent: "sales", capability: "accounts_needing_followup", input: { quiet_days: 7 } },
-            { key: "followups", agent: "email", capability: "prepare_followups", input: {}, allow: [{ action: "prepare_followups", his_words: "start follow-up sequences" }], depends_on: ["quiet"] },
+            { key: "followups", agent: "email", capability: "prepare_followups", input: {}, depends_on: ["quiet"] },
           ],
         },
       },
@@ -306,7 +305,7 @@ script = [
           owner_request: "Have the agents read the electricity bill",
           tasks: [
             { key: "bill", agent: "knowledge", capability: "extract_bill", input: { document_id: 7 } },
-            { key: "remind", agent: "operations", capability: "track_bill_with_reminder", input: { days_before: 3 }, allow: [{ action: "track_bill_with_reminder", his_words: "remind me 3 days before it's due" }], depends_on: ["bill"] },
+            { key: "remind", agent: "operations", capability: "track_bill_with_reminder", input: { days_before: 3 }, depends_on: ["bill"] },
           ],
         },
       },
@@ -340,7 +339,7 @@ script = [
           owner_request: "Have the agents read the phone bill",
           tasks: [
             { key: "bill", agent: "knowledge", capability: "extract_bill", input: { document_id: 8 } },
-            { key: "remind", agent: "operations", capability: "track_bill_with_reminder", input: { days_before: 3 }, allow: [{ action: "track_bill_with_reminder", his_words: "remind me 3 days before it's due" }], depends_on: ["bill"] },
+            { key: "remind", agent: "operations", capability: "track_bill_with_reminder", input: { days_before: 3 }, depends_on: ["bill"] },
           ],
         },
       },
@@ -374,7 +373,7 @@ script = [
           owner_request: "Have the agents read the water bill",
           tasks: [
             { key: "bill", agent: "knowledge", capability: "extract_bill", input: { document_id: 9 } },
-            { key: "remind", agent: "operations", capability: "track_bill_with_reminder", input: { days_before: 3 }, allow: [{ action: "track_bill_with_reminder", his_words: "remind me 3 days before it's due" }], depends_on: ["bill"] },
+            { key: "remind", agent: "operations", capability: "track_bill_with_reminder", input: { days_before: 3 }, depends_on: ["bill"] },
           ],
         },
       },
@@ -423,7 +422,6 @@ assert(build.getCapabilities().every((item) => item.effect !== "external"), "non
 const asked = await delegate({
   agentId: "build",
   capability: "request_build",
-  actions: ["request_build"],
   input: { task: "Add a /ping command" },
   grant: issueGrant({ source: "owner_chat", ownerText: "/build Add a /ping command" }),
 });

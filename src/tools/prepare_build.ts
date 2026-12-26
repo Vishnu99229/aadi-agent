@@ -31,8 +31,8 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   }
   // Whether his message asks for a code change is the model's reading. The hard gate is
   // structural: this only prepares a card, and nothing runs until his Start tap.
-  if (turn.ownTurn !== true) {
-    return "Not done: a build is prepared only from Vishnu's own chat turn.";
+  if (turn.ownTurn !== true && turn.forOwner !== true) {
+    return "Not done: a build is prepared only from Vishnu's own message.";
   }
   const { config } = await import("../config.js");
   const { isBuildConfigured } = await import("../build_logic.js");
