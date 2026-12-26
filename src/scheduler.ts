@@ -1,5 +1,6 @@
 import { progress } from "./runtime_progress.js";
 import { ExecutionBudget, executionBudget } from "./execution_budget.js";
+import { outsideStop } from "./turn_stop.js";
 import { trace, withCorrelation } from "./execution_trace.js";
 import { agentModelSummary } from "./models/agent_models.js";
 import { formatGovernorLine, runDetachedPriority, runWithPriority, type Priority } from "./governor.js";
@@ -58,7 +59,7 @@ export async function runDetachedJob<T>(
   const budget = new ExecutionBudget(timeoutMs, {
     externalWrites: parent?.options.externalWrites ?? options.externalWrites,
   });
-  return trackJobWork(outsideOwnerTurn(() => outsideInboxUpdate(() => withCorrelation(correlation, () =>
+  return trackJobWork(outsideOwnerTurn(() => outsideStop(() => outsideInboxUpdate(() => withCorrelation(correlation, () =>
     runDetachedPriority(options.priority ?? "delegated", () => budget.run(async () => {
       trace("detached.start");
       try {
@@ -69,7 +70,7 @@ export async function runDetachedJob<T>(
         budget.close();
       }
     })),
-  ))));
+  )))));
 }
 const dueChecks = new Set<() => void>();
 let flushingClockJobs = false;

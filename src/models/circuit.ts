@@ -1,4 +1,5 @@
 import { db } from "../db.js";
+import { isTooLong } from "./limits.js";
 import { assertTestSeam } from "../test_seam.js";
 
 /**
@@ -17,7 +18,7 @@ import { assertTestSeam } from "../test_seam.js";
  * a call that already succeeded in the turn.
  */
 export type CircuitState = "CLOSED" | "OPEN" | "HALF_OPEN";
-export type CallOutcome = "ok" | "timeout" | "rate_limit" | "server" | "malformed" | "tool_format" | "auth" | "other";
+export type CallOutcome = "ok" | "timeout" | "rate_limit" | "server" | "malformed" | "tool_format" | "auth" | "too_long" | "other";
 
 interface Sample {
   at: number;
@@ -150,6 +151,10 @@ export function classifyFailure(error: unknown): CallOutcome {
   const record = error as { status?: unknown; name?: unknown; code?: unknown; message?: unknown };
   const status = Number(record?.status);
   const text = `${String(record?.name ?? "")} ${String(record?.code ?? "")} ${String(record?.message ?? error ?? "")}`;
+  if (isTooLong(error)) {
+    // The request's size, not the model's health.
+    return "too_long";
+  }
   if (status === 429 || /\b429\b|rate.?limit|too many requests|resource.?exhausted/i.test(text)) {
     return "rate_limit";
   }
@@ -176,7 +181,7 @@ function shouldOpen(breaker: Breaker): string | undefined {
   if (breaker.consecutiveFailures >= settings.consecutiveFailures) {
     return `${breaker.consecutiveFailures} failures in a row`;
   }
-  const counted = breaker.samples.filter((sample) => sample.outcome !== "auth");
+  const counted = breaker.samples.filter((sample) => sample.outcome !== "auth" && sample.outcome !== "too_long");
   if (counted.length >= settings.minSamples) {
     const failures = counted.filter((sample) => sample.outcome !== "ok").length;
     if (failures / counted.length >= settings.failureRate) {
@@ -200,7 +205,7 @@ export function recordCall(key: string, outcome: CallOutcome, ms: number, now = 
   prune(breaker, now);
   if (outcome === "ok") {
     breaker.consecutiveFailures = 0;
-  } else if (outcome !== "auth") {
+  } else if (outcome !== "auth" && outcome !== "too_long") {
     breaker.consecutiveFailures += 1;
   }
   if (breaker.state === "CLOSED") {

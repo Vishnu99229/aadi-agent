@@ -1,13 +1,13 @@
 /**
  * Independent goal delegation: two specialist loops, tool scope, records,
- * the feature flag, the shared limits, and the fast path staying free of them.
+ * the feature flag, reporting in the same turn, and the fast path staying free of them.
  *
  * The model and every tool are scripted. Nothing reaches Gmail, Calendar or Telegram.
  */
 import { issueGrant } from "../src/agents/auth.ts";
 import { continueTask, delegate } from "../src/agents/engine.ts";
-import { goalLimits, goalSpend, setGoalLimitsForTests, type GoalDelegationConfig } from "../src/agents/goal_policy.ts";
-import { runOwnerTurn, setLateNotifier } from "../src/agents/orchestrator.ts";
+import { goalLimits, setGoalLimitsForTests, type GoalDelegationConfig } from "../src/agents/goal_policy.ts";
+import { runOwnerTurn } from "../src/agents/orchestrator.ts";
 import { isFromOwnerMessage } from "../src/agents/owner_request.ts";
 import { localSpecialists, registerSpecialist } from "../src/agents/index.ts";
 import { toAgentResult } from "../src/agents/protocol.ts";
@@ -26,9 +26,7 @@ import { setCompleteForTests, type CompleteParams, type CompleteResult } from ".
 import { setToolInterceptorForTests } from "../src/agent.ts";
 import { modelReply, nextMessageId } from "./fakes.ts";
 import { resetAgentModelSettings, setAgentModelSetting } from "../src/models/agent_models.ts";
-import { ExecutionBudget, checkExecution } from "../src/execution_budget.ts";
-import { externalWritesOpen } from "../src/lifecycle.ts";
-import { activeJobWork } from "../src/scheduler.ts";
+import { newTurnControl, requestStop, stoppable } from "../src/turn_stop.ts";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) {
@@ -50,9 +48,6 @@ type Mode =
   | "flag-off"
   | "named"
   | "single"
-  | "cap"
-  | "budget"
-  | "timeout"
   | "overlap"
   | "serial"
   | "replay"
@@ -61,8 +56,6 @@ type Mode =
 let mode: Mode = "delegate";
 /** His current message, which the scripted model quotes as the request for the agents. */
 let ownerSaid = "";
-/** The budget the scripted model gives delegate_tasks: its reading of whether he asked for a large job. */
-let spendBudget: "standard" | "large" | undefined;
 let goalInFlight = 0;
 let goalMaxInFlight = 0;
 let releaseOverlap: (() => void) | undefined;
@@ -198,7 +191,7 @@ const scriptedModel = async (params: CompleteParams): Promise<CompleteResult> =>
       return priced({ tools: [{ name: "start_sequence", input: { prospect: "Rahul" } }] }, 0);
     }
     if (mode === "spend") {
-      return priced({ tools: [{ name: "delegate_tasks", input: { ...SPEND_PLAN, owner_request: ownerSaid, ...(spendBudget ? { budget: spendBudget } : {}) } }] }, 0);
+      return priced({ tools: [{ name: "delegate_tasks", input: { ...SPEND_PLAN, owner_request: ownerSaid } }] }, 0);
     }
     return priced({ tools: [{ name: "delegate_tasks", input: { ...PLAN, owner_request: ownerSaid } }] }, 0);
   }
@@ -208,7 +201,7 @@ const scriptedModel = async (params: CompleteParams): Promise<CompleteResult> =>
   if (params.messages.at(-1)?.role === "tool") {
     return priced({ text: agent === "knowledge" ? RESEARCH : agent === "sales" ? ACCOUNT : `${agent} done.` });
   }
-  if (mode === "cap" || mode === "budget" || mode === "serial" || mode === "spend") {
+  if (mode === "serial" || mode === "spend") {
     goalInFlight += 1;
     goalMaxInFlight = Math.max(goalMaxInFlight, goalInFlight);
     await sleep(30);
@@ -310,35 +303,20 @@ function runs(): ReturnType<typeof listGoalRuns> {
   return workflows.flatMap((workflow) => listGoalRuns(workflow.workflow_id));
 }
 
-if (process.argv.includes("--deferred")) {
-  await testDeferredWorkflow();
+if (process.argv.includes("--same-turn")) {
+  await testSameTurnReport();
   console.log(passed.at(-1));
   process.exit(0);
 }
 
 assert(goalLimits().enabled === false, "goal delegation defaults off");
-assert(goalSpend(false).workflowUsd === 0.05, "an ordinary job keeps the small workflow cap");
-assert(goalSpend(false).goalUsd === 0.02, "an ordinary job keeps the small goal cap");
-assert(goalSpend(true).workflowUsd === 0.5, "a large job gets the higher cap");
-assert(goalSpend(true).goalUsd === 0.2, "a large job raises the per-goal cap too");
-
 mode = "spend";
 setGoalLimitsForTests({ enabled: true });
 const ordinarySpend = await ask("Have the agents decide whether the latest A2A release is a breaking change and whether an account named Northwind is worth a conversation.");
 assert(/knowledge done/.test(ordinarySpend.reply) && /sales done/.test(ordinarySpend.reply), "ordinary judgments still run");
-const ordinaryBudgets = db.prepare(`SELECT budget_usd FROM agent_tasks WHERE capability = 'goal'`).all() as Array<{ budget_usd: number }>;
-assert(ordinaryBudgets.length === 2 && ordinaryBudgets.every((row) => row.budget_usd === 0.02), `the goal text cannot raise the cap (${ordinaryBudgets.map((row) => row.budget_usd).join(",")})`);
-// The same words with no large-job reading from the model leave the cap where it is.
-spendBudget = "standard";
-await ask("Have the agents do a thorough research job, then decide whether the latest A2A release is a breaking change and whether an account named Northwind is worth a conversation.");
-const standardBudgets = db.prepare(`SELECT budget_usd FROM agent_tasks WHERE capability = 'goal' ORDER BY rowid`).all() as Array<{ budget_usd: number }>;
-assert(standardBudgets.length === 4 && standardBudgets.every((row) => row.budget_usd === 0.02), `wording alone raises nothing (${standardBudgets.map((row) => row.budget_usd).join(",")})`);
-spendBudget = "large";
-await ask("Have the agents take their time on this one and dig deep: is the latest A2A release a breaking change, and is Northwind worth a conversation?");
-const largeBudgets = db.prepare(`SELECT budget_usd FROM agent_tasks WHERE capability = 'goal' ORDER BY rowid`).all() as Array<{ budget_usd: number }>;
-assert(largeBudgets.length === 6 && largeBudgets.slice(4).every((row) => row.budget_usd === 0.2), `the model's large-job reading raises the cap, to the configured ceiling only (${largeBudgets.map((row) => row.budget_usd).join(",")})`);
-spendBudget = undefined;
-passed.push("budget: ordinary goals stay at $0.02; only the model's structured budget \"large\" raises them, to the configured $0.20 ceiling; goal text cannot raise them");
+const budgets = db.prepare(`SELECT budget_usd FROM agent_tasks WHERE capability = 'goal'`).all() as Array<{ budget_usd: number | null }>;
+assert(budgets.length === 2 && budgets.every((row) => row.budget_usd === null), `a goal has no spending limit (${budgets.map((row) => row.budget_usd).join(",")})`);
+passed.push("ordinary judgments run with no spending limit");
 setGoalLimitsForTests(undefined);
 
 // Models are each agent's own setting (Agent Models), not a goal-only table.
@@ -347,9 +325,6 @@ setAgentModelSetting("sales", { primary: "anthropic:test-model-a", fallbacks: []
 const limits = {
   enabled: true,
   maxConcurrent: 2,
-  workflowBudgetUsd: 1,
-  goalBudgetUsd: 1,
-  maxModelCalls: 16,
 } satisfies Partial<GoalDelegationConfig>;
 setGoalLimitsForTests(limits);
 
@@ -661,7 +636,7 @@ passed.push("specialist prompts name only the agent's own tools");
 {
   const bytes = buildSpreadsheetBuffer({ Fees: [["Item", "Amount"], ["Setup", 4200]] });
   const before = listDocuments(50).length;
-  const read = JSON.parse(await readFileOnce({ bytes, fileName: "fees.xlsx", question: "What is the setup fee?" })) as { saved?: boolean; text?: string; document_id?: unknown };
+  const read = JSON.parse(await readFileOnce({ bytes, fileName: "fees.xlsx" })) as { saved?: boolean; text?: string; document_id?: unknown };
   assert(/4200/.test(read.text ?? "") && read.saved === false && read.document_id === undefined, `the text comes back, with no document id (${JSON.stringify(read)})`);
   assert(listDocuments(50).length === before, "and nothing is added to his documents");
   assert(readsOnce({ delegated: true }, {}) && !readsOnce({ delegated: true }, { keep: true }) && !readsOnce({}, {}), "a step saves the file only with keep; Aadi's own read saves it as before");
@@ -669,7 +644,7 @@ passed.push("specialist prompts name only the agent's own tools");
 }
 passed.push("attachments and Drive files are read for a task without a copy, unless the task needs one");
 
-// ---- depth, call cap, spend, time, concurrency ----
+// ---- depth, no limit on work, unfinished findings, concurrency ----
 setGoalLimitsForTests({ ...limits, maxDepth: 1 });
 const deep = await delegate({
   agentId: "knowledge",
@@ -681,27 +656,44 @@ const deep = await delegate({
 assert(deep.state === "failed" && /depth/.test(deep.text ?? ""), `a nested goal is refused (${deep.state} ${deep.text})`);
 passed.push("a goal deeper than the limit does not run");
 
-mode = "cap";
-goalMaxInFlight = 0;
-setGoalLimitsForTests({ ...limits, maxModelCalls: 1, maxConcurrent: 1 });
-const capped = await ask("Have two agents compare two things.");
-assert(/used its 1 model calls/.test(capped.reply), `the shared call cap stops the job (${capped.reply.slice(0, 200)})`);
-assert(capped.calls.filter(isGoal).length === 1, `only one specialist model call was allowed (${capped.calls.filter(isGoal).length})`);
-passed.push("a workflow stops at its model-call cap");
-
-mode = "budget";
-setGoalLimitsForTests({ ...limits, workflowBudgetUsd: 0.001, maxConcurrent: 1 });
-const costly = await ask("Have two agents compare two things.");
-assert(/model budget/.test(costly.reply), `the shared spend cap stops the job (${costly.reply.slice(0, 200)})`);
-passed.push("a workflow stops at its spend cap");
-
-mode = "timeout";
-setGoalLimitsForTests({ ...limits, workflowTimeoutMs: 0, maxConcurrent: 1 });
-const callsBeforeTimeout = modelCalls.filter(isGoal).length;
-const timed = await ask("Have two agents compare two things.");
-assert(/second limit|deadline passed/.test(timed.reply), `the time limit stops the job (${timed.reply.slice(0, 200)})`);
-assert(modelCalls.filter(isGoal).length === callsBeforeTimeout, "a timed-out job makes no specialist model call");
-passed.push("a workflow stops at its time limit, before any specialist model call");
+{
+  let steps = 0;
+  setGoalLimitsForTests({ ...limits, maxConcurrent: 1 });
+  setCompleteForTests(async (params) => {
+    if (!isGoal(params)) {
+      return scriptedJob(params, { title: "One", tasks: [PLAN.tasks[0]] });
+    }
+    steps += 1;
+    return steps <= 20
+      ? priced({ tools: [{ name: "web_search", input: { query: `A2A release notes, part ${steps}` } }] }, 0.1)
+      : priced({ text: RESEARCH }, 0.1);
+  });
+  const long = await ask("Have the Knowledge Agent read every part of the release notes.");
+  assert(steps === 21 && long.reply.includes(RESEARCH), `a goal goes on until it is done (${steps} steps: ${long.reply.slice(0, 200)})`);
+  passed.push("a goal goes on past the old step, call and spending limits until it is done");
+}
+{
+  let heard = "";
+  setCompleteForTests(async (params) => {
+    if (!isGoal(params)) {
+      return scriptedJob(params);
+    }
+    if (agentOf(params) === "knowledge") {
+      if (params.messages.at(-1)?.role === "tool") {
+        throw new Error("fixture: its models are down");
+      }
+      return priced({ tools: [{ name: "web_search", input: { query: "A2A latest stable release" } }] });
+    }
+    heard = lastText(params);
+    return priced({ text: ACCOUNT });
+  });
+  const partial = await ask("Have the agents find the latest A2A release, then check whether we track Acme.");
+  assert(/A2A 1\.2\.0 is the latest stable release/.test(heard) && /incomplete/i.test(heard),
+    `the next step gets what was found, marked incomplete (${heard.slice(0, 400)})`);
+  assert(partial.reply.includes(ACCOUNT) && /A2A 1\.2\.0 is the latest stable release/.test(partial.reply), "and Aadi gets both");
+  passed.push("an agent that ended early leaves its findings, marked incomplete, for the next step and for Aadi");
+}
+setCompleteForTests(scriptedModel);
 
 mode = "overlap";
 overlapArrived = 0;
@@ -777,59 +769,70 @@ await ask("Have the agents look those two up, but only one loop at a time.");
 assert(goalMaxInFlight === 1, `the concurrency limit held the second loop (${goalMaxInFlight})`);
 passed.push("the concurrency limit holds a second goal loop until the first finishes");
 
-// Shorten the production 45s wait. Hold a real model-loop call until after
-// the enclosing Telegram-style scope closes, then check its dependent step and report.
-async function testDeferredWorkflow(): Promise<void> {
+/** A step that takes a while is waited for, and the turn answers once, with every result. */
+async function testSameTurnReport(): Promise<void> {
   setGoalLimitsForTests({ enabled: true, maxConcurrent: 1 });
-  const oldWait = process.env.WORKFLOW_WAIT_MS;
-  process.env.WORKFLOW_WAIT_MS = "20";
-  const turn = new ExecutionBudget(2_000);
-  const notices: string[] = [];
+  const request = "Have the agents find the latest A2A release, then check whether we track Acme.";
   let finishLookup!: () => void;
   const hold = new Promise<void>(resolve => { finishLookup = resolve; });
-  setLateNotifier(async text => {
-    checkExecution();
-    assert(!externalWritesOpen(), "a completion notice cannot start a domain write");
-    notices.push(text);
-  });
+  let answers = 0;
   setCompleteForTests(async params => {
     if (!isGoal(params)) {
-      const last = params.messages.at(-1);
-      return last?.role === "tool"
-        ? priced({ text: last.content }, 0)
-        : priced({ tools: [{ name: "delegate_tasks", input: { ...PLAN, owner_request: ownerSaid } }] }, 0);
+      const reply = scriptedJob(params);
+      if (reply.stopReason !== "tool_use") answers += 1;
+      return reply;
     }
     if (agentOf(params) === "knowledge") {
       await hold;
-      checkExecution();
       return priced({ text: RESEARCH });
     }
-    assert(lastText(params).includes(RESEARCH), "the deferred dependent receives the durable lookup result");
+    assert(lastText(params).includes(RESEARCH), "the dependent step receives the lookup's result");
     return priced({ text: ACCOUNT });
   });
-  try {
-    const foreground = await turn.run(() => ask(
-      "Have the agents decide whether the latest A2A release is a breaking change and whether an account named Northwind is worth a conversation.",
-    ));
-    assert(foreground.reply.includes("still running") && notices.length === 0, "the foreground only announces pending work");
-    turn.close();
-    assert(!turn.run(externalWritesOpen), "the old Telegram continuation has lost admission");
-    assert(activeJobWork().length > 0, "shutdown can see the deferred workflow and its pending notice");
-    finishLookup();
-    await Promise.all(activeJobWork());
-    assert(notices.length === 1 && notices[0]!.includes(RESEARCH) && notices[0]!.includes(ACCOUNT),
-      "a single late notice reports both completed steps after the parent closes");
-    assert(notices[0]!.startsWith(`That job finished: ${PLAN.title}\n`), `it names the job by its title: ${notices[0]}`);
-    passed.push("foreground wait ends, dependent workflow finishes under its own budget and reports once");
-  } finally {
-    turn.close();
-    finishLookup();
-    setLateNotifier(undefined);
-    if (oldWait === undefined) delete process.env.WORKFLOW_WAIT_MS;
-    else process.env.WORKFLOW_WAIT_MS = oldWait;
-  }
+  let settled = false;
+  const turn = ask(request).finally(() => { settled = true; });
+  await sleep(150);
+  assert(!settled && answers === 0, "the turn waits for its agents and says nothing meanwhile");
+  finishLookup();
+  const { reply } = await turn;
+  assert(reply.includes(RESEARCH) && reply.includes(ACCOUNT) && answers === 1, `one answer, with both results (${answers}: ${reply.slice(0, 300)})`);
+  passed.push("a job reports inside the turn that asked for it, once");
+
+  // Stop: the running step hands back what it had, the next never starts, and Aadi says where it got to.
+  let salesCalls = 0;
+  let closing = "";
+  const control = newTurnControl(1);
+  setCompleteForTests(async params => {
+    if (!isGoal(params)) {
+      if (params.toolChoice !== "none") return scriptedJob(params);
+      closing = params.messages.map((message) => (message.role === "tool" ? message.content : "")).join("\n");
+      return priced({ text: "Stopped there." }, 0);
+    }
+    if (agentOf(params) !== "knowledge") {
+      salesCalls += 1;
+      return priced({ text: ACCOUNT });
+    }
+    if (params.messages.at(-1)?.role !== "tool") {
+      return priced({ tools: [{ name: "web_search", input: { query: "A2A latest stable release" } }] });
+    }
+    assert(requestStop(1), "the turn is running");
+    return priced({ text: RESEARCH });
+  });
+  const stopped = await stoppable(control, () => ask(request));
+  assert(salesCalls === 0, "after Stop no step starts");
+  assert(stopped.reply.includes("Stopped there."), `Aadi closes the turn (${stopped.reply.slice(0, 200)})`);
+  assert(/A2A 1\.2\.0 is the latest stable release/.test(closing) && /pressed Stop/.test(closing), "from what was found, and what was not done");
+  passed.push("Stop keeps what was found, starts nothing more and still gets one reply");
 }
-await testDeferredWorkflow();
+
+/** Aadi's side of a scripted job: hands out the plan, then answers from the result in words. */
+function scriptedJob(params: CompleteParams, plan: Record<string, unknown> = PLAN): CompleteResult {
+  const last = params.messages.at(-1);
+  return last?.role === "tool"
+    ? priced({ text: inWords(last.content) }, 0)
+    : priced({ tools: [{ name: "delegate_tasks", input: { ...plan, owner_request: ownerSaid } }] }, 0);
+}
+await testSameTurnReport();
 
 setCompleteForTests(undefined);
 resetAgentModelSettings();

@@ -171,7 +171,7 @@ function knowledgeTurn(text: string, extra: Partial<RunAgentOptions> = {}): Prom
 const CHAT = 77;
 const ownerGrant = (text: string) =>
   issueGrant({ source: "owner_chat", ownerText: text, confirmation: { chatId: CHAT, messageId: nextMessageId() } });
-setGoalLimitsForTests({ enabled: true, maxConcurrent: 2, goalBudgetUsd: 1, workflowBudgetUsd: 2, maxModelCalls: 30 });
+setGoalLimitsForTests({ enabled: true, maxConcurrent: 2 });
 
 // ---------------------------------------------------------------- the rules
 assert(LOCAL_AGENT_CONNECT_TIMEOUT_MS === 3_000 && LOCAL_AGENT_TOTAL_TIMEOUT_MS === 120_000, "3 s to connect, 120 s for the whole local run");

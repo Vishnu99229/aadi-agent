@@ -15,6 +15,7 @@ import type { ToolTurn } from "./index.js";
 import { headerPeople, noteShownPeople } from "../conversation_people.js";
 import { fromClause, senderCheck, withoutPlainName, withSender, type SenderFilter } from "../gmail_query.js";
 import { redactEmailCodes } from "../otp_redaction.js";
+import { checkStopped } from "../turn_stop.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -47,7 +48,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       max_results: {
         type: "number",
         description:
-          "Maximum messages to return per account. Defaults to 10 and is capped at 50.",
+          "How many messages to return per account, newest first. Defaults to 10; ask for as many as the question needs. more_matching in the result names the mailboxes that hold more than were returned.",
       },
       account: {
         type: "string",
@@ -75,11 +76,12 @@ function header(
   );
 }
 
-async function searchAccount(
-  account: LoadedGoogleAccount,
-  query: string,
-  maxResults: number,
-): Promise<Array<{
+/** Emails opened at once in one mailbox. */
+const OPENED_AT_ONCE = 20;
+/** The most Gmail lists on one page. */
+const GMAIL_PAGE = 500;
+
+interface MailFound {
   account: LoadedGoogleAccount["id"];
   tag: LoadedGoogleAccount["tag"];
   id?: string | null;
@@ -93,49 +95,67 @@ async function searchAccount(
   snippet: string;
   draft_id?: string;
   approval?: string;
-}>> {
+}
+
+/** The newest `maxResults` emails that match, and whether the mailbox holds more. */
+async function searchAccount(
+  account: LoadedGoogleAccount,
+  query: string,
+  maxResults: number,
+): Promise<{ emails: MailFound[]; more: boolean }> {
   const gmail = gmailClient(account);
-  const result = await gmail.users.messages.list({
-    userId: "me",
-    q: query,
-    maxResults,
-  });
+  const messages: gmail_v1.Schema$Message[] = [];
+  let pageToken: string | undefined;
+  do {
+    checkStopped();
+    const listed = await gmail.users.messages.list({
+      userId: "me",
+      q: query,
+      maxResults: Math.min(GMAIL_PAGE, maxResults - messages.length),
+      ...(pageToken ? { pageToken } : {}),
+    });
+    messages.push(...(listed.data.messages ?? []));
+    pageToken = listed.data.nextPageToken ?? undefined;
+  } while (pageToken && messages.length < maxResults);
+  const more = pageToken !== undefined;
 
-  const messages = result.data.messages ?? [];
-  const found = await Promise.all(
-    messages.map(async (message) => {
-      const response = await gmail.users.messages.get({
-        userId: "me",
-        id: message.id!,
-        format: "metadata",
-        metadataHeaders: ["From", "To", "Cc", "Subject", "Date"],
-      });
-      const headers = response.data.payload?.headers;
-      const subject = header(headers, "Subject");
+  const open = async (message: gmail_v1.Schema$Message): Promise<MailFound> => {
+    const response = await gmail.users.messages.get({
+      userId: "me",
+      id: message.id!,
+      format: "metadata",
+      metadataHeaders: ["From", "To", "Cc", "Subject", "Date"],
+    });
+    const headers = response.data.payload?.headers;
+    const subject = header(headers, "Subject");
 
-      return {
-        account: account.id,
-        tag: account.tag,
-        id: response.data.id ?? message.id,
-        sent: response.data.labelIds?.includes("SENT") === true,
-        draft: response.data.labelIds?.includes("DRAFT") === true,
-        from: header(headers, "From"),
-        to: header(headers, "To"),
-        cc: header(headers, "Cc"),
-        // One-time codes never leave this tool: not to the model, the saved result or a log.
-        subject: redactEmailCodes(subject),
-        date: header(headers, "Date"),
-        snippet: redactEmailCodes(response.data.snippet ?? "", subject),
-      };
-    }),
-  );
+    return {
+      account: account.id,
+      tag: account.tag,
+      id: response.data.id ?? message.id,
+      sent: response.data.labelIds?.includes("SENT") === true,
+      draft: response.data.labelIds?.includes("DRAFT") === true,
+      from: header(headers, "From"),
+      to: header(headers, "To"),
+      cc: header(headers, "Cc"),
+      // One-time codes never leave this tool: not to the model, the saved result or a log.
+      subject: redactEmailCodes(subject),
+      date: header(headers, "Date"),
+      snippet: redactEmailCodes(response.data.snippet ?? "", subject),
+    };
+  };
+  const found: MailFound[] = [];
+  for (let from = 0; from < messages.length; from += OPENED_AT_ONCE) {
+    checkStopped();
+    found.push(...await Promise.all(messages.slice(from, from + OPENED_AT_ONCE).map(open)));
+  }
   // A Gmail draft found here is not an approval card: each one carries its draft id and its
   // approval from Aadi's records, matched by that id in this mailbox (one draft-list call,
   // only when drafts were found).
   const draftMessages = found.flatMap((email) => (email.draft && email.id ? [email.id] : []));
-  if (draftMessages.length === 0) return found;
+  if (draftMessages.length === 0) return { emails: found, more };
   const draftIds = await gmailDraftIds(gmail, draftMessages, query);
-  return found.map((email) => {
+  const emails = found.map((email) => {
     if (!email.draft) return email;
     const draftId = email.id ? draftIds?.get(email.id) : undefined;
     return {
@@ -144,6 +164,7 @@ async function searchAccount(
       approval: gmailDraftApproval(draftId, account.id),
     };
   });
+  return { emails, more };
 }
 
 /** True when any mail at all carries this name, whatever the rest of the query asked for. */
@@ -185,6 +206,8 @@ export interface SearchScope {
   gmail_query: string;
   mailboxes: string[];
   max_per_mailbox: number;
+  /** Mailboxes that hold more matching emails than were returned. */
+  more_matching?: string[];
   sender_filter: SenderFilter;
   matched_on: string;
   names?: SearchedName[];
@@ -215,8 +238,6 @@ export interface CandidateSenders {
   senders?: CandidateSender[];
   senders_not_listed?: number;
 }
-
-type FoundEmail = Awaited<ReturnType<typeof searchAccount>>[number];
 
 /** The names the model marked as organizations, as keys that ignore order, case and spacing. */
 function organizationKeys(value: unknown): Set<string> {
@@ -330,7 +351,7 @@ async function candidateSenders(accounts: LoadedGoogleAccount[], name: string, c
 export async function findEmails(
   input: unknown,
   turn?: ToolTurn,
-): Promise<{ question: string } | { scope: SearchScope; emails: FoundEmail[]; candidates?: CandidateSenders }> {
+): Promise<{ question: string } | { scope: SearchScope; emails: MailFound[]; candidates?: CandidateSenders }> {
   const values = input as {
     query?: unknown;
     sender?: unknown;
@@ -349,7 +370,7 @@ export async function findEmails(
     Number.isFinite(values.max_results)
       ? values.max_results
       : 10;
-  const maxResults = Math.min(50, Math.max(1, Math.floor(requestedMax)));
+  const maxResults = Math.max(1, Math.floor(requestedMax));
   const accounts = await accountsForFilter(
     parseGoogleAccountFilter(values.account),
   );
@@ -411,11 +432,9 @@ export async function findEmails(
   const searchedConditions = rewriteQuery(conditions, inConditions).trim();
   const query = withSender(rewriteQuery(sender?.clause ?? "", inSender), searchedConditions);
 
-  const emails = (
-    await Promise.all(
-      accounts.map((account) => searchAccount(account, query, maxResults)),
-    )
-  ).flat();
+  const searched = await Promise.all(accounts.map((account) => searchAccount(account, query, maxResults)));
+  const emails = searched.flatMap((found) => found.emails);
+  const moreIn = accounts.filter((_, index) => searched[index]!.more).map((account) => account.id);
 
   if (emails.length === 0) {
     // Nothing matched and the name is nowhere in his mail or contacts: that's
@@ -448,6 +467,7 @@ export async function findEmails(
     gmail_query: query,
     mailboxes: accounts.map((account) => account.id),
     max_per_mailbox: maxResults,
+    ...(moreIn.length > 0 ? { more_matching: moreIn } : {}),
     ...senderCheck(query),
     ...(names.length > 0 ? { names } : {}),
     ...(unused.length > 0 ? { unused_arguments: unused } : {}),

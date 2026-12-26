@@ -1,11 +1,13 @@
 import {
   clearMessages,
+  CONVERSATION_SUMMARY_UNTIL_KEY,
   db,
   getRecentMessages,
   insertMessageEmbedding,
   listMessagesAwaitingEmbedding,
   listSearchableEmbeddings,
   saveMessage,
+  setSetting,
 } from "../src/db.ts";
 import {
   blobToFloats,
@@ -13,7 +15,6 @@ import {
   embeddingProgress,
   embeddingProgressLine,
   embedScheme,
-  HISTORY_KEEP_MAX,
   SEARCH_HISTORY_NO_MATCH,
   documentEmbedText,
   floatsToBlob,
@@ -49,10 +50,10 @@ function latestId(): number {
   return row.id;
 }
 
-function padLiveWindow(): void {
-  for (let i = 0; i < HISTORY_KEEP_MAX; i += 1) {
-    saveMessage("user", `later turn ${i} stays inside the live window`);
-  }
+/** Folds everything so far into the summary: search covers what has left the live window. */
+function leaveLiveWindow(): void {
+  setSetting(CONVERSATION_SUMMARY_UNTIL_KEY, String(latestId()));
+  saveMessage("user", "a later turn, still inside the live window");
 }
 
 async function testRedactedEmbedAndSkippedTools(): Promise<void> {
@@ -92,7 +93,7 @@ async function testSearchRedactsAndIgnoresOtherModels(): Promise<void> {
     "other-model-marker should not appear in search results at all",
   );
   const otherId = latestId();
-  padLiveWindow();
+  leaveLiveWindow();
   insertMessageEmbedding({
     messageId: keptId,
     createdAt: "2026-10-01 12:00:00",
@@ -122,7 +123,7 @@ async function testNoMatch(): Promise<void> {
   clearMessages();
   saveMessage("user", "This old note is about a completely different topic entirely");
   const keptId = latestId();
-  padLiveWindow();
+  leaveLiveWindow();
   insertMessageEmbedding({
     messageId: keptId,
     createdAt: "2026-09-01 00:00:00",
@@ -170,7 +171,7 @@ async function testModelChangeReindex(): Promise<void> {
     embeddingProgressLine() === `Re-index: 0 of 4 re-indexed. Search uses only ${NEW_MODEL} vectors meanwhile.`,
     `progress line ${embeddingProgressLine()}`,
   );
-  assert(listSearchableEmbeddings(NEW_MODEL, NEW_SCHEME, 0).length === 0, "search uses no old-model vectors meanwhile");
+  assert(listSearchableEmbeddings(NEW_MODEL, NEW_SCHEME, latestId()).length === 0, "search uses no old-model vectors meanwhile");
 
   seen.length = 0;
   const second = await runMessageEmbed();
@@ -182,7 +183,7 @@ async function testModelChangeReindex(): Promise<void> {
   const vectors = after.filter((row) => row.vector !== null);
   assert(vectors.length === 3 && vectors.every((row) => blobToFloats(row.vector!)[1] === 1), "with the new model's vectors");
   assert(after.filter((row) => row.skip_reason === "short").length === 1, "the short one is marked again, for the new model");
-  assert(listSearchableEmbeddings(NEW_MODEL, NEW_SCHEME, 0).length === 3, "search finds the re-indexed messages");
+  assert(listSearchableEmbeddings(NEW_MODEL, NEW_SCHEME, latestId()).length === 3, "search finds the re-indexed messages");
   assert(listMessagesAwaitingEmbedding(10, { model: NEW_MODEL, scheme: NEW_SCHEME }).length === 0, "nothing is left to re-index");
   const finished = embeddingProgress();
   assert(finished?.stale === 0 && finished.done === 4 && finished.total === 4, `progress at the end ${JSON.stringify(finished)}`);

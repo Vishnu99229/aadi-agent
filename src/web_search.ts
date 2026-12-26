@@ -176,7 +176,7 @@ function asHits(
       title: typeof row.title === "string" && row.title.trim() ? row.title.trim() : url,
       url,
       snippet:
-        typeof row.snippet === "string" ? row.snippet.trim().slice(0, 400) : "",
+        typeof row.snippet === "string" ? row.snippet.trim() : "",
     });
   }
   return hits;

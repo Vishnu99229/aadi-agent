@@ -12,7 +12,7 @@ import { beginChatTurn, createReminder, transitionReminderStatus, db } from "../
 import { checkExecution, ExecutionBudget } from "../src/execution_budget.ts";
 import { externalWritesOpen, trackExternalWrite } from "../src/lifecycle.ts";
 import { progress } from "../src/runtime_progress.ts";
-import { finishReply, takeReply, finishUpdate, inUpdate, markDelivery, persistUpdates, queueReply, takeUpdate } from "../src/telegram_inbox.ts";
+import { finishReply, takeReply, finishUpdate, inUpdate, markDelivery, persistUpdates, queueReply, recoverInbox, takeUpdate } from "../src/telegram_inbox.ts";
 import { postRecordedNotice } from "../src/telegram_notice.ts";
 import { runTrackedJob } from "../src/scheduler.ts";
 import { TelegramRuntime } from "../src/telegram_runtime.ts";
@@ -44,7 +44,7 @@ function testExecutionAndDeliveryStates() {
     inUpdate(row, () => queueReply(owner, "sample", turnId, Date.now()));
     assert.equal(takeReply(), undefined);
     if (terminal === "interrupted") {
-      finishUpdate(row.seq, "uncertain");
+      recoverInbox();
       assert.equal(takeReply(), undefined);
       assert.equal(outcome(), "failed");
       continue;

@@ -4,12 +4,12 @@ import { config } from "./config.js";
 import { EMBEDDINGS_ROLE, getRoleModel } from "./model_settings.js";
 import { registryRatesForModelId } from "./models/registry.js";
 import {
-  HISTORY_KEEP_MAX,
   TOOL_STUB_MIN_CHARS,
   estimateTokens,
   redactAllSecrets,
 } from "./chat_history.js";
 import {
+  CONVERSATION_SUMMARY_UNTIL_KEY,
   embeddingIndexCounts,
   insertMessageEmbedding,
   listMessagesAwaitingEmbedding,
@@ -42,7 +42,6 @@ export function embedScheme(model: string): string {
   return `${model}/${EMBED_DIMS}/doc-prefix-v1`;
 }
 export const EMBED_MIN_CHARS = 15;
-export { HISTORY_KEEP_MAX };
 export const EMBED_BATCH_LIMIT = 16;
 export const EMBED_SCAN_LIMIT = 500;
 export const EMBED_INTERVAL_MS = 5 * 60 * 1000;
@@ -127,7 +126,8 @@ export interface HistoryHit {
   snippet: string;
 }
 
-/** Scores stored rows. Does not write. Excludes the newest kept history rows. */
+/** Scores the messages that have been folded into the running summary. Whoever searches has every
+ *  later one word for word already. Does not write. */
 export async function scoreHistory(query: string, limit: number): Promise<HistoryHit[]> {
   const redacted = redactForEmbed(query.trim());
   const model = embedModel();
@@ -142,14 +142,16 @@ export async function scoreHistory(query: string, limit: number): Promise<Histor
   if (!queryVector) {
     return [];
   }
-  const rows = listSearchableEmbeddings(model, embedScheme(model), HISTORY_KEEP_MAX);
+  const foldedUntil = Number(getSetting(CONVERSATION_SUMMARY_UNTIL_KEY) ?? 0);
+  const rows = listSearchableEmbeddings(model, embedScheme(model), foldedUntil);
   const ranked = rows
     .map((row) => ({
       messageId: row.message_id,
       score: cosine(queryVector, blobToFloats(row.vector)),
       role: row.role,
       createdAt: row.created_at,
-      snippet: redactForEmbed(row.content),
+      // The whole message: only what is embedded is cut to what an embedding holds.
+      snippet: redactAllSecrets(row.content).trim(),
     }))
     .filter((hit) => hit.snippet.length > 0)
     .sort((a, b) => b.score - a.score);

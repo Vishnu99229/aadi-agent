@@ -17,7 +17,6 @@ import { initMetrics } from "../src/metrics.ts";
 import { LOCAL_AGENT_SETTING, setLocalAgentModelConfigForTests } from "../src/models/local_agent_models.ts";
 import {
   handler as searchEverywhere,
-  SEARCH_EVERYWHERE_MAX_CHARS,
   SEARCH_EVERYWHERE_SOURCE_TIMEOUT_MS,
   setSearchEverywhereForTests,
   type EmailHit,
@@ -105,7 +104,6 @@ seamsFor();
     "Drive is searched word by word when the phrase finds nothing, and files with only one word are partial",
   );
   assert(/Notes: 0 full matches; closest partly match/.test(text) && text.includes("Pinnacle weekly"), "a note with only one of the words is shown as a partial match");
-  assert(text.length <= SEARCH_EVERYWHERE_MAX_CHARS, `capped at ${SEARCH_EVERYWHERE_MAX_CHARS} chars (${text.length})`);
 }
 {
   gmailQueries.length = 0;

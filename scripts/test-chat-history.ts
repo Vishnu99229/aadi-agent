@@ -4,7 +4,6 @@ process.env.AADI_DB_PATH ??= ":memory:";
 
 import {
   HISTORY_FOLD,
-  HISTORY_KEEP_MAX,
   SUMMARISE_SYSTEM,
   estimateTokens,
   historyTokenCount,
@@ -93,6 +92,8 @@ function testBlockFoldPastThirty(): void {
   assert(plan.keep.length === 25, `keep ${plan.keep.length}`);
   assert(plan.keep[0]?.id === 11, "kept window starts after the folded block");
   setHistoryLimitsForTests(undefined);
+  assert(planHistoryWindow(messages, 0).folds.length === 0, "with room for all of it, nothing folds, however many messages");
+  assert(planHistoryWindow(messages, 0, undefined, 40).folds.length > 0, "with less room than it takes, the oldest folds");
 }
 
 function testStubOldToolOutputs(): void {
@@ -171,6 +172,8 @@ async function testFoldSummariseMaxTokensAndSecrets(): Promise<void> {
     }
     return modelReply({ text: "ok" });
   });
+  // The window has no count of its own: it folds here because the test sets one.
+  setHistoryLimitsForTests({ keepMax: 30 });
   saveMessage("user", "the OTP 123456 is for login");
   for (let index = 0; index < 30; index += 1) {
     saveMessage(index % 2 === 0 ? "user" : "assistant", `turn ${index}`);
@@ -180,8 +183,9 @@ async function testFoldSummariseMaxTokensAndSecrets(): Promise<void> {
     saveAssistantMessage: false,
   });
   assert(summarised === 1, `expected one fold summarise, got ${summarised}`);
-  assert(maxTokens === 500, `summarise maxTokens=${maxTokens}`);
+  assert(maxTokens === 0, `the summary has no length limit of its own (${maxTokens})`);
   assert(!sawSecret, "summarise input must not contain OTP digits");
+  setHistoryLimitsForTests(undefined);
   setCompleteForTests(undefined);
 }
 
@@ -219,7 +223,6 @@ async function testPersistToolRows(): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  assert(HISTORY_KEEP_MAX === 30, "HISTORY_KEEP_MAX is 30");
   assert(HISTORY_FOLD === 10, "HISTORY_FOLD is 10");
   assert(estimateTokens("abcd") === 1, "token estimate is chars/4");
   testSummaryPromptAndRedaction();

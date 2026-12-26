@@ -18,7 +18,7 @@ import { NOT_SHOWN_TO_HIM, toolOutcome } from "./receipt.js";
 import { allowOwnerChatChangeSequence, allowOwnTurnSequenceEnrollment } from "./security/send_approval.js";
 import { prospectDisplay } from "./sequence_logic.js";
 import {
-  applyChange, ccForFollowup, describeCc, describeSettings, followupCount, gapOf, planFacts, planJson, readSettings,
+  applyChange, ccForFollowup, describeCc, describeMeetingRule, describeSettings, followupCount, gapOf, planFacts, planJson, readSettings,
   settingsOf, teamOf, type SequenceSettings, type SettingsInput,
 } from "./sequence_plan.js";
 import { matchSequencesForStop } from "./sequence_rules.js";
@@ -136,7 +136,7 @@ async function change(row: SalesSequenceRecord, values: ChangeArguments, turn: C
   if (typeof read === "string") return toolOutcome("refused", read);
   const { adjustments, steps: changed, ...rest } = read;
   if (changed.size === 0 && Object.keys(rest).length === 0) {
-    return toolOutcome("refused", `${LEAD}: say what to change, such as total_steps, step_days, cta, objective, cc or steps.`);
+    return toolOutcome("refused", `${LEAD}: say what to change, such as total_steps, step_days, cta, objective, cc, stop_on_meeting or steps.`);
   }
   const running = row.status === "active";
   const done = running ? doneCount(row) : 0;
@@ -204,7 +204,7 @@ async function change(row: SalesSequenceRecord, values: ChangeArguments, turn: C
 function describeRunning(settings: SequenceSettings, done: number): string {
   const count = `${followupCount(settings.followups)}${done > 0 ? ` in all, ${done} already sent` : ""}`;
   const plan = describeSettings(count, settings, config.sequenceStepDays);
-  return `${plan}${plan.includes("\n") ? "\n" : ". "}${describeCc(settings)}.`;
+  return [`${plan}${plan.includes("\n") ? "\n" : ". "}${describeCc(settings)}.`, describeMeetingRule(settings)].filter(Boolean).join(" ");
 }
 
 /** Shows new exact wording for a running sequence, which stays paused until he approves it. */

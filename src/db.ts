@@ -2268,6 +2268,13 @@ export function getRecentMessages(limit = 10): StoredMessage[] {
   return rows.reverse();
 }
 
+/** Every message stored after this one, oldest first. */
+export function getMessagesAfter(id: number): StoredMessage[] {
+  return db
+    .prepare(`SELECT id, role, content, created_at, tool_name FROM messages WHERE id > ? ORDER BY id`)
+    .all(Number.isFinite(id) ? id : 0) as StoredMessage[];
+}
+
 /**
  * The newest messages of the active conversation, oldest first: only those after the
  * boundary the running summary covers (conversation_summary_until_id), the same rows the
@@ -2527,12 +2534,12 @@ export interface SearchableEmbedding {
   vector: Buffer;
 }
 
+/** Messages up to `lastId`, with their vectors. */
 export function listSearchableEmbeddings(
   model: string,
   scheme: string,
-  excludeNewest: number,
+  lastId: number,
 ): SearchableEmbedding[] {
-  const skip = Math.max(0, Math.floor(excludeNewest));
   return db
     .prepare(
       `SELECT e.message_id, m.role, m.content, m.created_at, e.vector
@@ -2541,11 +2548,9 @@ export function listSearchableEmbeddings(
        WHERE e.model = ?
          AND e.scheme = ?
          AND e.vector IS NOT NULL
-         AND e.message_id NOT IN (
-           SELECT id FROM messages ORDER BY id DESC LIMIT ?
-         )`,
+         AND e.message_id <= ?`,
     )
-    .all(model, scheme, skip) as SearchableEmbedding[];
+    .all(model, scheme, lastId) as SearchableEmbedding[];
 }
 
 export function insertMessageEmbedding(row: {
@@ -7295,40 +7300,6 @@ export function lastSalesSendAt(): string | undefined {
     )
     .get() as { last: string | null };
   return row.last ?? undefined;
-}
-
-/** A meeting already in motion with this address: an open offer, a booking about
- *  to confirm, or an event card waiting for his tap. */
-export function hasPendingMeetingWithEmail(email: string): boolean {
-  const address = email.trim().toLowerCase();
-  const proposal = db
-    .prepare(
-      `SELECT 1 FROM meeting_proposals
-       WHERE status = 'open' AND lower(recipient_email) = ?`,
-    )
-    .get(address);
-  if (proposal) {
-    return true;
-  }
-  const booking = db
-    .prepare(
-      `SELECT 1 FROM meeting_pending_bookings AS booking
-       JOIN meeting_proposals AS proposal ON proposal.id = booking.proposal_id
-       WHERE booking.status = 'pending' AND lower(proposal.recipient_email) = ?`,
-    )
-    .get(address);
-  if (booking) {
-    return true;
-  }
-  return (
-    db
-      .prepare(
-        `SELECT 1 FROM pending_actions
-         WHERE type = 'create_event' AND status = 'pending'
-           AND instr(lower(COALESCE(event_attendees, '')), ?) > 0`,
-      )
-      .get(`"${address}"`) !== undefined
-  );
 }
 
 // ---- Emails sent on Vishnu's command (send_email) ----

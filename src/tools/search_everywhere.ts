@@ -20,7 +20,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "search_everywhere",
   description:
-    'Look something up everywhere at once: saved notes, past chat, long-term memories, uploaded documents, Google Drive file names and Gmail (both accounts). Call it first for "find my notes on X", "what did <person> say about X" and "where is the X doc". Returns, per source, how many matched and up to 3 hits, then which sources were checked and which failed. Read-only.',
+    'Look something up everywhere at once: saved notes, past chat, long-term memories, uploaded documents, Google Drive file names and Gmail (both accounts). Call it first for "find my notes on X", "what did <person> say about X" and "where is the X doc". Returns, per source, how many matched and the hits themselves, then which sources were checked and which failed. Read-only.',
   inputSchema: {
     type: "object",
     properties: {
@@ -38,7 +38,6 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 };
 
 export const SEARCH_EVERYWHERE_SOURCE_TIMEOUT_MS = 10_000;
-export const SEARCH_EVERYWHERE_MAX_CHARS = 3_000;
 const SNIPPET_CHARS = 200;
 const GMAIL_MAX_PER_ACCOUNT = 10;
 
@@ -60,7 +59,7 @@ interface Hit {
 
 interface SourceResult {
   count: number;
-  /** "20+" when a provider cap was reached. */
+  /** "10+" when the mailbox holds more than were listed. */
   countText?: string;
   hits: Hit[];
   /** True when nothing matched every word and the hits match only some. */
@@ -136,7 +135,7 @@ function counted(items: number, partial: boolean): Pick<SourceResult, "count" | 
 
 function notesSource(words: readonly string[]): SourceResult {
   const seen = new Map<number, ReturnType<typeof searchNotes>[number]>();
-  for (const word of words.slice(0, 4)) {
+  for (const word of words) {
     for (const note of searchNotes(word)) {
       seen.set(note.id, note);
     }
@@ -144,7 +143,7 @@ function notesSource(words: readonly string[]): SourceResult {
   const ranked = rank([...seen.values()], (note) => `${note.title} ${note.people} ${note.content}`, words);
   return {
     ...counted(ranked.items.length, ranked.partial),
-    hits: ranked.items.slice(0, 3).map((note) => ({
+    hits: ranked.items.map((note) => ({
       title: note.title,
       date: note.created_at,
       who: note.people || undefined,
@@ -185,11 +184,11 @@ async function historySource(query: string, words: readonly string[], ownQuestio
     return {
       count: 0,
       partial: true,
-      hits: ranked.items.slice(0, 3).map((row) => ({ title: "chat", date: row.created_at, snippet: around(row.content, words) })),
+      hits: ranked.items.map((row) => ({ title: "chat", date: row.created_at, snippet: around(row.content, words) })),
       ...(note ? { note } : {}),
     };
   }
-  return { count: hits.length, hits: hits.slice(0, 3), ...(note ? { note } : {}) };
+  return { count: hits.length, hits, ...(note ? { note } : {}) };
 }
 
 /** Memories by meaning only; when that is unavailable they are reported as not searched. */
@@ -201,7 +200,7 @@ async function memoriesSource(query: string): Promise<SourceResult> {
   return {
     count: retrieval.hits.length,
     partial: false,
-    hits: retrieval.hits.slice(0, 3).map(({ memory }) => ({
+    hits: retrieval.hits.map(({ memory }) => ({
       title: `${memory.category} memory #${memory.id}`,
       date: memory.event_date ?? memory.updated_at,
       snippet: clip(memory.content, SNIPPET_CHARS),
@@ -214,7 +213,7 @@ function documentsSource(words: readonly string[]): SourceResult {
   const ranked = rank(listDocuments(200), (doc) => `${doc.file_name} ${doc.extracted_text}`, words);
   return {
     ...counted(ranked.items.length, ranked.partial),
-    hits: ranked.items.slice(0, 3).map((doc) => ({
+    hits: ranked.items.map((doc) => ({
       title: `${doc.file_name} (document #${doc.id})`,
       date: doc.created_at,
       snippet: around(doc.extracted_text, words),
@@ -228,13 +227,13 @@ async function driveSource(query: string, words: readonly string[]): Promise<Sou
   let files = await search(query);
   if (files.length === 0 && words.length > 1) {
     // Drive matches file names only: try the words one by one.
-    const byWord = await Promise.all(words.slice(0, 3).map((word) => search(word)));
+    const byWord = await Promise.all(words.map((word) => search(word)));
     files = [...new Map(byWord.flat().map((file) => [file.id || file.name, file])).values()];
   }
   const ranked = rank(files, (file) => file.name, words);
   return {
     ...counted(ranked.items.length, ranked.partial),
-    hits: ranked.items.slice(0, 3).map((file) => ({ title: file.name, date: file.modifiedTime, snippet: file.webViewLink || undefined })),
+    hits: ranked.items.map((file) => ({ title: file.name, date: file.modifiedTime, snippet: file.webViewLink || undefined })),
     note: "file names only",
   };
 }
@@ -321,7 +320,7 @@ async function gmailSource(query: string, person: string | undefined): Promise<S
   return {
     count: emails.length,
     ...(capped(emails) ? { countText: `${emails.length}+` } : {}),
-    hits: grouped.slice(0, 3).map((thread) => {
+    hits: grouped.map((thread) => {
       const latest = thread.messages[0]!;
       return {
         title: `${thread.subject}${thread.messages.length > 1 ? ` (${thread.messages.length} messages)` : ""}`,
@@ -353,26 +352,24 @@ async function withTimeout<T>(run: () => Promise<T> | T, ms: number): Promise<T>
 function render(
   header: string,
   results: Array<{ name: SourceName; result?: SourceResult; error?: string }>,
-  snippetChars: number,
-  hitsPerSource: number,
 ): string {
   const lines = [header];
   const ok = results.filter((entry) => entry.result);
   const failed = results.filter((entry) => entry.error);
   lines.push(`Sources checked: ${ok.map((entry) => entry.name).join(", ") || "none"}`);
   lines.push(`Sources that failed: ${failed.map((entry) => `${entry.name} (${entry.error})`).join(", ") || "none"}`);
-  // Full matches first, then partial ones and closest finds, then empty sources, so a cap drops the least useful.
+  // Full matches first, then partial ones and closest finds, then empty sources.
   const weight = (r: SourceResult): number => (r.count > 0 ? 2 : r.hits.length > 0 || /Closest:/.test(r.note ?? "") ? 1 : 0);
   const ordered = [...ok].sort((a, b) => weight(b.result!) - weight(a.result!));
   for (const { name, result } of ordered) {
     const r = result!;
     const count = r.partial ? `0 full matches; closest partly match` : `${r.countText ?? r.count} match${r.count === 1 ? "" : "es"}`;
     lines.push("", `${name}: ${count}${r.note ? ` (${r.note})` : ""}`);
-    for (const hit of r.hits.slice(0, hitsPerSource)) {
+    for (const hit of r.hits) {
       const meta = [hit.date ? clip(hit.date, 31) : "", hit.who ? clip(hit.who, 60) : ""].filter(Boolean).join(" · ");
       lines.push(`- ${clip(hit.title, 110)}${meta ? ` [${meta}]` : ""}`);
-      if (hit.snippet && snippetChars > 0) {
-        lines.push(`  ${clip(hit.snippet, snippetChars)}`);
+      if (hit.snippet) {
+        lines.push(`  ${clip(hit.snippet, SNIPPET_CHARS)}`);
       }
     }
   }
@@ -407,12 +404,5 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     }),
   );
   const header = `Looked up "${query}"${person ? ` with ${person}` : ""}.`;
-  let text = "";
-  for (const [snippetChars, hitsPerSource] of [[SNIPPET_CHARS, 3], [120, 3], [80, 2], [0, 2]] as const) {
-    text = redactAllSecrets(render(header, results, snippetChars, hitsPerSource));
-    if (text.length <= SEARCH_EVERYWHERE_MAX_CHARS) {
-      break;
-    }
-  }
-  return text.length > SEARCH_EVERYWHERE_MAX_CHARS ? `${text.slice(0, SEARCH_EVERYWHERE_MAX_CHARS - 1)}…` : text;
+  return redactAllSecrets(render(header, results));
 }

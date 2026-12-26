@@ -28,21 +28,26 @@ export interface AuthGrant {
   ownerText?: string;
   /** Lets react_to_message reach the message. */
   ctx?: { react: (emoji: string) => Promise<unknown> };
-  expiresAt: number;
+  /** Only for a grant issued with a limit of its own. */
+  expiresAt?: number;
 }
 
-const GRANT_TTL_MS = 10 * 60 * 1000;
 const grants = new Map<string, AuthGrant>();
 const forwardedTools: ReadonlySet<string> = new Set(FORWARDED_TOOLS);
 
 function sweep(now: number): void {
   for (const [ref, grant] of grants) {
-    if (grant.expiresAt <= now) {
+    if (grant.expiresAt !== undefined && grant.expiresAt <= now) {
       grants.delete(ref);
     }
   }
 }
 
+/**
+ * A grant holds for the request it was issued for, however long that takes: whoever issues it
+ * revokes it when the request ends (revokeGrant), so it never covers anything after. What a tool
+ * needs besides it, such as his tap on a card, is the tool's own check and is not changed by it.
+ */
 export function issueGrant(input: {
   source: AuthSource;
   confirmation?: SendConfirmation;
@@ -59,7 +64,7 @@ export function issueGrant(input: {
     confirmation: input.source === "owner_chat" ? input.confirmation : undefined,
     ownerText: input.ownerText,
     ctx: input.source === "owner_chat" ? input.ctx : undefined,
-    expiresAt: now + (input.ttlMs ?? GRANT_TTL_MS),
+    ...(input.ttlMs ? { expiresAt: now + input.ttlMs } : {}),
   };
   grants.set(grant.ref, grant);
   return grant;
@@ -73,7 +78,7 @@ export function resolveGrant(ref: string | undefined): AuthGrant | undefined {
   if (!grant) {
     return undefined;
   }
-  if (grant.expiresAt <= Date.now()) {
+  if (grant.expiresAt !== undefined && grant.expiresAt <= Date.now()) {
     grants.delete(ref);
     return undefined;
   }

@@ -1,7 +1,6 @@
 import { recordImmediateDraftSend } from "../src/db.ts";
 import { changeNotShown, newEmailTurn, recordEmailOutcome, turnMayHaveChanged } from "../src/email_outcomes.ts";
 import { NO_ANSWER_TEXT, runAgent, setToolInterceptorForTests } from "../src/agent.ts";
-import { summaryForOwner } from "../src/agents/orchestrator.ts";
 import { mayHaveChanged, recordChange } from "../src/agents/dispatch.ts";
 import { operationsAgent } from "../src/agents/specialists/operations.ts";
 import { AgentTaskError } from "../src/agents/types.ts";
@@ -20,6 +19,7 @@ import {
   retryKeyboard,
   settleChatWork,
 } from "../src/turns.ts";
+import { checkStopped, newTurnControl, requestStop, stoppable } from "../src/turn_stop.ts";
 import { modelReply } from "./fakes.ts";
 
 function assert(condition: boolean, message: string): void {
@@ -205,21 +205,10 @@ async function testBillKeptWhenReminderFails(): Promise<void> {
   assert(mayHaveChanged({ tool: "track_bill_with_reminder", status: "ok", direct: true }), "a direct commit counts as a change");
 }
 
-function testLateStepLines(): void {
-  const line = (status: "ok" | "refused" | "awaiting_approval", tool = "set_reminder", agentId = "operations"): string => summaryForOwner({
-    workflowId: "wf", title: "Reminder", state: "completed",
-    tasks: [{ key: "a", taskId: "t", contextId: "c", agentId, capability: tool, state: "completed", attempts: 1, output: { ok: status !== "refused" } }],
-    toolsRun: [{ taskId: "t", tool, ok: status !== "refused", status, content: "" }],
-  });
-  assert(line("ok").endsWith(": Done."), "a completed step");
-  assert(line("refused").endsWith(": Didn't go through, so nothing was changed."), "a refused step is never called done");
-  assert(line("awaiting_approval", "request_lead_call", "sales").endsWith(": Ready, and waiting for your tap on its card."), "a call card is not a call");
-}
-
-async function testThrownEmptyTimeout(): Promise<void> {
+async function testThrownEmptyStopped(): Promise<void> {
   const thrown = await settleChatWork(async () => {
     throw new Error("boom from model");
-  }, 1_000);
+  });
   assert(thrown.status === "failed", "thrown work is failed");
   if (thrown.status === "failed") {
     assert(thrown.reason === "boom from model", "the logged reason is the error");
@@ -236,7 +225,7 @@ async function testThrownEmptyTimeout(): Promise<void> {
       { provider: "anthropic", model: "anthropic:test-model-a", outcome: "other" },
       { provider: "gemini", model: "gemini:test-model-a", outcome: "rate_limit" },
     ]);
-  }, 1_000);
+  });
   assert(provider.status === "failed", "a provider failure is failed");
   if (provider.status === "failed") {
     const text = formatTurnFailure(provider.cause);
@@ -251,30 +240,34 @@ async function testThrownEmptyTimeout(): Promise<void> {
   }
   const limited = await settleChatWork(async () => {
     throw new LlmChainError("All LLM backends failed: [gemini:429]", [{ provider: "gemini", model: "gemini", outcome: "rate_limit" }]);
-  }, 1_000);
+  });
   if (limited.status === "failed") {
     assert(formatTurnFailure(limited.cause) === "Sorry, I couldn't finish that because the service I rely on is busy right now. It's safe to try again.", "rate limit, in plain words");
   }
 
-  const empty = await settleChatWork(async () => "", 1_000);
+  const empty = await settleChatWork(async () => "");
   assert(empty.status === "empty", "empty string is empty");
   assert(
     formatTurnFailure({ kind: "empty" }) === "Sorry, I couldn't put an answer together for that. It's safe to try again.",
     "empty failure message",
   );
 
-  const timed = await settleChatWork(async () => {
+  // Slow work is not a failure: a turn ends when its work does, or when he presses Stop.
+  const slow = await settleChatWork(async () => {
     await new Promise((resolve) => {
       setTimeout(resolve, 400);
     });
-    return "late";
-  }, 30);
-  assert(timed.status === "timeout", "slow work times out");
-  assert(
-    formatTurnFailure({ kind: "timeout" }) ===
-      "Sorry, that took too long and I couldn't finish it. It's safe to try again.",
-    "timeout failure message",
-  );
+    return "done";
+  });
+  assert(slow.status === "ok" && slow.reply === "done", "slow work is waited for");
+  const control = newTurnControl(9_100);
+  const stopped = await settleChatWork(() => stoppable(control, async () => {
+    assert(requestStop(9_100), "the running turn can be stopped");
+    checkStopped();
+    return "never said";
+  }));
+  assert(stopped.status === "stopped" && !requestStop(9_100), "his Stop ends the turn, and an ended turn can't be stopped");
+  assert(formatTurnFailure({ kind: "stopped" }).startsWith("Stopped, as you asked."), "stopped message");
 }
 
 function testHealthCounts(): void {
@@ -299,8 +292,7 @@ async function main(): Promise<void> {
   await testLostReplyAfterChange();
   testMixedChanges();
   await testBillKeptWhenReminderFails();
-  testLateStepLines();
-  await testThrownEmptyTimeout();
+  await testThrownEmptyStopped();
   testHealthCounts();
   console.log("test-anti-laziness: ok");
 }

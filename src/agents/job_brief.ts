@@ -1,9 +1,8 @@
-import { historyLimits } from "../chat_history.js";
 import {
   CONVERSATION_SUMMARY_KEY,
   CONVERSATION_SUMMARY_UNTIL_KEY,
   executionEvidenceFor,
-  getRecentMessages,
+  getMessagesAfter,
   getSetting,
   memoryDeletionCount,
   type StoredMessage,
@@ -40,10 +39,12 @@ export interface SharedContext {
   history: SpecialistHistory;
 }
 
-/** As many stored rows as Aadi's own window reads: tool rows sit between the messages. */
+/** What the laptop model is given of the conversation: about 4,000 tokens, what its default window holds. */
+export const LOCAL_WINDOW_CHARS = 16_000;
+
+/** The conversation Aadi itself has word for word: every row since the running summary. */
 function recentRows(): StoredMessage[] {
-  const { keepMax, fold } = historyLimits();
-  return getRecentMessages(keepMax * 2 + fold * 5);
+  return getMessagesAfter(Number(getSetting(CONVERSATION_SUMMARY_UNTIL_KEY) ?? 0));
 }
 
 /** The row of the message this turn answers: the newest of his, once the turn has stored it. */
@@ -53,19 +54,16 @@ export function currentMessageRow(): number | undefined {
 
 /** The stored conversation after the last clearing or folding, up to a message when one is given. */
 function conversationRows(before = Infinity): StoredMessage[] {
-  const storedUntil = Number(getSetting(CONVERSATION_SUMMARY_UNTIL_KEY) ?? 0);
-  return withoutStoredCodes(
-    recentRows().filter((message) => message.id > storedUntil && message.id < before),
-  );
+  return withoutStoredCodes(recentRows().filter((message) => message.id < before));
 }
 
-/** A specialist's bounded window of the conversation (historyForSpecialist), read as it is now. */
-export function conversationWindow(request: string, before?: number): SpecialistHistory {
+/** The conversation as a specialist reads it (historyForSpecialist), as it is now. */
+export function conversationWindow(request: string, before?: number, maxChars?: number): SpecialistHistory {
   const startedAt = Date.now();
   // The stored rows: references come from them before any stub (historyForSpecialist).
   const recent = conversationRows(before);
   return historyForSpecialist(request, recent, getSetting(CONVERSATION_SUMMARY_KEY) ?? "", startedAt,
-    executionEvidenceFor(recent.map((message) => message.id)));
+    executionEvidenceFor(recent.map((message) => message.id)), maxChars);
 }
 
 export const MEMORY_SEARCH_FAILED =

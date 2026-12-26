@@ -36,6 +36,10 @@ export interface ParsedResponse {
 type InputItem = Record<string, unknown>;
 
 const MAX_TOKENS = 4096;
+/** Everything a request may write, reasoning included. */
+export function responsesOutputBudget(params: Pick<CompleteParams, "maxTokens" | "effort">, spec: ModelSpec): number {
+  return (params.maxTokens ?? MAX_TOKENS) + (spec.supportsReasoning ? REASONING_ALLOWANCE[params.effort ?? "low"] ?? 4096 : 0);
+}
 /** Reasoning tokens count against max_output_tokens, so leave room for them. */
 const REASONING_ALLOWANCE: Record<string, number> = { low: 4096, medium: 8192, high: 16384 };
 
@@ -114,17 +118,16 @@ export function buildResponsesRequest(params: CompleteParams, spec: ModelSpec): 
   const toolChoice =
     tools.length === 0 || !params.toolChoice
       ? undefined
-      : params.toolChoice === "required"
-        ? "required"
+      : typeof params.toolChoice === "string"
+        ? params.toolChoice
         : { type: "function", name: params.toolChoice.name };
-  const outputBudget = (params.maxTokens ?? MAX_TOKENS) + (spec.supportsReasoning ? REASONING_ALLOWANCE[effort] ?? 4096 : 0);
   return {
     model: spec.modelId,
     instructions,
     input: toResponsesInput(params.messages),
     ...(tools.length > 0 ? { tools, parallel_tool_calls: true } : {}),
     ...(toolChoice ? { tool_choice: toolChoice } : {}),
-    max_output_tokens: outputBudget,
+    max_output_tokens: responsesOutputBudget(params, spec),
     store: false,
     ...(spec.supportsReasoning ? { reasoning: { effort }, include: ["reasoning.encrypted_content"] } : {}),
     ...(params.jsonSchema
@@ -185,16 +188,17 @@ export function parseResponsesOutput(response: ResponseLike): ParsedResponse {
       });
     }
   }
-  const stopReason: LlmStopReason =
-    toolCalls.length > 0
+  // First: a call in an answer that was cut off may be cut itself, and is not to be run.
+  const cutOff = response.status === "incomplete" && response.incomplete_details?.reason === "max_output_tokens";
+  const stopReason: LlmStopReason = cutOff
+    ? "max_tokens"
+    : toolCalls.length > 0
       ? "tool_use"
       : refused || response.incomplete_details?.reason === "content_filter"
         ? "refusal"
-        : response.status === "incomplete" && response.incomplete_details?.reason === "max_output_tokens"
-          ? "max_tokens"
-          : response.status === "completed" || response.status === undefined || response.status === null
-            ? "end_turn"
-            : "other";
+        : response.status === "completed" || response.status === undefined || response.status === null
+          ? "end_turn"
+          : "other";
   return {
     textParts,
     toolCalls,

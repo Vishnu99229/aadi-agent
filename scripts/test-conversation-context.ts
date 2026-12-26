@@ -11,7 +11,6 @@ import { getPendingAction, rememberBookedMeeting } from "../src/action_context.t
 import { finishReply, finishUpdate, inUpdate, persistUpdates, takeReply, takeUpdate, type InboxRow } from "../src/telegram_inbox.ts";
 import { CONVERSATION_SUMMARY_KEY, CONVERSATION_SUMMARY_UNTIL_KEY, getRecentMessages, getSetting, latestMessageId, setSetting } from "../src/db.ts";
 import { ACTIVE_BODY_LIMIT } from "../src/draft_body.ts";
-import { RECENT_MESSAGES, RECENT_TOTAL_CHARS } from "../src/agents/context.ts";
 import { bot } from "../src/bot.ts";
 import { nextMessageId } from "./fakes.ts";
 import { clearRoleModel, JOB, setRoleModel } from "../src/model_settings.ts";
@@ -397,10 +396,7 @@ console.log("- B04 a long conversation: the specialist window stays within budge
   const chars = history.join("").length;
   console.log(`  (window: ${history.length} messages, ${chars} chars, agent: ${call?.agent.slice(0, 40)})`);
   check(/Filler note 19/.test(history.join("\n")), "the latest turn is in the window");
-  check(!/Filler note 0:/.test(history.join("\n")), "the oldest is not");
-  if (/specialist/.test(call?.agent ?? "")) {
-    check(history.length <= RECENT_MESSAGES && chars <= RECENT_TOTAL_CHARS + 200, `a specialist's window is bounded (${history.length} messages, ${chars} chars)`);
-  }
+  check(/Filler note 0:/.test(history.join("\n")), "and so is the oldest that hasn't been folded: the window has no fixed size");
 }
 
 // ------------------------------------------------------------------ F03

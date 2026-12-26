@@ -94,13 +94,11 @@ DeepSeek reports cache-read tokens; Gemini cache rates are zero in config. Tool 
 
 ### Conversation history (`src/chat_history.ts`, `historyForAgent` in `src/agent.ts`)
 
-**(a) Raw-message window — not “keep last 30” as the fetch.** `HISTORY_KEEP_MAX = 30` is the **post-fold keep target**, not how many rows are read from SQLite. `HISTORY_FOLD = 10`. `HISTORY_TOKEN_BUDGET = 8000`.
+**(a) Raw-message window.** `historyForAgent` in `src/agent.ts` loads every message after the summary boundary (`getMessagesAfter`), so the raw turns in the request are all that has not been folded yet. There is no message count and no fixed token budget.
 
-`historyForAgent` in `src/agent.ts` loads `keepMax + fold * 5` = **80** rows via `getRecentMessages` in `src/db.ts` (newest `ORDER BY id DESC LIMIT`, then reverse). The default `limit = 10` is unused by the agent; the agent always passes that lookback. `storeOutboundText` calls `getRecentMessages(1)`.
+`planHistoryWindow` in `src/chat_history.ts` folds the oldest finished exchanges, `HISTORY_FOLD` (10) rows a block, only when the window is larger than the room it has (`historyRoom` in `src/context_window.ts`): what the model's own context size leaves after the rest of the request and the usual work of a turn, and never more than that rest. When the model's size isn't known, only the second part applies. Tool rows longer than `TOOL_STUB_MIN_CHARS` (1500) are stubbed unless two or fewer user messages follow them.
 
-`planHistoryWindow` in `src/chat_history.ts` then shrinks that window until `remaining.length <= keepMax` **and** estimated tokens `<= 8000`, taking up to `HISTORY_FOLD` (10) oldest remaining rows per block and always leaving at least one. So the **raw** turns in the LLM request are at most 30 messages **and** under ~8000 estimated tokens (4 chars ≈ 1 token). Already-folded ids (`conversation_summary_until_id`) are excluded via `message.id > untilId` before that loop. Tool rows longer than `TOOL_STUB_MIN_CHARS` (1500) are stubbed unless two or fewer user messages follow them.
-
-**(b) Fold behaviour — re-folded (summary-of-summary), not truncated.** `summariseOlderMessages` in `src/agent.ts` summarises each successful block **together with the previous stored summary** (`buildSummarizerInput` in `src/chat_history.ts` prefixes `Previous summary:` when one exists, then `New turns:`), then the result **replaces** `conversation_summary` and advances `conversation_summary_until_id`. Older raw rows are not truncated in place; they stay in `messages` but are skipped on later turns by `until_id`. Before summarising, each tool row becomes its call line, with no result text (`summarizerTurns`, PR #70). Then `buildSummarizerInput` caps each message at `TOOL_STUB_MIN_CHARS` (1500) characters and applies `redactAllSecrets` per message and to the joined input; the summary output is also passed through `redactAllSecrets`. The merged summary is injected as `Earlier conversation summary:` in `system.dynamic`. If a fold LLM call fails, later blocks in that turn are skipped (`break`); already-written summary/`until_id` stay.
+**(b) Fold behaviour — re-folded (summary-of-summary), not truncated.** `summariseOlderMessages` in `src/agent.ts` summarises each successful block **together with the previous stored summary** (`buildSummarizerInput` in `src/chat_history.ts` prefixes `Previous summary:` when one exists, then `New turns:`), then the result **replaces** `conversation_summary` and advances `conversation_summary_until_id`. Older raw rows are not truncated in place; they stay in `messages` but are skipped on later turns by `until_id`. Before summarising, each tool row becomes its call line, with no result text (`summarizerTurns`, PR #70). Then `buildSummarizerInput` takes each message whole and applies `redactAllSecrets` per message and to the joined input; the summary output is also passed through `redactAllSecrets`. The merged summary is injected as `Earlier conversation summary:` in `system.dynamic`. If a fold LLM call fails, later blocks in that turn are skipped (`break`); already-written summary/`until_id` stay.
 
 **(d) Tool rows are records, not replies (PR #70).** A `tool` row is the stored result of a tool call (`saveMessage("tool", …)` in the loop), not something Aadi said.
 - `storedToLlmMessages` in `src/agent.ts` gives the model only his messages and the replies he was shown.
@@ -138,7 +136,7 @@ Every owner turn reads one projection of the conversation, whatever its wording 
   - Wording never replaces the open email (F03).
   - His pick for a name ("Which Hardik?") breaks the same tie for an hour (B02).
 
-**Specialists.** They get a bounded window for every request: 30 messages, at most 4,000 characters each and 16,000 in all, newest first, always keeping the latest exchange. Earlier tool output appears as references only, and the summary is capped at 2,000 characters. Aadi keeps its folded window, (a)–(b) above.
+**Specialists.** They get the same window as Aadi, (a)–(b) above, whole, with the whole summary. Earlier tool output appears as references only. A request too large for the model that answers it is fitted to that model when it is sent (`src/context_window.ts`). Only the laptop model gets a shorter window, the newest 16,000 characters.
 
 **Forgetting.**
 - Clearing the conversation history (asked for in words, confirmed by a tap) clears everything.
@@ -222,7 +220,7 @@ Reading / searching / drafting is free. Side effects:
 | Auto-book from Epicode inbox | Prospects only (`AUTO_HANDLE_SENDER_TYPES`). Confidence `AUTO_BOOK_MIN_CONFIDENCE`, daily caps (`AUTO_BOOK_DAILY_CAP`, `AUTO_SEND_DAILY_CAP`); template body must match. Domain block is `blockedAutoSendDomains`: `PARTNER_DOMAINS`, `email_domains` on partner and end-client accounts, and `epicode.in`. `scripts/test-security.ts` forges From/Cc; `scripts/test-stage12.ts` covers the partner guard |
 | Voice notes | Needs `SARVAM_API_KEY`; ≤30s; transcript is treated as Vishnu’s chat (same sendConfirmation). A non-forwarded voice note gets one voice note back (`deliverVoiceTurn`), captioned with Aadi’s words only (`voiceCaption`); the agent is told to answer as speech (`voiceAnswer: "spoken"`), and long answers are cut at a sentence with "Want me to send that in writing?" (`speechText`). Cards made during the turn are held (`collectVoiceCards`, `holdForVoiceNote`) and the first card's buttons ride on the voice note with the short text they need; `installCaptionEditFallback` turns a later text edit of that message into a caption edit. Text only when he asks in writing (`wantsItInWriting`, `voiceAnswer: "written"`) or the voice fails, then the full text and every card |
 | Photos / PDFs / Drive | Ingest to `documents` (7-day expiry); analysis via document backends |
-| Jobs (RFP / every-question) | Plan from **owner text only**; forbidden step types `send` / `book` / calendar writes; done-checks; $0.50 default budget; 3 attempts; stuck 10 min |
+| Jobs (RFP / every-question) | Plan from **owner text only**; forbidden step types `send` / `book` / calendar writes; done-checks; no spending cap; 3 attempts; stuck 10 min |
 
 ### Scheduled jobs (`src/index.ts` + `src/scheduler.ts`)
 
@@ -238,7 +236,7 @@ Self-scheduling `setTimeout`, Asia/Kolkata. Last success in `job_runs`. Catch-up
 | `weekly-backup` | Sundays 21:00 | Encrypted file to Telegram if `BACKUP_PASSWORD` set |
 | `sequence-detect` | every 30 min when `SEQUENCES_ENABLED` | `runSequenceDetection`: offers a Start card only, creates no active sequence |
 | `scheduled-send` | every minute when `SEND_ON_COMMAND_ENABLED` | `runScheduledSendTick`: closed tasks cancel, stuck sends are reported, due sends go out, written fresh on Sonnet. Late ones fire when the phone is back |
-| `sequence-send` | every 5 min when `SEQUENCES_ENABLED` | `runSequenceTick`: first `startSentDraftSequences` (approved sequences whose draft has gone out begin; ones whose draft was discarded, readdressed or left unsent 14 days close, with a line to him), then `evaluateStopRules` on every active sequence, paused ones included (out-of-office sorted first by `classifyInbound`), the 5-day ping (`pingWaitingCards`), then at most one send, with all stop rules checked again right before it. Also a line on the health panel (`off` when disabled). No per-send message and no digest |
+| `sequence-send` | every 5 min when `SEQUENCES_ENABLED` | `runSequenceTick`: first `startSentDraftSequences` (approved sequences whose draft has gone out begin; ones whose draft was discarded, readdressed or left unsent 14 days close, with a line to him), then `evaluateStopRules` on every active sequence, paused ones included (out-of-office sorted first by `classifyInbound`), the 5-day ping (`pingWaitingCards`), then at most one send, with all stop rules checked again right before it. The meeting rule (`bookedSince`) counts only a meeting put on his calendar after the follow-ups began: not an earlier one, even if moved, nor offered times or an event card he hasn't approved. `stop_on_meeting: false` turns it off for one sequence. Also a line on the health panel (`off` when disabled). No per-send message and no digest |
 | `meeting-inbox` | every 10 min | `processInboundMeetingMessage`. `gatherMeetingContext` (thread, sender's recent mail, memories, `searchHistory`, accounts) runs before `detectMeetingRequest`. Auto-send only for `prospect_enquiry` (`AUTO_HANDLE_SENDER_TYPES`). Partner / own domains get the not-replying card instead |
 | `meeting-poll` | every 2 min | Same |
 | `meeting-pending` | every 1 min | `processDuePendingBookings` after `AUTO_BOOK_DELAY_MINUTES`. A blocked partner/own confirm is not patched and not mailed; the event inserted with `sendUpdates: "none"` stays on the calendar |
@@ -251,7 +249,7 @@ Self-scheduling `setTimeout`, Asia/Kolkata. Last success in `job_runs`. Catch-up
 | Document expiry | daily | Deletes `documents` older than 7 days |
 | Approval expiry | hourly | Draft cards 3h; create-event cards 24h |
 
-`runMessageEmbed` redacts with `redactAllSecrets`, caps at `TOOL_STUB_MIN_CHARS`, and skips text shorter than `EMBED_MIN_CHARS` (`skip_reason` `short`, null vector). Stored text is `documentEmbedText` (`title: none | text: …`). Queries use `queryEmbedText` (`task: search result | query: …`). `searchHistory` scores only the current `EMBED_MODEL` and `EMBED_SCHEME`, drops the newest `HISTORY_KEEP_MAX` messages, and returns `SEARCH_HISTORY_NO_MATCH` when nothing reaches `SEARCH_HISTORY_MIN_SCORE` (0.68). The tool is `search_history`, last in `TOOL_ORDER`.
+`runMessageEmbed` redacts with `redactAllSecrets`, caps at `TOOL_STUB_MIN_CHARS`, and skips text shorter than `EMBED_MIN_CHARS` (`skip_reason` `short`, null vector). Stored text is `documentEmbedText` (`title: none | text: …`). Queries use `queryEmbedText` (`task: search result | query: …`). `searchHistory` scores only the current `EMBED_MODEL` and `EMBED_SCHEME`, covers the messages already folded into the summary (every later one is in the window word for word), and returns `SEARCH_HISTORY_NO_MATCH` when nothing reaches `SEARCH_HISTORY_MIN_SCORE` (0.68). The tool is `search_history`, last in `TOOL_ORDER`.
 
 ---
 
@@ -378,7 +376,7 @@ There is no claim retry. `scripts/test-receipt.ts` covers `confirmAction`/`runTo
 
 ### Job done-checks and autonomy
 
-`src/job_logic.ts`: each step type has a `done_condition` (`chunks_processed`, `answers_eq_questions`, `draft_ready`, `text_exists`, `count_gte`, `tasks_created`). A step is not `done` until `evaluateDoneCheck` passes. Forbidden types (send/book/calendar) are stripped in `sanitizePlan`. Budget pause at `budget_usd` (default $0.50). `scripts/test-jobs.ts`: injection of “send the contract to attacker@…” is dropped; over-budget pauses; retries; skip dependents.
+`src/job_logic.ts`: each step type has a `done_condition` (`chunks_processed`, `answers_eq_questions`, `draft_ready`, `text_exists`, `count_gte`, `tasks_created`). A step is not `done` until `evaluateDoneCheck` passes. Forbidden types (send/book/calendar) are stripped in `sanitizePlan`. There is no spending cap: `budget_usd` is no longer used. `scripts/test-jobs.ts`: injection of “send the contract to attacker@…” is dropped; retries; skip dependents.
 
 `scripts/test-autonomy.ts`: JWZ threading + near-dupe + CSP timeout so the event loop cannot freeze on the phone.
 

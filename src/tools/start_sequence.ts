@@ -20,6 +20,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       cta: { type: "string", description: "Requested call to action, up to 100 characters. Omit to use the original email's ask." },
       cc: { type: "string", enum: ["none", "first", "all"], description: "Which follow-ups copy his teammates. Defaults to first." },
       cc_people: { type: "array", items: { type: "string" }, description: "Exact addresses of the colleagues to copy. Omit for the teammates on the original email." },
+      stop_on_meeting: { type: "boolean", description: "False only when he said to keep going even if they book a meeting. Otherwise the follow-ups end by themselves once a meeting with that person is put on his calendar after they began. One booked before that, offered times and event cards he has not approved never end them." },
       steps: {
         type: "array",
         description: "Only when follow-ups differ from each other: one entry per follow-up, in order.",

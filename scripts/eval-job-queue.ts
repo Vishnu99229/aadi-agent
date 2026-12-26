@@ -78,8 +78,8 @@ console.log(
   `plan title=${plan.title} steps=${plan.steps.length} types=${plan.steps.map((step) => step.type).join(",")}`,
 );
 
-const job = persistPlannedJob(ownerText, plan, { budgetUsd: 3 });
-console.log(`job_id=${job.job_id} budget_usd=${job.budget_usd}`);
+const job = persistPlannedJob(ownerText, plan);
+console.log(`job_id=${job.job_id}`);
 
 const first = await processNextJobStep();
 console.log(`tick=1 outcome=${first}`);

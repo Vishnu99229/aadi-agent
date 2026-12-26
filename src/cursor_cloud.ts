@@ -101,6 +101,9 @@ export function cursorErrorInfo(error: unknown): {
   return {};
 }
 
+/** One request to Cursor, not the build it starts. */
+const REQUEST_TIMEOUT_MS = 60_000;
+
 async function cursorFetch<T>(
   method: string,
   path: string,
@@ -110,6 +113,7 @@ async function cursorFetch<T>(
     method,
     headers: cursorHeaders(),
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (!response.ok) {
     const raw = await response.text();

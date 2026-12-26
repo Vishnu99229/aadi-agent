@@ -11,7 +11,7 @@ import { readFileSync } from "node:fs";
 import { newRunReport, runAgent, setToolInterceptorForTests } from "../src/agent.ts";
 import { issueGrant } from "../src/agents/auth.ts";
 import { cacheGet, cachePut, cacheStats, clearCacheForTests, isCacheable } from "../src/agents/cache.ts";
-import { historyForSpecialist, RECENT_MESSAGES, RECENT_TOTAL_CHARS } from "../src/agents/context.ts";
+import { historyForSpecialist } from "../src/agents/context.ts";
 import { delegate, startWorkflow } from "../src/agents/engine.ts";
 import { setGoalLimitsForTests } from "../src/agents/goal_policy.ts";
 import { runOwnerTurn } from "../src/agents/orchestrator.ts";
@@ -81,7 +81,7 @@ setToolInterceptorForTests((call) => {
   const handler = handlers[call.name];
   return handler ? handler((call.input ?? {}) as Record<string, unknown>) : "ok";
 });
-setGoalLimitsForTests({ enabled: true, maxConcurrent: 3, goalBudgetUsd: 1, workflowBudgetUsd: 3, maxModelCalls: 60 });
+setGoalLimitsForTests({ enabled: true, maxConcurrent: 3 });
 
 async function say(text: string): Promise<string> {
   const confirmation = confirm();
@@ -180,14 +180,14 @@ const asSpecialist = async (agentId: string, text: string) => {
 const calendarRun = await asSpecialist("calendar", "What's on my calendar on Friday afternoon please");
 const specialistCall = modelCalls.find((params) => params.route?.agentId === "calendar")!;
 
-// Phase 5 (B04): the same bounded recent window whatever the request says; no pronoun gate.
+// Phase 5 (B04): the same window whatever the request says; no pronoun gate.
 // Earlier conversation only: before this turn's own message.
 const windowed = specialistCall?.messages.findIndex((message) => message.role === "user" && message.content === "What's on my calendar on Friday afternoon please") ?? -1;
-assert(specialistCall !== undefined && windowed > 1 && windowed <= RECENT_MESSAGES, `a standalone request gives the specialist the bounded recent window (${windowed} earlier messages)`);
+assert(specialistCall !== undefined && windowed > 1, `a standalone request gives the specialist the conversation Aadi has (${windowed} earlier messages)`);
 const standaloneText = JSON.stringify(specialistCall.messages);
-assert(standaloneText.includes("Earlier answer 29") && !standaloneText.includes("Earlier question 3 "), "the latest exchanges, not the older conversation");
+assert(standaloneText.includes("Earlier answer 29") && standaloneText.includes("Earlier question 3 "), "all of it, not only the latest exchanges");
 const standalone = calendarRun.context!;
-assert(standalone.originalTokens > 1000 && standalone.compressedTokens <= standalone.originalTokens && standalone.compressedTokens <= RECENT_TOTAL_CHARS / 4 + 700, `the turn records what was avoided, within the window budget (${JSON.stringify(standalone)})`);
+assert(standalone.originalTokens > 1000 && standalone.compressedTokens <= standalone.originalTokens, `the turn records its size (${JSON.stringify(standalone)})`);
 assert(modelCalls.length === 1 && modelCalls[0]!.tools.length > 0, `the specialist's window needed no model call of its own (${modelCalls.length} calls)`);
 saveMessage("user", "Find Hardik's latest email.");
 saveMessage("tool", '{"id":"18c92abcdef01234","from":"hardik@pinnacle.in","account":"work"} [work]', "search_emails");

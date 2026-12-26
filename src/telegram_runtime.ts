@@ -1,14 +1,14 @@
 import { progress } from "./runtime_progress.js";
 import { GrammyError, type Bot } from "grammy";
 import { setTimeout as sleep } from "node:timers/promises";
-import { ExecutionBudget } from "./execution_budget.js";
+import { ExecutionBudget, NO_DEADLINE } from "./execution_budget.js";
 import { trace, withCorrelation } from "./execution_trace.js";
-import { availableCapacity, finishReply, finishUpdate, inUpdate, persistUpdates, queuedFormat, queueTimeoutNotice, pruneInbox, recoverInbox, takeReply, takeUpdate } from "./telegram_inbox.js";
+import { availableCapacity, finishReply, finishUpdate, inUpdate, persistUpdates, queuedFormat, pruneInbox, recoverInbox, takeReply, takeUpdate } from "./telegram_inbox.js";
 import { neverConnected, telegramSignal, deliveryMs, pollTransportMs, pollSeconds, responseTtl } from "./telegram_transport.js";
 import { splitForTelegramSpans } from "./telegram_io.js";
 import { entitiesInRange } from "./provenance.js";
 import { recordReceiptPresentation } from "./db.js";
-import { turnTimeoutMs } from "./turns.js";
+import { handleStopTap } from "./turn_progress.js";
 
 // The only calls that acknowledge Telegram batches are made here. Never call
 // Bot.stop(): its final offset is based on attempted middleware dispatch.
@@ -60,27 +60,20 @@ export class TelegramRuntime {
       progress.activeUpdate = row.update_id;
       progress.activeSince = Date.now();
       progress.activePhase = "executing";
-      const budget = new ExecutionBudget(turnTimeoutMs());
-      // Non-cooperative middleware may still own mutable chat state. Never start
-      // another turn over it. The existing drain protocol fences it before exit.
-      const overdue = setTimeout(() => {
-        progress.activePhase = "draining-expired";
-        this.recycle();
-      }, turnTimeoutMs() + deliveryMs);
+      // No overall limit: every request in it has its own timeout, and his Stop button ends it.
+      // Closed when it is over, so nothing it left behind can still act for it.
+      const budget = new ExecutionBudget(NO_DEADLINE);
       try {
         await inUpdate(row, () => budget.run(async () => {
           trace("update.start");
           await this.bot.handleUpdate(JSON.parse(row.payload));
-          budget.check();
           trace("update.complete");
         }));
         finishUpdate(row.seq, "completed");
       } catch {
-        inUpdate(row, () => trace(budget.controller.signal.aborted ? "update.uncertain" : "update.failed"));
-        finishUpdate(row.seq, budget.controller.signal.aborted ? "uncertain" : "failed");
-        if (budget.controller.signal.aborted) queueTimeoutNotice(row);
+        inUpdate(row, () => trace("update.failed"));
+        finishUpdate(row.seq, "failed");
       } finally {
-        clearTimeout(overdue);
         budget.close();
         progress.activeUpdate = 0;
         progress.activeSince = 0;
@@ -176,7 +169,9 @@ export class TelegramRuntime {
         trace("poll.complete");
         if (updates.length) {
           for (const u of updates) withCorrelation(`telegram:${u.update_id}`, () => trace("update.received"));
-          const accepted = persistUpdates.immediate(updates, this.owner);
+          // A Stop tap acts now, on the turn that is running. Everything else waits its turn.
+          const queued = updates.filter((update) => !handleStopTap(this.bot.api, update, this.owner));
+          const accepted = persistUpdates.immediate(queued, this.owner);
           for (const id of accepted) withCorrelation(`telegram:${id}`, () => {
             trace("update.persisted");
             trace("update.queued");

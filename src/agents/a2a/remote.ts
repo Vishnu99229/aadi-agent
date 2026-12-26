@@ -26,6 +26,7 @@ import { logTaskEnd, logTaskStart, logTaskTraffic } from "./log.js";
 import { dataPart, fromWireState, newMessage, partsText, readTask, textPart } from "./mapping.js";
 import { expectPush, type PushExpectation } from "./push_receiver.js";
 import { chooseTransport, pollDelayMs, type TransportChoice } from "./transport.js";
+import { outsideStop, stopSignal, turnStopped } from "../../turn_stop.js";
 
 /**
  * A remote agent reached over A2A 1.0 (HTTP+JSON, official SDK). To the engine it
@@ -46,12 +47,15 @@ import { chooseTransport, pollDelayMs, type TransportChoice } from "./transport.
  */
 const CARD_TIMEOUT_MS = 5_000;
 const MAX_SKILLS = 20;
-const MAX_REPLY_CHARS = 4_000;
-const MAX_FIELD_CHARS = 2_000;
+/** One read or cancel. */
+const REQUEST_TIMEOUT_MS = 30_000;
+/** One message that the agent may answer only when its work is done. */
+const MESSAGE_TIMEOUT_MS = 10 * 60_000;
+/** A stream that has said nothing for this long is let go, and the task's status is read instead. */
+const STREAM_SILENCE_MS = 2 * 60_000;
 const TURNS = "remote_turns";
 const ANSWER_SENT = "remote_answer_sent";
 const REMOTE_CONTEXT = "remote_context_id";
-const FOLLOW_LIMIT_MS = 10 * 60_000;
 
 const PAUSED: ReadonlySet<TaskState> = new Set(["input-required", "auth-required"]);
 const FINAL: ReadonlySet<TaskState> = new Set(["completed", "failed", "canceled", "rejected"]);
@@ -59,8 +63,15 @@ const FINAL: ReadonlySet<TaskState> = new Set(["completed", "failed", "canceled"
 /** Bytes moved for the task being worked on, counted by the fetch wrapper. */
 const traffic = new AsyncLocalStorage<{ bytesIn: number; bytesOut: number }>();
 
+/** One short line of an agent card. */
 function clean(text: string, max: number): string {
   return text.replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+/** Cancelled with the task, and at Stop. */
+function cancelled(env: ExecutionEnv): AbortSignal {
+  const stop = stopSignal();
+  return stop ? AbortSignal.any([env.signal, stop]) : env.signal;
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -147,17 +158,14 @@ function outgoing(text: string): string {
     .join("");
 }
 
-function shortValue(value: unknown): unknown {
+function outgoingValue(value: unknown): unknown {
   if (typeof value === "string") {
-    return outgoing(value).slice(0, MAX_FIELD_CHARS);
+    return outgoing(value);
   }
   if (value === null || typeof value !== "object") {
     return value;
   }
   const text = outgoing(JSON.stringify(value) ?? "");
-  if (text.length > MAX_FIELD_CHARS) {
-    return text.slice(0, MAX_FIELD_CHARS);
-  }
   try {
     return JSON.parse(text) as unknown;
   } catch {
@@ -190,16 +198,16 @@ const OWN_FIELDS: ReadonlySet<string> = new Set([
 export function buildEnvelope(request: DelegationRequest): TaskEnvelope {
   const { text, goal, constraints, expected_output: expected, long_running: _long, ...rest } = request.input;
   const relevant: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(rest).filter(([name]) => !OWN_FIELDS.has(name)).slice(0, 20)) {
-    relevant[key] = shortValue(value);
+  for (const [key, value] of Object.entries(rest).filter(([name]) => !OWN_FIELDS.has(name))) {
+    relevant[key] = outgoingValue(value);
   }
   return {
-    goal: outgoing(String(goal ?? text ?? "")).slice(0, 8_000),
+    goal: outgoing(String(goal ?? text ?? "")),
     constraints: constraintLines(constraints),
     relevant_input: relevant,
     expected_output:
       typeof expected === "string" && expected.trim()
-        ? outgoing(expected).slice(0, MAX_FIELD_CHARS)
+        ? outgoing(expected)
         : "A short answer in text, with structured data where it helps.",
     correlation_id: request.correlationId,
     ...(request.deadline ? { deadline: request.deadline } : {}),
@@ -276,7 +284,7 @@ export class RemoteA2AAgent implements AgentHandle {
   private toResult(request: DelegationRequest, env: ExecutionEnv, task: Task): AgentTaskResult {
     const read = readTask(task);
     this.noteRemoteTask(env, task, "http+json");
-    const said = clean(read.text, MAX_REPLY_CHARS);
+    const said = read.text.trim();
     const base = { taskId: request.taskId, contextId: request.contextId, state: read.state };
     if (FINAL.has(read.state)) {
       logTaskEnd({ direction: "outbound", peerId: this.id, taskId: task.id, state: read.state, success: read.state === "completed" });
@@ -297,7 +305,7 @@ export class RemoteA2AAgent implements AgentHandle {
       state: read.state === "canceled" || read.state === "rejected" ? read.state : "failed",
       error: {
         code: "remote_error",
-        message: said ? `${this.manifest.name} said: ${said.slice(0, 300)}` : `${this.manifest.name} did not finish the task.`,
+        message: said ? `${this.manifest.name} said: ${said}` : `${this.manifest.name} did not finish the task.`,
         retryable: false,
       },
     };
@@ -306,13 +314,13 @@ export class RemoteA2AAgent implements AgentHandle {
   /** Reads the task once. Counted as a reconciliation. */
   private async readOnce(env: ExecutionEnv, remoteTaskId: string): Promise<Task> {
     logTaskTraffic({ direction: "outbound", peerId: this.id, taskId: remoteTaskId, reconcile: true });
-    return this.client.getTask({ tenant: "", id: remoteTaskId }, { signal: env.signal });
+    return this.client.getTask({ tenant: "", id: remoteTaskId }, { signal: cancelled(env) });
   }
 
   /**
    * Waits on a task the remote agent already has, without sending anything new:
    * resubscribe when the agent streams, wait for a push when one was arranged,
-   * otherwise read the status with backoff.
+   * otherwise read the status with backoff. It is followed until it ends, or he stops the turn.
    */
   private async follow(
     request: DelegationRequest,
@@ -320,7 +328,6 @@ export class RemoteA2AAgent implements AgentHandle {
     remoteTaskId: string,
     push?: PushExpectation,
   ): Promise<AgentTaskResult> {
-    const startedAt = Date.now();
     let attempt = 0;
     for (;;) {
       const task = await this.readOnce(env, remoteTaskId);
@@ -330,22 +337,18 @@ export class RemoteA2AAgent implements AgentHandle {
         return this.toResult(request, env, task);
       }
       env.onStatus(`${this.manifest.name}: ${state}`);
-      if (Date.now() - startedAt > FOLLOW_LIMIT_MS) {
-        push?.done();
-        throw new Error("The remote task did not finish in time.");
-      }
       if (this.card.capabilities?.streaming && !push) {
         const resumed = await this.resubscribe(request, env, remoteTaskId);
         if (resumed) {
           return resumed;
         }
         // The stream closed without an answer: back off before looking again.
-        await sleep(pollDelayMs(attempt), env.signal);
+        await sleep(pollDelayMs(attempt), cancelled(env));
       } else if (push) {
         // A push says "look now"; without one, look again at the backoff interval anyway.
-        await push.wait(pollDelayMs(attempt + 3), env.signal);
+        await push.wait(pollDelayMs(attempt + 3), cancelled(env));
       } else {
-        await sleep(pollDelayMs(attempt), env.signal);
+        await sleep(pollDelayMs(attempt), cancelled(env));
       }
       attempt += 1;
     }
@@ -356,7 +359,7 @@ export class RemoteA2AAgent implements AgentHandle {
     logTaskTraffic({ direction: "outbound", peerId: this.id, taskId: remoteTaskId, reconcile: true });
     let latest: Task | undefined;
     try {
-      for await (const event of this.client.resubscribeTask({ tenant: "", id: remoteTaskId }, { signal: env.signal })) {
+      for await (const event of this.client.resubscribeTask({ tenant: "", id: remoteTaskId }, { signal: cancelled(env) })) {
         latest = this.applyEvent(env, latest, event.payload, "http+json+sse");
         const state = fromWireState(latest?.status?.state);
         if (latest && (FINAL.has(state) || PAUSED.has(state)) && latest.status?.state !== undefined) {
@@ -364,7 +367,7 @@ export class RemoteA2AAgent implements AgentHandle {
         }
       }
     } catch (error) {
-      if (env.signal.aborted) {
+      if (cancelled(env).aborted) {
         throw error;
       }
       // A task that finished meanwhile can't be subscribed to; the next read sees it.
@@ -422,7 +425,7 @@ export class RemoteA2AAgent implements AgentHandle {
     const message = newMessage({
       role: "user",
       parts: remoteTaskId
-        ? [textPart(outgoing(followUpText).slice(0, 8_000))]
+        ? [textPart(outgoing(followUpText))]
         : [textPart(envelope.goal), dataPart({ skill: request.capability, input: envelope.relevant_input, task: envelope })],
       taskId: remoteTaskId,
       contextId: remoteTaskId ? env.checkpoint.get<string>(REMOTE_CONTEXT) : undefined,
@@ -450,20 +453,20 @@ export class RemoteA2AAgent implements AgentHandle {
     if (choice.transport === "http+json+sse") {
       let latest: Task | undefined;
       try {
-        for await (const event of this.client.sendMessageStream(params, { signal: env.signal })) {
+        for await (const event of this.client.sendMessageStream(params, { signal: cancelled(env) })) {
           const payload = event.payload;
           if (payload?.$case === "message") {
             return {
               taskId: request.taskId,
               contextId: request.contextId,
               state: "completed",
-              text: this.framed(clean(partsText(payload.value.parts), MAX_REPLY_CHARS)),
+              text: this.framed(partsText(payload.value.parts).trim()),
             };
           }
           latest = this.applyEvent(env, latest, payload, choice.transport, request.capability);
         }
       } catch (error) {
-        if (env.signal.aborted || !latest) {
+        if (cancelled(env).aborted || !latest) {
           // Nothing came back, so it is unknown whether the agent has the task.
           throw error;
         }
@@ -483,14 +486,14 @@ export class RemoteA2AAgent implements AgentHandle {
       return this.follow(request, env, latest.id);
     }
 
-    const reply = await this.client.sendMessage(params, { signal: env.signal });
+    const reply = await this.client.sendMessage(params, { signal: cancelled(env) });
     if ("messageId" in reply) {
       push?.done();
       return {
         taskId: request.taskId,
         contextId: request.contextId,
         state: "completed",
-        text: this.framed(clean(partsText(reply.parts), MAX_REPLY_CHARS)),
+        text: this.framed(partsText(reply.parts).trim()),
       };
     }
     this.noteRemoteTask(env, reply, choice.transport, request.capability);
@@ -502,11 +505,35 @@ export class RemoteA2AAgent implements AgentHandle {
     return this.follow(request, env, reply.id, push);
   }
 
+  /** At Stop the agent is asked to stop too. What it did until then isn't known here. */
+  private stopped(request: DelegationRequest): AgentTaskResult {
+    // Known only once the agent has answered with a task of its own.
+    if (getTask(request.taskId)?.remote_task_id) {
+      void outsideStop(() => this.cancelTask(request.taskId)).catch(() => {
+        console.error(`a2a client: agent=${this.id} could not be told to stop.`);
+      });
+    }
+    return {
+      taskId: request.taskId,
+      contextId: request.contextId,
+      state: "canceled",
+      error: {
+        code: "canceled",
+        message: `Vishnu pressed Stop before ${this.manifest.name} answered.`,
+        retryable: false,
+        uncertain: true,
+      },
+    };
+  }
+
   /** Runs one exchange and adds the bytes it moved to the task's log row. */
-  private async counted(env: ExecutionEnv, run: () => Promise<AgentTaskResult>): Promise<AgentTaskResult> {
+  private async counted(request: DelegationRequest, env: ExecutionEnv, run: () => Promise<AgentTaskResult>): Promise<AgentTaskResult> {
     const counter = { bytesIn: 0, bytesOut: 0 };
     try {
       return await traffic.run(counter, run);
+    } catch (error) {
+      if (!turnStopped()) throw error;
+      return this.stopped(request);
     } finally {
       if (env.remoteTaskId) {
         logTaskTraffic({ direction: "outbound", peerId: this.id, taskId: env.remoteTaskId, bytesIn: counter.bytesIn, bytesOut: counter.bytesOut });
@@ -521,13 +548,13 @@ export class RemoteA2AAgent implements AgentHandle {
     if (env.remoteTaskId) {
       // A retry or a restart: the request already reached the agent once.
       const known = env.remoteTaskId;
-      return this.counted(env, () => this.follow(request, env, known));
+      return this.counted(request, env, () => this.follow(request, env, known));
     }
     const decision = authorize(env.grant, { effect: "external" });
     if (!decision.ok) {
       return this.denied(request, decision.reason ?? "This needs Vishnu's own message or tap.");
     }
-    return this.counted(env, () => this.send(request, env));
+    return this.counted(request, env, () => this.send(request, env));
   }
 
   async continueTask(request: DelegationRequest, env: ExecutionEnv): Promise<AgentTaskResult> {
@@ -543,10 +570,10 @@ export class RemoteA2AAgent implements AgentHandle {
     const remoteTaskId = env.remoteTaskId;
     // If this same answer already went out (a retry, or a restart mid-reply), don't say it twice.
     if (env.checkpoint.get<string>(ANSWER_SENT) === text) {
-      return this.counted(env, () => this.follow(request, env, remoteTaskId));
+      return this.counted(request, env, () => this.follow(request, env, remoteTaskId));
     }
     env.checkpoint.set(ANSWER_SENT, text);
-    return this.counted(env, () => this.send(request, env, remoteTaskId));
+    return this.counted(request, env, () => this.send(request, env, remoteTaskId));
   }
 
   /** Takes Aadi's task id, or the remote agent's own. */
@@ -575,13 +602,14 @@ export class RemoteA2AAgent implements AgentHandle {
 }
 
 /** Counts a response body's bytes as the SDK reads it. */
-function countedResponse(response: Response, counter: { bytesIn: number }): Response {
+function countedResponse(response: Response, counter: { bytesIn: number } | undefined, heard: () => void): Response {
   if (!response.body) {
     return response;
   }
   const counting = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
-      counter.bytesIn += chunk.byteLength;
+      heard();
+      if (counter) counter.bytesIn += chunk.byteLength;
       controller.enqueue(chunk);
     },
   });
@@ -609,8 +637,22 @@ export async function connectRemoteAgent(remote: RemoteAgentConfig): Promise<Rem
     if (counter && typeof init?.body === "string") {
       counter.bytesOut += Buffer.byteLength(init.body);
     }
-    const response = await fetch(input, { ...init, headers, redirect: "error" });
-    return counter ? countedResponse(response, counter) : response;
+    // Each request has a limit of its own: a stream one on its silence, any other on the whole of it.
+    const stream = /:(stream|subscribe)$/.test(target.pathname);
+    const limit = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    const within = (ms: number): void => {
+      clearTimeout(timer);
+      timer = setTimeout(() => limit.abort(new Error("The remote agent did not answer in time.")), ms);
+      timer.unref();
+    };
+    const heard = (): void => {
+      if (stream) within(STREAM_SILENCE_MS);
+    };
+    within(stream ? STREAM_SILENCE_MS : target.pathname.endsWith(":send") ? MESSAGE_TIMEOUT_MS : REQUEST_TIMEOUT_MS);
+    const signal = init?.signal ? AbortSignal.any([init.signal, limit.signal]) : limit.signal;
+    const response = await fetch(input, { ...init, headers, redirect: "error", signal });
+    return countedResponse(response, counter, heard);
   };
   const resolver = new DefaultAgentCardResolver({ fetchImpl: authedFetch });
   const fetched = await Promise.race([

@@ -18,6 +18,7 @@ export interface DependencyResult {
   state: AgentTaskResult["state"];
   text?: string;
   output?: Record<string, unknown>;
+  error?: AgentTaskResult["error"];
 }
 
 /**
@@ -42,8 +43,6 @@ export interface ExecutionEnv {
   setRemoteTaskId(remoteTaskId: string): void;
   onStatus(message: string): void;
   onUsage(usage: { llmCalls: number; costUsd: number }): void;
-  /** Stop spending on model calls past this. */
-  budgetUsd?: number;
   /** Which attempt this is, from 1. */
   attempt: number;
   /** The typed task message for this run (refs, constraints, dependency results). */

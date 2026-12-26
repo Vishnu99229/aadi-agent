@@ -253,6 +253,22 @@ function money(value: number): string {
   return `$${value.toFixed(2)}`;
 }
 
+/** What these calls cost. One on a model with no price costs an unknown amount, not nothing. */
+function costOf(rows: readonly UsageLogRow[]): string {
+  const known = rows.filter((row) => !costUnknown(row));
+  const unknown = rows.length - known.length;
+  if (rows.length > 0 && known.length === 0) {
+    return "cost unknown";
+  }
+  const total = money(known.reduce((sum, row) => sum + row.cost_usd, 0));
+  return unknown === 0 ? total : `${total} + ${unknown} call${unknown === 1 ? "" : "s"} of unknown cost`;
+}
+
+/** Logged with no cost because its model has no price set. */
+export function costUnknown(row: Pick<UsageLogRow, "model" | "cost_usd">): boolean {
+  return row.cost_usd === 0 && !modelHasPrice(row.model);
+}
+
 function cacheHitRate(rows: UsageLogRow[]): number | null {
   let cacheRead = 0;
   let totalInput = 0;
@@ -288,9 +304,8 @@ function summarize(rows: UsageLogRow[]): string[] {
   const tasks = [...byTask.keys()].sort();
   for (const task of tasks) {
     const taskRows = byTask.get(task) ?? [];
-    const taskCost = taskRows.reduce((sum, row) => sum + row.cost_usd, 0);
     lines.push(
-      `  ${task}: ${taskRows.length} calls, ${money(taskCost)}, cache hit ${percent(cacheHitRate(taskRows))}`,
+      `  ${task}: ${taskRows.length} calls, ${costOf(taskRows)}, cache hit ${percent(cacheHitRate(taskRows))}`,
     );
     const byModel = new Map<string, UsageLogRow[]>();
     for (const row of taskRows) {
@@ -319,8 +334,7 @@ export function formatCostReport(now = new Date()): string {
   const sections = [`Aadi LLM cost (${TIME_ZONE})`, ""];
   for (const window of costWindows(now)) {
     const rows = listUsageLogs(window.fromIso, window.toIso);
-    const total = rows.reduce((sum, row) => sum + row.cost_usd, 0);
-    sections.push(`${window.label} — ${money(total)}`);
+    sections.push(`${window.label} — ${costOf(rows)}`);
     sections.push(...summarize(rows));
     sections.push("");
   }

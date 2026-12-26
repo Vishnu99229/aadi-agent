@@ -158,7 +158,7 @@ const DRAFT_ID = /\bdraft[_ ]id["':\s]+([A-Za-z0-9_-]{6,40})\b/gi;
  * pattern matching (no model call). Used to pass pointers forward instead of
  * the content.
  */
-export function extractRefs(text: string, limit = 12): ResourceRef[] {
+export function extractRefs(text: string, limit = Infinity): ResourceRef[] {
   const out = new Set<ResourceRef>();
   // search_emails and read_email give each message's mailbox in its own record, not as a
   // [tag]; without it a personal message became email:work:…, which read_email can't open.

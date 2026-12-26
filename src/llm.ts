@@ -25,10 +25,12 @@ import {
 } from "./llm_fallback.js";
 import { memoryDeletionCount } from "./db.js";
 import { getRoleModel, isLlmProvider, NoModelError } from "./model_settings.js";
-import { buildResponsesRequest, parseResponsesOutput } from "./models/openai_responses.js";
+import { buildResponsesRequest, parseResponsesOutput, responsesOutputBudget } from "./models/openai_responses.js";
 import { listModels, providerApiKey, specFor, type ModelSpec } from "./models/registry.js";
 import { circuitAllows, classifyFailure, recordCall, setCircuitProbe, type CallOutcome } from "./models/circuit.js";
 import { acquire, providerPool } from "./governor.js";
+import { fitMessages, fixedTokens, messagesTokens, READ_RESULT_TOOL } from "./context_window.js";
+import { isTooLong, learnContextLimit, limitsFor, sizesIn } from "./models/limits.js";
 import { assertTestSeam } from "./test_seam.js";
 import {
   estimateLlmCostUsd,
@@ -38,7 +40,8 @@ import {
   type UsageTask,
 } from "./usage.js";
 
-const MAX_TOKENS = 4096;
+/** The longest answer asked for in one request. A longer one goes on in the next (agent.ts). */
+export const MAX_TOKENS = 4096;
 const MAX_SERVER_CONTINUATIONS = 8;
 /** Official OpenAI-compatible base (api-docs.deepseek.com). Overridable for tests and proxies. */
 const DEEPSEEK_BASE_URL = () => process.env.DEEPSEEK_BASE_URL?.trim() || "https://api.deepseek.com";
@@ -81,7 +84,12 @@ export type LlmContentPart =
     };
 
 export type LlmMessage =
-  | { role: "user"; content: string | LlmContentPart[] }
+  | {
+      role: "user";
+      content: string | LlmContentPart[];
+      /** What this run was asked to do: never cut or left out to make room (context_window.ts). */
+      request?: true;
+    }
   | {
       role: "assistant";
       textParts: string[];
@@ -105,6 +113,10 @@ export type LlmMessage =
       isError?: boolean;
       /** Set on the recorded ending of an earlier turn's call, as on the call itself. */
       earlier?: number;
+      /** The run keeps this result whole under this id, so it can be shown in part (context_window.ts). */
+      ref?: string;
+      /** The character of the whole result this content starts at, when not the first. */
+      from?: number;
     };
 
 export interface ProviderItems {
@@ -202,7 +214,8 @@ export interface CompleteParams {
   route?: ModelRoute;
 }
 
-export type ToolChoice = "required" | { name: string };
+/** "none": answer in words, whatever tools are listed. */
+export type ToolChoice = "required" | "none" | { name: string };
 
 /** One provider that failed in a chain, as structured data (never its response body). */
 export interface ProviderFailure {
@@ -270,11 +283,11 @@ function logToolsSent(provider: string, model: string, names: readonly string[],
 /** The OpenAI-compatible tool_choice (DeepSeek, Gemini, local) for a forced call. */
 export function openAiToolChoice(
   choice: ToolChoice | undefined,
-): "required" | { type: "function"; function: { name: string } } | undefined {
+): "required" | "none" | { type: "function"; function: { name: string } } | undefined {
   if (!choice) {
     return undefined;
   }
-  return choice === "required" ? "required" : { type: "function", function: { name: choice.name } };
+  return typeof choice === "string" ? choice : { type: "function", function: { name: choice.name } };
 }
 
 export interface CompleteResult {
@@ -317,6 +330,8 @@ function anthropicClient(): Anthropic | undefined {
     config.anthropicApiKey
       ? new Anthropic({
           apiKey: config.anthropicApiKey,
+          // Twice the others': a full-length answer takes Claude about a minute.
+          timeout: 120_000,
           ...(process.env.ANTHROPIC_BASE_URL?.trim() ? { baseURL: process.env.ANTHROPIC_BASE_URL.trim() } : {}),
         })
       : undefined,
@@ -461,6 +476,7 @@ function buildClaudeMessageCreateParams(
   effort: EffortLevel | undefined,
   cacheTtl: CacheTtl,
   jsonSchema?: Record<string, unknown>,
+  toolChoice?: ToolChoice,
 ): MessageCreateParamsNonStreaming {
   const base: MessageCreateParamsNonStreaming = {
     model,
@@ -468,6 +484,7 @@ function buildClaudeMessageCreateParams(
     system: toAnthropicSystem(system, cacheTtl),
     messages: withLatestMessageCacheBreakpoint(messages),
     tools: withToolsCacheBreakpoint(tools, cacheTtl),
+    ...(toolChoice === "none" && tools.length > 0 ? { tool_choice: { type: "none" as const } } : {}),
   };
   const format = jsonSchemaFormat(jsonSchema);
   if (!effort && !format) {
@@ -701,7 +718,7 @@ async function completeWithClaude(
   const effort = params.effort;
   const messages = toAnthropicMessages(params.messages);
   const tools = toAnthropicTools(params.tools);
-  logToolsSent("anthropic", model, params.tools.map((tool) => tool.name), undefined);
+  logToolsSent("anthropic", model, params.tools.map((tool) => tool.name), params.toolChoice === "none" ? "none" : undefined);
   const usage: Omit<LlmUsage, "estimatedCostUsd"> = {
     inputTokens: 0,
     outputTokens: 0,
@@ -728,6 +745,7 @@ async function completeWithClaude(
         effort,
         cacheTtl,
         params.jsonSchema,
+        params.toolChoice,
       ),
       providerOptions(params.timeoutMs),
     );
@@ -996,7 +1014,9 @@ async function completeWithOpenAiCompatible(
     system = { cacheable: `${system.cacheable}\n\n${system.dynamic}` };
   }
   const forced =
-    tools.length > 0 && !options.thinking && options.forcesTools !== false ? openAiToolChoice(params.toolChoice) : undefined;
+    tools.length > 0 && !options.thinking && (options.forcesTools !== false || params.toolChoice === "none")
+      ? openAiToolChoice(params.toolChoice)
+      : undefined;
   logToolsSent(label, model, tools.flatMap((tool) => (tool.type === "function" ? [tool.function.name] : [])), forced);
   const response = await client.chat.completions.create(
     {
@@ -1100,8 +1120,18 @@ function missingKey(provider: string, envName: string): Error {
 
 /** One call to one model, through its provider's adapter. */
 export async function completeWithModel(spec: ModelSpec, params: CompleteParams): Promise<CompleteResult> {
-  // A model's own effort setting wins over what the caller asked for.
-  const call = { ...params, messages: sendableMessages(spec, params.messages), model: spec.modelId, effort: spec.effort ?? params.effort };
+  const asked = params.maxTokens ?? MAX_TOKENS;
+  const maxTokens = Math.min(asked, limitsFor(spec.key).outputTokens ?? asked);
+  const call = {
+    ...params,
+    messages: sendableMessages(spec, params.messages),
+    model: spec.modelId,
+    // A model's own effort setting wins over what the caller asked for.
+    effort: spec.effort ?? params.effort,
+    maxTokens,
+    // A request that may write more is given more time to.
+    timeoutMs: params.timeoutMs ?? (maxTokens > MAX_TOKENS ? Math.ceil((60_000 * maxTokens) / MAX_TOKENS) : undefined),
+  };
   switch (spec.provider) {
     case "anthropic":
       return completeWithClaude(call);
@@ -1192,7 +1222,8 @@ export function setRouteModelCompleteForTests(
 
 /** A tool call whose arguments didn't parse is the provider's formatting, not the tool's. */
 function outcomeOf(result: CompleteResult): CallOutcome {
-  return result.toolCalls.some((call) => call.execution === "client" && typeof call.input === "string") ? "tool_format" : "ok";
+  // One cut off at the length limit is unfinished, not malformed.
+  return result.stopReason !== "max_tokens" && result.toolCalls.some((call) => call.execution === "client" && typeof call.input === "string") ? "tool_format" : "ok";
 }
 
 /**
@@ -1283,6 +1314,52 @@ function modelFits(spec: ModelSpec, needs: { image: boolean; pdf: boolean; json:
   return (!needs.image || spec.supportsVision) && (!needs.pdf || spec.supportsPdf);
 }
 
+/** How many tokens this model really counts for each one of our estimate, from its latest answer. */
+const countedPerEstimate = new Map<string, number>();
+
+/** What this model has room for in messages, by our estimate, or undefined when its size isn't known. */
+function roomForMessages(spec: ModelSpec, params: CompleteParams): number | undefined {
+  const { contextTokens } = limitsFor(spec.key);
+  if (!contextTokens) return undefined;
+  const reserved = spec.provider === "openai" ? responsesOutputBudget({ ...params, effort: spec.effort ?? params.effort }, spec) : params.maxTokens ?? MAX_TOKENS;
+  // A little is kept back: ours is an estimate.
+  const room = ((contextTokens - reserved) * 0.97) / (countedPerEstimate.get(spec.key) ?? 1) - fixedTokens(params);
+  return Math.max(0, Math.floor(room));
+}
+
+/**
+ * One model's answer to the request, fitted to what that model takes in (context_window.ts). When
+ * the provider still says it is too long, its size is noted and a smaller request goes to the same
+ * model, until it is taken or there is nothing left to take out.
+ */
+async function answerFitted(spec: ModelSpec, params: CompleteParams, send: (fitted: CompleteParams) => Promise<CompleteResult>): Promise<CompleteResult> {
+  const fixed = fixedTokens(params);
+  let room = roomForMessages(spec, params);
+  let refusedAt = Infinity;
+  for (;;) {
+    const { messages, fitted } = room === undefined ? { messages: params.messages, fitted: false } : fitMessages(params.messages, room);
+    const size = messagesTokens(messages);
+    if (fitted) {
+      console.log(`LLM context: turn=${currentCorrelation() ?? "none"} model=${spec.key} fitted from ${messagesTokens(params.messages)} to ${size} estimated message tokens`);
+    }
+    const readable = fitted && params.tools.length > 0 && messages.some((message) => message.role === "tool" && message.ref !== undefined);
+    try {
+      const result = await send({ ...params, messages, tools: readable ? [...params.tools, READ_RESULT_TOOL] : params.tools });
+      const counted = promptTokens(result.usage) / (size + fixed);
+      if (size + fixed > 2_000 && counted > 0) countedPerEstimate.set(spec.key, Math.min(4, Math.max(0.5, counted)));
+      return result;
+    } catch (error) {
+      if (!isTooLong(error) || refusedAt <= size) throw error;
+      refusedAt = size;
+      const said = sizesIn(error);
+      if (said.size) countedPerEstimate.set(spec.key, Math.min(4, Math.max(0.5, said.size / (size + fixed))));
+      learnContextLimit(spec.key, said.limit ?? (size + fixed) * (countedPerEstimate.get(spec.key) ?? 1) * 0.9);
+      room = Math.min(roomForMessages(spec, params) ?? Infinity, Math.floor(size * 0.8));
+      if (messagesTokens(fitMessages(params.messages, room).messages) >= size) throw error;
+    }
+  }
+}
+
 /**
  * Tries an agent's models in order. A model whose key is missing or whose
  * provider is paused after a credit error is skipped. A credit or auth failure
@@ -1320,16 +1397,17 @@ async function completeOnRoute(params: CompleteParams): Promise<CompleteResult> 
       continue;
     }
     try {
-      const result = await governedCall(spec.provider, spec.key, () =>
-        routeModelOverride
-          ? routeModelOverride(spec, params)
-          : completeWithModel(spec, {
-              ...params,
-              messages,
-              route: undefined,
-              // Forced tool use only goes to a provider that accepts it.
-              toolChoice: spec.forcesTools ? params.toolChoice : undefined,
-            }),
+      const result = await answerFitted(spec, { ...params, messages }, (fitted) =>
+        governedCall(spec.provider, spec.key, () =>
+          routeModelOverride
+            ? routeModelOverride(spec, { ...params, messages: fitted.messages, tools: fitted.tools })
+            : completeWithModel(spec, {
+                ...fitted,
+                route: undefined,
+                // Forced tool use only goes to a provider that accepts it.
+                toolChoice: spec.forcesTools || params.toolChoice === "none" ? params.toolChoice : undefined,
+              }),
+        ),
       );
       if (failures.length > 0) {
         console.error(`LLM: agent=${route.agentId} using ${spec.key} after [${failures.join("; ")}].`);

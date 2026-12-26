@@ -7,13 +7,11 @@ import type { ToolTurn } from "./index.js";
 import { headerPeople, noteShownPeople } from "../conversation_people.js";
 import { redactEmailCodes } from "../otp_redaction.js";
 
-const BODY_LIMIT = 3000;
-
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "read_email",
   description:
-    "Read one Gmail message by id from search_emails. Returns headers and a cleaned body (quoted replies stripped, 3000-character cap). One-time and sign-in codes come back as [redacted]: he reads those in Gmail himself.",
+    "Read one Gmail message by id from search_emails. Returns headers and a cleaned body (quoted replies stripped). One-time and sign-in codes come back as [redacted]: he reads those in Gmail himself.",
   inputSchema: {
     type: "object",
     properties: {
@@ -130,14 +128,6 @@ function removeQuotedReplies(text: string): string {
     .trim();
 }
 
-function truncate(text: string): string {
-  const characters = Array.from(text);
-  if (characters.length <= BODY_LIMIT) {
-    return text;
-  }
-  return `${characters.slice(0, BODY_LIMIT).join("")}\n[truncated]`;
-}
-
 export async function handler(input: unknown, turn?: ToolTurn): Promise<string> {
   const values = input as { id?: unknown; account?: unknown };
   if (typeof values.id !== "string" || !values.id.trim()) {
@@ -161,8 +151,8 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
       : htmlToText(htmlParts.join("\n"));
   const headers = payload.headers;
   const subject = header(headers, "Subject");
-  // One-time codes never leave this tool; redacted before the cut, which could drop the word beside one.
-  const body = truncate(redactEmailCodes(removeQuotedReplies(rawBody), subject));
+  // One-time codes never leave this tool.
+  const body = redactEmailCodes(removeQuotedReplies(rawBody), subject);
   const cc = header(headers, "Cc");
   const record = { account: account.id, id: message.id ?? values.id.trim(), sent: message.labelIds?.includes("SENT") === true };
   // The people on it (headers only, never the body) are who a name can mean next.
