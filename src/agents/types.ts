@@ -227,6 +227,8 @@ export interface CapabilityDescriptor {
   inputSchema: JsonSchema;
   outputSchema?: JsonSchema;
   examples?: readonly string[];
+  /** The tools a fixed capability runs. It can run no other. */
+  uses?: readonly string[];
 }
 
 /** An agent's public description. Becomes an A2A Agent Card. */

@@ -19,8 +19,10 @@ export interface ToolOwnership {
   retry: RetryPolicy;
   /** A read with nothing private in it, which another agent may ask for. */
   remoteExposed?: boolean;
-  /** A read that also saves what it read among his documents. */
+  /** A read that saves the file among his documents when Aadi runs it. In a delegated task it keeps nothing. */
   keepsCopy?: boolean;
+  /** Only Aadi runs it, on Vishnu's own message: no delegated step can be given it (delegableAction). */
+  aadiOnly?: boolean;
 }
 
 interface Registration {
@@ -31,9 +33,9 @@ const agents = new Map<AgentId, Registration>();
 const toolOwners = new Map<string, ToolOwnership>();
 
 /** Tools that belong to no single domain. Any agent may be given them. */
-const CORE_TOOLS: Record<string, { effect: CapabilityEffect; retry: RetryPolicy }> = {
+const CORE_TOOLS: Record<string, { effect: CapabilityEffect; retry: RetryPolicy; aadiOnly?: boolean }> = {
   get_current_time: { effect: "read", retry: "safe" },
-  react_to_message: { effect: "write", retry: "never" },
+  react_to_message: { effect: "write", retry: "never", aadiOnly: true },
   // Who Vishnu means by a name: the same lookup for every agent that works with people.
   resolve_contact: { effect: "read", retry: "safe" },
   list_ignored: { effect: "read", retry: "safe" },
@@ -61,7 +63,7 @@ export function registerAgent(
   handle: AgentHandle,
   options: {
     /** The tools this agent owns. Each tool has exactly one owner. */
-    ownedTools?: ReadonlyArray<{ name: string; effect: CapabilityEffect; retry: RetryPolicy; remoteExposed?: boolean; keepsCopy?: boolean }>;
+    ownedTools?: ReadonlyArray<{ name: string; effect: CapabilityEffect; retry: RetryPolicy; remoteExposed?: boolean; keepsCopy?: boolean; aadiOnly?: boolean }>;
   } = {},
 ): void {
   const id = handle.manifest.id;
@@ -82,6 +84,7 @@ export function registerAgent(
       retry: tool.retry,
       remoteExposed: tool.remoteExposed === true && tool.effect === "read",
       ...(tool.keepsCopy ? { keepsCopy: true } : {}),
+      ...(tool.aadiOnly ? { aadiOnly: true } : {}),
     });
   }
   agents.set(id, { handle });
@@ -112,13 +115,21 @@ export function toolOwnership(tool: string): ToolOwnership | undefined {
   return toolOwners.get(tool);
 }
 
-/**
- * Whether a tool may run in a read-only task: it is declared a read and leaves nothing behind
- * in his records. A tool nobody owns, or that saves a copy of what it read, may not.
- */
+/** Whether a tool is declared a read. A tool nobody owns isn't. */
 export function onlyReads(tool: string): boolean {
+  return toolOwners.get(tool)?.effect === "read";
+}
+
+/**
+ * Whether a delegated step can be given this tool as an action: it prepares something for his
+ * tap or changes Aadi's own records. What acts outside Aadi (sending, booking, moving or
+ * deleting an event), what removes or ends a record, what changes mail that goes out by itself,
+ * and what works only in his own chat turn is never given to a step: Aadi does it directly, on
+ * his message.
+ */
+export function delegableAction(tool: string): boolean {
   const ownership = toolOwners.get(tool);
-  return ownership?.effect === "read" && ownership.keepsCopy !== true;
+  return (ownership?.effect === "draft" || ownership?.effect === "write") && ownership.aadiOnly !== true;
 }
 
 export function ownedTools(id: AgentId): string[] {

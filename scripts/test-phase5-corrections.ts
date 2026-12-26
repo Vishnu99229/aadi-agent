@@ -121,7 +121,8 @@ console.log("- contract: the evidence fields and the edit mode the model is offe
   check(/needs no new_email_intent/.test(recreation.description ?? ""), "the recreation contract says it needs no new_email_intent");
   check(/sent \(status sent, not discarded\)/.test(props.new_email_intent?.description ?? "") && /Not for recreating a discarded draft/.test(props.new_email_intent?.description ?? ""),
     "new_email_intent is reserved for a recipient on the most recent sent email");
-  for (const file of ["prompts/system.md", "prompts/agents/_core.md"]) {
+  // Aadi's alone: a delegated task has neither his message nor the chat the draft was shown in.
+  for (const file of ["prompts/system.md"]) {
     const prompt = readFileSync(file, "utf8");
     check(prompt.includes("recreate_discarded_draft with its draft_id and his whole current message, copied unchanged") &&
       prompt.includes("do not put names he did not type now into new_email_intent") && prompt.includes("a recreation needs no new_email_intent") &&

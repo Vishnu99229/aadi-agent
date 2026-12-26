@@ -137,9 +137,9 @@ export const emailAgent: SpecialistDefinition = {
     { name: "draft_mom", effect: "draft", retry: "never" },
     { name: "start_sequence", effect: "draft", retry: "never" },
     { name: "resend_draft_card", effect: "write", retry: "never" },
-    { name: "change_sequence", effect: "write", retry: "never" },
-    { name: "stop_sequence", effect: "write", retry: "never" },
-    { name: "set_sequence_timezone", effect: "write", retry: "never" },
+    { name: "change_sequence", effect: "write", retry: "never", aadiOnly: true },
+    { name: "stop_sequence", effect: "write", retry: "never", aadiOnly: true },
+    { name: "set_sequence_timezone", effect: "write", retry: "never", aadiOnly: true },
     { name: "confirm_send_pending_draft", effect: "external", retry: "never" },
     { name: "discard_pending_draft", effect: "external", retry: "never" },
     { name: "send_email", effect: "external", retry: "never" },
@@ -180,6 +180,7 @@ export const emailAgent: SpecialistDefinition = {
       effect: "read",
       retry: "safe",
       usesLlm: true,
+      uses: ["search_emails", "read_email"],
       inputSchema: {
         type: "object",
         properties: {
@@ -283,6 +284,7 @@ export const emailAgent: SpecialistDefinition = {
       effect: "draft",
       retry: "never",
       usesLlm: false,
+      uses: ["start_sequence"],
       inputSchema: {
         type: "object",
         properties: {

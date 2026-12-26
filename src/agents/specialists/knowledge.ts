@@ -17,7 +17,7 @@ export const knowledgeAgent: SpecialistDefinition = {
   tools: [
     { name: "read_document", effect: "read", retry: "safe" },
     { name: "list_documents", effect: "read", retry: "safe" },
-    // These two save the file among his documents, so a read-only task can't use them.
+    // These two save the file among his documents when Aadi runs them; a delegated task's read keeps nothing.
     { name: "read_attachment", effect: "read", retry: "safe", keepsCopy: true },
     { name: "list_attachments", effect: "read", retry: "safe" },
     { name: "read_drive_file", effect: "read", retry: "safe", keepsCopy: true },
@@ -34,9 +34,9 @@ export const knowledgeAgent: SpecialistDefinition = {
     // Notes, past chat, memories, documents, Drive and Gmail in one read: a local run gets mail search through it.
     { name: "search_everywhere", effect: "read", retry: "safe" },
     { name: "learn_qa_bank", effect: "write", retry: "never" },
-    { name: "save_memory", effect: "write", retry: "never" },
-    { name: "update_memory", effect: "write", retry: "never" },
-    { name: "forget_memory", effect: "write", retry: "never" },
+    { name: "save_memory", effect: "write", retry: "never", aadiOnly: true },
+    { name: "update_memory", effect: "write", retry: "never", aadiOnly: true },
+    { name: "forget_memory", effect: "write", retry: "never", aadiOnly: true },
   ],
   sharedTools: [
     "get_current_time",
@@ -55,6 +55,7 @@ export const knowledgeAgent: SpecialistDefinition = {
       effect: "read",
       retry: "safe",
       usesLlm: true,
+      uses: ["read_document"],
       inputSchema: {
         type: "object",
         properties: { document_id: { type: "integer", description: "The stored document's id." } },

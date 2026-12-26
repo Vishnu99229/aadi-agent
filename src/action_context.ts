@@ -334,6 +334,11 @@ export function lockedScheduleForDraft(draftId: string, account: string): Locked
   return lockedRow(rows[0]);
 }
 
+/** Whether an email scheduled from this draft is still to go out: an edit of the draft changes it too. */
+export function draftIsScheduled(draftId: string, account: string): boolean {
+  return listScheduledSendsForDraft(draftId, account).some(openRow);
+}
+
 /** The refusal for a correction that arrives after the send was claimed. Nothing changed. */
 export function tooLateText(locked: LockedSchedule): string {
   return locked.sent

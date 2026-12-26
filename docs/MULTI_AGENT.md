@@ -258,13 +258,26 @@ by its words, and a complex request is not a reason to involve the agents.
 - **`owner_request`** carries the words in which he asked. Code (`src/agents/owner_request.ts`)
   checks that they are in the message he just sent and starts nothing otherwise. It looks
   for no particular word and doesn't judge what the passage means.
-- **Read-only by default.** Without `change_request` (checked the same way), a step that can
-  change or save anything is refused when the plan is made, and a goal is offered only tools
-  that read; the dispatcher refuses the rest. With it, only a goal marked `may_change` gets the
-  agent's other tools. The mark is stored with the task (`access`), so it holds after a pause or
-  a restart, and a task without it is read-only.
-- A tool counts as a read only if it leaves nothing in his records. `read_attachment` and
-  `read_drive_file` save the file among his documents (`keepsCopy`), so read-only steps don't get them.
+- **Read-only by default.** A step can change something only through the exact actions named for
+  it in `allow`, each with his words asking for it (`src/agents/step_actions.ts`). `draft_new_email`
+  allows that tool and nothing else: not `update_draft`, not the calendar.
+- **The quote is provenance.** Code checks that the words are in his current message. They never
+  decide what may run: the action's name does, and the model judges whether he asked for it.
+- **What can be given.** A goal: its agent's tools that draft or write Aadi's own records, at most
+  three. A fixed capability: only itself, and while it runs only the tools it declares in `uses`.
+  Tools that act outside Aadi (send, book, move, cancel, delete), and those marked `aadiOnly`
+  (removing or ending a record, memory, running sequences, `prepare_build`), are never given to a
+  step: Aadi does them on his message. Two kinds of step reach outside, each only when itself
+  named: `book_confirmed_meeting` and a remote agent's skill.
+- **Where it holds** (`src/agents/task_scope.ts`). The actions are stored with the task, in the same
+  transaction, and the engine puts them in force around every run of it: the first, a retry, the
+  one after his answer, and recovery after a restart. The dispatcher checks them on every tool call
+  made meanwhile, whichever loop or capability made it, and a task started from inside another
+  can only have fewer. A task with none on record can only read. An agent can't write the record.
+- **Files.** In a delegated step `read_attachment` and `read_drive_file` return the text and keep
+  nothing: no document, upload, review or cached result. In Aadi's own turn they save the file as before.
+- **Prompts.** A goal is told only about tools it has. A prompt line that names a tool the task
+  lacks is left out, and `[with: tool_a, tool_b]` at the start of a line keeps it for tasks given one of those.
 
 `AGENT_ROUTING` is `full` (default) or `off` (the agents are never given chat work). Tools
 run through their owner either way.
@@ -518,8 +531,8 @@ delegation, each agent's model and the A2A endpoint's state.
 
 **In this process**
 
-1. Create `src/agents/specialists/<id>.ts` exporting a `SpecialistDefinition`: `id`, `name`, `description`, `promptFile`, `tools` (each with `effect` and `retry`), `capabilities` (coded workflows with an input schema and a `run`), and `routing` patterns.
-2. Add `prompts/agents/<id>.md` with what only this agent needs to know.
+1. Create `src/agents/specialists/<id>.ts` exporting a `SpecialistDefinition`: `id`, `name`, `description`, `promptFile`, `tools` (each with `effect` and `retry`, and `aadiOnly` for a change no step may be given), and `capabilities` (coded workflows with an input schema, a handler, and in `uses` the tools they run).
+2. Add `prompts/agents/<id>.md` with what only this agent needs to know. A line that names a tool shows only in tasks that have it; start a rule for a changing tool with `[with: tool]`.
 3. Add the definition to `SPECIALISTS` in `src/agents/index.ts`.
 
 That is all. The orchestrator, engine and dispatcher have no per-agent code:

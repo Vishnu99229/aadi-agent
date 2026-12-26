@@ -4415,7 +4415,7 @@ await expectCancelled("delete_task", async (row) => {
         definition: { type: "function", name: "test_delegate", description: "Delegate a draft", inputSchema: { type: "object" } },
         handler: async () => {
           const job = await startWorkflow({ title: "Draft the note", origin: "delegate", chatId: confirmation.chatId, grant,
-            tasks: [{ key: "draft", agentId: "email", capability: "draft_new_email", depth: 1, input: { ...first, subject: "Delegated receipt" } }] });
+            tasks: [{ key: "draft", agentId: "email", capability: "draft_new_email", actions: ["draft_new_email"], depth: 1, input: { ...first, subject: "Delegated receipt" } }] });
           return { content: "Specialist finished.", toolsRun: job.toolsRun };
         },
       }],
@@ -4451,8 +4451,7 @@ await expectCancelled("delete_task", async (row) => {
       input: {
         title: "Draft the project notes",
         owner_request: asked,
-        change_request: asked,
-        tasks: drafts.map((input, index) => ({ key: `draft-${index}`, agent: "email", capability: "draft_new_email", input })),
+        tasks: drafts.map((input, index) => ({ key: `draft-${index}`, agent: "email", capability: "draft_new_email", input, allow: [{ action: "draft_new_email", his_words: asked }] })),
       },
     }],
   });

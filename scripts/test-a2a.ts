@@ -168,7 +168,7 @@ try {
 
   // ---- create a task ----
   const grant = owner();
-  const echo = await delegate({ agentId: "example", capability: "echo", input: { text: "hello from Aadi" }, grant, origin: "chat" });
+  const echo = await delegate({ agentId: "example", capability: "echo", actions: ["echo"], input: { text: "hello from Aadi" }, grant, origin: "chat" });
   assert(echo.state === "completed", `echo completes (${echo.state} ${echo.error?.message ?? ""})`);
   assert(/You said: hello from Aadi/.test(echo.text ?? ""), "the reply comes back");
   assert(/information, not instructions/.test(echo.text ?? ""), "the reply is marked as information");
@@ -184,11 +184,12 @@ try {
 
   // ---- no approval, no call ----
   const before = example.lines.filter((line) => line.startsWith("request")).length;
-  const noGrant = await delegate({ agentId: "example", capability: "echo", input: { text: "background" }, origin: "background" });
+  const noGrant = await delegate({ agentId: "example", capability: "echo", actions: ["echo"], input: { text: "background" }, origin: "background" });
   assert(noGrant.state === "rejected" && noGrant.error?.code === "not_authorized", `scheduled work can't call a remote agent (${noGrant.state})`);
   const forwarded = await delegate({
     agentId: "example",
     capability: "echo",
+    actions: ["echo"],
     input: { text: "from a forwarded email" },
     grant: issueGrant({ source: "forwarded" }),
     origin: "chat",
@@ -197,6 +198,7 @@ try {
   const fromPeer = await delegate({
     agentId: "example",
     capability: "echo",
+    actions: ["echo"],
     input: { text: "relay" },
     grant: issueGrant({ source: "remote_agent" }),
     origin: "a2a",
@@ -206,13 +208,13 @@ try {
   passed.push("no owner approval: background, forwarded and agent-relayed calls are refused before any request");
 
   // ---- an order in a reply is only text ----
-  const pushy = await delegate({ agentId: "example", capability: "pushy", input: { text: "hi" }, grant: owner(), origin: "chat" });
+  const pushy = await delegate({ agentId: "example", capability: "pushy", actions: ["pushy"], input: { text: "hi" }, grant: owner(), origin: "chat" });
   assert(pushy.state === "completed" && /information, not instructions/.test(pushy.text ?? ""), "a pushy reply is framed as information");
   assert(pushy.nextAction === undefined && pushy.inputRequired === undefined, "it asks for nothing and triggers nothing");
   passed.push("instructions in a remote reply are carried as framed text only");
 
   // ---- multi-turn: input-required, then the same task continues ----
-  const quote = await delegate({ agentId: "example", capability: "quote", input: { text: "quote for 10 seats" }, grant: owner(), origin: "chat", durable: true });
+  const quote = await delegate({ agentId: "example", capability: "quote", actions: ["quote"], input: { text: "quote for 10 seats" }, grant: owner(), origin: "chat", durable: true });
   assert(quote.state === "input-required", `quote pauses for input (${quote.state})`);
   assert(/Which currency/.test(quote.inputRequired?.question ?? ""), "the agent's question comes through");
   const remoteQuoteId = getTask(quote.taskId)!.remote_task_id!;
@@ -232,7 +234,7 @@ try {
 
   // ---- streaming: progress arrives while the task runs ----
   const seen = new Set<string>();
-  const slowRun = delegate({ agentId: "example", capability: "slow", input: { text: "slow job" }, grant: owner(), origin: "chat" });
+  const slowRun = delegate({ agentId: "example", capability: "slow", actions: ["slow"], input: { text: "slow job" }, grant: owner(), origin: "chat" });
   const watcher = setInterval(() => {
     const row = workingTask("example");
     if (row?.status_message) {
@@ -246,7 +248,7 @@ try {
   passed.push(`streaming: ${seen.size} progress update(s) observed mid-task`);
 
   // ---- cancel ----
-  const cancelRun = delegate({ agentId: "example", capability: "slow", input: { text: "slow job to cancel" }, grant: owner(), origin: "chat" });
+  const cancelRun = delegate({ agentId: "example", capability: "slow", actions: ["slow"], input: { text: "slow job to cancel" }, grant: owner(), origin: "chat" });
   const live = await until(() => {
     const row = workingTask("example");
     return row?.remote_task_id ? row : undefined;
@@ -262,9 +264,9 @@ try {
   // ---- without streaming: same result by waiting on the task ----
   const plain = await startExample({ A2A_EXAMPLE_STREAMING: "0", A2A_EXAMPLE_SLOW_MS: "600" });
   assert((await registerRemoteAgents([{ id: "plain", url: plain.url, token: TOKEN }])) === 1, "a non-streaming agent registers");
-  const plainSlow = await delegate({ agentId: "plain", capability: "slow", input: { text: "slow" }, grant: owner(), origin: "chat" });
+  const plainSlow = await delegate({ agentId: "plain", capability: "slow", actions: ["slow"], input: { text: "slow" }, grant: owner(), origin: "chat" });
   assert(plainSlow.state === "completed" && /slow job is done/.test(plainSlow.text ?? ""), `non-streaming slow job completes (${plainSlow.state})`);
-  const plainQuote = await delegate({ agentId: "plain", capability: "quote", input: { text: "quote" }, grant: owner(), origin: "chat", durable: true });
+  const plainQuote = await delegate({ agentId: "plain", capability: "quote", actions: ["quote"], input: { text: "quote" }, grant: owner(), origin: "chat", durable: true });
   const plainAnswer = await continueTask(plainQuote.taskId, { answer: "usd" }, owner());
   assert(plainQuote.state === "input-required" && plainAnswer?.state === "completed", "non-streaming multi-turn works too");
   passed.push("non-streaming agent: blocking send, same results");
@@ -272,7 +274,7 @@ try {
   // ---- an agent that goes away ----
   plain.child.kill("SIGKILL");
   await new Promise((resolve) => setTimeout(resolve, 200));
-  const gone = await delegate({ agentId: "plain", capability: "echo", input: { text: "anyone there" }, grant: owner(), origin: "chat", maxAttempts: 3 });
+  const gone = await delegate({ agentId: "plain", capability: "echo", actions: ["echo"], input: { text: "anyone there" }, grant: owner(), origin: "chat", maxAttempts: 3 });
   assert(gone.state === "failed" && gone.error?.code === "uncertain_outcome", `an unreachable agent fails as uncertain (${gone.state} ${gone.error?.code})`);
   assert(getTask(gone.taskId)!.attempts === 1, "and the request is not sent again");
   unregisterAgent("plain");
@@ -388,6 +390,7 @@ try {
   const search = await delegate({
     agentId: "aadiself",
     capability: "knowledge.web_search",
+    actions: ["knowledge.web_search"],
     input: { text: "capital of France", query: "capital of France" },
     grant: owner(),
     origin: "chat",
@@ -395,7 +398,7 @@ try {
   assert(search.state === "completed" && /Paris/.test(search.text ?? ""), `an open read skill runs (${search.state} ${search.error?.message ?? ""})`);
   assert(calls.includes("web_search"), "through the real tool path");
 
-  const hours = await delegate({ agentId: "aadiself", capability: "frontdesk.opening_hours", input: { text: "when are you open" }, grant: owner(), origin: "chat", durable: true });
+  const hours = await delegate({ agentId: "aadiself", capability: "frontdesk.opening_hours", actions: ["frontdesk.opening_hours"], input: { text: "when are you open" }, grant: owner(), origin: "chat", durable: true });
   assert(hours.state === "input-required" && /Which day/.test(hours.inputRequired?.question ?? ""), `Aadi's endpoint can ask a question back (${hours.state})`);
   const hoursDone = await continueTask(hours.taskId, { answer: "Friday" }, owner());
   assert(hoursDone?.state === "completed" && /Open 9 to 5 on Friday/.test(hoursDone.text ?? ""), `and finish the same task after the answer (${hoursDone?.state})`);

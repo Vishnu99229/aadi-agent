@@ -29,12 +29,15 @@ import {
   setRemoteTaskId,
   setTaskStatusMessage,
   settleTask,
+  taskActions,
+  TASK_ACTIONS,
   taskDependencies,
   type NewTask,
   type TaskRecord,
   type WorkflowOrigin,
   type WorkflowRecord,
 } from "./store.js";
+import { actionsInForce, narrowedActions, withTaskScope } from "./task_scope.js";
 import { forgetGoalMetersForTests, goalLimits } from "./goal_policy.js";
 import { messageBytes, resultMessage, taskMessage, toAgentResult, toMessagePriority } from "./protocol.js";
 import { recordAgentMessage, recordWorkflowRun } from "../metrics.js";
@@ -204,7 +207,10 @@ function buildEnv(task: TaskRecord, controller: AbortController, usage: { llmCal
     dependencies: dependencyResults(task),
     checkpoint: {
       get: (name) => getCheckpoint(task.task_id, name),
-      set: (name, value) => setCheckpoint(task.task_id, name, value),
+      set: (name, value) => {
+        if (name === TASK_ACTIONS) throw new Error("A task can't change what it was given to do.");
+        setCheckpoint(task.task_id, name, value);
+      },
     },
     remoteTaskId: task.remote_task_id ?? undefined,
     setRemoteTaskId: (remoteTaskId) => setRemoteTaskId(task.task_id, remoteTaskId),
@@ -238,7 +244,8 @@ async function resolveUncertain(
       : { state: "failed", error: { ...error, retryable: false }, note: "out of attempts" };
   }
   if (policy === "reconcile" && agent.reconcile) {
-    const verdict = await agent.reconcile(toRequest(task), env).catch(() => "unknown" as const);
+    // Finding out whether it happened only ever reads.
+    const verdict = await withTaskScope([], () => agent.reconcile!(toRequest(task), env)).catch(() => "unknown" as const);
     if (verdict === "done") {
       return { state: "completed", note: "reconciled: already done" };
     }
@@ -272,7 +279,8 @@ async function executeClaimed(task: TaskRecord): Promise<void> {
     });
     return;
   }
-  if (!findCapability(task.agent_id, task.capability)) {
+  const capability = findCapability(task.agent_id, task.capability);
+  if (!capability) {
     reject(task, "rejected", {
       code: "unknown_capability",
       message: `${agent.manifest.name} has no capability "${task.capability}".`,
@@ -284,6 +292,17 @@ async function executeClaimed(task: TaskRecord): Promise<void> {
     reject(task, "rejected", {
       code: "depth_exceeded",
       message: `Delegation is limited to ${MAX_DELEGATION_DEPTH} levels.`,
+      retryable: false,
+    });
+    return;
+  }
+  // Read from the task's own record on every run, so a first run, a retry, an answer to its
+  // question and a run after a restart all have the limit it was planned with.
+  const actions = actionsInForce(capability, taskActions(task.task_id));
+  if (!actions) {
+    reject(task, "rejected", {
+      code: "tool_not_allowed",
+      message: `Not done: this step can change something and wasn't given ${task.capability}.`,
       retryable: false,
     });
     return;
@@ -329,7 +348,8 @@ async function executeClaimed(task: TaskRecord): Promise<void> {
       budget.check();
       // A terminal timeout prevents another attempt. The underlying work, and
       // any provider or write slot it holds, remains tracked until it settles.
-      const work = trackJobWork(env.resume ? agent.continueTask(request, env) : agent.executeTask(request, env));
+      const work = trackJobWork(withTaskScope(actions, () =>
+        env.resume ? agent.continueTask(request, env) : agent.executeTask(request, env)));
       const value = await waitForRead(work);
       budget.check();
       return value;
@@ -616,6 +636,8 @@ export async function startWorkflow(plan: WorkflowPlan): Promise<WorkflowSummary
     chatId: plan.chatId,
     tasks: plan.tasks.map((task) => ({
       ...task,
+      // A task started from inside another is stored with no more than that one has.
+      actions: narrowedActions(task.actions),
       ...(deferred ? { deadline: new Date(Math.min(cutoff, Date.parse(task.deadline ?? "") || cutoff)).toISOString() } : {}),
       authRef: plan.grant?.ref,
       durable: plan.durable === true,
@@ -651,6 +673,8 @@ export interface DelegateInput {
   maxAttempts?: number;
   parentTaskId?: string;
   depth?: number;
+  /** What it may change, by exact name: the capability itself, or a goal's tools. None: it can only read. */
+  actions?: readonly string[];
 }
 
 function toResult(task: TaskSummary, toolsRun: WorkflowSummary["toolsRun"]): AgentTaskResult {
@@ -687,6 +711,7 @@ export async function delegate(input: DelegateInput): Promise<AgentTaskResult> {
         maxAttempts: input.maxAttempts,
         parentTaskId: input.parentTaskId,
         depth: input.depth,
+        actions: input.actions,
       },
     ],
   });

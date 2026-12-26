@@ -92,10 +92,10 @@ if (mode === "engine-start") {
     deferred: true,
     tasks: [
       { key: "lookup", agentId: "crashlab", capability: "lookup", input: {} },
-      { key: "send", agentId: "crashlab", capability: "send_like", input: {} },
-      { key: "book", agentId: "crashlab", capability: "book_like", input: {} },
+      { key: "send", agentId: "crashlab", capability: "send_like", actions: ["send_like"], input: {} },
+      { key: "book", agentId: "crashlab", capability: "book_like", actions: ["book_like"], input: {} },
       { key: "after", agentId: "crashlab", capability: "after_lookup", input: {}, dependsOn: ["lookup"] },
-      { key: "needs_owner", agentId: "crashlab", capability: "send_like", input: {}, dependsOn: ["lookup"] },
+      { key: "needs_owner", agentId: "crashlab", capability: "send_like", actions: ["send_like"], input: {}, dependsOn: ["lookup"] },
     ],
   });
   const timer = setInterval(() => {
@@ -125,6 +125,7 @@ if (mode === "engine-start") {
     void delegate({
       agentId: "example",
       capability: "slow",
+      actions: ["slow"],
       input: { text: "run the slow job" },
       grant,
       durable: true,
@@ -146,7 +147,7 @@ if (mode === "engine-start") {
   // A build is asked for, then the process dies before Vishnu taps anything.
   const { updateBuild } = await import("../src/db.ts");
   const grant = issueGrant({ source: "owner_chat", ownerText: "build: tidy the brief" });
-  const asked = await delegate({ agentId: "build", capability: "request_build", input: { task: "tidy the brief" }, grant, origin: "chat" });
+  const asked = await delegate({ agentId: "build", capability: "request_build", actions: ["request_build"], input: { task: "tidy the brief" }, grant, origin: "chat" });
   const buildId = Number(asked.output?.build_id);
   // What the existing build poll records once Cursor has opened a pull request.
   updateBuild(buildId, {

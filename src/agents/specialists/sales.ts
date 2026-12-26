@@ -24,9 +24,9 @@ export const salesAgent: SpecialistDefinition = {
     { name: "lead_call_status", effect: "read", retry: "safe" },
     { name: "add_account", effect: "write", retry: "never" },
     { name: "update_account", effect: "write", retry: "never" },
-    { name: "remove_account", effect: "write", retry: "never" },
+    { name: "remove_account", effect: "write", retry: "never", aadiOnly: true },
     { name: "add_sales_fact", effect: "write", retry: "never" },
-    { name: "remove_sales_fact", effect: "write", retry: "never" },
+    { name: "remove_sales_fact", effect: "write", retry: "never", aadiOnly: true },
   ],
   sharedTools: [
     "get_current_time",

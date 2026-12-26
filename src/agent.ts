@@ -48,6 +48,7 @@ import {
 } from "./agents/dispatch.js";
 import { specialistFor } from "./agents/index.js";
 import { onlyReads, toolOwnership } from "./agents/registry.js";
+import { notGivenMessage } from "./agents/task_scope.js";
 import { AgentTaskError } from "./agents/types.js";
 import type { ReactionSession } from "./contextual_react.js";
 import { legacyToolStatus, toolSucceeded, type ToolReceipt, type ToolStatus } from "./receipt.js";
@@ -147,7 +148,8 @@ const SEND_ON_COMMAND_NOTE =
 function standingInstructions(agent: ReturnType<typeof specialistFor>): string {
   return [
     "Report a delivery as new only after a send succeeded in this turn. When a mail lookup shows an earlier delivery, answer about that message and its date.",
-    config.sendOnCommandEnabled && (!agent || agent.usesCommandTools())
+    // Aadi's alone: an agent's loop is only ever a delegated task, which has none of these tools.
+    config.sendOnCommandEnabled && !agent
       ? SEND_ON_COMMAND_NOTE
       : "",
     // Aadi's own prompt says this already (Documents).
@@ -259,8 +261,9 @@ export interface DelegationContext {
   budgetUsd?: number;
   /** Shared by every goal loop of the workflow: calls, spend and time. */
   meter?: { reserve(): string | undefined; add(costUsd: number): void };
-  /** The task may only read: the loop is offered, and the dispatcher runs, no tool that keeps or changes anything. */
-  readOnly?: boolean;
+  /** What the task may change, by exact tool name. None: the loop is offered, and the
+   *  dispatcher runs, only tools that read. */
+  actions?: readonly string[];
 }
 
 function sendIntentContext(confirmation: SendConfirmation | undefined): string {
@@ -889,8 +892,16 @@ async function runAgentLoop(
     saveTurnOpening(userText, saveUserMessage, saveAssistantMessage);
     return saveReply(noModelMessage(resolved.primaryRole), saveAssistantMessage);
   }
-  const basePrompt = specialist ? await specialist.prompt() : await readAadiPrompt();
-  const recentUpload = recentUploadLine();
+  const defaults = defaultToolNames(config.sendOnCommandEnabled);
+  const fullScope: readonly string[] | undefined =
+    options.toolNames ?? (specialist ? defaults.filter((name) => specialist.toolNames().includes(name)) : undefined);
+  // A delegated task is offered the tools that read and the exact actions it was given, and
+  // the dispatcher refuses any other (turnContext.allowed): the limit is code's, not the model's.
+  const given = options.delegation ? new Set(options.delegation.actions) : undefined;
+  const ownScope = given ? (fullScope ?? defaults).filter((name) => onlyReads(name) || given.has(name)) : fullScope;
+  const basePrompt = specialist ? await specialist.prompt(ownScope) : await readAadiPrompt();
+  // An agent that can't open an uploaded document isn't told which ones there are.
+  const recentUpload = !specialist || ownScope?.includes("read_document") ? recentUploadLine() : null;
   // Read before this turn is saved, so the recent turns are the ones before his message;
   // the query embedding overlaps loading history and never fails the turn. Only the active
   // conversation steers the search: nothing from before the history boundary.
@@ -939,7 +950,8 @@ async function runAgentLoop(
       // prompt (cacheablePrompt); only what changes from turn to turn is here.
       options.extraContext ?? "",
       // The drafts' own list sits with the approvals and open email above: one current state.
-      sendIntentContext(options.sendConfirmation),
+      // A delegated task has them in its approval note (extraContext), and never sends one.
+      options.delegation ? "" : sendIntentContext(options.sendConfirmation),
       options.voiceAnswer === "voice"
         ? VOICE_ANSWER_NOTE
         : options.voiceAnswer === "spoken"
@@ -973,13 +985,6 @@ async function runAgentLoop(
   const effort = resolved.effort;
   const toolsUsed = new Set<string>();
   const guardText = options.guardText ?? userText;
-  const defaults = defaultToolNames(config.sendOnCommandEnabled);
-  const fullScope: readonly string[] | undefined =
-    options.toolNames ?? (specialist ? defaults.filter((name) => specialist.toolNames().includes(name)) : undefined);
-  // A read-only task is offered only tools that read, and the dispatcher refuses any other
-  // (turnContext.allowed): the limit is code's, not the model's.
-  const readOnlyTask = options.delegation?.readOnly === true;
-  const ownScope = readOnlyTask ? (fullScope ?? defaults).filter(onlyReads) : fullScope;
   // On the laptop model only the agent's own read tools are offered or run.
   const scopedNames: readonly string[] | undefined =
     local && ownScope ? ownScope.filter((name) => local.readTools.has(name)) : ownScope;
@@ -995,7 +1000,7 @@ async function runAgentLoop(
           if (!tool) {
             throw new Error(`Unknown tool: ${name}`);
           }
-          return tool.definition;
+          return (options.delegation && tool.taskDefinition) || tool.definition;
         })
       : toolDefinitions),
     ...metaDefinitions,
@@ -1018,8 +1023,8 @@ async function runAgentLoop(
     allowed: scopedNames ? new Set(scopedNames) : undefined,
     notAllowedMessage: options.toolNames
       ? undefined
-      : readOnlyTask
-        ? "Not done: this task is read-only, or the tool belongs to another agent. Report what you found, and name anything that should be changed as a next step for Aadi."
+      : given
+        ? notGivenMessage(given)
         : specialist
           ? "That tool belongs to another agent. Say in your answer what is still needed."
           : undefined,

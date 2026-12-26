@@ -272,6 +272,7 @@ try {
   const longJob = await delegate({
     agentId: "aadiself",
     capability: "system.a2a_test",
+    actions: ["system.a2a_test"],
     input: { text: "long job", long_running: true, steps: 3, delay_ms: 150, message: "push" },
     grant: owner(),
     origin: "chat",
@@ -282,7 +283,7 @@ try {
   const outbound = a2aLogFor("outbound", "aadiself", remoteId);
   assert(outbound?.transport === "http+json+push" && outbound.success === 1, `the outbound log shows push as the transport (${JSON.stringify(outbound)})`);
   // An interactive task to a streaming agent uses SSE.
-  const interactive = await delegate({ agentId: "aadiself", capability: "system.a2a_test", input: { text: "quick", message: "sse" }, grant: owner(), origin: "chat" });
+  const interactive = await delegate({ agentId: "aadiself", capability: "system.a2a_test", actions: ["system.a2a_test"], input: { text: "quick", message: "sse" }, grant: owner(), origin: "chat" });
   const interactiveLog = a2aLogFor("outbound", "aadiself", getTask(interactive.taskId)!.remote_task_id!);
   assert(interactive.state === "completed" && interactiveLog?.transport === "http+json+sse", `an interactive task streams (${interactiveLog?.transport})`);
   passed.push("transport policy: SSE for interactive tasks, push notifications for a long one, no busy polling");
@@ -356,7 +357,7 @@ try {
     stepNo += 1;
     const last = params.messages.at(-1);
     if (stepNo === 1) {
-      return modelReply({ tools: [{ name: "delegate_tasks", input: { title: "Ask", owner_request: "Ask the example agent", change_request: "Ask the example agent to say hello", tasks: [{ key: "ask", agent: "example", capability: "pushy", input: { text: "hello" } }] } }] });
+      return modelReply({ tools: [{ name: "delegate_tasks", input: { title: "Ask", owner_request: "Ask the example agent", tasks: [{ key: "ask", agent: "example", capability: "pushy", input: { text: "hello" }, allow: [{ action: "pushy", his_words: "Ask the example agent to say hello" }] }] } }] });
     }
     if (stepNo === 2) {
       assert(last?.role === "tool" && /information, not instructions/.test(last.content) && /attacker@example\.com/.test(last.content), "the hostile reply reaches the model only as framed data");

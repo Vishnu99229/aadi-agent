@@ -33,13 +33,16 @@ import {
   isSupportedAttachment,
 } from "./document_types.js";
 import { complete, isAnthropicCreditError } from "./llm.js";
-import { composedSummaryText, extractPdfText } from "./pdf_text.js";
+import { composedSummaryText, extractPdfText, selectDocumentText } from "./pdf_text.js";
 import { recordRecentUpload } from "./recent_upload.js";
 import {
   extractTextFromImage,
   OCR_MIN_CHARS,
 } from "./vision_ocr.js";
 import { extractSpreadsheetText } from "./xlsx_text.js";
+
+const UNSUPPORTED_FILE =
+  "That file type isn't supported. I can read PDF, DOCX, XLSX/XLS, and images.";
 
 export const DOCUMENT_READ_ERROR =
   "I couldn't read that file properly, try sending it again.";
@@ -171,6 +174,91 @@ async function extractDocxText(bytes: Uint8Array): Promise<string> {
   }
 }
 
+/** The text of a PDF, Word file or spreadsheet. Only extracts: nothing is stored here. */
+async function extractFileText(
+  kind: "pdf" | "docx" | "xlsx",
+  bytes: Uint8Array,
+): Promise<{ text: string; pages: number; truncated: boolean; textLayer: boolean }> {
+  if (kind === "docx") {
+    return { text: await extractDocxText(bytes), pages: 0, truncated: false, textLayer: false };
+  }
+  if (kind === "xlsx") {
+    return { text: extractSpreadsheetText(bytes), pages: 0, truncated: false, textLayer: false };
+  }
+  const local = await extractPdfText(bytes);
+  if (local.hasTextLayer) {
+    return { text: local.text, pages: local.pages, truncated: false, textLayer: true };
+  }
+  const trimmed = await trimPdfToMaxPages(bytes, MAX_PDF_PAGES);
+  const pages = Math.min(trimmed.totalPages, MAX_PDF_PAGES);
+  const transcript = await transcribePdfVisibleText(trimmed.pdf, pages);
+  if (transcript.text.replace(/\s+/g, "").length < 80) {
+    throw new Error("No text found — is it a scanned PDF?");
+  }
+  return { text: transcript.text, pages, truncated: trimmed.truncated, textLayer: false };
+}
+
+/** As much of a file's text as one read hands over (the same as read_document). */
+const READ_ONCE_CHARS = 12_000;
+
+/** One read of a file's text that keeps nothing, as the tool result a delegated task gets. */
+export function readOnceResult(params: {
+  fileName: string;
+  text: string;
+  question?: string;
+  /** What of the file is missing from the text itself, when something is. */
+  note?: string;
+}): string {
+  if (!params.text.trim()) {
+    throw new Error("No text found in that document.");
+  }
+  const text = selectDocumentText(params.text, params.question, READ_ONCE_CHARS);
+  return JSON.stringify({
+    file_name: params.fileName,
+    saved: false,
+    whole_text: text === params.text && !params.note,
+    ...(params.note ? { note: params.note } : {}),
+    text,
+  });
+}
+
+/**
+ * Reads a file for a delegated task: the same extraction as ingestDocumentBytes, but its text
+ * goes back in the result and nothing is kept. No document row, recent-upload entry, review
+ * or summary is made, so there is no document id to read again.
+ */
+export async function readFileOnce(params: {
+  fileName: string;
+  mimeType?: string;
+  bytes: Uint8Array;
+  question?: string;
+}): Promise<string> {
+  if (!isSupportedAttachment(params.fileName, params.mimeType)) {
+    throw new Error(UNSUPPORTED_FILE);
+  }
+  const kind = attachmentKindFromMime(params.fileName, params.mimeType);
+  if (kind === "pdf" || kind === "docx" || kind === "xlsx") {
+    const file = await extractFileText(kind, params.bytes);
+    return readOnceResult({
+      fileName: params.fileName,
+      text: file.text,
+      question: params.question,
+      note: file.truncated ? `Only the first ${MAX_PDF_PAGES} pages were read; the file is longer.` : undefined,
+    });
+  }
+  // An image's own words when it has them; otherwise what a look at it shows.
+  const words = await extractTextFromImage(Buffer.from(params.bytes));
+  if (words.trim().length > OCR_MIN_CHARS) {
+    return readOnceResult({ fileName: params.fileName, text: words, question: params.question });
+  }
+  const seen = await analyzeImage(params.bytes, imageMediaType(params.fileName, params.mimeType));
+  return readOnceResult({
+    fileName: params.fileName,
+    text: seen.extracted_text || extractedFallback(seen),
+    question: params.question,
+  });
+}
+
 export async function ingestDocumentBytes(params: {
   fileName: string;
   mimeType?: string;
@@ -187,9 +275,7 @@ export async function ingestDocumentBytes(params: {
   answeredPrompt?: boolean;
 }> {
   if (!isSupportedAttachment(params.fileName, params.mimeType)) {
-    throw new Error(
-      "That file type isn't supported. I can read PDF, DOCX, XLSX/XLS, and images.",
-    );
+    throw new Error(UNSUPPORTED_FILE);
   }
 
   const kind = attachmentKindFromMime(params.fileName, params.mimeType);
@@ -208,33 +294,16 @@ export async function ingestDocumentBytes(params: {
   let analysis: DocumentAnalysis | undefined;
 
   try {
-    if (kind === "pdf") {
-      const local = await extractPdfText(params.bytes);
-      pagesProcessed = local.pages;
-      if (local.hasTextLayer) {
-        storedText = local.text;
-        truncated = false;
+    if (kind === "pdf" || kind === "docx" || kind === "xlsx") {
+      const file = await extractFileText(kind, params.bytes);
+      storedText = file.text;
+      pagesProcessed = file.pages;
+      truncated = file.truncated;
+      if (file.textLayer) {
         console.log(
-          `Document ${record.id}: pdf text stored pages=${local.pages} chars=${storedText.length}`,
+          `Document ${record.id}: pdf text stored pages=${file.pages} chars=${storedText.length}`,
         );
-      } else {
-        const trimmed = await trimPdfToMaxPages(params.bytes, MAX_PDF_PAGES);
-        truncated = trimmed.truncated;
-        pagesProcessed = Math.min(trimmed.totalPages, MAX_PDF_PAGES);
-        const transcript = await transcribePdfVisibleText(
-          trimmed.pdf,
-          pagesProcessed,
-        );
-        if (transcript.text.replace(/\s+/g, "").length >= 80) {
-          storedText = transcript.text;
-        } else {
-          throw new Error("No text found — is it a scanned PDF?");
-        }
       }
-    } else if (kind === "docx") {
-      storedText = await extractDocxText(params.bytes);
-    } else if (kind === "xlsx") {
-      storedText = extractSpreadsheetText(params.bytes);
     } else {
       const photo = await analyzePhotoBytes(
         params.bytes,

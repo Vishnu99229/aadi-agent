@@ -292,6 +292,8 @@ export interface NewTask {
   budgetUsd?: number;
   /** Continue an existing agent conversation instead of opening a new one. */
   contextId?: string;
+  /** What the task may change, by exact name (task_scope.ts). None: it can only read. */
+  actions?: readonly string[];
 }
 
 export interface CreatedWorkflow {
@@ -394,6 +396,7 @@ export function createWorkflow(input: {
          VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(context_id) DO UPDATE SET updated_at = excluded.updated_at`,
       ).run(contextId, task.agentId, workflowId, at, at);
+      setCheckpoint(taskId, TASK_ACTIONS, task.actions ?? []);
       recordEvent(taskId, null, "submitted", "created");
     }
     for (const task of input.tasks) {
@@ -911,6 +914,15 @@ export function setCheckpoint(taskId: string, name: string, value: unknown): voi
      VALUES (?, ?, ?, ?)
      ON CONFLICT(task_id, name) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
   ).run(taskId, name, JSON.stringify(value ?? null), nowIso());
+}
+
+/** Written once, with the task. An agent can't write it (engine.ts buildEnv). */
+export const TASK_ACTIONS = "task_actions";
+
+/** What a task was given to change when it was planned. Anything missing or unreadable is nothing. */
+export function taskActions(taskId: string): string[] {
+  const stored = getCheckpoint<unknown>(taskId, TASK_ACTIONS);
+  return Array.isArray(stored) ? stored.filter((name): name is string => typeof name === "string") : [];
 }
 
 export function getCheckpoint<T = unknown>(taskId: string, name: string): T | undefined {

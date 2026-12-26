@@ -35,6 +35,7 @@ import {
   openInlineWorkflow,
   type WorkflowOrigin,
 } from "./store.js";
+import { currentTaskScope, notGivenMessage, taskMayRun } from "./task_scope.js";
 import { CORE_OWNER } from "./types.js";
 import { cacheBypassed, cacheGet, cachePut, invalidateOwner, isCacheable } from "./cache.js";
 import { contactQuestionAsked, contactQuestionMark } from "../contact_questions.js";
@@ -382,6 +383,13 @@ export async function dispatchTool(
   if (!tool || !ownership) {
     return { content: `Unknown tool: ${call.name}`, status: "refused", isError: true };
   }
+  // The limit of the delegated task this call belongs to, wherever inside it the call is made:
+  // its own loop, a fixed capability's step, or a loop one of its tools started.
+  if (!taskMayRun(call.name, ownership.effect)) {
+    ctx.refused += 1;
+    console.log(`agent dispatch: refused agent=${ownership.owner} capability=${call.name} reason=not_given_to_task`);
+    return deny(notGivenMessage(currentTaskScope()?.actions ?? []), "not_authorized");
+  }
   // Under another agent's request, only a tool that is itself open to other agents runs.
   const decision = authorize(ctx.grant, {
     effect: ownership.effect,
@@ -451,7 +459,11 @@ async function runCall(
   // The shared cache, behind every check above: only a caller allowed this tool
   // under its own grant ever sees a cached result for it. Whether he wants the current
   // state rather than a cached copy is the model's reading, passed as `fresh`.
-  const cacheable = repeatable && isCacheable(call.name, input);
+  // A delegated task reads a file without keeping it: no document, no cached text, no excerpt
+  // in the call's record. Aadi's own read of the same file stores it, so neither gets the other's.
+  const delegated = currentTaskScope() !== undefined;
+  const readOnce = delegated && ownership.keepsCopy === true;
+  const cacheable = repeatable && !readOnce && isCacheable(call.name, input);
   const wantsFresh = fresh;
   if (cacheable && wantsFresh) {
     cacheBypassed(call.name, ctx.actor);
@@ -512,7 +524,7 @@ async function runCall(
     let intercepted: string | undefined;
     // Whatever the caller said, the own-turn mark comes from the turn context.
     checkExecution();
-    const handlerTurn: ToolTurn = { ...turn, ownTurn: isOwnChatTurn(ctx, turn.confirmation) };
+    const handlerTurn: ToolTurn = { ...turn, ownTurn: isOwnChatTurn(ctx, turn.confirmation), delegated };
     try {
       intercepted = toolInterceptor?.(call, handlerTurn);
       stubbed = intercepted !== undefined;
@@ -658,7 +670,7 @@ async function runCall(
     try {
       endInlineTask(taskId, {
         state: outcome.isError ? "failed" : "completed",
-        preview: outcome.content.slice(0, PREVIEW_CHARS),
+        preview: readOnce ? "Read once, not kept." : outcome.content.slice(0, PREVIEW_CHARS),
         ...(outcome.isError
           ? {
               error: {

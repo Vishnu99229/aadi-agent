@@ -222,7 +222,7 @@ log("- contract: body_edits / active-draft instructions");
   check(/refused, withheld, cancelled or never written/i.test(update), "update_draft distinguishes refused/cancelled asks");
   const bodyEdits = String((updateDraftDefinition.inputSchema.properties as { body_edits?: { description?: string } }).body_edits?.description ?? "");
   check(/smallest find that uniquely identifies/i.test(bodyEdits), "body_edits field asks for the smallest unique find");
-  for (const file of ["prompts/system.md", "prompts/agents/_core.md"]) {
+  for (const file of ["prompts/system.md", "prompts/agents/email.md"]) {
     const prompt = readFileSync(file, "utf8");
     check(/smallest unique passages of the current Gmail body/.test(prompt), `${file}: revision fidelity instruction`);
     check(/refused, withheld, cancelled or never written/.test(prompt), `${file}: refused asks are not open`);
