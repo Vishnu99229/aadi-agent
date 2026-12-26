@@ -13,7 +13,7 @@ import { recordGoalRun, toolCallsOf } from "./store.js";
 import { getAgentModelSetting, isReasoningTier, resolveAgentModel } from "../models/agent_models.js";
 import { getModel } from "../models/registry.js";
 import { recordAgentRun } from "../metrics.js";
-import { addMeasure, formatTaskForAgent, measureTask } from "./context.js";
+import { addMeasure, findingsInTask, formatTaskForAgent, measureTask } from "./context.js";
 import { sharedContext } from "./job_brief.js";
 import { approvalStateNote } from "../approval_state.js";
 import { formatPendingAction, getPendingAction } from "../action_context.js";
@@ -205,7 +205,8 @@ async function runGoal(
     ? await sharedContext(ctx.request.workflowId, ctx.brief, { turn: confirmation, resumed })
     : undefined;
   const usable = noChanges ? agent.toolNames().filter(onlyReads) : agent.toolNames();
-  const text = formatTaskForAgent(message, new Set(usable), {
+  const allowed = new Set(usable);
+  const text = formatTaskForAgent(message, allowed, {
     brief: ctx.brief,
     asked,
     before: resumed ? changesBefore(ctx.request.taskId) : "",
@@ -251,6 +252,7 @@ async function runGoal(
         depth: ctx.request.depth,
         signal: ctx.signal,
         shared,
+        findings: findingsInTask(message, allowed),
       },
       metaTools: [requestInputTool, reportResultTool(reported)],
     });

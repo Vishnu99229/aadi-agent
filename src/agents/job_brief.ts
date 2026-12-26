@@ -37,6 +37,8 @@ export interface JobBrief {
 export interface SharedContext {
   memories: string;
   history: SpecialistHistory;
+  /** Its newest part, for a goal that runs on the laptop model. */
+  newest: () => SpecialistHistory;
 }
 
 /** What the laptop model is given of the conversation: about 4,000 tokens, what its default window holds. */
@@ -103,5 +105,10 @@ export async function sharedContext(
   options: { turn?: { chatId: number; messageId: number }; resumed: boolean },
 ): Promise<SharedContext> {
   const memories = await memoriesFor(workflowId, brief, options.turn);
-  return { memories, history: conversationWindow(brief.request, options.resumed ? undefined : brief.messageId) };
+  const before = options.resumed ? undefined : brief.messageId;
+  return {
+    memories,
+    history: conversationWindow(brief.request, before),
+    newest: () => conversationWindow(brief.request, before, LOCAL_WINDOW_CHARS),
+  };
 }

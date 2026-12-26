@@ -247,6 +247,10 @@ async function executeAnswerQuestions(
   return { questions, answers };
 }
 
+/** A long document is worked through in parts of this size, one call each, so all of it counts. */
+const PART_CHARS = 48_000;
+const PART_OVERLAP = 1_000;
+
 async function executeExtract(
   job: JobRecord,
   step: JobStepRecord,
@@ -260,16 +264,17 @@ async function executeExtract(
   if (questions.length > 0) {
     return { items: questions, questions };
   }
-  const extracted = await jobComplete(
-    job.job_id,
-    `Extract the key items (questions, deadlines, requirements). JSON: {"items":["..."]}\n\n<document>\n${document.extracted_text}\n</document>`,
-  );
-  const items = Array.isArray(extracted.items)
-    ? extracted.items.filter(
-        (item): item is string => typeof item === "string" && Boolean(item.trim()),
-      )
-    : [];
-  return { items };
+  const items = new Set<string>();
+  for (const part of chunkText(document.extracted_text, PART_CHARS, PART_OVERLAP)) {
+    const extracted = await jobComplete(
+      job.job_id,
+      `Extract the key items (questions, deadlines, requirements). JSON: {"items":["..."]}\n\n<document>\n${part}\n</document>`,
+    );
+    for (const item of Array.isArray(extracted.items) ? extracted.items : []) {
+      if (typeof item === "string" && item.trim()) items.add(item.trim());
+    }
+  }
+  return { items: [...items] };
 }
 
 async function executeSummarise(
@@ -279,8 +284,21 @@ async function executeSummarise(
   const priorNotes = collectPriorNotes(job.job_id);
   const documentId = documentIdFrom(step);
   const document = documentId ? getDocument(documentId) : undefined;
-  const source =
+  let source =
     priorNotes || document?.extracted_text || job.owner_text;
+  const parts = chunkText(source, PART_CHARS, PART_OVERLAP);
+  if (parts.length > 1) {
+    const notes: string[] = [];
+    for (const [index, part] of parts.entries()) {
+      const read = await jobComplete(
+        job.job_id,
+        `Note everything in this part (${index + 1}/${parts.length}) that a summary of the whole needs. JSON: {"notes":""}\n\n<source>\n${part}\n</source>`,
+      );
+      const note = typeof read.notes === "string" ? read.notes : read.text;
+      if (typeof note === "string" && note.trim()) notes.push(note.trim());
+    }
+    source = notes.join("\n");
+  }
   const extracted = await jobComplete(
     job.job_id,
     `Summarise for Vishnu in under 200 words. JSON: {"summary":"..."}\n\n<source>\n${source}\n</source>`,

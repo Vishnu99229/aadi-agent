@@ -12,11 +12,12 @@ import { beginChatTurn, createReminder, transitionReminderStatus, db } from "../
 import { checkExecution, ExecutionBudget } from "../src/execution_budget.ts";
 import { externalWritesOpen, trackExternalWrite } from "../src/lifecycle.ts";
 import { progress } from "../src/runtime_progress.ts";
-import { finishReply, takeReply, finishUpdate, inUpdate, markDelivery, persistUpdates, queueReply, recoverInbox, takeUpdate } from "../src/telegram_inbox.ts";
+import { finishReply, takeReply, finishUpdate, inboxCapacity, inUpdate, markDelivery, persistUpdates, queueReply, recoverInbox, takeUpdate } from "../src/telegram_inbox.ts";
 import { postRecordedNotice } from "../src/telegram_notice.ts";
 import { runTrackedJob } from "../src/scheduler.ts";
 import { TelegramRuntime } from "../src/telegram_runtime.ts";
 import { deliveryMs, transport } from "../src/telegram_transport.ts";
+import { newTurnControl, stoppable } from "../src/turn_stop.ts";
 
 assert.equal(process.env.AADI_DB_PATH, ":memory:");
 const owner = 1;
@@ -125,6 +126,44 @@ async function testDrainAndDelivery() {
   console.log("PASS aggregate chunk deadline, hour-long 429, graceful stop with queued work and resume");
 }
 
+async function testStopWhenInboxFull() {
+  db.exec("DELETE FROM telegram_inbox");
+  persistUpdates.immediate(Array.from({ length: inboxCapacity }, (_, index) => message(1_000 + index)), owner);
+  const control = newTurnControl(77);
+  const tap = { update_id: 5_000, callback_query: { id: "stop-tap", chat_instance: "1", data: "turn:stop:77",
+    from: { id: owner, is_bot: false, first_name: "Fixture" } } } as Update;
+  const bot = new Bot("fixture", { botInfo });
+  // The first turn never ends by itself. The ones behind it are quick.
+  bot.use(async () => {
+    if (control.controller.signal.aborted) return;
+    await stoppable(control, () => new Promise<void>(resolve => control.controller.signal.addEventListener("abort", () => resolve())));
+  });
+  const offsets: number[] = [];
+  let answers = 0;
+  bot.api.config.use(async (_prev, method, payload, signal) => {
+    if (method === "getUpdates") {
+      const offset = (payload as { offset: number }).offset;
+      offsets.push(offset);
+      // Telegram gives the tap again until its offset is confirmed.
+      if (offset <= 5_000) return { ok: true, result: [tap] } as never;
+      return new Promise<never>((_, reject) => signal!.addEventListener("abort", () => reject(Error("stop"))));
+    }
+    if (method === "answerCallbackQuery") answers++;
+    return { ok: true, result: true } as never;
+  });
+  bot.api.config.use(transport);
+  const runtime = new TelegramRuntime(bot, owner, () => assert.fail("unexpected recycle"));
+  const poll = runtime.start(async () => {});
+  try {
+    await until(() => control.controller.signal.aborted);
+    assert.equal(offsets[0], 0, "the full inbox confirms nothing");
+    await until(() => state(1_000).state === "completed" && offsets.at(-1) === 5_001);
+    assert.equal(answers, 1, "a tap given twice is dealt with once");
+    assert.equal(state(5_000), undefined, "and never waits in the inbox");
+  } finally { runtime.stop(); await poll; await Promise.all(runtime.work()); }
+  console.log("PASS a Stop tap reaches the running turn while the inbox is full");
+}
+
 async function testBusyDeadline() {
   const dir = mkdtempSync(join(tmpdir(), "b07-contention-"));
   const lock = new Database(join(dir, "lock.db"));
@@ -184,3 +223,4 @@ console.log("PASS precise meeting timer callback runs under a fresh tracked scan
 await testDuplicateReminderTap();
 await testBusyDeadline();
 await testDrainAndDelivery();
+await testStopWhenInboxFull();

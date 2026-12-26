@@ -150,23 +150,27 @@ export class TelegramRuntime {
         this.wake();
         if (Date.now() - this.lastPrune > 3600_000) { pruneInbox(); this.lastPrune = Date.now(); }
         const capacity = availableCapacity();
-        if (!capacity) {
-          progress.poll = "backpressure";
-          await sleep(500, undefined, { signal });
-          continue;
-        }
         // After a week without updates Telegram may randomize the next id.
         if (Date.now() - advanced > 24*3600_000) offset = 0;
         this.read = new AbortController();
-        progress.poll = "polling";
+        progress.poll = capacity ? "polling" : "backpressure";
         progress.pollAt = Date.now();
         trace("poll.start", offset);
         const updates = await this.bot.api.getUpdates({
-          offset, limit: Math.min(100, capacity), timeout: pollSeconds,
+          offset, limit: capacity ? Math.min(100, capacity) : 100, timeout: pollSeconds,
           allowed_updates: ["message", "callback_query"],
         }, telegramSignal(this.read.signal));
         if (signal.aborted) break;
         trace("poll.complete");
+        if (!capacity) {
+          // The inbox is full, so nothing is taken in: the offset stays, and Telegram gives all of
+          // these again later. Only a Stop tap acts now, on the turn that everything waits for.
+          for (const update of updates) handleStopTap(this.bot.api, update, this.owner);
+          failures = 0;
+          progress.failuresSince = 0;
+          if (updates.length) await sleep(1_000, undefined, { signal });
+          continue;
+        }
         if (updates.length) {
           for (const u of updates) withCorrelation(`telegram:${u.update_id}`, () => trace("update.received"));
           // A Stop tap acts now, on the turn that is running. Everything else waits its turn.

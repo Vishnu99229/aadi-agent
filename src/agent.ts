@@ -272,6 +272,8 @@ export interface DelegationContext {
   /** The conversation and memories every agent of the job reads. Without it (a goal nobody
    *  asked for in the chat), the loop has the task and what it can find itself. */
   shared?: SharedContext;
+  /** What earlier steps found, as it stands in the task's text (agents/context.ts). */
+  findings?: ReadonlyArray<{ ref: string; text: string }>;
 }
 
 function sendIntentContext(confirmation: SendConfirmation | undefined): string {
@@ -966,7 +968,9 @@ async function runAgentLoop(
   if (specialist && (shared || historyLoaded)) {
     // Read before this turn's own message is saved; a job's agents get what was read for the job.
     // The laptop model's own window is small and is not reported, so it gets the newest part.
-    const compressed = shared?.history ?? conversationWindow(options.guardText ?? userText, undefined, local ? LOCAL_WINDOW_CHARS : undefined);
+    const compressed = shared
+      ? local ? shared.newest() : shared.history
+      : conversationWindow(options.guardText ?? userText, undefined, local ? LOCAL_WINDOW_CHARS : undefined);
     history = { summary: compressed.summary, messages: compressed.messages, records: compressed.records };
     historyRefs = compressed.refs;
     if (report) {
@@ -1021,7 +1025,8 @@ async function runAgentLoop(
   };
 
   const messages: LlmMessage[] = storedToLlmMessages(history.messages, history.earlier);
-  messages.push({ role: "user", content: userText, request: true });
+  const findings = options.delegation?.findings ?? [];
+  messages.push({ role: "user", content: userText, request: true, ...(findings.length > 0 ? { findings } : {}) });
 
   const collectedText: string[] = [];
   const task = options.task ?? "chat";
@@ -1265,14 +1270,15 @@ async function runAgentLoop(
   };
   const readAgain = (call: ToolCall): LlmMessage => {
     const { result_id: id, from } = (call.input ?? {}) as { result_id?: unknown; from?: unknown };
-    const whole = results.get(String(id ?? "").trim())?.content;
+    const wanted = String(id ?? "").trim();
+    const whole = results.get(wanted)?.content ?? findings.find((step) => step.ref === wanted)?.text;
     if (whole === undefined) {
-      return { role: "tool", toolCallId: call.id, content: `No result of this turn has that id. There are: ${[...results.keys()].join(", ") || "none"}.`, isError: true };
+      return { role: "tool", toolCallId: call.id, content: `Nothing here has that id. There are: ${[...findings.map((step) => step.ref), ...results.keys()].join(", ") || "none"}.`, isError: true };
     }
     const start = Math.max(1, Math.floor(Number(from ?? 1)) || 1);
     return start > whole.length
       ? { role: "tool", toolCallId: call.id, content: `Nothing after that: the result ends at character ${whole.length}.` }
-      : { role: "tool", toolCallId: call.id, content: whole.slice(start - 1), ref: String(id).trim(), from: start };
+      : { role: "tool", toolCallId: call.id, content: whole.slice(start - 1), ref: wanted, from: start };
   };
   /**
    * A delegated run that can't go on keeps what it found: what it wrote and what its tools

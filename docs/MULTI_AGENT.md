@@ -187,7 +187,9 @@ answer it, and is changed only when it doesn't fit, in this order:
 2. the newest results are shown as pages, each saying what is left;
 3. the oldest exchanges before the request are left out.
 
-His request and an agent's brief are never cut. Whatever was put out of view stays whole for the
+His request and an agent's brief are never cut. What earlier steps found stands in the next
+agent's task whole; only when that would leave the agent less than half its model's room to work
+in is it shown as pages. Whatever was put out of view stays whole for the
 turn, and the model opens it again with `read_result`. The size comes from the provider's own
 model list (Claude, Gemini, Kimi), from `MODEL_CONTEXT_TOKENS`, or from the refusal when a
 request was too long, which is then made smaller and sent again. A reply cut off at the output
@@ -261,7 +263,8 @@ when he presses **Stop** (`src/turn_stop.ts`, `src/turn_progress.ts`).
 - After Stop no model call, tool or step starts. A read under way is let go, a write already begun
   finishes and is recorded, and each agent hands back what it has. Aadi then says in one reply
   what was found and what was not done.
-- Every other message waits its turn, a typed "stop" included.
+- Every other message waits its turn, a typed "stop" included. A Stop tap is seen even while the
+  inbox is full.
 - After a restart in the middle of a turn nothing goes on by itself. He gets one notice, the agents'
   finished reports are kept, and Aadi can open them with `job_results`.
 - Each request to a provider, Google, GitHub or a remote agent still has its own timeout. Scheduled

@@ -11,11 +11,14 @@ import type { LlmMessage, LlmTool } from "./llm.js";
  *   2. a newest result too large to show whole is shown as a page;
  *   3. the oldest exchanges of the earlier conversation are left out;
  *
- * and never his request (or a specialist's task), the instructions, or the current state. What is
- * taken out says so and how to read it again: the loop keeps every result whole (read_result).
+ * and never his request (or a specialist's task), the instructions, or the current state. The one
+ * exception is what earlier steps of the job found, which is written into a specialist's task: when
+ * the task would leave less than half the room to work in, those findings are shown as pages first.
+ * What is taken out says so and how to read it again: the loop keeps everything whole (read_result).
  * The caller's own messages are never changed, so another model gets them fitted to its own size.
  */
 type ToolMessage = Extract<LlmMessage, { role: "tool" }>;
+type UserMessage = Extract<LlmMessage, { role: "user" }>;
 
 export const READ_RESULT = "read_result";
 
@@ -24,7 +27,7 @@ export const READ_RESULT_TOOL: LlmTool = {
   type: "function",
   name: READ_RESULT,
   description:
-    "Read on in a tool result of this turn that is shown only in part, or see again one that was taken out of view. It repeats nothing: it shows the stored result.",
+    "Read on in a tool result of this turn, or in an earlier step's findings, that is shown only in part, or see again a result that was taken out of view. It repeats nothing: it shows what is stored.",
   inputSchema: {
     type: "object",
     properties: {
@@ -106,23 +109,45 @@ function toolOf(messages: readonly LlmMessage[]): Map<LlmMessage, string> {
 }
 
 function outOfView(message: ToolMessage): ToolMessage {
-  const again = message.ref ? ` To see it again, call ${READ_RESULT} with result_id "${message.ref}".` : "";
+  const again = message.ref ? ` To see it again, call ${READ_RESULT} with result_id "${message.ref}"${(message.from ?? 1) > 1 ? ` and from ${message.from}` : ""}.` : "";
   return { ...message, content: `[Taken out of view to make room: this result had ${message.content.length} characters.${again}]` };
 }
 
-/** The result's first `chars` characters, ending at a line where one is near, with how to read on. */
-function page(message: ToolMessage, chars: number): ToolMessage {
-  const line = message.content.lastIndexOf("\n", chars);
+/** The text's first `chars` characters, ending at a line where one is near, with how to read on. */
+function pageOf(text: string, chars: number, ref: string | undefined, from: number, staying: boolean): string {
+  const line = text.lastIndexOf("\n", chars);
   let end = line > chars * 0.8 ? line : chars;
-  const before = message.content.charCodeAt(end - 1);
+  const before = text.charCodeAt(end - 1);
   if (before >= 0xd800 && before <= 0xdbff) end -= 1;
-  const from = message.from ?? 1;
   const last = from + end - 1;
-  const total = from + message.content.length - 1;
-  const more = message.ref
-    ? ` To read on, call ${READ_RESULT} with result_id "${message.ref}" and from ${last + 1}. Note what you need as you go: this page may be taken out of view later.`
+  const total = from + text.length - 1;
+  const more = ref
+    ? ` To read on, call ${READ_RESULT} with result_id "${ref}" and from ${last + 1}.${staying ? "" : " Note what you need as you go: this page may be taken out of view later."}`
     : " The rest is not shown.";
-  return { ...message, content: `${message.content.slice(0, end)}\n[Shown: characters ${from} to ${last} of ${total}.${more}]` };
+  return `${text.slice(0, end)}\n[Shown: characters ${from} to ${last} of ${total}.${more}]`;
+}
+
+function page(message: ToolMessage, chars: number): ToolMessage {
+  return { ...message, content: pageOf(message.content, chars, message.ref, message.from ?? 1, false) };
+}
+
+/** Whether something in these messages can be read on in, or seen again, with read_result. */
+export function canReadOn(messages: readonly LlmMessage[]): boolean {
+  return messages.some((message) => (message.role === "tool" && message.ref !== undefined) || (message.role === "user" && (message.findings?.length ?? 0) > 0));
+}
+
+/** An agent's task with each earlier step's findings shown up to so many characters. */
+function taskShowing(task: UserMessage, shown: ReadonlyMap<string, number>): UserMessage {
+  let rest = task.content as string;
+  let content = "";
+  for (const { ref, text } of task.findings ?? []) {
+    const at = rest.indexOf(text);
+    if (at < 0) continue;
+    const chars = shown.get(ref) ?? text.length;
+    content += rest.slice(0, at) + (chars < text.length ? pageOf(text, chars, ref, 1, true) : text);
+    rest = rest.slice(at + text.length);
+  }
+  return { ...task, content: content + rest };
 }
 
 export interface FittedMessages {
@@ -154,6 +179,26 @@ export function fitMessages(messages: LlmMessage[], room: number): FittedMessage
   };
   const marked = out.findIndex((message) => message.role === "user" && message.request === true);
   const request = marked >= 0 ? marked : lastIndex(out, (message) => message.role === "user");
+
+  // An agent's task: what earlier steps found, as pages, the longest first.
+  const task = out[request];
+  const findings = task?.role === "user" && typeof task.content === "string" ? task.findings ?? [] : [];
+  const shown = new Map(findings.map(({ ref, text }) => [ref, text.length]));
+  const pageFindings = (over: () => number): void => {
+    for (const { ref } of [...findings].sort((a, b) => b.text.length - a.text.length)) {
+      if (over() <= 0) return;
+      const now = shown.get(ref)!;
+      const target = Math.max(SMALLEST_PAGE, Math.floor(now - over() * CHARS_PER_TOKEN - 400));
+      if (target >= now - 400) continue;
+      shown.set(ref, target);
+      replace(request, taskShowing(task as UserMessage, shown));
+    }
+  };
+  pageFindings(() => messageTokens(out[request]!) - room / 2);
+  if (total <= room) {
+    return { messages: out, fitted: true };
+  }
+
   // The results of the latest step, which the model has not read yet.
   const newestEnd = lastIndex(out, (message) => message.role === "tool");
   let newest = newestEnd;
@@ -194,6 +239,7 @@ export function fitMessages(messages: LlmMessage[], room: number): FittedMessage
     } while (from < request && out[from]!.role !== "user");
   }
   pageDown(SMALLEST_PAGE);
+  pageFindings(() => total - room);
   const kept = from > 0
     ? [{ role: "user" as const, content: "[The oldest messages of this conversation are left out here to make room. Search the chat history if one matters.]" }, ...out.slice(from)]
     : out;

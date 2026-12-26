@@ -50,6 +50,28 @@ function rawDependencyText(deps: Record<string, DependencyResult>): string {
     .join("\n");
 }
 
+/** What an earlier step found, as the next agent's task holds it. */
+function stepFindings(dep: NonNullable<AgentMessage["dependencyResults"]>[number], allowedTools: ReadonlySet<string>): string {
+  return [
+    dep.missing ? `Not finished: ${dep.missing}` : "",
+    dep.summary ?? "",
+    dep.data ? `data: ${JSON.stringify(dep.data)}` : "",
+    dep.confidence !== undefined ? `confidence: ${dep.confidence}` : "",
+    dep.refs && dep.refs.length > 0 ? `refs: ${dep.refs.map((ref) => describeRef(ref, allowedTools)).join("; ")}` : "",
+    dep.suggestedNextSteps && dep.suggestedNextSteps.length > 0 ? `suggested next: ${dep.suggestedNextSteps.join(", ")}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+/** The parts of that task that may be shown as pages when it is too long for the agent's model
+ *  (context_window.ts), in the order they stand in it, each with the id it is read on by. */
+export function findingsInTask(message: AgentMessage, allowedTools: ReadonlySet<string>): Array<{ ref: string; text: string }> {
+  return (message.dependencyResults ?? [])
+    .map((dep, index) => ({ ref: `step${index + 1}`, text: stepFindings(dep, allowedTools) }))
+    .filter(({ text }) => text !== "");
+}
+
 /**
  * The task text a specialist's goal loop starts from. Built from the typed
  * task message, and for a job he asked for from what Aadi told its agents about it. References
@@ -100,17 +122,7 @@ export function formatTaskForAgent(
       );
     }
     for (const dep of message.dependencyResults) {
-      const body = [
-        dep.missing ? `Not finished: ${dep.missing}` : "",
-        dep.summary ?? "",
-        dep.data ? `data: ${JSON.stringify(dep.data)}` : "",
-        dep.confidence !== undefined ? `confidence: ${dep.confidence}` : "",
-        dep.refs && dep.refs.length > 0 ? `refs: ${dep.refs.map((ref) => describeRef(ref, allowedTools)).join("; ")}` : "",
-        dep.suggestedNextSteps && dep.suggestedNextSteps.length > 0 ? `suggested next: ${dep.suggestedNextSteps.join(", ")}` : "",
-      ]
-        .filter(Boolean)
-        .join("\n");
-      lines.push(`<step name="${dep.key}" agent="${dep.agentId}" status="${dep.status}">\n${body}\n</step>`);
+      lines.push(`<step name="${dep.key}" agent="${dep.agentId}" status="${dep.status}">\n${stepFindings(dep, allowedTools)}\n</step>`);
     }
   }
   if (extras.before) {

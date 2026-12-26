@@ -93,6 +93,9 @@ export async function clearLeftProgress(api: Api): Promise<void> {
   }
 }
 
+/** Stop taps already dealt with: while the inbox is full Telegram gives the same ones again. */
+const answered = new Set<string>();
+
 /**
  * A tap on Stop, acted on the moment it arrives: messages wait for the running turn to end, so
  * this one can't wait its turn with them. True when the update was one, and so is dealt with.
@@ -102,6 +105,11 @@ export function handleStopTap(api: Api, update: Update, ownerId: number): boolea
   if (!tap?.data?.startsWith(STOP_PREFIX) || tap.from.id !== ownerId) {
     return false;
   }
+  if (answered.has(tap.id)) {
+    return true;
+  }
+  if (answered.size >= 200) answered.clear();
+  answered.add(tap.id);
   const stopping = requestStop(Number(tap.data.slice(STOP_PREFIX.length)));
   console.log(`Stop tapped: turn=${tap.data.slice(STOP_PREFIX.length)} ${stopping ? "stopping" : "already ended"}`);
   void (async () => {

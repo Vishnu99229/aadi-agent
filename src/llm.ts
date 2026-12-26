@@ -29,7 +29,7 @@ import { buildResponsesRequest, parseResponsesOutput, responsesOutputBudget } fr
 import { listModels, providerApiKey, specFor, type ModelSpec } from "./models/registry.js";
 import { circuitAllows, classifyFailure, recordCall, setCircuitProbe, type CallOutcome } from "./models/circuit.js";
 import { acquire, providerPool } from "./governor.js";
-import { fitMessages, fixedTokens, messagesTokens, READ_RESULT_TOOL } from "./context_window.js";
+import { canReadOn, fitMessages, fixedTokens, messagesTokens, READ_RESULT_TOOL } from "./context_window.js";
 import { isTooLong, learnContextLimit, limitsFor, sizesIn } from "./models/limits.js";
 import { assertTestSeam } from "./test_seam.js";
 import {
@@ -89,6 +89,9 @@ export type LlmMessage =
       content: string | LlmContentPart[];
       /** What this run was asked to do: never cut or left out to make room (context_window.ts). */
       request?: true;
+      /** The findings of earlier steps inside an agent's task, in order: the one part of a request
+       *  that may be shown as pages, each read on by its id. */
+      findings?: ReadonlyArray<{ ref: string; text: string }>;
     }
   | {
       role: "assistant";
@@ -1342,7 +1345,7 @@ async function answerFitted(spec: ModelSpec, params: CompleteParams, send: (fitt
     if (fitted) {
       console.log(`LLM context: turn=${currentCorrelation() ?? "none"} model=${spec.key} fitted from ${messagesTokens(params.messages)} to ${size} estimated message tokens`);
     }
-    const readable = fitted && params.tools.length > 0 && messages.some((message) => message.role === "tool" && message.ref !== undefined);
+    const readable = fitted && params.tools.length > 0 && canReadOn(messages);
     try {
       const result = await send({ ...params, messages, tools: readable ? [...params.tools, READ_RESULT_TOOL] : params.tools });
       const counted = promptTokens(result.usage) / (size + fixed);
