@@ -9,8 +9,6 @@ import { installOutboundHistory } from "./outbound.js";
 import { setAfterDraftSend } from "./approvals.js";
 import { recoveryTick } from "./agents/engine.js";
 import { localSpecialists } from "./agents/index.js";
-import { setLateNotifier } from "./agents/orchestrator.js";
-import { present, sendPresented } from "./receipt_delivery.js";
 import type { Stoppable } from "./agents/specialist.js";
 import { logGoogleAccounts, pendingTokenSaves } from "./google/auth.js";
 import { registerWeeklyBackup } from "./backup.js";
@@ -25,7 +23,6 @@ import { runMwfAudit } from "./mwf_audit.js";
 import { appRoot, dataDir, isReleaseFolder, releaseSha } from "./paths.js";
 import { activeJobWork, everyMs, registerMwfAuditJob } from "./scheduler.js";
 import { logStartup } from "./startup_timing.js";
-import { splitForTelegram } from "./telegram_io.js";
 
 // The database opened (and migrated) while the modules above loaded.
 const stopTrace = startTrace(db);
@@ -165,20 +162,6 @@ jobs.push(
     { runImmediately: true, jobTimeoutMs: 5 * 60 * 1000 },
   ),
 );
-setLateNotifier(async (text, composed) => {
-  if (composed && composed.text === text) {
-    // The job's recorded outcomes above its summary, receipts formatted (receipt_delivery.ts).
-    await sendPresented(
-      (chunk, entities) => bot.api.sendMessage(config.ownerTelegramId, chunk, entities ? { entities } : {}),
-      present(composed),
-      { surface: "message", chatId: config.ownerTelegramId },
-    );
-    return;
-  }
-  for (const chunk of splitForTelegram(text)) {
-    await bot.api.sendMessage(config.ownerTelegramId, chunk);
-  }
-});
 a2aServer = config.a2aServerEnabled
   ? await (await import("./agents/a2a/server.js")).startA2aServer()
   : undefined;
@@ -212,6 +195,8 @@ polling = isShuttingDown() ? Promise.resolve() : telegram.start(async () => {
     try {
       const { clearBotCommandMenu } = await import("./telegram_commands.js");
       const scopes = await clearBotCommandMenu(bot.api, config.ownerTelegramId);
+      const { clearLeftProgress } = await import("./turn_progress.js");
+      await clearLeftProgress(bot.api);
       console.log(`Telegram commands: none registered; cleared ${scopes} scopes.`);
       if (await refreshReplyKeyboardOnce(bot.api)) {
         console.log("Reply keyboard refreshed: Sequences replaces Waiting on.");

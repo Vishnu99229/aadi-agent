@@ -16,6 +16,7 @@ import { availableCapacity, inboxCapacity, persistUpdates, recoverInbox, takeUpd
 import { postScheduledNotice } from "../src/telegram_notice.ts";
 import { TelegramRuntime } from "../src/telegram_runtime.ts";
 import { transport } from "../src/telegram_transport.ts";
+import { requestStop } from "../src/turn_stop.ts";
 import { progress } from "../src/runtime_progress.ts";
 import { modelReply } from "./fakes.ts";
 
@@ -100,8 +101,9 @@ async function test() {
     if(!params.tools.length)return modelReply({text:'{"facts":[]}'});
     calls++;
     if(calls===1)return model.promise;
+    if(params.toolChoice==="none")return modelReply({text:"Stopped there."});
     meetingInputs=JSON.stringify(params);
-    return modelReply({text:calls===2?"Acknowledgement loss fixture.":"Another answer."});
+    return modelReply({text:calls===3?"Acknowledgement loss fixture.":"Another answer."});
   });
   const quoted=update(24,"Draft a reminder email for them");
   linkTelegramMessageParticipants(90,"event","fixture",[{email:"founders@example.org",name:"Founders"}]);
@@ -139,7 +141,13 @@ async function test() {
   const runtime=new TelegramRuntime(bot,owner,()=>{recycled++;runtime.stop();});
   const run=runtime.start(async()=>{});
   try {
-    await until(()=>offsetSeen);
+    await until(()=>offsetSeen && calls===1);
+    // No clock ends the turn whose model never answers. His Stop does, and it still gets a reply.
+    await sleep(400);
+    assert.equal(rows().find(r=>r.update_id===20)?.state,"running");
+    const stuck=db.prepare("SELECT turn_id FROM telegram_inbox WHERE update_id=20").get() as {turn_id:number};
+    assert(requestStop(stuck.turn_id));
+    await until(()=>allSent.includes("Stopped there."));
     await until(()=>rows().some(r=>r.update_id===24 && r.delivery==="delivered"));
     await until(()=>rows().some(r=>r.update_id===26 && r.state==="completed"));
     assert.equal(recycled,0);
@@ -150,7 +158,7 @@ async function test() {
     const reminders=count("reminders");
     model.resolve(modelReply({tools:[{name:"set_reminder",input:{}}]}));await sleep(50);
     assert.equal(count("reminders"),reminders);
-    assert.equal(calls,3);
+    assert.equal(calls,4);
     assert(progress.deliveredAt>0);
     await testMemoryAutosave(later);
   } finally {
@@ -159,7 +167,7 @@ async function test() {
     clearRoleModel(JOB.memoryAutosave, "test");
     setRouteModelCompleteForTests(undefined);
   }
-  console.log("PASS repeated polling failures, 429, offset after commit, timed-out model, greeting, slash command, lost reply acknowledgement, grounded meeting and graceful stop");
+  console.log("PASS repeated polling failures, 429, offset after commit, a hung model ended by Stop, greeting, slash command, lost reply acknowledgement, grounded meeting and graceful stop");
 }
 
 async function testMemoryAutosave(later: ReturnType<typeof deferred<Update[]>>) {

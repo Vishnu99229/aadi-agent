@@ -89,7 +89,6 @@ if (mode === "engine-start") {
     origin: "chat",
     grant,
     durable: true,
-    deferred: true,
     tasks: [
       { key: "lookup", agentId: "crashlab", capability: "lookup", input: {} },
       { key: "send", agentId: "crashlab", capability: "send_like", input: {} },

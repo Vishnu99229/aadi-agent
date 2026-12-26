@@ -19,7 +19,6 @@ import { clearPendingAction, linkPublishedDraft } from "../src/action_context.ts
 import { runOwnerTurn, type Route } from "../src/agents/orchestrator.ts";
 import { toolOwnership } from "../src/agents/registry.ts";
 import { localSpecialists } from "../src/agents/index.ts";
-import { goalSpend } from "../src/agents/goal_policy.ts";
 import { accountRelationshipAndStage } from "../src/account_logic.ts";
 import { askWhichContact, contactQuestionContext, openContactQuestionId } from "../src/contact_questions.ts";
 import { config } from "../src/config.ts";
@@ -362,7 +361,6 @@ log("- repeated and parallel writes: one rule for the same item");
 log("- structured arguments: no wording decides");
 {
   check(!("negatesIgnore" in ignoreModule) && !("parseIgnoreDuration" in ignoreModule), "ignore.ts parses no negation and no duration words");
-  check(goalSpend(true).large && !goalSpend(false).large, "the large goal budget is delegate_tasks' budget argument (both tiers capped in config)");
   const prospect = accountRelationshipAndStage({ relationship: "partner", stage: "prospect" });
   check(prospect.relationship === "end_client" && prospect.stage === "Prospect", "a Prospect stage is an end client, by structure");
   check(accountRelationshipAndStage({ relationship: "partner", stage: "Negotiation" }).relationship === "partner", "otherwise the model's relationship stands");

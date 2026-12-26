@@ -266,12 +266,15 @@ async function testBudgetPause(): Promise<void> {
         },
       ],
     },
-    { budgetUsd: 0.01 },
   );
-  addJobCost(job.job_id, 0.05);
-  setJobExecutorForTests(async () => ({ summary: "should not run" }));
+  addJobCost(job.job_id, 5);
+  let ran = 0;
+  setJobExecutorForTests(async () => {
+    ran += 1;
+    return { summary: "All of it, summarised." };
+  });
   await processNextJobStep();
-  assert(getJob(job.job_id)?.status === "paused", "over-budget job pauses");
+  assert(ran === 1 && getJob(job.job_id)?.status !== "paused", "a job goes on whatever it has cost");
   updateJob(job.job_id, { status: "cancelled" });
   setJobExecutorForTests(undefined);
 }

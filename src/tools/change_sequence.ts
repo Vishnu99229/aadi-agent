@@ -18,6 +18,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       objective: { type: "string", description: "New campaign objective. Empty clears it." },
       cc: { type: "string", enum: ["none", "first", "all"], description: "Which follow-ups copy teammates." },
       cc_people: { type: "array", items: { type: "string" }, description: "Exact addresses of the colleagues to copy. Empty returns to the teammates on the original email." },
+      stop_on_meeting: { type: "boolean", description: "False when he says to keep going even if they book a meeting; true to end them again once one is booked after they began." },
       steps: {
         type: "array",
         description: "Only the follow-ups he wants different. One that has gone out can't change.",

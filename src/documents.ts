@@ -33,7 +33,7 @@ import {
   isSupportedAttachment,
 } from "./document_types.js";
 import { complete, isAnthropicCreditError } from "./llm.js";
-import { composedSummaryText, extractPdfText, selectDocumentText } from "./pdf_text.js";
+import { composedSummaryText, extractPdfText } from "./pdf_text.js";
 import { recordRecentUpload } from "./recent_upload.js";
 import {
   extractTextFromImage,
@@ -198,9 +198,6 @@ async function extractFileText(
   return { text: transcript.text, pages, truncated: trimmed.truncated, textLayer: false };
 }
 
-/** As much of a file's text as one read hands over (the same as read_document). */
-const READ_ONCE_CHARS = 12_000;
-
 /**
  * Whether a file read hands over the text without saving the file: in a job's step unless the
  * step asks to keep it, and always when he asked for nothing to be changed.
@@ -214,20 +211,18 @@ export function readsOnce(turn: { delegated?: boolean; noChanges?: boolean } | u
 export function readOnceResult(params: {
   fileName: string;
   text: string;
-  question?: string;
-  /** What of the file is missing from the text itself, when something is. */
+  /** What of the file is missing from the text, when something is. */
   note?: string;
 }): string {
   if (!params.text.trim()) {
     throw new Error("No text found in that document.");
   }
-  const text = selectDocumentText(params.text, params.question, READ_ONCE_CHARS);
   return JSON.stringify({
     file_name: params.fileName,
     saved: false,
-    whole_text: text === params.text && !params.note,
+    whole_text: !params.note,
     ...(params.note ? { note: params.note } : {}),
-    text,
+    text: params.text,
   });
 }
 
@@ -240,7 +235,6 @@ export async function readFileOnce(params: {
   fileName: string;
   mimeType?: string;
   bytes: Uint8Array;
-  question?: string;
 }): Promise<string> {
   if (!isSupportedAttachment(params.fileName, params.mimeType)) {
     throw new Error(UNSUPPORTED_FILE);
@@ -251,20 +245,18 @@ export async function readFileOnce(params: {
     return readOnceResult({
       fileName: params.fileName,
       text: file.text,
-      question: params.question,
       note: file.truncated ? `Only the first ${MAX_PDF_PAGES} pages were read; the file is longer.` : undefined,
     });
   }
   // An image's own words when it has them; otherwise what a look at it shows.
   const words = await extractTextFromImage(Buffer.from(params.bytes));
   if (words.trim().length > OCR_MIN_CHARS) {
-    return readOnceResult({ fileName: params.fileName, text: words, question: params.question });
+    return readOnceResult({ fileName: params.fileName, text: words });
   }
   const seen = await analyzeImage(params.bytes, imageMediaType(params.fileName, params.mimeType));
   return readOnceResult({
     fileName: params.fileName,
     text: seen.extracted_text || extractedFallback(seen),
-    question: params.question,
   });
 }
 
@@ -401,14 +393,7 @@ export async function ingestDocumentBytes(params: {
       }
     } else {
       if (!analysis) {
-        const forAnalysis =
-          storedText.length > 24_000 ? storedText.slice(0, 24_000) : storedText;
-        analysis = await analyzeText(
-          forAnalysis,
-          params.hint || "document",
-          pagesProcessed,
-          truncated || storedText.length > 24_000,
-        );
+        analysis = await analyzeText(storedText, params.hint || "document", pagesProcessed, truncated);
       }
       if (!storedText) {
         storedText =
@@ -501,14 +486,7 @@ export async function ingestDocumentText(params: {
     };
     reply = typed.reply;
   } else {
-    const forAnalysis =
-      storedText.length > 24_000 ? storedText.slice(0, 24_000) : storedText;
-    analysis = await analyzeText(
-      forAnalysis,
-      params.hint || "document",
-      1,
-      storedText.length > 24_000,
-    );
+    analysis = await analyzeText(storedText, params.hint || "document", 1, false);
     reply = formatDocumentReply(record.id, analysis);
   }
   persistAnalysis(record.id, analysis, storedText);

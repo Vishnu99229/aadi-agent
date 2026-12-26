@@ -8,12 +8,12 @@ import { authorize } from "./auth.js";
 import { dispatchTool, newTurnContext, recordDirectChange, type TurnContext } from "./dispatch.js";
 import type { AgentHandle, ExecutionEnv, ReconcileVerdict } from "./handle.js";
 import { validateSchema } from "./schema.js";
-import { capsForTask, goalLimits, goalMeter } from "./goal_policy.js";
+import { goalLimits } from "./goal_policy.js";
 import { recordGoalRun, toolCallsOf } from "./store.js";
 import { getAgentModelSetting, isReasoningTier, resolveAgentModel } from "../models/agent_models.js";
 import { getModel } from "../models/registry.js";
 import { recordAgentRun } from "../metrics.js";
-import { addMeasure, formatTaskForAgent, measureTask } from "./context.js";
+import { addMeasure, findingsInTask, formatTaskForAgent, measureTask } from "./context.js";
 import { sharedContext } from "./job_brief.js";
 import { approvalStateNote } from "../approval_state.js";
 import { formatPendingAction, getPendingAction } from "../action_context.js";
@@ -25,6 +25,7 @@ import { parseRef } from "./refs.js";
 import { findCapability, onlyReads } from "./registry.js";
 import { currentTaskRules } from "./task_scope.js";
 import { acquire } from "../governor.js";
+import { TurnStopped } from "../turn_stop.js";
 import {
   AgentTaskError,
   AuthRequiredSignal,
@@ -49,6 +50,8 @@ export interface CapabilityReturn {
   output?: Record<string, unknown>;
   artifacts?: Artifact[];
   nextAction?: string;
+  /** Set when it ended before its work did: why, in a sentence. The text is what it had found. */
+  incomplete?: string;
 }
 
 /** What a capability can reach while it runs. */
@@ -192,7 +195,6 @@ async function runGoal(
     .map((turn) => `You asked: ${turn.question}\nVishnu answered: ${turn.answer}`)
     .join("\n");
   const report = newRunReport();
-  const caps = capsForTask(ctx.budgetUsd);
   // The task itself: the typed message with the results of earlier steps, and what Aadi told its
   // agents about the job. A goal nobody asked for in the chat (a job, a test) has no brief.
   const compressStarted = Date.now();
@@ -203,7 +205,8 @@ async function runGoal(
     ? await sharedContext(ctx.request.workflowId, ctx.brief, { turn: confirmation, resumed })
     : undefined;
   const usable = noChanges ? agent.toolNames().filter(onlyReads) : agent.toolNames();
-  const text = formatTaskForAgent(message, new Set(usable), {
+  const allowed = new Set(usable);
+  const text = formatTaskForAgent(message, allowed, {
     brief: ctx.brief,
     asked,
     before: resumed ? changesBefore(ctx.request.taskId) : "",
@@ -229,7 +232,6 @@ async function runGoal(
       // Only Vishnu's own words count as his words. The goal text never does.
       guardText: ctx.grant?.ownerText ?? "",
       ctx: ctx.grant?.ctx,
-      maxIterations: limits.maxIterations,
       extraContext: [
         noChanges
           ? "Vishnu asked for nothing to be changed in this job. Your tools here only read, and nothing may be created, changed, saved or sent. Say what you found, and name anything that should be changed."
@@ -249,9 +251,8 @@ async function runGoal(
         correlationId: ctx.request.correlationId,
         depth: ctx.request.depth,
         signal: ctx.signal,
-        budgetUsd: caps.goalUsd,
-        meter: goalMeter(ctx.request.workflowId, caps.workflowUsd),
         shared,
+        findings: findingsInTask(message, allowed),
       },
       metaTools: [requestInputTool, reportResultTool(reported)],
     });
@@ -266,9 +267,11 @@ async function runGoal(
     failure === undefined
       ? reported.value
         ? "completed"
-        : report.stopped !== undefined && !report.contactQuestion
-          ? "input-required"
-          : "completed"
+        : report.incomplete !== undefined
+          ? "failed"
+          : report.stopped !== undefined && !report.contactQuestion
+            ? "input-required"
+            : "completed"
       : failure instanceof AgentTaskError && failure.detail.code === "canceled"
         ? "canceled"
         : "failed";
@@ -286,7 +289,9 @@ async function runGoal(
     ms: Date.now() - startedAt,
   };
   const tools = report.tools.map((entry) => ({ tool: entry.tool, agent: entry.owner, ok: entry.ok }));
-  const errorCode = failure instanceof AgentTaskError ? failure.detail.code : failure === undefined ? null : "failed";
+  const errorCode = failure instanceof AgentTaskError ? failure.detail.code
+    : failure !== undefined ? "failed"
+    : report.incomplete !== undefined && !reported.value ? "incomplete" : null;
   recordAgentRun({
     agentId: run.agent,
     kind: "goal",
@@ -339,6 +344,14 @@ async function runGoal(
         tools,
         run,
       },
+    };
+  }
+  if (report.incomplete !== undefined) {
+    // It could not go on. What it had found goes back as it is, never as a finished result.
+    return {
+      text: reply,
+      output: { tools, run },
+      incomplete: `The ${agent.definition.name} did not finish this: ${report.incomplete}.`,
     };
   }
   if (report.stopped !== undefined && report.contactQuestion) {
@@ -513,15 +526,24 @@ function failureResult(request: DelegationRequest, error: unknown, effect: Capab
     };
   }
   const message = error instanceof Error ? error.message : String(error);
+  if (error instanceof TurnStopped) {
+    return {
+      taskId: request.taskId,
+      contextId: request.contextId,
+      state: "canceled",
+      text: message,
+      error: { code: "canceled", message, retryable: false },
+    };
+  }
   const transient = isTransientError(error);
   return {
     taskId: request.taskId,
     contextId: request.contextId,
     state: "failed",
-    text: message.slice(0, 300),
+    text: message,
     error: {
       code: transient ? "transient" : "failed",
-      message: message.slice(0, 300),
+      message,
       retryable: transient,
       // Something that changes the world and then threw may have half-happened.
       uncertain: effect === "external" || effect === "draft",
@@ -693,7 +715,7 @@ export class LocalSpecialist implements AgentHandle {
         if (outcome.isError) {
           throw new AgentTaskError({
             code: "failed",
-            message: outcome.content.slice(0, 300),
+            message: outcome.content,
             retryable: false,
           });
         }
@@ -769,7 +791,9 @@ export class LocalSpecialist implements AgentHandle {
       result = {
         taskId: request.taskId,
         contextId: request.contextId,
-        state: "completed",
+        ...(produced.incomplete
+          ? { state: "failed" as const, error: { code: "incomplete" as const, message: produced.incomplete, retryable: false } }
+          : { state: "completed" as const }),
         text: produced.text,
         output: produced.output,
         artifacts: produced.artifacts,
@@ -810,7 +834,7 @@ export class LocalSpecialist implements AgentHandle {
     if (outcome.isError) {
       throw new AgentTaskError({
         code: "failed",
-        message: outcome.content.slice(0, 300),
+        message: outcome.content,
         retryable: false,
         uncertain: tool.effect === "external",
       });

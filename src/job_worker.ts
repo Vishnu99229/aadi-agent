@@ -22,7 +22,6 @@ import {
 } from "./db.js";
 import { chunkText, TEXT_CHUNK_CHARS } from "./document_review_logic.js";
 import {
-  DEFAULT_JOB_BUDGET_USD,
   JOB_MAX_ATTEMPTS,
   JOB_STUCK_MS,
   dependentsToSkip,
@@ -216,7 +215,6 @@ async function executeAnswerQuestions(
           })
           .filter(Boolean)
           .join("\n---\n")
-          .slice(0, 12_000)
       : "";
     const extracted = await jobComplete(
       job.job_id,
@@ -249,6 +247,10 @@ async function executeAnswerQuestions(
   return { questions, answers };
 }
 
+/** A long document is worked through in parts of this size, one call each, so all of it counts. */
+const PART_CHARS = 48_000;
+const PART_OVERLAP = 1_000;
+
 async function executeExtract(
   job: JobRecord,
   step: JobStepRecord,
@@ -262,16 +264,17 @@ async function executeExtract(
   if (questions.length > 0) {
     return { items: questions, questions };
   }
-  const extracted = await jobComplete(
-    job.job_id,
-    `Extract up to 20 key items (questions, deadlines, requirements). JSON: {"items":["..."]}\n\n<document>\n${document.extracted_text.slice(0, 12_000)}\n</document>`,
-  );
-  const items = Array.isArray(extracted.items)
-    ? extracted.items.filter(
-        (item): item is string => typeof item === "string" && Boolean(item.trim()),
-      )
-    : [];
-  return { items };
+  const items = new Set<string>();
+  for (const part of chunkText(document.extracted_text, PART_CHARS, PART_OVERLAP)) {
+    const extracted = await jobComplete(
+      job.job_id,
+      `Extract the key items (questions, deadlines, requirements). JSON: {"items":["..."]}\n\n<document>\n${part}\n</document>`,
+    );
+    for (const item of Array.isArray(extracted.items) ? extracted.items : []) {
+      if (typeof item === "string" && item.trim()) items.add(item.trim());
+    }
+  }
+  return { items: [...items] };
 }
 
 async function executeSummarise(
@@ -281,8 +284,21 @@ async function executeSummarise(
   const priorNotes = collectPriorNotes(job.job_id);
   const documentId = documentIdFrom(step);
   const document = documentId ? getDocument(documentId) : undefined;
-  const source =
-    priorNotes || document?.extracted_text.slice(0, 12_000) || job.owner_text;
+  let source =
+    priorNotes || document?.extracted_text || job.owner_text;
+  const parts = chunkText(source, PART_CHARS, PART_OVERLAP);
+  if (parts.length > 1) {
+    const notes: string[] = [];
+    for (const [index, part] of parts.entries()) {
+      const read = await jobComplete(
+        job.job_id,
+        `Note everything in this part (${index + 1}/${parts.length}) that a summary of the whole needs. JSON: {"notes":""}\n\n<source>\n${part}\n</source>`,
+      );
+      const note = typeof read.notes === "string" ? read.notes : read.text;
+      if (typeof note === "string" && note.trim()) notes.push(note.trim());
+    }
+    source = notes.join("\n");
+  }
   const extracted = await jobComplete(
     job.job_id,
     `Summarise for Vishnu in under 200 words. JSON: {"summary":"..."}\n\n<source>\n${source}\n</source>`,
@@ -335,7 +351,7 @@ function executeCreateTasks(
   const taskIds = Array.isArray(prior.task_ids)
     ? [...(prior.task_ids as number[])]
     : [];
-  for (const item of items.slice(0, 10)) {
+  for (const item of items) {
     const task = createTask(item.slice(0, 200), "work", null);
     taskIds.push(task.id);
   }
@@ -358,7 +374,7 @@ function collectPriorNotes(jobId: number): string {
       );
     }
   }
-  return parts.join("\n").slice(0, 12_000);
+  return parts.join("\n");
 }
 
 function collectPriorItems(jobId: number): string[] {
@@ -472,16 +488,6 @@ export async function processNextJobStep(): Promise<string | undefined> {
     }
     const steps = listJobSteps(job.job_id);
     if (steps.some((step) => step.status === "running")) {
-      continue;
-    }
-    if (job.cost_usd >= job.budget_usd) {
-      updateJob(job.job_id, { status: "paused" });
-      await notify(
-        job,
-        `${job.title} hit the $${job.budget_usd.toFixed(2)} cap (spent $${job.cost_usd.toFixed(2)}). Reply "continue the ${job.title} job" or "cancel the ${job.title} job".`,
-        false,
-      );
-      logJob(job.job_id, "-", `paused cost=${job.cost_usd.toFixed(4)}`);
       continue;
     }
     const step = nextEligibleStep(steps);
@@ -616,13 +622,11 @@ export function persistPlannedJob(
   options: {
     chatId?: number;
     messageId?: number;
-    budgetUsd?: number;
   } = {},
 ): JobRecord {
   const job = createJob({
     title: plan.title,
     ownerText,
-    budgetUsd: options.budgetUsd ?? DEFAULT_JOB_BUDGET_USD,
     telegramChatId: options.chatId,
     telegramMessageId: options.messageId,
   });
@@ -708,13 +712,10 @@ export function changeBigJob(action: "cancel" | "continue", jobId?: number): str
   if (job.status !== "paused" && job.status !== "running") {
     return `${job.title} is ${job.status}.`;
   }
-  updateJob(job.job_id, {
-    status: "running",
-    budgetUsd: job.budget_usd + DEFAULT_JOB_BUDGET_USD,
-  });
+  updateJob(job.job_id, { status: "running" });
   logJob(job.job_id, "-", "continued");
   void nudgeJobWorker().catch(() => undefined);
-  const continuing = `Continuing ${job.title}. Raised the cap by $${DEFAULT_JOB_BUDGET_USD.toFixed(2)}.`;
+  const continuing = `Continuing ${job.title}.`;
   confirmAction(continuing);
   return continuing;
 }

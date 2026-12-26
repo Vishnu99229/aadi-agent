@@ -30,7 +30,6 @@ const FORBIDDEN_TYPES = new Set([
   "invite",
 ]);
 
-export const DEFAULT_JOB_BUDGET_USD = 0.5;
 export const JOB_STUCK_MS = 10 * 60 * 1000;
 export const JOB_MAX_ATTEMPTS = 3;
 export const JOB_MAX_STEPS = 12;
@@ -469,7 +468,7 @@ export function formatJobsList(jobs: JobRecord[]): string {
   return jobs
     .map(
       (job) =>
-        `#${job.job_id} ${job.title} — ${job.status} ($${job.cost_usd.toFixed(2)} / $${job.budget_usd.toFixed(2)})`,
+        `#${job.job_id} ${job.title} — ${job.status} ($${job.cost_usd.toFixed(2)})`,
     )
     .join("\n");
 }

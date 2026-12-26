@@ -1,4 +1,5 @@
 import { executionBudget } from "./execution_budget.js";
+import { checkStopped, stopSignal } from "./turn_stop.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { db } from "./db.js";
 import { assertTestSeam } from "./test_seam.js";
@@ -214,7 +215,9 @@ export async function acquire(name: PoolName, priority: Priority = currentPriori
   const pool = poolOf(name);
   const budget = executionBudget();
   budget?.check();
-  const signal = budget?.controller.signal;
+  checkStopped();
+  const signals = [budget?.controller.signal, stopSignal()].filter((signal): signal is AbortSignal => signal !== undefined);
+  const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
   const enqueuedAt = Date.now();
   if (!blocked(pool, priority) && pool.queue.length === 0) {
     pool.active += 1;
@@ -232,7 +235,8 @@ export async function acquire(name: PoolName, priority: Priority = currentPriori
         enqueuedAt,
         grant: () => {
           signal?.removeEventListener("abort", cancel);
-          try { budget?.check(); } catch (error) { reject(error); return; }
+          // Granted from whoever freed the slot: the waiter's own signals, not theirs.
+          try { budget?.check(); signal?.throwIfAborted(); } catch (error) { reject(error); return; }
           pool.active += 1;
           pool.activeByPriority[priority] += 1;
           resolve();
@@ -273,6 +277,7 @@ export async function withSlot<T>(name: PoolName, fn: () => Promise<T>, priority
   const slot = await acquire(name, priority);
   try {
     executionBudget()?.check();
+    checkStopped();
     return await fn();
   } finally {
     slot.release();

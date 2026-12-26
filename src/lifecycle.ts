@@ -1,5 +1,6 @@
 import { progress } from "./runtime_progress.js";
 import { executionBudget } from "./execution_budget.js";
+import { noteWriteBegun, turnStopped } from "./turn_stop.js";
 import { trace } from "./execution_trace.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
@@ -57,6 +58,8 @@ export function isShuttingDown(): boolean {
 export function externalWritesOpen(): boolean {
   const budget = executionBudget();
   if (budget && (budget.options.externalWrites === false || budget.controller.signal.aborted || Date.now() >= budget.end)) return false;
+  // He pressed Stop before this call had begun to change anything.
+  if (turnStopped()) return false;
   if (admission === "open") {
     return true;
   }
@@ -77,7 +80,8 @@ export async function runOwnerTurn<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 /**
- * Thrown before a write is sent once shutdown has begun: the request never went out.
+ * Thrown before a write is sent once shutdown has begun, or once he stopped the turn it is
+ * part of: the request never went out.
  * It is a postponement, not a rejection or a failure. Every sender that holds a claim
  * checks for this class first and releases its claim as it was, so the next process does
  * the work on its original schedule (command_send, sequence_send, approvals, scheduled
@@ -90,7 +94,7 @@ export class ExternalWritesClosedError extends Error {
   readonly response = { status: 423 };
 
   constructor(target: string) {
-    super(`Not sent: Aadi is restarting, so ${target} was not started. Nothing went out.`);
+    super(`Not sent: ${turnStopped() ? "Vishnu pressed Stop" : "Aadi is restarting"}, so ${target} was not started. Nothing went out.`);
     this.name = "ExternalWritesClosedError";
   }
 }
@@ -237,7 +241,7 @@ function admitExternalWrite(info: { kind: string; target: string }): InFlightWri
     if (admission === "closed") {
       refusedAfterClose += 1;
     }
-    console.log(`Shutdown: refused to start ${info.kind} ${info.target}; nothing was sent.`);
+    console.log(`${turnStopped() ? "Stop" : "Shutdown"}: refused to start ${info.kind} ${info.target}; nothing was sent.`);
     throw new ExternalWritesClosedError(`${info.kind} ${info.target}`);
   }
   const entry: InFlightWrite = {
@@ -258,6 +262,7 @@ function admitExternalWrite(info: { kind: string; target: string }): InFlightWri
     }
   }
   inFlight.set(entry.id, entry);
+  noteWriteBegun();
   progress.writes = inFlight.size;
   return entry;
 }

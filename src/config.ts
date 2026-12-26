@@ -443,19 +443,6 @@ export interface GoalDelegationConfig {
   maxConcurrent: number;
   /** Deepest task depth a goal may run at. Aadi's own plan is depth 1. */
   maxDepth: number;
-  /** Model calls one goal loop may make. */
-  maxIterations: number;
-  /** Model calls across every goal loop of one workflow. */
-  maxModelCalls: number;
-  /** Wall-clock limit for one workflow's goals, from when it was planned. */
-  workflowTimeoutMs: number;
-  /** Ordinary cap for one workflow. */
-  workflowBudgetUsd: number;
-  /** Ordinary cap for one goal loop. */
-  goalBudgetUsd: number;
-  /** Cap when Vishnu's own words ask for a large job. */
-  largeWorkflowBudgetUsd: number;
-  largeGoalBudgetUsd: number;
 }
 
 function readPositive(name: string, fallback: number, options: { integer?: boolean; max?: number } = {}): number {
@@ -475,13 +462,6 @@ function readGoalDelegation(): GoalDelegationConfig {
     enabled: parseBool(process.env.AGENT_GOAL_DELEGATION, false),
     maxConcurrent: readPositive("AGENT_GOAL_MAX_CONCURRENT", 2, { integer: true, max: 3 }),
     maxDepth: readPositive("AGENT_GOAL_MAX_DEPTH", 1, { integer: true, max: 2 }),
-    maxIterations: readPositive("AGENT_GOAL_MAX_ITERATIONS", 6, { integer: true, max: 10 }),
-    maxModelCalls: readPositive("AGENT_GOAL_MAX_MODEL_CALLS", 16, { integer: true, max: 60 }),
-    workflowTimeoutMs: readPositive("AGENT_GOAL_TIMEOUT_SECONDS", 240, { max: 900 }) * 1000,
-    workflowBudgetUsd: readPositive("AGENT_GOAL_WORKFLOW_BUDGET_USD", 0.05, { max: 5 }),
-    goalBudgetUsd: readPositive("AGENT_GOAL_BUDGET_USD", 0.02, { max: 5 }),
-    largeWorkflowBudgetUsd: readPositive("AGENT_GOAL_LARGE_WORKFLOW_BUDGET_USD", 0.5, { max: 5 }),
-    largeGoalBudgetUsd: readPositive("AGENT_GOAL_LARGE_GOAL_BUDGET_USD", 0.2, { max: 5 }),
   };
 }
 

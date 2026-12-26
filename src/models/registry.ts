@@ -50,7 +50,6 @@ export interface ModelSpec {
   supportsReasoning: boolean;
   /** Takes a forced tool call (tool_choice). */
   forcesTools: boolean;
-  contextTokens?: number;
   /** Zero when no price is set; see costKnown. */
   cost: ModelCostRates;
   /** A price is set for this model in Settings. Without one, usage shows tokens only. */

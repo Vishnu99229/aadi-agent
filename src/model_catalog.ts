@@ -1,5 +1,6 @@
 import { config } from "./config.js";
 import { isLlmProvider, type ModelProvider } from "./model_settings.js";
+import { notePublishedLimits } from "./models/limits.js";
 import { providerConfigured } from "./models/registry.js";
 import { assertTestSeam } from "./test_seam.js";
 
@@ -67,6 +68,17 @@ function idsFrom(list: unknown, field: string, strip = ""): string[] {
   });
 }
 
+/** Notes the context sizes a provider's list carries (models/limits.ts). */
+function noteSizes(provider: ModelProvider, list: unknown, fields: { id: string; context: string; output: string; strip?: string }): void {
+  const models = (Array.isArray(list) ? list : []) as Array<Record<string, unknown> | null>;
+  notePublishedLimits(provider, models.flatMap((item) => {
+    const id = item?.[fields.id];
+    return typeof id === "string"
+      ? [{ id: fields.strip && id.startsWith(fields.strip) ? id.slice(fields.strip.length) : id, context: item![fields.context], output: item![fields.output] }]
+      : [];
+  }));
+}
+
 async function fetchProvider(provider: ModelProvider, kind: CatalogKind): Promise<string[]> {
   switch (provider) {
     case "openai": {
@@ -80,12 +92,14 @@ async function fetchProvider(provider: ModelProvider, kind: CatalogKind): Promis
         "x-api-key": config.anthropicApiKey,
         "anthropic-version": "2023-06-01",
       })) as { data?: unknown };
+      noteSizes(provider, json.data, { id: "id", context: "max_input_tokens", output: "max_tokens" });
       return idsFrom(json.data, "id");
     }
     case "gemini": {
       const json = (await getJson("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", {
         "x-goog-api-key": config.geminiApiKey,
       })) as { models?: unknown };
+      noteSizes(provider, json.models, { id: "name", context: "inputTokenLimit", output: "outputTokenLimit", strip: "models/" });
       const wanted = kind === "embedding" ? "embedContent" : "generateContent";
       const models = Array.isArray(json.models) ? json.models : [];
       return idsFrom(
@@ -106,6 +120,7 @@ async function fetchProvider(provider: ModelProvider, kind: CatalogKind): Promis
       const base = process.env.KIMI_BASE_URL?.trim() || "https://api.moonshot.ai/v1";
       const key = process.env.KIMI_API_KEY?.trim() || process.env.MOONSHOT_API_KEY?.trim() || "";
       const json = (await getJson(`${base}/models`, { Authorization: `Bearer ${key}` })) as { data?: unknown };
+      noteSizes(provider, json.data, { id: "id", context: "context_length", output: "max_output_tokens" });
       return idsFrom(json.data, "id");
     }
     case "ollama": {

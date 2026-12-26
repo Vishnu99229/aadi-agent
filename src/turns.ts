@@ -1,5 +1,5 @@
 import { attachInboxTurn, noteTurnFailure } from "./telegram_inbox.js";
-import { milliseconds, executionBudget } from "./execution_budget.js";
+import { TurnStopped, turnStopped } from "./turn_stop.js";
 import { InlineKeyboard } from "grammy";
 import { turnMayHaveChanged, type EmailTurnOutcomes } from "./email_outcomes.js";
 import { LlmChainError } from "./llm.js";
@@ -7,7 +7,6 @@ import { NoModelError } from "./model_settings.js";
 import type { CallOutcome } from "./models/circuit.js";
 import { PROVIDER_LABELS, type ProviderId } from "./models/registry.js";
 import { FORMAT_PROBLEM_TEXT } from "./raw_text_guard.js";
-import { assertTestSeam } from "./test_seam.js";
 import {
   beginChatTurn as insertChatTurn,
   countChatTurnsToday as countTurns,
@@ -19,29 +18,16 @@ import {
   type ChatTurnOutcome,
 } from "./db.js";
 
-export const TURN_TIMEOUT_MS = 60_000;
-
-let timeoutOverride: number | undefined;
-
-export function setTurnTimeoutMsForTests(ms: number | undefined): void {
-  assertTestSeam("setTurnTimeoutMsForTests");
-  timeoutOverride = ms;
-}
-
-export function turnTimeoutMs(): number {
-  return timeoutOverride ?? milliseconds("TURN_TIMEOUT_MS", TURN_TIMEOUT_MS);
-}
-
 export interface TurnGate {
   id: number;
-  open: boolean;
 }
 
 export type FailureClass = "rate limit" | "credit" | "timeout" | "server error" | "request rejected" | "internal error";
 
 /** Why a turn failed, as fixed data. A provider's own response body never gets here. */
 export type TurnFailureCause =
-  | { kind: "timeout" }
+  /** He pressed Stop, and the reply that should say where it got to couldn't be written. */
+  | { kind: "stopped" }
   | { kind: "empty" }
   | { kind: "no_model"; message: string }
   | { kind: "error"; provider?: string; reason: FailureClass };
@@ -89,7 +75,10 @@ export function failureCause(error: unknown): TurnFailureCause {
 /** What went wrong, said plainly. Provider names and failure classes stay in the log
  *  (turnFailureDetail), except where he has to act: a provider refusing on credit or key. */
 function plainFailure(cause: Exclude<TurnFailureCause, { kind: "no_model" }>): string {
-  if (cause.kind === "timeout" || (cause.kind === "error" && cause.reason === "timeout")) {
+  if (cause.kind === "stopped") {
+    return "Stopped, as you asked.";
+  }
+  if (cause.kind === "error" && cause.reason === "timeout") {
     return "Sorry, that took too long and I couldn't finish it.";
   }
   if (cause.kind === "empty") {
@@ -124,8 +113,8 @@ export function garbledReplyNotice(changed: boolean): string {
 /** The technical detail of a failed turn, for the log only. */
 export function turnFailureDetail(cause: TurnFailureCause): string {
   switch (cause.kind) {
-    case "timeout":
-      return "the reply timed out";
+    case "stopped":
+      return "stopped by his tap";
     case "empty":
       return "the model returned an empty reply";
     case "no_model":
@@ -169,7 +158,7 @@ export function takeRetry(turnId: number): boolean {
 export function beginTurn(): TurnGate {
   const id = insertChatTurn();
   attachInboxTurn(id);
-  return { id, open: true };
+  return { id };
 }
 
 export function attachRetryText(gate: TurnGate, text: string): void {
@@ -218,52 +207,25 @@ export function formatTurnsHealthLine(now = new Date()): string {
   return `turns today: ${counts.failed} failed, ${counts.timeout} timed out`;
 }
 
+/** The turn's reply, or why there is none. It takes as long as the work does. */
 export async function settleChatWork(
   work: () => Promise<string>,
-  timeoutMs: number,
 ): Promise<
   | { status: "ok"; reply: string }
-  | { status: "timeout" }
+  | { status: "stopped" }
   | { status: "empty" }
   | { status: "failed"; reason: string; cause: TurnFailureCause }
 > {
   try {
-    const budget = executionBudget();
-    const raced = budget ? { timedOut: false as const, value: await work() } : await raceTimeout(work(), timeoutMs);
-    budget?.check();
-    if (raced.timedOut) {
-      return { status: "timeout" };
-    }
-    if (!raced.value.trim()) {
-      return { status: "empty" };
-    }
-    return { status: "ok", reply: raced.value };
+    const reply = await work();
+    return reply.trim() ? { status: "ok", reply } : { status: "empty" };
   } catch (error) {
-    if (executionBudget()?.controller.signal.aborted) return { status: "timeout" };
+    if (error instanceof TurnStopped || turnStopped()) return { status: "stopped" };
     // The reason is kept for the turn log only; Telegram gets formatTurnFailure(cause).
     const reason =
       error instanceof Error && error.message.trim()
         ? error.message.replace(/\s+/g, " ").trim().slice(0, 180)
         : "unknown error";
     return { status: "failed", reason, cause: failureCause(error) };
-  }
-}
-
-export async function raceTimeout<T>(
-  work: Promise<T>,
-  timeoutMs: number,
-): Promise<{ timedOut: true } | { timedOut: false; value: T }> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      work.then((value) => ({ timedOut: false as const, value })),
-      new Promise<{ timedOut: true }>((resolve) => {
-        timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-    }
   }
 }

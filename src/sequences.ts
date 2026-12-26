@@ -104,7 +104,7 @@ import {
   type PitchFacts,
 } from "./sequence_logic.js";
 import {
-  ccForFollowup, describeCc, describeSettings, followupCount, gapOf, hasFixedWording, limitFollowups, needsThisRelease,
+  ccForFollowup, describeCc, describeMeetingRule, describeSettings, followupCount, gapOf, hasFixedWording, limitFollowups, needsThisRelease,
   planFacts, planJson, readSettings, settingsInput, settingsOf, startSettings,
   type SequenceSettings, type SettingsInput,
 } from "./sequence_plan.js";
@@ -1329,7 +1329,8 @@ function commandStartedText(row: SalesSequenceRecord): string {
     settings, config.sequenceStepDays,
   );
   const copied = settings.cc !== "first" || settings.ccPeople ? `${describeCc(settings)}. ` : "";
-  return `${plan}${plan.includes("\n") ? "\n" : ". "}${copied}First one goes ${when}.${switchedOffNote()}`;
+  const meetings = settings.stopOnMeeting ? "" : `${describeMeetingRule(settings)} `;
+  return `${plan}${plan.includes("\n") ? "\n" : ". "}${copied}${meetings}First one goes ${when}.${switchedOffNote()}`;
 }
 
 interface SequenceSend {
@@ -1459,6 +1460,7 @@ async function sendCommandCard(api: Api, row: SalesSequenceRecord): ReturnType<t
   const party = row.partner_ok === 1 ? knownParty(row.prospect_email) : undefined;
   return sendPitchCard(api, row, [
     `Start follow-ups to ${prospectLabel(row)}? ${plan}${plan.includes("\n") ? "\n" : ". "}${describeCc(settings)}.`,
+    describeMeetingRule(settings),
     party ? `Partner check: ${party}.` : "",
     leftOut.length > 0 ? `Left out: ${leftOut.join(", ")}. They were copied on your email, but the follow-ups won't copy them.` : "",
     waitsForDraft(row)

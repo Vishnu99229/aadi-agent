@@ -1,5 +1,5 @@
 import { db, getSetting, setSetting } from "../db.js";
-import "../metrics.js";
+import { runCostUnknown } from "../metrics.js";
 import "../feedback.js";
 import { agentFallbackRole, agentPrimaryRole, roleModelProblem, setRoleModel } from "../model_settings.js";
 import {
@@ -161,6 +161,8 @@ export interface PairStats {
   outputTokens: number;
   avgCostUsd: number;
   totalCostUsd: number;
+  /** Some of its runs were on a model with no price set, so the costs above are not the whole of it. */
+  costUnknown?: true;
   avgModelCalls: number;
   workflowCompletionRate: number | undefined;
   authRequired: number;
@@ -237,6 +239,7 @@ export function pairStats(fromIso: string, toIso: string, options: { afterRunId?
       inputTokens: rows.reduce((sum, row) => sum + row.input_tokens, 0),
       outputTokens: rows.reduce((sum, row) => sum + row.output_tokens, 0),
       avgCostUsd: rows.reduce((sum, row) => sum + row.cost_usd, 0) / rows.length,
+      ...(rows.some((row) => runCostUnknown(row)) ? { costUnknown: true as const } : {}),
       totalCostUsd: rows.reduce((sum, row) => sum + row.cost_usd, 0),
       avgModelCalls: rows.reduce((sum, row) => sum + row.model_calls, 0) / rows.length,
       workflowCompletionRate: goals.length ? goals.filter((row) => row.outcome === "completed").length / goals.length : undefined,
@@ -265,7 +268,8 @@ function quality(stats: PairStats): number {
 function judge(current: PairStats, candidate: PairStats): string | undefined {
   const qualityGap = quality(candidate) - quality(current);
   const faster = current.avgLatencyMs > 0 ? 1 - candidate.avgLatencyMs / current.avgLatencyMs : 0;
-  const cheaper = current.avgCostUsd > 0 ? 1 - candidate.avgCostUsd / current.avgCostUsd : 0;
+  // A model with no price set is not a cheap one: what it costs isn't known.
+  const cheaper = current.avgCostUsd > 0 && !current.costUnknown && !candidate.costUnknown ? 1 - candidate.avgCostUsd / current.avgCostUsd : 0;
   if (qualityGap >= 0.05) {
     return "it succeeded more often with fewer corrections";
   }
@@ -442,7 +446,7 @@ function block(title: string, stats: PairStats): string[] {
   return [
     title,
     `Success: ${Math.round(stats.successRate * 100)}% over ${stats.runs} run(s) · corrections ${stats.corrections}, retries ${stats.retries}`,
-    `Average latency: ${seconds(stats.avgLatencyMs)} (p95 ${seconds(stats.p95LatencyMs)}) · average cost: ${money(stats.avgCostUsd)}`,
+    `Average latency: ${seconds(stats.avgLatencyMs)} (p95 ${seconds(stats.p95LatencyMs)}) · average cost: ${stats.costUnknown ? "unknown" : money(stats.avgCostUsd)}`,
   ];
 }
 

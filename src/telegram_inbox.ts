@@ -63,7 +63,7 @@ export function takeUpdate(): InboxRow | undefined {
   return db.prepare(`UPDATE telegram_inbox SET state='running',started=? WHERE seq=(
     SELECT seq FROM telegram_inbox WHERE state='queued' ORDER BY seq LIMIT 1) RETURNING *`).get(Date.now()) as InboxRow | undefined;
 }
-export const finishUpdate = db.transaction((seq: number, state: "completed" | "failed" | "uncertain") => {
+export const finishUpdate = db.transaction((seq: number, state: "completed" | "failed") => {
   db.prepare(`UPDATE telegram_inbox SET state=CASE WHEN failed=1 AND @state='completed' THEN 'failed' ELSE @state END,
     response=CASE WHEN @state='completed' AND failed=0 THEN response END,
     delivery=CASE WHEN (@state!='completed' OR failed=1) AND delivery='queued' THEN 'failed' ELSE delivery END,
@@ -149,20 +149,20 @@ export const finishReply = db.transaction((row: InboxRow, status: "delivered" | 
   if (row.turn_id) db.prepare("UPDATE chat_turns SET ended_at=CURRENT_TIMESTAMP,duration_ms=?,outcome=? WHERE id=? AND outcome='running'")
     .run(Date.now()-row.started, status === "delivered" ? "ok" : "failed", row.turn_id);
 });
+/** A chat turn the restart cut off: said once, in the words of formatTurnFailure (turns.ts
+ *  imports this module, so it is not shared). Nothing of the turn goes on by itself. */
+const RESTART_NOTICE =
+  "Sorry, I restarted while I was working on your last message, so I didn't finish it. Part of it may already have gone through, so please check before trying again.";
 export const recoverInbox = db.transaction(() => {
+  const cutOff = db.prepare(
+    "SELECT seq FROM telegram_inbox WHERE state='running' AND turn_id IS NOT NULL AND response IS NULL AND delivery NOT IN ('queued','sending','uncertain')",
+  ).all() as Array<{ seq: number }>;
   db.prepare("UPDATE telegram_inbox SET delivery='uncertain',response=NULL,response_format=NULL WHERE delivery='sending' OR (delivery='queued' AND state='running')").run();
   db.prepare("UPDATE telegram_inbox SET state='uncertain',payload=NULL WHERE state='running'").run();
   db.prepare("UPDATE chat_turns SET outcome='failed',ended_at=CURRENT_TIMESTAMP WHERE outcome='running' AND id IN (SELECT turn_id FROM telegram_inbox WHERE state='uncertain' OR delivery='uncertain')").run();
+  const notice = db.prepare("UPDATE telegram_inbox SET delivery='queued',response=?,response_format=NULL,generated=? WHERE seq=?");
+  for (const { seq } of cutOff) notice.run(RESTART_NOTICE, Date.now(), seq);
 });
-/** The turn ran out of time part-way, so part of it may have gone through: said plainly, in
- *  the same words as formatTurnFailure (turns.ts imports this module, so it is not shared). */
-const TIMEOUT_NOTICE =
-  "Sorry, that took too long and I couldn't finish it. Part of it may already have gone through, so please check before trying again.";
-export function queueTimeoutNotice(row: InboxRow): void {
-  db.prepare(`UPDATE telegram_inbox SET delivery='queued',response=?,response_format=NULL,chat_id=?,generated=?
-    WHERE seq=? AND response IS NULL AND delivery='none'`)
-    .run(TIMEOUT_NOTICE, row.chat_id, Date.now(), row.seq);
-}
 export function pruneInbox(): void {
   db.prepare("DELETE FROM telegram_inbox WHERE received < ? AND payload IS NULL AND response IS NULL").run(Date.now()-48*3600_000);
 }

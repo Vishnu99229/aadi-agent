@@ -3,6 +3,8 @@ import { db, getSetting, listUsageLogs, setSetting } from "./db.js";
 import { cacheStats } from "./agents/cache.js";
 import { queueStats } from "./governor.js";
 import { circuitActivations, formatProviderHealth } from "./models/circuit.js";
+import { getModel } from "./models/registry.js";
+import { costUnknown } from "./usage.js";
 import {
   AGENT_MODEL_LABELS,
   fallbackLabel,
@@ -279,21 +281,18 @@ export interface TurnWorkflow {
   failed: boolean;
   authRequired: number;
   uncertain: number;
-  late?: boolean;
 }
 
 /** What a turn did, collected while it runs. */
 export interface TurnMeter {
   startedAt: number;
   workflows: TurnWorkflow[];
-  /** Workflows still running when the turn answered. They are added when they end. */
-  pending: number;
   /** The laptop model that answered a delegated step of this turn's job, if one did. */
   localModel?: string;
 }
 
 export function newTurnMeter(): TurnMeter {
-  return { startedAt: Date.now(), workflows: [], pending: 0 };
+  return { startedAt: Date.now(), workflows: [] };
 }
 
 interface GoalTotals {
@@ -431,7 +430,7 @@ export function recordTurn(input: TurnRecordInput): number | undefined {
         report?.firstModelMs ?? null,
         totalMs,
         input.meter.workflows.length > 0 ? Math.max(...input.meter.workflows.map((item) => item.ms)) : null,
-        input.meter.workflows.length + input.meter.pending,
+        input.meter.workflows.length,
         input.meter.workflows.filter((item) => item.failed).length,
         input.success ? 1 : 0,
         (report?.authRefused ?? 0) + input.meter.workflows.reduce((sum, item) => sum + item.authRequired, 0),
@@ -469,41 +468,12 @@ export function recordTurn(input: TurnRecordInput): number | undefined {
   return turnId;
 }
 
-/** A workflow that outlived its turn adds its goal runs to that turn when it ends. */
-export function recordLateWorkflow(turnId: number | undefined, workflow: TurnWorkflow): void {
-  if (turnId === undefined) {
-    return;
-  }
-  swallow("late workflow", () => {
-    attachWorkflowRuns(turnId, [workflow.workflowId]);
-    const goals = goalTotals([workflow.workflowId]);
-    db.prepare(
-      `UPDATE metric_turns SET
-         model_calls = model_calls + ?, input_tokens = input_tokens + ?, output_tokens = output_tokens + ?,
-         cost_usd = cost_usd + ?, fallbacks = fallbacks + ?, tool_calls = tool_calls + ?,
-         workflow_ms = MAX(COALESCE(workflow_ms, 0), ?), workflows_failed = workflows_failed + ?,
-         auth_required = auth_required + ?, uncertain = uncertain + ?
-       WHERE id = ?`,
-    ).run(
-      goals.calls,
-      goals.input,
-      goals.output,
-      goals.cost,
-      goals.fallbacks,
-      goals.tools,
-      workflow.ms,
-      workflow.failed ? 1 : 0,
-      workflow.authRequired,
-      workflow.uncertain,
-      turnId,
-    );
-  });
-}
-
 // ---------------------------------------------------------------- report
 
 interface AgentRow {
   agent_id: string;
+  served_model: string | null;
+  input_tokens: number;
   kind: string;
   fallback: number;
   model_calls: number;
@@ -562,17 +532,25 @@ export interface AgentStats {
   avgLatencyMs: number;
   p50LatencyMs: number;
   p95LatencyMs: number;
+  /** Of the runs whose cost is known. */
   avgCostUsd: number;
   totalCostUsd: number;
+  /** Runs on a model with no price set: what they cost is not known. */
+  unpricedRuns: number;
   avgModelCalls: number;
   fallbackRate: number | undefined;
   toolErrorRate: number | undefined;
 }
 
+/** A run of a cloud model that used tokens and shows no cost: its model has no price set. */
+export function runCostUnknown(row: { served_model: string | null; input_tokens: number; cost_usd: number }): boolean {
+  return row.cost_usd === 0 && row.input_tokens > 0 && row.served_model !== null && getModel(row.served_model) !== undefined;
+}
+
 export function agentStats(fromIso: string, toIso: string): AgentStats[] {
   const rows = db
     .prepare(
-      `SELECT agent_id, kind, fallback, model_calls, cost_usd, latency_ms, tool_calls, tool_errors, outcome
+      `SELECT agent_id, served_model, input_tokens, kind, fallback, model_calls, cost_usd, latency_ms, tool_calls, tool_errors, outcome
        FROM metric_agent_runs WHERE created_at >= ? AND created_at < ?`,
     )
     .all(fromIso, toIso) as AgentRow[];
@@ -583,6 +561,7 @@ export function agentStats(fromIso: string, toIso: string): AgentStats[] {
     const reasoning = mine.filter((row) => row.kind !== "fast");
     const ok = reasoning.filter((row) => row.outcome === "completed").length;
     const latencies = reasoning.map((row) => row.latency_ms);
+    const priced = reasoning.filter((row) => !runCostUnknown(row));
     const toolCalls = reasoning.reduce((sum, row) => sum + row.tool_calls, 0);
     return {
       agentId,
@@ -594,8 +573,9 @@ export function agentStats(fromIso: string, toIso: string): AgentStats[] {
       avgLatencyMs: average(latencies),
       p50LatencyMs: percentile(latencies, 0.5),
       p95LatencyMs: percentile(latencies, 0.95),
-      avgCostUsd: average(reasoning.map((row) => row.cost_usd)),
+      avgCostUsd: average(priced.map((row) => row.cost_usd)),
       totalCostUsd: reasoning.reduce((sum, row) => sum + row.cost_usd, 0),
+      unpricedRuns: reasoning.length - priced.length,
       avgModelCalls: average(reasoning.map((row) => row.model_calls)),
       fallbackRate: reasoning.length ? reasoning.filter((row) => row.fallback > 0).length / reasoning.length : undefined,
       toolErrorRate: toolCalls ? reasoning.reduce((sum, row) => sum + row.tool_errors, 0) / toolCalls : undefined,
@@ -657,7 +637,9 @@ export function formatAgentsReport(window: "day" | "week", now = new Date()): st
   const fromIso = new Date(now.getTime() - (window === "week" ? 7 : 1) * DAY_MS).toISOString();
   const stats = agentStats(fromIso, toIso);
   const totals = turnTotals(fromIso, toIso);
-  const allCost = listUsageLogs(fromIso, toIso).reduce((sum, row) => sum + row.cost_usd, 0);
+  const calls = listUsageLogs(fromIso, toIso);
+  const allCost = calls.reduce((sum, row) => sum + row.cost_usd, 0);
+  const unpriced = calls.filter(costUnknown).length;
   const lines: string[] = [window === "week" ? "Agents, last 7 days" : "Agents, last 24 hours"];
   const started = metricsStartedAt();
   if (started && Date.parse(started) > Date.parse(fromIso)) {
@@ -685,7 +667,10 @@ export function formatAgentsReport(window: "day" | "week", now = new Date()): st
       `Success: ${percent(Math.round((stat.successRate ?? 0) * runs), runs)} · Failed: ${percent(Math.round((stat.failureRate ?? 0) * runs), runs)}`,
     );
     lines.push(`Latency: avg ${seconds(stat.avgLatencyMs)}, p50 ${seconds(stat.p50LatencyMs)}, p95 ${seconds(stat.p95LatencyMs)}`);
-    lines.push(`Cost: ${money(stat.totalCostUsd)} total, ${money(stat.avgCostUsd)} avg · ${stat.avgModelCalls.toFixed(1)} model calls avg`);
+    const cost = stat.unpricedRuns === runs
+      ? "unknown (no price set for its model)"
+      : `${money(stat.totalCostUsd)} total, ${money(stat.avgCostUsd)} avg${stat.unpricedRuns > 0 ? ` + ${stat.unpricedRuns} run(s) of unknown cost` : ""}`;
+    lines.push(`Cost: ${cost} · ${stat.avgModelCalls.toFixed(1)} model calls avg`);
     lines.push(
       `Fallbacks: ${stat.fallbackRate === undefined ? "n/a" : `${Math.round(stat.fallbackRate * 100)}%`} · Tool errors: ${stat.toolErrorRate === undefined ? "n/a" : `${Math.round(stat.toolErrorRate * 100)}%`}`,
     );
@@ -701,6 +686,9 @@ export function formatAgentsReport(window: "day" | "week", now = new Date()): st
     `Avg delegated latency: ${totals.delegatedTurns ? seconds(totals.avgDelegatedMs) : "n/a"} · Avg non-delegated latency: ${totals.turns - totals.delegatedTurns ? seconds(totals.avgNonDelegatedMs) : "n/a"}`,
   );
   lines.push(`LLM cost on turns: ${money(totals.agentCostUsd)} · All LLM cost incl. background: ${money(allCost)}`);
+  if (unpriced > 0) {
+    lines.push(`Not in these costs: ${unpriced} model call(s) of unknown cost, on models with no price in Settings → Models.`);
+  }
   lines.push(`Fallback model calls: ${totals.fallbacks} · Duplicate tool calls skipped: ${totals.duplicatesSkipped}`);
   lines.push(`Failed turns: ${totals.failedTurns} · Auth-required: ${totals.authRequired} · Uncertain outcomes: ${totals.uncertain}`);
   lines.push("");

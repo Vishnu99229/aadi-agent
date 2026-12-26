@@ -31,7 +31,7 @@ export async function handler(input: unknown): Promise<string> {
     main_commits: commits,
     open_pull_requests: pulls,
     ...(files
-      ? { pr_number: prNumber, pr_files: files.slice(0, 60), pr_file_count: files.length, protected_areas: protectedAreasTouched(files) }
+      ? { pr_number: prNumber, pr_files: files, pr_file_count: files.length, protected_areas: protectedAreasTouched(files) }
       : {}),
   });
 }

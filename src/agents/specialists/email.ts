@@ -214,7 +214,7 @@ export const emailAgent: SpecialistDefinition = {
           if (!result) {
             // Not "no reply": nothing is known. A plain-text result says why (or is the
             // question he is being asked); unreadable data is not repeated.
-            const why = /^\s*[[{]/.test(raw) ? "its result could not be read" : raw.trim().slice(0, 500) || "it returned nothing";
+            const why = /^\s*[[{]/.test(raw) ? "its result could not be read" : raw.trim() || "it returned nothing";
             throw new AgentTaskError({
               code: "failed",
               message: `Not checked: whether ${person} replied is unknown, because the mail search did not complete. ${why}`,

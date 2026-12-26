@@ -21,7 +21,7 @@ export async function handler(input: unknown): Promise<string> {
     builds: rows.map((row) => ({
       build_id: row.id,
       status: row.status,
-      request: row.task.replace(/\s+/g, " ").slice(0, 160),
+      request: row.task,
       pr_number: row.pr_number,
       has_error: Boolean(row.error),
       updated_at: row.updated_at,

@@ -40,14 +40,14 @@ import {
   type WorkflowRecord,
 } from "./store.js";
 import { canOnlyRead, currentTaskRules, isOwnGoal, NO_RULES, rulesWithin, withTaskRules, type TaskRules } from "./task_scope.js";
-import { forgetGoalMetersForTests, goalLimits } from "./goal_policy.js";
-import { messageBytes, resultMessage, taskMessage, toAgentResult, toMessagePriority } from "./protocol.js";
+import { goalLimits } from "./goal_policy.js";
+import { leftFindings, messageBytes, resultMessage, taskMessage, toAgentResult, toMessagePriority } from "./protocol.js";
 import { recordAgentMessage, recordWorkflowRun } from "../metrics.js";
 import { currentPriority } from "../governor.js";
-import { checkExecution, executionBudget, ExecutionBudget, milliseconds, waitForRead } from "../execution_budget.js";
+import { checkExecution, executionBudget, ExecutionBudget, milliseconds, withinBudget } from "../execution_budget.js";
+import { currentTurnControl, turnStopped, untilStopped } from "../turn_stop.js";
 import { isShuttingDown } from "../lifecycle.js";
 import { runDetachedJob, trackJobWork } from "../scheduler.js";
-import { newEmailTurn, withEmailTurn } from "../email_outcomes.js";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   GOAL_CAPABILITY,
@@ -69,10 +69,12 @@ const LEASE_MS = 3 * 60 * 1000;
 const LEASE_RENEW_MS = 60 * 1000;
 const BACKOFF_BASE_MS = 2_000;
 const BACKOFF_MAX_MS = 60_000;
-/** A chat turn waits this long for a retry before leaving it to the scan. */
+/** A durable task's retry later than this is left to the scan. Any other is waited for. */
 const INLINE_RETRY_WAIT_MS = 8_000;
 const RESUME_CHECKPOINT = "resume_input";
-export function workflowTimeoutMs(): number {
+/** For a job no turn or deadline contains: one the recovery scan picked up, or one a caller outside
+ *  Aadi continues. Work inside a chat turn ends with its turn, and has no limit of its own. */
+function workflowTimeoutMs(): number {
   return milliseconds("WORKFLOW_TIMEOUT_MS", 5 * 60_000);
 }
 
@@ -195,6 +197,7 @@ function dependencyResults(task: TaskRecord): Record<string, DependencyResult> {
       state: dep.state,
       text: result?.text,
       output: result?.output,
+      error: parseTaskError(dep),
     };
   }
   return out;
@@ -221,7 +224,6 @@ function buildEnv(task: TaskRecord, controller: AbortController, usage: { llmCal
       usage.llmCalls += delta.llmCalls;
       usage.costUsd += delta.costUsd;
     },
-    budgetUsd: task.budget_usd ?? undefined,
     attempt: task.attempts,
   };
 }
@@ -353,7 +355,8 @@ async function executeClaimed(task: TaskRecord): Promise<void> {
       // any provider or write slot it holds, remains tracked until it settles.
       const work = trackJobWork(withTaskRules(() => taskRules(task.task_id), () =>
         env.resume ? agent.continueTask(request, env) : agent.executeTask(request, env)));
-      const value = await waitForRead(work);
+      // Not let go at Stop: a specialist ends itself then, and hands back what it has found.
+      const value = await withinBudget(work);
       budget.check();
       return value;
     });
@@ -368,7 +371,7 @@ async function executeClaimed(task: TaskRecord): Promise<void> {
           ? { code: "canceled", message: "Canceled.", retryable: false }
           : controller.signal.aborted
             ? { code: "deadline_exceeded", message: "The deadline passed while this was running.", retryable: false, uncertain: true }
-            : { code: "failed", message: message.slice(0, 300), retryable: false, uncertain: true },
+            : { code: "failed", message, retryable: false, uncertain: true },
     };
   } finally {
     clearInterval(renew);
@@ -463,19 +466,27 @@ function startTask(taskId: string): boolean {
     promise: Promise.resolve(),
   };
   running.set(taskId, entry);
+  const working = currentTurnControl()?.working;
+  working?.set(taskId, getAgent(claimed.agent_id)?.manifest.name ?? claimed.agent_id);
   entry.promise = executeClaimed(claimed)
     .catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
       console.error(`agent engine: task=${taskId} crashed (${message.slice(0, 120)}).`);
       settleTask(taskId, WORKER_ID, {
         state: "failed",
-        error: { code: "failed", message: message.slice(0, 300), retryable: false, uncertain: true },
+        error: { code: "failed", message, retryable: false, uncertain: true },
       });
     })
     .finally(() => {
       running.delete(taskId);
+      working?.delete(taskId);
     });
   return true;
+}
+
+/** A step a later one can go on from: it finished, or it left what it had found for the later one to judge. */
+function canBuildOn(task: TaskRecord | undefined): boolean {
+  return task !== undefined && (task.state === "completed" || leftFindings({ state: task.state, error: parseTaskError(task) }));
 }
 
 async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
@@ -501,12 +512,20 @@ async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
         started += 1;
         continue;
       }
+      if (turnStopped()) {
+        forceTaskState(task.task_id, "canceled", {
+          error: { code: "canceled", message: "Not started: Vishnu pressed Stop first.", retryable: false },
+        });
+        started += 1;
+        continue;
+      }
       if (!canStart) continue;
       const deps = taskDependencies(task.task_id).map((id) => byId.get(id) ?? getTask(id));
-      const broken = deps.find(
-        (dep) => !dep || dep.state === "failed" || dep.state === "canceled" || dep.state === "rejected",
+      const brokenAt = deps.findIndex(
+        (dep) => !dep || (isTerminal(dep.state) && !canBuildOn(dep)),
       );
-      if (deps.length > 0 && broken !== undefined) {
+      if (brokenAt >= 0) {
+        const broken = deps[brokenAt];
         forceTaskState(task.task_id, "failed", {
           error: {
             code: "dependency_failed",
@@ -517,7 +536,7 @@ async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
         started += 1;
         continue;
       }
-      if (deps.some((dep) => dep && dep.state !== "completed")) {
+      if (!deps.every(canBuildOn)) {
         continue;
       }
       const dueAt = task.next_attempt_at ? Date.parse(task.next_attempt_at) : 0;
@@ -555,19 +574,8 @@ async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
     if (soonest !== undefined) {
       const wait = soonest - Date.now();
       const durable = tasks.some((task) => task.durable === 1 && task.state === "submitted");
-      if (wait <= INLINE_RETRY_WAIT_MS) {
-        await sleep(Math.max(0, wait), undefined, { signal: budget?.controller.signal }).catch(() => undefined);
-        continue;
-      }
-      if (!durable) {
-        // Nothing will come back for these, so don't leave them waiting forever.
-        for (const task of tasks) {
-          if (task.state === "submitted" && task.next_attempt_at) {
-            forceTaskState(task.task_id, "failed", {
-              error: { code: "transient", message: "Still failing after retries.", retryable: false },
-            });
-          }
-        }
+      if (wait <= INLINE_RETRY_WAIT_MS || !durable) {
+        await untilStopped(sleep(Math.max(0, wait), undefined, { signal: budget?.controller.signal })).catch(() => undefined);
         continue;
       }
     }
@@ -621,8 +629,6 @@ export interface WorkflowPlan {
   grant?: AuthGrant;
   /** Survive a restart and be picked up by the recovery scan. */
   durable?: boolean;
-  /** This caller intentionally lets the durable plan outlive its foreground wait. */
-  deferred?: boolean;
   tasks: Array<Omit<NewTask, "authRef" | "durable">>;
 }
 
@@ -630,9 +636,6 @@ export interface WorkflowPlan {
 export async function startWorkflow(plan: WorkflowPlan): Promise<WorkflowSummary> {
   checkExecution();
   if (isShuttingDown()) throw new Error("Shutdown in progress");
-  const deferred = plan.durable === true && plan.deferred === true;
-  const timeout = workflowTimeoutMs();
-  const cutoff = Date.now() + timeout;
   const created = createWorkflow({
     title: plan.title,
     origin: plan.origin,
@@ -641,15 +644,11 @@ export async function startWorkflow(plan: WorkflowPlan): Promise<WorkflowSummary
       ...task,
       // A task started from inside another is stored under that one's rules as well.
       rules: task.rules ? rulesWithin(task.rules) : currentTaskRules() ?? NO_RULES,
-      ...(deferred ? { deadline: new Date(Math.min(cutoff, Date.parse(task.deadline ?? "") || cutoff)).toISOString() } : {}),
       authRef: plan.grant?.ref,
       durable: plan.durable === true,
     })),
   });
-  const id = created.workflow.workflow_id;
-  const summary = await (deferred
-    ? runDetachedJob(`workflow:${id}`, timeout, () => withEmailTurn(newEmailTurn(), () => runWorkflow(id)))
-    : runWorkflow(id));
+  const summary = await runWorkflow(created.workflow.workflow_id);
   if (created.reused.size === 0) {
     return summary;
   }
@@ -672,7 +671,6 @@ export interface DelegateInput {
   idempotencyKey?: string;
   durable?: boolean;
   deadlineMs?: number;
-  budgetUsd?: number;
   maxAttempts?: number;
   parentTaskId?: string;
   depth?: number;
@@ -711,7 +709,6 @@ export async function delegate(input: DelegateInput): Promise<AgentTaskResult> {
         input: input.input,
         idempotencyKey: input.idempotencyKey,
         deadline: input.deadlineMs ? new Date(Date.now() + input.deadlineMs).toISOString() : undefined,
-        budgetUsd: input.budgetUsd,
         maxAttempts: input.maxAttempts,
         parentTaskId: input.parentTaskId,
         depth: input.depth,
@@ -745,7 +742,7 @@ export async function continueTask(
   }
   resolveApprovals(taskId, "granted");
   if (grant) {
-    reassignGrant(taskId, grant);
+    reassignGrant(task, grant);
   }
   const summary = await runWorkflow(task.workflow_id);
   const settled = summary.tasks.find((item) => item.taskId === taskId);
@@ -753,9 +750,11 @@ export async function continueTask(
 }
 
 
-/** A continued task runs under the approval of the message that continued it. */
-function reassignGrant(taskId: string, grant: AuthGrant): void {
-  db.prepare(`UPDATE agent_tasks SET auth_ref = ? WHERE task_id = ?`).run(grant.ref, taskId);
+/** A continued task runs under the approval of the message that continued it, and so do the steps
+ *  of its job that had not started: the message they came from has ended, and its grant with it. */
+function reassignGrant(task: TaskRecord, grant: AuthGrant): void {
+  db.prepare(`UPDATE agent_tasks SET auth_ref = ? WHERE task_id = ? OR (workflow_id = ? AND state = 'submitted' AND attempts = 0)`)
+    .run(grant.ref, task.task_id, task.workflow_id);
 }
 
 export async function cancelTask(taskId: string, reason = "Canceled."): Promise<boolean> {
@@ -939,7 +938,6 @@ export function simulateRestartForTests(): void {
   }
   running.clear();
   activeWorkflows.clear();
-  forgetGoalMetersForTests();
 }
 
 export type { WorkflowRecord };

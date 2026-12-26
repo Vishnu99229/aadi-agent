@@ -37,6 +37,8 @@ export interface SequenceSettings {
   cc: CcMode;
   /** The colleagues he named. Null means his team on the original email. */
   ccPeople: string[] | null;
+  /** End them when a meeting is booked after they began. False only when he said to go on anyway. */
+  stopOnMeeting: boolean;
   /** One per follow-up, in order. */
   steps: StepSetting[];
 }
@@ -50,6 +52,7 @@ export interface SettingsInput {
   cc_people?: unknown;
   /** The earlier form of cc, still held by draft cards saved before this. */
   cc_first_only?: unknown;
+  stop_on_meeting?: unknown;
   steps?: unknown;
 }
 
@@ -61,6 +64,7 @@ export interface SettingsChange {
   objective?: string | null;
   cc?: CcMode;
   ccPeople?: string[] | null;
+  stopOnMeeting?: boolean;
   steps: Map<number, Partial<StepSetting>>;
   adjustments: string[];
 }
@@ -69,7 +73,7 @@ const BLANK: StepSetting = { days: null, brief: null, text: null };
 
 export function defaultSettings(): SequenceSettings {
   return {
-    followups: DEFAULT_FOLLOWUPS, gapDays: null, cta: null, objective: null, cc: "first", ccPeople: null,
+    followups: DEFAULT_FOLLOWUPS, gapDays: null, cta: null, objective: null, cc: "first", ccPeople: null, stopOnMeeting: true,
     steps: Array.from({ length: DEFAULT_FOLLOWUPS }, () => ({ ...BLANK })),
   };
 }
@@ -133,6 +137,10 @@ export function readSettings(values: SettingsInput, lead: string, options: { num
     }
     change.ccPeople = people.length > 0 ? people : null;
   }
+  if (values.stop_on_meeting !== undefined) {
+    if (typeof values.stop_on_meeting !== "boolean") return `${lead}: stop_on_meeting must be true or false.`;
+    change.stopOnMeeting = values.stop_on_meeting;
+  }
   if (values.steps !== undefined) {
     if (!Array.isArray(values.steps) || values.steps.length === 0 || values.steps.length > FOLLOWUP_LIMIT) {
       return `${lead}: steps must list 1 to ${FOLLOWUP_LIMIT} follow-ups.`;
@@ -189,6 +197,7 @@ export function applyChange(from: SequenceSettings, change: SettingsChange, lead
     // Naming people without saying when copies them on the first follow-up, as by default.
     cc: change.cc ?? (change.ccPeople && from.cc === "none" ? "first" : from.cc),
     ccPeople: change.ccPeople === undefined ? from.ccPeople : change.ccPeople,
+    stopOnMeeting: change.stopOnMeeting ?? from.stopOnMeeting,
     steps,
   });
 }
@@ -211,7 +220,7 @@ export function startSettings(change: SettingsChange, lead: string): SequenceSet
 
 /** Whether a release from before campaigns would carry these out differently. */
 export function needsThisRelease(settings: SequenceSettings): boolean {
-  return settings.objective !== null || settings.cc === "none" || settings.ccPeople !== null ||
+  return settings.objective !== null || settings.cc === "none" || settings.ccPeople !== null || !settings.stopOnMeeting ||
     settings.steps.some((step) => step.days !== null || step.brief !== null || step.text !== null);
 }
 
@@ -232,11 +241,16 @@ export interface PlanFacts {
 interface StoredPlan extends PlanFacts {
   cc: CcMode;
   people: string[] | null;
+  /** Kept only when he said to go on after a meeting is booked. */
+  throughMeetings?: true;
   steps: StepSetting[];
 }
 
 export function planJson(settings: SequenceSettings, facts: PlanFacts = {}): string {
-  const stored: StoredPlan = { cc: settings.cc, people: settings.ccPeople, steps: settings.steps, ...facts };
+  const stored: StoredPlan = {
+    cc: settings.cc, people: settings.ccPeople, ...(settings.stopOnMeeting ? {} : { throughMeetings: true as const }),
+    steps: settings.steps, ...facts,
+  };
   return JSON.stringify(stored);
 }
 
@@ -263,6 +277,7 @@ export function settingsInput(settings: SequenceSettings): SettingsInput {
     cc: settings.cc,
     cc_first_only: settings.cc !== "all",
     ...(settings.ccPeople ? { cc_people: settings.ccPeople } : {}),
+    ...(settings.stopOnMeeting ? {} : { stop_on_meeting: false }),
     ...(steps.some((step) => Object.keys(step).length > 0) ? { steps } : {}),
   };
 }
@@ -287,6 +302,7 @@ export function settingsOf(row: SettingsRow, stepRows: readonly SalesSequenceSte
     objective: row.objective,
     cc: plan?.cc ?? (row.cc_first_only === 0 ? "all" : "first"),
     ccPeople: plan?.people ?? null,
+    stopOnMeeting: plan?.throughMeetings !== true,
     steps: Array.from({ length: followups }, (_, index): StepSetting => {
       const live = byNumber.get(index + 1);
       if (live) return { days: live.gap_days, brief: live.brief, text: live.fixed_text };
@@ -335,6 +351,11 @@ export function describeSettings(count: string, settings: SequenceSettings, fall
 
 export function followupCount(count: number, more = false): string {
   return `${count} ${more ? "more " : ""}follow-up${count === 1 ? "" : "s"}`;
+}
+
+/** Said only when it differs from the rule: they end once a meeting is booked. */
+export function describeMeetingRule(settings: SequenceSettings): string {
+  return settings.stopOnMeeting ? "" : "They go on even if a meeting is booked.";
 }
 
 export function describeCc(settings: SequenceSettings): string {

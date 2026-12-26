@@ -1,6 +1,7 @@
 import { beginDiscard, checkpointDiscard, discardTurnOrigin, noteDiscardException } from "../discard_evidence.js";
 import { repliedToSentEmail } from "../sent_email_reference.js";
-import { checkExecution } from "../execution_budget.js";
+import { checkExecution, executionBudget } from "../execution_budget.js";
+import { asOneChange, checkStopped, TurnStopped, turnStopped, untilStopped } from "../turn_stop.js";
 import { currentCorrelation, trace } from "../execution_trace.js";
 import { withExecutionScope, type ExecutionRef } from "../provenance.js";
 import type { ToolCall } from "../llm.js";
@@ -41,7 +42,7 @@ import { CORE_OWNER } from "./types.js";
 import { cacheBypassed, cacheGet, cachePut, invalidateOwner, isCacheable } from "./cache.js";
 import { contactQuestionAsked, contactQuestionMark } from "../contact_questions.js";
 import { notePresentedFromTool } from "../referents.js";
-import { acquire } from "../governor.js";
+import { acquire, type Slot } from "../governor.js";
 import {
   allocateExecutionId,
   markExecutionResolved,
@@ -372,12 +373,18 @@ export function closeTurnContext(ctx: TurnContext): void {
   }
 }
 
+/** The answer to a call made after he pressed Stop. */
+export const STOPPED_BEFORE_START = "Not run: Vishnu pressed Stop before this started, so nothing was done.";
+
 export async function dispatchTool(
   call: ToolCall,
   turn: ToolTurn,
   ctx: TurnContext,
 ): Promise<ToolOutcome> {
-  checkExecution();
+  executionBudget()?.check();
+  if (turnStopped()) {
+    return { content: STOPPED_BEFORE_START, status: "refused", isError: true };
+  }
   ctx.emailTurn.calls += 1;
   // `fresh` / `retry_of` are dispatcher-only; the tool never sees them.
   const fresh = isRecord(call.input) && call.input.fresh === true;
@@ -555,7 +562,30 @@ async function runCall(
 
   // A slot in the global scheduler; queued, not refused, when tools are busy.
   trace("tool.queue");
-  const slot = await acquire("tools");
+  let slot: Slot | undefined;
+  try {
+    slot = await acquire("tools");
+    checkStopped();
+  } catch (error) {
+    slot?.release();
+    if (!(error instanceof TurnStopped)) throw error;
+    // He pressed Stop while this waited its turn. That is this call's answer, not an error of the
+    // whole batch: a change running beside it is still waited for and recorded.
+    if (call.name === "discard_pending_draft") checkpointDiscard({ status: "refused" });
+    if (taskId) {
+      try {
+        endInlineTask(taskId, {
+          state: "failed",
+          preview: STOPPED_BEFORE_START,
+          error: { code: "canceled", message: STOPPED_BEFORE_START, retryable: false },
+        });
+      } catch (failure) {
+        const errorType = failure instanceof Error ? failure.name : "UnknownError";
+        console.error(`agent dispatch: record failed (${errorType}).`);
+      }
+    }
+    return { content: STOPPED_BEFORE_START, status: "refused", isError: true };
+  }
   trace("tool.start");
   const startedAt = Date.now();
   let outcome: ToolOutcome;
@@ -601,9 +631,11 @@ async function runCall(
             ctx.emailTurn.openWrites += 1;
           }
           // On a turn he limited to reading, work the tool starts is held to it as well.
-          return ctx.noChanges && !delegated
+          const run = () => ctx.noChanges && !delegated
             ? withTaskRules(() => ({ ...NO_RULES, noChanges: true }), () => tool.handler(input, handlerTurn))
             : tool.handler(input, handlerTurn);
+          // At Stop a read is let go. A change that has begun finishes, so its outcome is known.
+          return repeatable ? untilStopped(Promise.resolve(run())) : asOneChange(run);
         }),
       )),
     );

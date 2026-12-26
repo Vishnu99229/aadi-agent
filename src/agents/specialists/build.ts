@@ -119,10 +119,10 @@ export const buildAgent: SpecialistDefinition = {
               : "";
         const lines = [
           `Build #${build.id}: ${formatBuildStatus(build.status)}`,
-          build.task.replace(/\s+/g, " ").trim().slice(0, 200),
+          build.task.trim(),
           build.pr_url ? `PR: ${build.pr_url}` : "",
           areas.length > 0 ? `Touches protected areas: ${areas.join(", ")}` : "",
-          build.error ? `Error: ${build.error.slice(0, 200)}` : "",
+          build.error ? `Error: ${build.error}` : "",
           waiting,
         ].filter(Boolean);
         return {

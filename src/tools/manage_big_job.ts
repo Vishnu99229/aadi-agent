@@ -12,7 +12,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "manage_big_job",
   description:
-    "start: run a long multi-step job in the background (read a long document, answer every question in it, extract, summarise, draft, create tasks) and report progress in the chat. Use it when his request needs several such steps over a document or many items, not for one email, one answer or one lookup. cancel / continue: stop a running job, or continue a paused one with a higher budget, by job_id (from show_panel jobs) or the only active job.",
+    "start: run a long multi-step job in the background (read a long document, answer every question in it, extract, summarise, draft, create tasks) and report progress in the chat. Use it when his request needs several such steps over a document or many items, not for one email, one answer or one lookup. cancel / continue: stop a running job, or continue a paused one, by job_id (from show_panel jobs) or the only active job.",
   inputSchema: {
     type: "object",
     properties: {

@@ -132,7 +132,8 @@ export interface TaskError {
     | "not_authorized"
     | "tool_not_allowed"
     | "deadline_exceeded"
-    | "budget_exceeded"
+    /** It ended before its work did, and what it had found is its result. */
+    | "incomplete"
     | "depth_exceeded"
     | "dependency_failed"
     | "transient"

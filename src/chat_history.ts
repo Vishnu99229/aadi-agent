@@ -5,9 +5,8 @@ import { redactSecrets as redactApiKeys } from "./security/env_guard.js";
 import { isReceiptSpan, type ReplySpan } from "./provenance.js";
 import { assertTestSeam } from "./test_seam.js";
 
-export const HISTORY_KEEP_MAX = 30;
+/** Rows that go into the running summary at a time, once the window needs the room. */
 export const HISTORY_FOLD = 10;
-export const HISTORY_TOKEN_BUDGET = 8_000;
 export const TOOL_STUB_MIN_CHARS = 1_500;
 
 /**
@@ -17,12 +16,13 @@ export const TOOL_STUB_MIN_CHARS = 1_500;
  * who wrote it: the owner's requests are never written as Aadi's, or the reverse.
  */
 export const SUMMARISE_SYSTEM =
-  "Summarise this Telegram chat between Vishnu and his assistant Aadi, for Aadi. Lines from user are Vishnu's own messages: only they say what he asked, decided or prefers. Assistant lines are speech. Preserve who proposed, requested or claimed what, including in the previous summary. Email sends, schedules, cancellations and discards are reported speech here, even across folds. Keep the speaker, uncertainty and references; their actual outcomes come separately from records. Lines from tool are the system's log of which tools ran, with references and no results, and how each call ended when that was recorded; a call or card alone proves no delivery or change. An assistant line marked [no tool ran] is confirmed to be words only: keep what it discussed, advised or asked, and write any action it reports as Aadi's claim that no call carried out. A reply with neither that mark nor a tool line before it has no execution record either way: do not infer one. Keep key decisions and facts, with his latest word where he changed something; his stated preferences and how he wants things done; names, companies, dates and specifics. Group attempts by mailbox and draft id. Do not turn a request, card or claim into an outcome. Tasks, promises, drafts and questions still open at the end of these turns are history, not current state: write each with the day it came up and what these turns show of it (for example \"8 Dec: Aadi asked which bills to ignore; no answer in the chat\" or \"11 Dec: Vishnu asked for a reply to Priya; draft:… made for his tap, no send or discard in these turns\"), never as pending, waiting or open now, since only current records say that. A request whose outcome these turns do not show is written as asked, with no outcome shown, never as not done. Update older items with later reports, keeping the speaker and any uncertainty. Keep a reference (such as draft:… or email:…) where an open item or decision needs it, and never write a tool call as something he said or asked. Plain text, under 250 words. No secrets, OTPs, passwords or account numbers.";
+  "Summarise this Telegram chat between Vishnu and his assistant Aadi, for Aadi. Lines from user are Vishnu's own messages: only they say what he asked, decided or prefers. Assistant lines are speech. Preserve who proposed, requested or claimed what, including in the previous summary. Email sends, schedules, cancellations and discards are reported speech here, even across folds. Keep the speaker, uncertainty and references; their actual outcomes come separately from records. Lines from tool are the system's log of which tools ran, with references and no results, and how each call ended when that was recorded; a call or card alone proves no delivery or change. An assistant line marked [no tool ran] is confirmed to be words only: keep what it discussed, advised or asked, and write any action it reports as Aadi's claim that no call carried out. A reply with neither that mark nor a tool line before it has no execution record either way: do not infer one. Keep key decisions and facts, with his latest word where he changed something; his stated preferences and how he wants things done; names, companies, dates and specifics. Group attempts by mailbox and draft id. Do not turn a request, card or claim into an outcome. Tasks, promises, drafts and questions still open at the end of these turns are history, not current state: write each with the day it came up and what these turns show of it (for example \"8 Dec: Aadi asked which bills to ignore; no answer in the chat\" or \"11 Dec: Vishnu asked for a reply to Priya; draft:… made for his tap, no send or discard in these turns\"), never as pending, waiting or open now, since only current records say that. A request whose outcome these turns do not show is written as asked, with no outcome shown, never as not done. Update older items with later reports, keeping the speaker and any uncertainty. Keep a reference (such as draft:… or email:…) where an open item or decision needs it, and never write a tool call as something he said or asked. Plain text, about 250 words, and longer only where a decision, preference, fact or open item would otherwise be lost. No secrets, OTPs, passwords or account numbers.";
 
 const DEFAULTS = {
-  keepMax: HISTORY_KEEP_MAX,
+  /** No limit of its own: what the model has room for decides (planHistoryWindow). */
+  keepMax: Infinity,
   fold: HISTORY_FOLD,
-  tokenBudget: HISTORY_TOKEN_BUDGET,
+  tokenBudget: Infinity,
 };
 
 let limits = { ...DEFAULTS };
@@ -32,10 +32,6 @@ export function setHistoryLimitsForTests(
 ): void {
   assertTestSeam("setHistoryLimitsForTests");
   limits = { ...DEFAULTS, ...next };
-}
-
-export function historyLimits(): typeof DEFAULTS {
-  return limits;
 }
 
 export function estimateTokens(text: string): number {
@@ -106,7 +102,7 @@ export function buildSummarizerInput(
   previous: string,
 ): string {
   const lines = older.map((message) => {
-    const body = redactAllSecrets(message.content).slice(0, TOOL_STUB_MIN_CHARS);
+    const body = redactAllSecrets(message.content);
     const day = messageDay(message.created_at);
     return `${message.role}${day ? ` (${day})` : ""}: ${body}`;
   });
@@ -790,18 +786,19 @@ function turnEnd(rows: readonly StoredMessage[], start: number, end: number, fol
 }
 
 /**
- * Which of the oldest rows fold into the summary so the window fits: at most keepMax
- * messages (his and the replies; a tool row is a log line, not a message) and tokenBudget
- * tokens as the window is rendered (renderedHistoryTokens). Folds go oldest first, `fold`
- * rows at a time, each ending before a message of his (turnEnd) so a turn is folded whole.
+ * Which of the oldest rows fold into the summary so the window fits in `room` tokens, as it is
+ * rendered (renderedHistoryTokens). With no room given, nothing folds. Folds go oldest first,
+ * `fold` rows at a time, each ending before a message of his (turnEnd) so a turn is folded whole.
  * The returned rows have long old tool output stubbed, as before.
  */
 export function planHistoryWindow(
   messages: readonly StoredMessage[],
   untilId = 0,
   evidence?: ExecutionEvidence,
+  room = Infinity,
 ): HistoryPlan {
-  const { keepMax, fold, tokenBudget } = limits;
+  const { keepMax, fold } = limits;
+  const tokenBudget = Math.min(limits.tokenBudget, room);
   const stored = messages.filter((message) => message.id > untilId);
   const stubbed = stubLongToolOutputs(stored);
   let start = 0;

@@ -197,6 +197,7 @@ export interface StopFacts {
   doNotContact: boolean;
   bounced: boolean;
   inbound: InboundFact[];
+  /** A meeting with them booked since enrolment, unless he said to go on regardless. */
   meeting: boolean;
   /** His sent mail since enrolment to the prospect, or to their company on this thread,
    *  recorded steps removed. */

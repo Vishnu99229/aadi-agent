@@ -175,9 +175,29 @@ side by side.
 - a goal of a job he asked for gets what "What each agent is told" lists below, the
   same shared part for every agent of the job, read once;
 - earlier steps reach the next agent whole: conclusions, data, references and next
-  steps, without tool traces. Only a raw tool result over 24,000 characters is cut,
-  and it says how much is missing;
-- Aadi keeps its full window.
+  steps, without tool traces. One that ended early arrives marked `incomplete`, with why;
+- Aadi and its specialists get the same conversation, word for word as far back as Aadi's own
+  window goes, then the running summary. Only the laptop model gets a shorter one.
+
+**Fitting a request to its model** (`src/context_window.ts`, `src/models/limits.ts`). Nothing is
+cut to a fixed size. Each request is measured against the context size of the model that will
+answer it, and is changed only when it doesn't fit, in this order:
+
+1. older tool results are put out of view, the oldest first and other agents' findings last;
+2. the newest results are shown as pages, each saying what is left;
+3. the oldest exchanges before the request are left out.
+
+His request and an agent's brief are never cut. What earlier steps found stands in the next
+agent's task whole; only when that would leave the agent less than half its model's room to work
+in is it shown as pages. Whatever was put out of view stays whole for the
+turn, and the model opens it again with `read_result`. The size comes from the provider's own
+model list (Claude, Gemini, Kimi), from `MODEL_CONTEXT_TOKENS`, or from the refusal when a
+request was too long, which is then made smaller and sent again. A reply cut off at the output
+limit goes on from where it stopped, and a tool call cut off in the middle never runs.
+
+**The chat history** is kept word for word while the model has room for it and while it is the
+smaller part of what the turn reads. Past that, the oldest finished exchanges fold into the
+running summary, and stay searchable.
 
 Original and compressed context tokens, and the time spent compressing, are
 recorded for every run.
@@ -234,6 +254,22 @@ button, or the same request again within three minutes are tied to the
 previous turn's agent, model, route and tools. Ordinary follow-ups ("and
 also…", "no thanks") are not counted.
 
+## A chat turn and its Stop button
+
+A turn has no limit on time, steps, model calls or spending. It ends when its work is done, or
+when he presses **Stop** (`src/turn_stop.ts`, `src/turn_progress.ts`).
+
+- A turn that runs long shows one small progress message with the button, removed at the end.
+- After Stop no model call, tool or step starts. A read under way is let go, a write already begun
+  finishes and is recorded, and each agent hands back what it has. Aadi then says in one reply
+  what was found and what was not done.
+- Every other message waits its turn, a typed "stop" included. A Stop tap is seen even while the
+  inbox is full.
+- After a restart in the middle of a turn nothing goes on by itself. He gets one notice, the agents'
+  finished reports are kept, and Aadi can open them with `job_results`.
+- Each request to a provider, Google, GitHub or a remote agent still has its own timeout. Scheduled
+  jobs and work for other agents (A2A) keep their time limits.
+
 ## Account activity
 
 When something last happened with an account is read each time from his work mail,
@@ -248,7 +284,7 @@ Nothing is saved, so no job has to refresh it and no model call is made. The old
   happened, however long ago.
 - There is no limit on accounts, emails opened, pages or how far back or ahead it looks, and
   no time limit of its own. Each Google request has its own timeout, at most eight run at once,
-  and the turn or job it runs in still has its limits.
+  and a scheduled job that runs it still has its time limit.
 - Mail counts in either direction, drafts don't. A meeting counts once it has started,
   when someone from outside his team is on it and he didn't decline. Repeating events are
   read as one event, then by occurrence only for the accounts they are with.
@@ -288,8 +324,7 @@ by its words, and a complex request is not a reason to involve the agents.
 **What each agent is told.** Its goal, the limits he set and what a good answer contains; why Aadi
 hands it over (`reason`), what he wants out of it (`objective`), what Aadi already knows
 (`background`), and what the other steps do; his complete message, with the message he replied to;
-the recent conversation (up to 30 messages and about 16,000 characters), the summary of what came
-before it and what ran in it; the memories that bear on his message; and what is open now (drafts,
+the conversation Aadi has, whole, the summary of what came before it and what ran in it; the memories that bear on his message; and what is open now (drafts,
 approvals, the meeting or email being worked on). The brief is stored with the task. The
 conversation, memories and current state are read again for each run, so nothing he had forgotten
 in between comes back, and a goal that goes on after his answer also sees what was said since.
@@ -469,7 +504,7 @@ never started        -> rejected          (not authorized, unknown capability, b
 1. `delegate` / `delegateWorkflow` validates every task (agent, capability, input schema, depth, dependencies) and writes the workflow, tasks and dependencies in one transaction, before anything runs.
 2. The engine runs it at once, in the same call. Tasks with no unmet dependency start together, three at a time per workflow.
 3. A task is claimed with a lease in one statement, so it runs once at a time. Each attempt, state change, result, artifact and checkpoint is written as it happens.
-4. A dependency that fails stops only the tasks that depend on it.
+4. A dependency that fails stops only the tasks that depend on it. One that ended early but left findings (`failed` with the code `incomplete`) doesn't: the next agent gets them with what is missing, and judges first whether they are enough for its own task. If not, it reports what is missing instead of going ahead.
 5. A paused task keeps its id and conversation. `continue_task` answers it; an unanswered one is dropped after three days. What it is waiting on is in `agent_approvals`.
 6. Every 60 seconds `agent-recovery` picks up tasks whose retry time has come or whose lease belongs to a process that is gone. After a restart this runs at boot.
 
@@ -483,9 +518,13 @@ Retries and repeats:
 This is at-least-once for reads and at-most-once for sends. It is not
 exactly-once, and nothing claims to be.
 
-Limits: 3 tasks at a time per workflow, delegation depth 2, 6 tasks per
-`delegate_tasks` call, 6 model steps and $0.25 per delegated goal, a deadline
-per task, finished workflows deleted after 14 days.
+A job from the chat runs inside the turn that started it: Aadi waits for every report and answers
+once. His permission holds for that turn, however long it is, and ends with it. It never stands
+in for a tap on a card.
+
+Limits: 3 tasks at a time per workflow, delegation depth, finished workflows deleted after 14
+days. There is none on steps, model calls, spending, tasks or time. What a run used is recorded;
+a model with no price set shows its cost as unknown.
 
 Tables (`src/agents/store.ts`): `agent_workflows`, `agent_tasks`,
 `agent_task_deps`, `agent_task_attempts`, `agent_task_events`,
@@ -515,7 +554,7 @@ chosen today.
 - Nothing in a card is trusted: skill text is capped and only shown to the model as a description, and every remote skill counts as acting outside Aadi, so it needs Vishnu's own turn.
 - A delegated task becomes an A2A task. The remote `taskId` is stored on the local task and the conversation's `contextId` is reused, so a follow-up goes to the same remote task. Streaming is used when the card offers it, otherwise a blocking send.
 - A task is sent as a small structured message: a text part with the goal and a data part `{ skill, input, task: { goal, constraints, relevant_input, expected_output, correlation_id, deadline } }`. No grant, token or chat history, and nothing another agent found.
-- After a lost stream or a restart Aadi never sends the request again: it resubscribes to the task when the agent streams, waits for a push when one was arranged, and otherwise reads the status with backoff. If the request may or may not have arrived, the task ends as `uncertain_outcome`.
+- After a lost stream or a restart Aadi never sends the request again: it resubscribes to the task when the agent streams, waits for a push when one was arranged, and otherwise reads the status with backoff, for as long as the task runs. Each request has its own timeout. At Stop the agent is asked to cancel. If the request may or may not have arrived, the task ends as `uncertain_outcome`.
 - What the agent says back is framed as information. It can't authorize anything: every send, booking, deletion or deploy still needs Vishnu's own turn and the gates in `src/security/`.
 
 **Aadi as an A2A agent** (`src/agents/a2a/server.ts`)

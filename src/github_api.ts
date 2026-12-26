@@ -18,6 +18,9 @@ function repoPath(): string {
   return `/repos/${config.githubOwner}/${config.githubRepo}`;
 }
 
+/** One request to GitHub, not the work it is part of. */
+const REQUEST_TIMEOUT_MS = 30_000;
+
 async function githubFetch<T>(
   method: string,
   path: string,
@@ -30,6 +33,7 @@ async function githubFetch<T>(
       ...(body ? { "Content-Type": "application/json" } : {}),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   const text = await response.text();
   let data = {} as T;

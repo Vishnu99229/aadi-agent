@@ -27,9 +27,8 @@ import type { CapabilityContext, LocalCapability } from "../src/agents/specialis
 import { claimTask, createWorkflow, getTask, listTaskEvents, settleTask } from "../src/agents/store.ts";
 import { AgentTaskError, InputRequiredSignal } from "../src/agents/types.ts";
 import { db } from "../src/db.ts";
-import { ExecutionBudget } from "../src/execution_budget.ts";
 import { inFlightExternalWrites, runOwnerTurn, setLifecyclePhaseForTests, trackExternalWrite } from "../src/lifecycle.ts";
-import { activeJobWork } from "../src/scheduler.ts";
+import { activeJobWork, runDetachedJob } from "../src/scheduler.ts";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) {
@@ -280,20 +279,16 @@ assert(getTask(late.taskId)!.attempts === 1, "and is not retried");
 passed.push("deadline enforced, no retry after it");
 
 {
-  const oldTimeout = process.env.WORKFLOW_TIMEOUT_MS;
-  process.env.WORKFLOW_TIMEOUT_MS = "100";
-  const foreground = new ExecutionBudget(2_000);
+  const deadline = new Date(Date.now() + 100).toISOString();
   const keepAlive = setInterval(() => {}, 1000);
   try {
-    const run = foreground.run(() => startWorkflow({
-      title: "Deferred write deadline", origin: "chat", grant: owner(), durable: true, deferred: true,
+    const summary = await startWorkflow({
+      title: "Write deadline", origin: "chat", grant: owner(), durable: true,
       tasks: [
-        { key: "send", agentId: "lab", capability: "held_write", input: {} },
-        { key: "after", agentId: "lab", capability: "find", input: {}, dependsOn: ["send"] },
+        { key: "send", agentId: "lab", capability: "held_write", input: {}, deadline },
+        { key: "after", agentId: "lab", capability: "find", input: {}, dependsOn: ["send"], deadline },
       ],
-    }));
-    foreground.close();
-    const summary = await run;
+    });
     const send = summary.tasks.find(task => task.key === "send");
     const after = summary.tasks.find(task => task.key === "after");
     assert(send?.error?.code === "deadline_exceeded" && send.error.uncertain === true && send.attempts === 1,
@@ -303,13 +298,10 @@ passed.push("deadline enforced, no retry after it");
     releaseHeldWrite();
     await Promise.allSettled(activeJobWork());
     assert(inFlightExternalWrites() === 0 && lateWrites === 0, "settlement releases the original claim and expiry fences new writes");
-    passed.push("deferred deadline keeps the original external claim, expires remaining steps and denies late writes");
+    passed.push("a deadline keeps the original external claim, expires remaining steps and denies late writes");
   } finally {
     releaseHeldWrite();
-    foreground.close();
     clearInterval(keepAlive);
-    if (oldTimeout === undefined) delete process.env.WORKFLOW_TIMEOUT_MS;
-    else process.env.WORKFLOW_TIMEOUT_MS = oldTimeout;
   }
 }
 
@@ -317,10 +309,10 @@ passed.push("deadline enforced, no retry after it");
   releaseWrite = undefined;
   try {
     await runOwnerTurn(async () => {
-      const run = startWorkflow({
-        title: "Deferred shutdown", origin: "chat", grant: owner(), durable: true, deferred: true,
+      const run = runDetachedJob("workflow:fixture", 2_000, () => startWorkflow({
+        title: "Detached shutdown", origin: "chat", grant: owner(), durable: true,
         tasks: [{ key: "send", agentId: "lab", capability: "drain_probe", input: {} }],
-      });
+      }));
       assert(activeJobWork().length > 0, "shutdown tracks a detached workflow");
       setLifecyclePhaseForTests("draining");
       releaseHeldWrite();

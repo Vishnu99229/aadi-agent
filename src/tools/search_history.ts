@@ -1,3 +1,4 @@
+import { CONVERSATION_SUMMARY_UNTIL_KEY, getSetting } from "../db.js";
 import type { LlmTool } from "../llm.js";
 import {
   SEARCH_HISTORY_DEFAULT_LIMIT,
@@ -10,7 +11,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "search_history",
   description:
-    "Search older Telegram chat, outside the live window, by meaning. Use when Vishnu asks what was said or decided earlier. Returns nothing you should invent past.",
+    "Search the Telegram chat by meaning, for what is not in your context. Use when Vishnu asks what was said or decided earlier. Returns nothing you should invent past.",
   inputSchema: {
     type: "object",
     properties: {
@@ -40,7 +41,8 @@ export async function handler(input: unknown): Promise<string> {
     limit = Math.min(SEARCH_HISTORY_MAX_LIMIT, Math.max(1, Math.floor(values.limit)));
   }
   try {
-    return await searchHistory(values.query, limit);
+    // Whoever has this tool has every message since the running summary word for word.
+    return await searchHistory(values.query, limit, Number(getSetting(CONVERSATION_SUMMARY_UNTIL_KEY) ?? 0));
   } catch {
     console.log("search_history: provider=gemini status=error hits=0");
     return "Not searched: embedding request failed";

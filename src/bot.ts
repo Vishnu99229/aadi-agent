@@ -3,6 +3,8 @@ import { transport, DeliveryUncertain, pollTransportMs } from "./telegram_transp
 import { postRecordedNotice } from "./telegram_notice.js";
 import { repliedToSentEmail } from "./sent_email_reference.js";
 import { queueReply } from "./telegram_inbox.js";
+import { newTurnControl, stoppable } from "./turn_stop.js";
+import { showTurnProgress } from "./turn_progress.js";
 import { executionBudget } from "./execution_budget.js";
 import { trace, withCorrelation } from "./execution_trace.js";
 import { Bot, InlineKeyboard, Keyboard, type Api, type Context } from "grammy";
@@ -191,7 +193,6 @@ import {
   retryTextFor,
   turnWasForwarded,
   settleChatWork,
-  turnTimeoutMs,
   type TurnFailureCause,
   type TurnGate,
 } from "./turns.js";
@@ -332,11 +333,13 @@ async function sendTurnFailure(
   cause: TurnFailureCause,
   journal: EmailTurnOutcomes | undefined,
 ): Promise<void> {
-  const changed = journal === undefined || !offerRetry(gate.id, journal);
+  // A turn he stopped himself gets no Retry button.
+  const stopped = cause.kind === "stopped";
+  const changed = journal === undefined || (stopped ? turnMayHaveChanged(journal) : !offerRetry(gate.id, journal));
   const text = formatTurnFailure(cause, changed);
   console.log(`Turn failure: ${turnFailureDetail(cause)} may_have_changed=${changed}`);
   try {
-    await ctx.reply(text, changed ? undefined : { reply_markup: retryKeyboard(gate.id) });
+    await ctx.reply(text, changed || stopped ? undefined : { reply_markup: retryKeyboard(gate.id) });
   } catch (error) {
     console.error(`Turn failure reply failed: ${safeErrorText(error)}`);
   }
@@ -368,31 +371,28 @@ async function completeChatReply(
   }
   const startedAt = Date.now();
   const stopTyping = startTyping(ctx);
+  // The turn takes the time it needs. Once it has gone on for a while he sees that, with a Stop button.
+  const control = newTurnControl(gate.id);
+  const endProgress = ctx.chat ? showTurnProgress(ctx.api, ctx.chat.id, control) : () => undefined;
   // A spoken turn keeps the cards its tools make, to put their buttons on the voice note.
   const held = options.voiceReply ? collectVoiceCards() : undefined;
   const speak = (): boolean => (typeof options.voiceReply === "function" ? options.voiceReply() : options.voiceReply === true);
   try {
     trace("response.generate");
     const execute = () => withEmailTurn(journal, () => held ? held.run(work) : work());
-    const settled = await settleChatWork(execute, turnTimeoutMs());
-    if (settled.status === "timeout" && journal.inFlight > 0) {
-      journal.uncertain = true;
-      journal.notices.add("An email write was still in progress. Check Gmail or Telegram before any further action.");
-    }
+    const settled = await settleChatWork(() => stoppable(control, execute));
     const prose = settled.status === "ok" ? settled.reply : "";
     const composed = composeEmailOutcomes(journal, prose);
     const reply = composed.text;
     const presented = presentReply(composed);
-    // A tool may finish after the chat deadline, or a voice card may only be
-    // acknowledged on delivery. These are new acknowledgements, not retries.
+    // A voice card may only be acknowledged on delivery. That is a new acknowledgement, not a retry.
     journal.onLateOutcome = (outcome) => {
       // A card that posts after the reply (a voice turn) announces itself: no line repeats it.
       if (outcomeShownByCard(outcome)) return;
       void postRecordedNotice(() => sendPlainText(ctx, outcome.line, presentLateOutcome(outcome))).catch(() => undefined);
     };
     if (settled.status !== "ok" && reply) {
-      gate.open = false;
-      closeTurn(gate, settled.status === "failed" ? "failed" : settled.status === "timeout" ? "timeout" : "empty", startedAt);
+      closeTurn(gate, settled.status === "empty" ? "empty" : "failed", startedAt);
       await sendPlainText(ctx, reply, presented);
       // Those lines are about other calls: a change none of them shows is not left out.
       if (changeNotShown(journal)) {
@@ -400,10 +400,9 @@ async function completeChatReply(
       }
       return;
     }
-    if (settled.status === "timeout") {
-      gate.open = false;
-      closeTurn(gate, "timeout", startedAt);
-      await sendTurnFailure(ctx, gate, { kind: "timeout" }, journal);
+    if (settled.status === "stopped") {
+      closeTurn(gate, "failed", startedAt, "stopped");
+      await sendTurnFailure(ctx, gate, { kind: "stopped" }, journal);
       return;
     }
     if (settled.status === "empty") {
@@ -414,10 +413,6 @@ async function completeChatReply(
     if (settled.status === "failed") {
       closeTurn(gate, "failed", startedAt, settled.reason);
       await sendTurnFailure(ctx, gate, settled.cause, journal);
-      return;
-    }
-    if (!gate.open) {
-      closeTurn(gate, "timeout", startedAt);
       return;
     }
     if (isDraftCardOnly(reply)) {
@@ -474,8 +469,8 @@ async function completeChatReply(
     closeTurn(gate, "failed", startedAt);
     throw error;
   } finally {
-    // Failed, timed out or empty: any card the turn made still gets shown. One made
-    // after a timeout posts the usual way, because the collector is closed.
+    // Failed, stopped or empty: any card the turn made still gets shown.
+    endProgress();
     await withEmailTurn(journal, () => postUnpostedCards(ctx, held?.close() ?? []));
     stopTyping();
   }
@@ -1045,7 +1040,7 @@ async function explainLeadCall(ctx: Context, call: LeadCall): Promise<void> {
     maxIterations: 1,
     saveUserMessage: false,
     saveAssistantMessage: false,
-  }), turnTimeoutMs());
+  }));
   const reply = settled.status === "ok" ? settled.reply.trim() : "";
   if (!reply || [NO_ANSWER_TEXT, PARTIAL_REPLY_NOTE, FORMAT_PROBLEM_TEXT, CHECK_BEFORE_RETRY].some((line) => reply.includes(line))) {
     console.log(`Lead call ${call.id}: no explanation sent (${settled.status}); the card and the records have the outcome`);

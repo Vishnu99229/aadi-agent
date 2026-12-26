@@ -380,10 +380,10 @@ setApprovalsTestHooks({ telegram: api, gmailFor: () => gmail });
 let busy: Array<{ start: Date; end: Date }> = [];
 setMeetingTestHooks({ loadBusy: async () => busy });
 
-const calendar: Array<{ email: string }> = [];
+const calendar: Array<{ email: string; created: string }> = [];
 setSequenceRunnerTestHooks({
   calendarEvents: async (email) =>
-    calendar.filter((item) => item.email === email).map((item) => ({ attendees: [{ email: item.email }] })),
+    calendar.filter((item) => item.email === email).map((item) => ({ created: item.created, attendees: [{ email: item.email }] })),
 });
 
 // ---- the models ----
@@ -1990,11 +1990,25 @@ await expectStop(
   assert(sends.length === before + 1, "and the step goes out");
 }
 await expectStop(
-  "a calendar event",
-  (item) => void calendar.push({ email: item.email }),
+  "a meeting booked since it started",
+  (item) => void calendar.push({ email: item.email, created: clock.toISOString() }),
   "meeting_booked",
 );
-await expectStop(
+/** What is not a new meeting: the follow-up goes out. */
+async function expectSent(label: string, setup: (item: Enrolled) => void): Promise<void> {
+  nextScenario();
+  const before = sends.length;
+  const item = enrol();
+  setup(item);
+  await tick();
+  assert(getSalesSequence(item.id)!.stop_reason === null, `${label}: it is not stopped (${getSalesSequence(item.id)!.stop_reason})`);
+  assert(sends.length === before + 1, `${label}: the step goes out`);
+}
+await expectSent("a meeting that was there before it started", (item) => {
+  const started = new Date(getSalesSequence(item.id)!.enrolled_at!).getTime();
+  calendar.push({ email: item.email, created: new Date(started - HOUR).toISOString() });
+});
+await expectSent(
   "an open meeting offer",
   (item) => {
     createMeetingProposal({
@@ -2008,9 +2022,8 @@ await expectStop(
       senderTimezone: null,
     });
   },
-  "meeting_booked",
 );
-await expectStop(
+await expectSent(
   "an event card waiting for a tap",
   (item) => {
     createPendingEventAction({
@@ -2020,7 +2033,6 @@ await expectStop(
       attendees: [item.email],
     });
   },
-  "meeting_booked",
 );
 await expectStop(
   "a bounce",
@@ -2329,7 +2341,7 @@ for (const domain of ["supertronindia.com", "mail.supertronindia.com", "supertro
   assert(getSalesSequence(item.id)!.status === "active", "and it stays active for the next tick");
   setSequenceRunnerTestHooks({
     calendarEvents: async (email) =>
-      calendar.filter((entry) => entry.email === email).map((entry) => ({ attendees: [{ email: entry.email }] })),
+      calendar.filter((entry) => entry.email === email).map((entry) => ({ created: entry.created, attendees: [{ email: entry.email }] })),
   });
 }
 

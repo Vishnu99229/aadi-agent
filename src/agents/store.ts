@@ -291,7 +291,6 @@ export interface NewTask {
   depth?: number;
   maxAttempts?: number;
   deadline?: string;
-  budgetUsd?: number;
   /** Continue an existing agent conversation instead of opening a new one. */
   contextId?: string;
   /** What Vishnu fixed for the job (task_scope.ts). Omitted: nothing. */
@@ -386,7 +385,7 @@ export function createWorkflow(input: {
         task.depth ?? 0,
         Math.max(1, task.maxAttempts ?? 3),
         task.deadline ?? null,
-        task.budgetUsd ?? null,
+        null,
         at,
         at,
       );
@@ -867,11 +866,23 @@ export function listOrphanedInlineTasks(now = new Date(), liveOwner = ""): TaskR
       `SELECT * FROM agent_tasks
        WHERE durable = 0
          AND state IN ('working', 'submitted')
+         -- A step not started yet in a job that waits for his answer goes on with it.
+         AND NOT (state = 'submitted' AND EXISTS (
+               SELECT 1 FROM agent_tasks waiting
+               WHERE waiting.workflow_id = agent_tasks.workflow_id
+                 AND waiting.state IN ('input-required', 'auth-required')))
          AND (lease_expires_at IS NULL OR lease_expires_at <= ?
               OR (? != '' AND COALESCE(lease_owner, '') != ?))
        LIMIT 200`,
     )
     .all(now.toISOString(), liveOwner, liveOwner) as TaskRecord[];
+}
+
+/** The job this chat's agents were last given. */
+export function lastDelegatedWorkflow(chatId: number): WorkflowRecord | undefined {
+  return db
+    .prepare(`SELECT * FROM agent_workflows WHERE origin = 'delegate' AND chat_id = ? ORDER BY created_at DESC LIMIT 1`)
+    .get(chatId) as WorkflowRecord | undefined;
 }
 
 export function listPausedTasks(chatId?: number): TaskRecord[] {
@@ -1080,7 +1091,7 @@ export function listTaskAttempts(taskId: string): TaskAttemptRecord[] {
 export function createApproval(taskId: string, kind: string, prompt: string): number {
   const result = db
     .prepare(`INSERT INTO agent_approvals (task_id, kind, prompt, created_at) VALUES (?, ?, ?, ?)`)
-    .run(taskId, kind, prompt.slice(0, 500), nowIso());
+    .run(taskId, kind, prompt, nowIso());
   return Number(result.lastInsertRowid);
 }
 
@@ -1190,17 +1201,6 @@ export function listGoalRuns(workflowId: string): GoalRunRecord[] {
   return db
     .prepare(`SELECT * FROM agent_goal_runs WHERE workflow_id = ? ORDER BY id`)
     .all(workflowId) as GoalRunRecord[];
-}
-
-/** What a workflow's goal loops have already used, as recorded. */
-export function workflowGoalUsage(workflowId: string): { llmCalls: number; costUsd: number; createdAt?: string } {
-  const used = db
-    .prepare(
-      `SELECT COALESCE(SUM(llm_calls), 0) AS calls, COALESCE(SUM(cost_usd), 0) AS cost
-       FROM agent_goal_runs WHERE workflow_id = ?`,
-    )
-    .get(workflowId) as { calls: number; cost: number };
-  return { llmCalls: used.calls, costUsd: used.cost, createdAt: getWorkflow(workflowId)?.created_at };
 }
 
 /** Keeps the tables small: finished workflows older than the cutoff go. */

@@ -21,6 +21,8 @@ export interface AgentResultRef {
   agentId: AgentId;
   capability: string;
   status: AgentResult["status"];
+  /** For an incomplete one: why it ended before its work was done. */
+  missing?: string;
   summary?: string;
   data?: Record<string, unknown>;
   confidence?: number;
@@ -51,7 +53,8 @@ export interface AgentMessage {
 export type AgentAction = string;
 
 export interface AgentResult {
-  status: "completed" | "input-required" | "auth-required" | "failed";
+  /** "incomplete": it ended before its work did, and what it had found is here. */
+  status: "completed" | "incomplete" | "input-required" | "auth-required" | "failed";
   summary?: string;
   data?: Record<string, unknown>;
   confidence?: number;
@@ -60,43 +63,25 @@ export interface AgentResult {
   cacheRefs?: string[];
 }
 
-/** Room for a whole raw tool result, such as a long document's pages. An agent's own findings
- *  never reach it: one model answer is shorter than this. */
-const RAW_CHARS = 24_000;
 /** Keys that are bookkeeping, not findings: never forwarded to another agent. */
 const INTERNAL_KEYS = new Set(["tools", "run", "buttons", "asked"]);
 
-/** A result's text as another model gets it: whole, or with how much is missing said in it. */
-export function wholeText(text: string | undefined, max = RAW_CHARS): string | undefined {
-  const flat = text?.replace(/\s+\n/g, "\n").trim();
-  if (!flat) {
-    return undefined;
-  }
-  return flat.length <= max
-    ? flat
-    : `${flat.slice(0, max)}\n[${flat.length - max} more characters are not shown. Open the source itself for the rest.]`;
+/** A result's text as another model gets it: whole. A request too large for that model is fitted
+ *  to it when it is sent (context_window.ts). */
+export function wholeText(text: string | undefined): string | undefined {
+  return text?.replace(/\s+\n/g, "\n").trim() || undefined;
 }
 
-/** The findings in an output: internal keys dropped, the rest whole. What doesn't fit is named. */
-export function compactData(output: Record<string, unknown> | undefined, max = RAW_CHARS): Record<string, unknown> | undefined {
-  if (!output) {
-    return undefined;
-  }
-  const out: Record<string, unknown> = {};
-  let used = 0;
-  for (const [key, value] of Object.entries(output)) {
-    if (INTERNAL_KEYS.has(key) || value === undefined || value === null || key === "summary") {
-      continue;
-    }
-    const text = typeof value === "string" ? value : JSON.stringify(value);
-    if (used + text.length > max) {
-      out[key] = `(${text.length} characters, not shown: open the source itself)`;
-      continue;
-    }
-    out[key] = value;
-    used += text.length;
-  }
-  return Object.keys(out).length > 0 ? out : undefined;
+/** The findings in an output, whole, without the keys that are bookkeeping. */
+export function compactData(output: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  const found = Object.entries(output ?? {})
+    .filter(([key, value]) => !INTERNAL_KEYS.has(key) && key !== "summary" && value !== undefined && value !== null);
+  return found.length > 0 ? Object.fromEntries(found) : undefined;
+}
+
+/** Whether a step ended before its work did and left what it had found. */
+export function leftFindings(step: Pick<AgentTaskResult, "state" | "error">): boolean {
+  return step.state === "failed" && step.error?.code === "incomplete";
 }
 
 function stringList(value: unknown): string[] {
@@ -109,14 +94,16 @@ export function toAgentResult(result: Pick<AgentTaskResult, "state" | "text" | "
   const status: AgentResult["status"] =
     result.state === "completed"
       ? "completed"
-      : result.state === "input-required"
-        ? "input-required"
-        : result.state === "auth-required"
-          ? "auth-required"
-          : "failed";
+      : leftFindings(result)
+        ? "incomplete"
+        : result.state === "input-required"
+          ? "input-required"
+          : result.state === "auth-required"
+            ? "auth-required"
+            : "failed";
   const refs = new Set<ResourceRef>([
     ...stringList(output.refs).filter((ref) => parseRef(ref) !== undefined),
-    ...extractRefs(result.text ?? "", 50),
+    ...extractRefs(result.text ?? ""),
   ]);
   const nextSteps = stringList(output.suggested_next_steps);
   const cacheRefs = stringList(output.cache_refs);
@@ -134,12 +121,13 @@ export function toAgentResult(result: Pick<AgentTaskResult, "state" | "text" | "
 
 /** A finished dependency, as the next agent receives it. */
 export function toResultRef(dep: DependencyResult): AgentResultRef {
-  const result = toAgentResult({ state: dep.state, text: dep.text, output: dep.output });
+  const result = toAgentResult({ state: dep.state, text: dep.text, output: dep.output, error: dep.error });
   return {
     key: dep.key,
     agentId: dep.agentId,
     capability: dep.capability,
     status: result.status,
+    ...(result.status === "incomplete" && dep.error ? { missing: dep.error.message } : {}),
     ...(result.summary ? { summary: result.summary } : {}),
     ...(result.data ? { data: result.data } : {}),
     ...(result.confidence !== undefined ? { confidence: result.confidence } : {}),
@@ -200,7 +188,7 @@ export function taskMessage(
 /** The reply message for a finished, paused or failed task. */
 export function resultMessage(task: AgentMessage, result: AgentResult): AgentMessage & { result: AgentResult } {
   return {
-    type: result.status === "completed" ? "result" : result.status === "failed" ? "error" : "question",
+    type: result.status === "completed" || result.status === "incomplete" ? "result" : result.status === "failed" ? "error" : "question",
     messageId: randomUUID(),
     workflowId: task.workflowId,
     taskId: task.taskId,

@@ -4,7 +4,6 @@ import { config } from "./config.js";
 import { EMBEDDINGS_ROLE, getRoleModel } from "./model_settings.js";
 import { registryRatesForModelId } from "./models/registry.js";
 import {
-  HISTORY_KEEP_MAX,
   TOOL_STUB_MIN_CHARS,
   estimateTokens,
   redactAllSecrets,
@@ -42,7 +41,6 @@ export function embedScheme(model: string): string {
   return `${model}/${EMBED_DIMS}/doc-prefix-v1`;
 }
 export const EMBED_MIN_CHARS = 15;
-export { HISTORY_KEEP_MAX };
 export const EMBED_BATCH_LIMIT = 16;
 export const EMBED_SCAN_LIMIT = 500;
 export const EMBED_INTERVAL_MS = 5 * 60 * 1000;
@@ -127,8 +125,13 @@ export interface HistoryHit {
   snippet: string;
 }
 
-/** Scores stored rows. Does not write. Excludes the newest kept history rows. */
-export async function scoreHistory(query: string, limit: number): Promise<HistoryHit[]> {
+/**
+ * The closest messages of the whole chat, best first. Does not write. A caller that has the
+ * conversation itself says from where (`seenAfter`): matches later than that come on top of
+ * `limit`, so they never take the place of older ones, and are still there for a model that had
+ * to be given less of the conversation (context_window.ts).
+ */
+export async function scoreHistory(query: string, limit: number, seenAfter = Infinity): Promise<HistoryHit[]> {
   const redacted = redactForEmbed(query.trim());
   const model = embedModel();
   if (!redacted || !model || (!config.geminiApiKey && !batchEmbedForTests)) {
@@ -142,22 +145,28 @@ export async function scoreHistory(query: string, limit: number): Promise<Histor
   if (!queryVector) {
     return [];
   }
-  const rows = listSearchableEmbeddings(model, embedScheme(model), HISTORY_KEEP_MAX);
+  // The message he is asking in may be indexed by now. It is not what he is looking for.
+  const asked = query.trim().toLowerCase();
+  const rows = listSearchableEmbeddings(model, embedScheme(model)).filter((row) => row.content.trim().toLowerCase() !== asked);
   const ranked = rows
     .map((row) => ({
       messageId: row.message_id,
       score: cosine(queryVector, blobToFloats(row.vector)),
       role: row.role,
       createdAt: row.created_at,
-      snippet: redactForEmbed(row.content),
+      // The whole message: only what is embedded is cut to what an embedding holds.
+      snippet: redactAllSecrets(row.content).trim(),
     }))
     .filter((hit) => hit.snippet.length > 0)
     .sort((a, b) => b.score - a.score);
-  return ranked.slice(0, Math.max(0, limit));
+  const most = Math.max(0, limit);
+  const older = ranked.filter((hit) => hit.messageId <= seenAfter).slice(0, most);
+  const seen = ranked.filter((hit) => hit.messageId > seenAfter).slice(0, most);
+  return seen.length === 0 ? older : [...older, ...seen].sort((a, b) => b.score - a.score);
 }
 
-export async function searchHistory(query: string, limit: number): Promise<string> {
-  const hits = await scoreHistory(query, limit);
+export async function searchHistory(query: string, limit: number, seenAfter?: number): Promise<string> {
+  const hits = await scoreHistory(query, limit, seenAfter);
   const matched = hits.filter((hit) => hit.score >= SEARCH_HISTORY_MIN_SCORE);
   console.log(
     `search_history: status=${matched.length > 0 ? "ok" : "no_match"} hits=${matched.length}`,

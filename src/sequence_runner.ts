@@ -9,7 +9,6 @@ import {
   countSalesSendsSince,
   getSalesSequence,
   getSalesSequenceStep,
-  hasPendingMeetingWithEmail,
   isSalesDoNotContact,
   isSalesSequenceSentMessage,
   lastSalesSendAt,
@@ -76,7 +75,7 @@ import {
   zoneLabel,
 } from "./sequence_timezone.js";
 import { prepareSequenceStep } from "./sequence_writer.js";
-import { planFacts } from "./sequence_plan.js";
+import { planFacts, settingsOf } from "./sequence_plan.js";
 import { inboundFactOf, ownAddressOf, startSentDraftSequences, workGmail } from "./sequences.js";
 import { assertTestSeam } from "./test_seam.js";
 import type { ToolTurn } from "./tools/index.js";
@@ -88,9 +87,14 @@ const TICK_TIMEOUT_MS = 10 * 60 * 1000;
 const RETRY_AFTER_MS = 60 * 60 * 1000;
 const MAX_PREPARES_PER_TICK = 3;
 const STOP_SCAN_RESULTS = 20;
+/** The largest page Calendar gives. Every page is read. */
+const CALENDAR_PAGE = 2500;
 const TIME_ZONE = "Asia/Kolkata";
 
 interface CalendarEventFact {
+  /** When it was put on the calendar. Moving a meeting doesn't change it. */
+  created?: string | null;
+  status?: string | null;
   attendees?: Array<{ email?: string | null }> | null;
   organizer?: { email?: string | null } | null;
 }
@@ -267,30 +271,45 @@ async function colleagueWroteOnThread(
   });
 }
 
-async function calendarHasProspect(
+/**
+ * Whether a meeting with them was booked since the follow-ups began: one put on his calendar
+ * after that. One that was there before doesn't count, even when it is moved later, and neither
+ * do times he only offered or an event card he hasn't approved: those are not on his calendar.
+ */
+async function bookedSince(
   account: LoadedGoogleAccount,
   email: string,
-  sinceIso: string,
+  sinceMs: number,
 ): Promise<boolean> {
+  const sinceIso = new Date(sinceMs).toISOString();
   let events: CalendarEventFact[];
   if (calendarEventsHook) {
     events = await calendarEventsHook(email, sinceIso);
   } else {
     const calendar = google.calendar({ version: "v3", auth: account.client });
-    const listed = await calendar.events.list({
-      calendarId: "primary",
-      q: email,
-      timeMin: sinceIso,
-      singleEvents: true,
-      maxResults: 10,
-    });
-    events = listed.data.items ?? [];
+    events = [];
+    let pageToken: string | undefined;
+    do {
+      // A repeating meeting is listed once, so the pages end however long it repeats.
+      const listed = await calendar.events.list({
+        calendarId: "primary",
+        q: email,
+        timeMin: sinceIso,
+        maxResults: CALENDAR_PAGE,
+        ...(pageToken ? { pageToken } : {}),
+      });
+      events.push(...(listed.data.items ?? []));
+      pageToken = listed.data.nextPageToken ?? undefined;
+    } while (pageToken);
   }
   const wanted = email.trim().toLowerCase();
   return events.some(
     (event) =>
-      event.organizer?.email?.toLowerCase() === wanted ||
-      (event.attendees ?? []).some((item) => item.email?.toLowerCase() === wanted),
+      event.status !== "cancelled" &&
+      // Google dates every event. One without a date is taken as new, which sends nothing.
+      (!event.created || new Date(event.created).getTime() >= sinceMs) &&
+      (event.organizer?.email?.toLowerCase() === wanted ||
+        (event.attendees ?? []).some((item) => item.email?.toLowerCase() === wanted)),
   );
 }
 
@@ -324,12 +343,13 @@ export async function gatherStopFacts(
   const theirsSinceMs = row.baseline_at ? new Date(row.baseline_at).getTime() : sinceMs;
   const steps = listSalesSequenceSteps(row.id);
   const claimed = steps.find((step) => step.status === "sending");
-  const [inbound, bounced, ownSends, colleagueOnThread, onCalendar] = [
+  const [inbound, bounced, ownSends, colleagueOnThread, meeting] = [
     await inboundSince(gmail, row, theirsSinceMs),
     await bouncedSince(gmail, row, theirsSinceMs),
     await ownSendsSince(gmail, row, sinceMs),
     await colleagueWroteOnThread(gmail, row, sinceMs),
-    await calendarHasProspect(account, row.prospect_email, new Date(sinceMs).toISOString()),
+    // Not looked up when he asked for the follow-ups to go on whatever is booked.
+    settingsOf(row).stopOnMeeting && await bookedSince(account, row.prospect_email, sinceMs),
   ];
   return {
     now,
@@ -339,7 +359,7 @@ export async function gatherStopFacts(
     doNotContact: isSalesDoNotContact(row.prospect_email),
     bounced,
     inbound,
-    meeting: onCalendar || hasPendingMeetingWithEmail(row.prospect_email),
+    meeting,
     ownSends,
     colleagueOnThread,
     claimed: claimed
