@@ -5,8 +5,10 @@ import { addressIn, isAutomatedAddress, nameTokens } from "./command_logic.js";
 import { config } from "./config.js";
 import {
   accountPeopleMatching,
+  carriesName,
   companyNamed,
   contactsFrom,
+  mailboxCarriesFirstName,
   nameKey,
   namesFuzzyEqual,
   preferOrganization,
@@ -284,13 +286,14 @@ function knownSightings(tokens: readonly string[]): Sighting[] {
   return sightings;
 }
 
-/** The person he picked the last time this name was asked about, while that still stands. */
-export function chosenContact(query: string): Contact | undefined {
+/** The person he picked the last time this name was asked about, while that still stands
+ *  (an hour, unless a caller asks for older picks). */
+export function chosenContact(query: string, maxAgeMs = CHOICE_MS): Contact | undefined {
   const key = nameKey(query);
   if (!key) {
     return undefined;
   }
-  const saved = getContactChoice(key, new Date(Date.now() - CHOICE_MS).toISOString());
+  const saved = getContactChoice(key, new Date(Math.max(0, Date.now() - maxAgeMs)).toISOString());
   if (!saved) {
     return undefined;
   }
@@ -496,10 +499,12 @@ function uniqueFuzzyCorrection(query: string): string | undefined {
  * Resolves a name or address to a person. An address is taken as it is. A name
  * is matched on first name or full name, whatever the capitals and spacing.
  * Exactly one match is "one"; more than one is "many", for Vishnu to choose.
+ * One match is saved as a contact unless `remember` is false, which a mail search
+ * passes: looking for mail is not a reason to keep, or rewrite, a contact.
  */
 export async function resolveContact(
   query: string,
-  options: { skipFuzzy?: boolean } = {},
+  options: { skipFuzzy?: boolean; remember?: boolean } = {},
 ): Promise<ContactResolution> {
   const accounts = decodedAccounts();
   const typed = addressIn(query);
@@ -542,17 +547,63 @@ export async function resolveContact(
     `contacts: lookup kind=${resolution.kind} matches=${resolution.kind === "many" ? resolution.options.length : resolution.kind === "one" ? 1 : 0} ms=${Date.now() - startedAt}`,
   );
   if (resolution.kind === "one") {
-    rememberCanonical(query, resolution.contact, false);
+    if (options.remember !== false) {
+      rememberCanonical(query, resolution.contact, false);
+    }
     return resolution;
   }
   if (resolution.kind === "none" && !options.skipFuzzy) {
     const corrected = uniqueFuzzyCorrection(query);
     if (corrected && corrected.toLowerCase() !== query.trim().toLowerCase()) {
-      return resolveContact(corrected, { skipFuzzy: true });
+      return resolveContact(corrected, { ...options, skipFuzzy: true });
     }
   }
   if (resolution.kind === "none" && people.length > 0) {
     return { kind: "none", knownAs: `${people[0]!.name} (${people[0]!.account.name})` };
   }
   return resolution;
+}
+
+/** Vishnu tied this name to one of these addresses himself: whom he picked or sent to by
+ *  exactly this name, at any time, or something he told Aadi. A saved contact's aliases don't
+ *  count: a lookup can add a near spelling to them. */
+function tiedByOwner(query: string, contact: Contact): boolean {
+  const has = (email: string): boolean => contact.emails.includes(email.toLowerCase());
+  return (
+    chosenContact(query, Number.POSITIVE_INFINITY)?.emails.some(has) === true ||
+    knownSightings(nameTokens(query)).some((sighting) => sighting.matched && has(sighting.email))
+  );
+}
+
+/** A name in a mail search: as resolveContact has it, or "as_written" when its one match
+ *  isn't shown to be who the name means. `closest` is a contact spelled differently, for the
+ *  model to weigh: the search is not narrowed to them. */
+export type SearchResolution = ContactResolution | { kind: "as_written"; closest?: Contact };
+
+/**
+ * Whose mail a name in a search means. Narrowing a search to one contact's addresses hides
+ * all other mail under that name, so the one match has to be that person: tied to the name
+ * by Vishnu, or carrying the name as written and a prospect, someone he meets, or a mailbox
+ * with their own name. A display name alone is not enough, as with a company's billing
+ * mailbox, and neither is a similar spelling: a company nobody has written from yet can be
+ * two letters away from a person. Saves nothing.
+ */
+export async function resolveForSearch(query: string): Promise<SearchResolution> {
+  const resolution = await resolveContact(query, { remember: false });
+  if (resolution.kind !== "one" || addressIn(query)) {
+    return resolution;
+  }
+  const { contact } = resolution;
+  if (tiedByOwner(query, contact)) {
+    return resolution;
+  }
+  if (!carriesName(contact, query)) {
+    return { kind: "as_written", closest: contact };
+  }
+  const isPerson =
+    contact.sources.includes("calendar") ||
+    contact.sources.includes("relationship") ||
+    listSequenceProspects().some((prospect) => contact.emails.includes(prospect.email.toLowerCase())) ||
+    mailboxCarriesFirstName(contact);
+  return isPerson ? resolution : { kind: "as_written" };
 }

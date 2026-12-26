@@ -188,7 +188,7 @@ export function extractRefs(text: string, limit = 12): ResourceRef[] {
  * The mailbox of each message id, from the tool's own records. A read_email result is read
  * from its header alone (READ_EMAIL_HEADER): the message and its thread take the header's
  * mailbox, and nothing after it, such as records quoted in the body, is read. Otherwise a
- * result that is JSON (search_emails' list) is read as data, where text inside a field
+ * result that is JSON (search_emails' emails) is read as data, where text inside a field
  * can't pose as a field. Only when neither gives a mailbox is the text matched by pattern.
  * The first mailbox found for an id stands, so later text never replaces it.
  */
@@ -220,7 +220,10 @@ function emailMailboxes(text: string): Map<string, string> {
   const trimmed = text.trim();
   if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
     const whole = parseJson(trimmed);
-    for (const record of Array.isArray(whole) ? whole : [whole]) {
+    // search_emails gives { search, emails }; rows stored before that are the bare list.
+    const emails = (whole as { emails?: unknown } | null | undefined)?.emails;
+    const records = Array.isArray(whole) ? whole : Array.isArray(emails) ? emails : [whole];
+    for (const record of records) {
       note(record);
     }
   }
