@@ -2,6 +2,7 @@ import { db } from "../db.js";
 import { resolveGrant, type AuthGrant } from "./auth.js";
 import { WORKER_ID, mayHaveChanged, takeWorkflowToolRuns, type WorkflowToolRun } from "./dispatch.js";
 import type { AgentHandle, DependencyResult, ExecutionEnv } from "./handle.js";
+import type { JobBrief } from "./job_brief.js";
 import { findCapability, getAgent } from "./registry.js";
 import {
   appendConversationMessage,
@@ -13,6 +14,7 @@ import {
   getCheckpoint,
   getTask,
   getWorkflow,
+  jobBrief,
   listOrphanedInlineTasks,
   listPausedTasks,
   listRecoverableTasks,
@@ -23,6 +25,7 @@ import {
   parseTaskResult,
   pruneFinishedWorkflows,
   refreshWorkflowState,
+  RESERVED_CHECKPOINTS,
   resolveApprovals,
   resumeTask,
   setCheckpoint,
@@ -30,11 +33,13 @@ import {
   setTaskStatusMessage,
   settleTask,
   taskDependencies,
+  taskRules,
   type NewTask,
   type TaskRecord,
   type WorkflowOrigin,
   type WorkflowRecord,
 } from "./store.js";
+import { canOnlyRead, currentTaskRules, isOwnGoal, NO_RULES, rulesWithin, withTaskRules, type TaskRules } from "./task_scope.js";
 import { forgetGoalMetersForTests, goalLimits } from "./goal_policy.js";
 import { messageBytes, resultMessage, taskMessage, toAgentResult, toMessagePriority } from "./protocol.js";
 import { recordAgentMessage, recordWorkflowRun } from "../metrics.js";
@@ -204,7 +209,10 @@ function buildEnv(task: TaskRecord, controller: AbortController, usage: { llmCal
     dependencies: dependencyResults(task),
     checkpoint: {
       get: (name) => getCheckpoint(task.task_id, name),
-      set: (name, value) => setCheckpoint(task.task_id, name, value),
+      set: (name, value) => {
+        if (RESERVED_CHECKPOINTS.has(name)) throw new Error("A task can't change its own rules or brief.");
+        setCheckpoint(task.task_id, name, value);
+      },
     },
     remoteTaskId: task.remote_task_id ?? undefined,
     setRemoteTaskId: (remoteTaskId) => setRemoteTaskId(task.task_id, remoteTaskId),
@@ -238,7 +246,9 @@ async function resolveUncertain(
       : { state: "failed", error: { ...error, retryable: false }, note: "out of attempts" };
   }
   if (policy === "reconcile" && agent.reconcile) {
-    const verdict = await agent.reconcile(toRequest(task), env).catch(() => "unknown" as const);
+    // Finding out whether it happened only ever reads.
+    const verdict = await withTaskRules(() => ({ ...NO_RULES, noChanges: true }), () => agent.reconcile!(toRequest(task), env))
+      .catch(() => "unknown" as const);
     if (verdict === "done") {
       return { state: "completed", note: "reconciled: already done" };
     }
@@ -272,7 +282,8 @@ async function executeClaimed(task: TaskRecord): Promise<void> {
     });
     return;
   }
-  if (!findCapability(task.agent_id, task.capability)) {
+  const capability = findCapability(task.agent_id, task.capability);
+  if (!capability) {
     reject(task, "rejected", {
       code: "unknown_capability",
       message: `${agent.manifest.name} has no capability "${task.capability}".`,
@@ -284,6 +295,16 @@ async function executeClaimed(task: TaskRecord): Promise<void> {
     reject(task, "rejected", {
       code: "depth_exceeded",
       message: `Delegation is limited to ${MAX_DELEGATION_DEPTH} levels.`,
+      retryable: false,
+    });
+    return;
+  }
+  // Read from the task's own record on every run, so a retry, an answer to its question and a
+  // run after a restart are held to it too. A step that can't be kept to reading never starts.
+  if (taskRules(task.task_id).noChanges && !canOnlyRead(capability)) {
+    reject(task, "rejected", {
+      code: "tool_not_allowed",
+      message: `Not done: Vishnu asked for nothing to be changed, and ${task.capability} can change something.`,
       retryable: false,
     });
     return;
@@ -312,6 +333,7 @@ async function executeClaimed(task: TaskRecord): Promise<void> {
   // to travel inside this process). Its size is measured for the experiment.
   const message = taskMessage(request, env.dependencies, { priority: toMessagePriority(currentPriority()) });
   env.message = message;
+  if (isOwnGoal(capability)) env.brief = jobBrief(task.task_id);
   recordAgentMessage(task.workflow_id, messageBytes(message));
   appendConversationMessage(task.context_id, task.task_id, "orchestrator", {
     capability: task.capability,
@@ -329,7 +351,8 @@ async function executeClaimed(task: TaskRecord): Promise<void> {
       budget.check();
       // A terminal timeout prevents another attempt. The underlying work, and
       // any provider or write slot it holds, remains tracked until it settles.
-      const work = trackJobWork(env.resume ? agent.continueTask(request, env) : agent.executeTask(request, env));
+      const work = trackJobWork(withTaskRules(() => taskRules(task.task_id), () =>
+        env.resume ? agent.continueTask(request, env) : agent.executeTask(request, env)));
       const value = await waitForRead(work);
       budget.check();
       return value;
@@ -616,6 +639,8 @@ export async function startWorkflow(plan: WorkflowPlan): Promise<WorkflowSummary
     chatId: plan.chatId,
     tasks: plan.tasks.map((task) => ({
       ...task,
+      // A task started from inside another is stored under that one's rules as well.
+      rules: task.rules ? rulesWithin(task.rules) : currentTaskRules() ?? NO_RULES,
       ...(deferred ? { deadline: new Date(Math.min(cutoff, Date.parse(task.deadline ?? "") || cutoff)).toISOString() } : {}),
       authRef: plan.grant?.ref,
       durable: plan.durable === true,
@@ -651,6 +676,9 @@ export interface DelegateInput {
   maxAttempts?: number;
   parentTaskId?: string;
   depth?: number;
+  /** What Vishnu fixed for it (task_scope.ts). Omitted: nothing. */
+  rules?: TaskRules;
+  brief?: JobBrief;
 }
 
 function toResult(task: TaskSummary, toolsRun: WorkflowSummary["toolsRun"]): AgentTaskResult {
@@ -687,6 +715,8 @@ export async function delegate(input: DelegateInput): Promise<AgentTaskResult> {
         maxAttempts: input.maxAttempts,
         parentTaskId: input.parentTaskId,
         depth: input.depth,
+        rules: input.rules,
+        brief: input.brief,
       },
     ],
   });

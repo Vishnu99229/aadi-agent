@@ -8,7 +8,7 @@
  * Telegram.
  */
 import { readFileSync } from "node:fs";
-import { newRunReport, setToolInterceptorForTests } from "../src/agent.ts";
+import { newRunReport, runAgent, setToolInterceptorForTests } from "../src/agent.ts";
 import { issueGrant } from "../src/agents/auth.ts";
 import { cacheGet, cachePut, cacheStats, clearCacheForTests, isCacheable } from "../src/agents/cache.ts";
 import { historyForSpecialist, RECENT_MESSAGES, RECENT_TOTAL_CHARS } from "../src/agents/context.ts";
@@ -171,37 +171,30 @@ for (let index = 0; index < 30; index += 1) {
   saveMessage("assistant", `Earlier answer ${index}: ${"details ".repeat(40)}`);
 }
 modelCalls.length = 0;
-const callsBefore = modelCalls.length;
-// Aadi reads the turn first and hands it to Calendar (the model's choice, scripted here).
-const handOffTo = (agent: string) => () => modelReply({ tools: [{ name: "hand_off_to_agent", input: { agent, reason: "one domain" } }] });
-script = [handOffTo("calendar")];
-await say("What's on my calendar on Friday afternoon please");
+// A specialist's loop with the conversation, as runAgent gives it outside a delegated goal.
+const asSpecialist = async (agentId: string, text: string) => {
+  const report = newRunReport();
+  await runAgent(text, { agentId, modelAgent: agentId, guardText: text, report, saveUserMessage: false, saveAssistantMessage: false });
+  return report;
+};
+const calendarRun = await asSpecialist("calendar", "What's on my calendar on Friday afternoon please");
 const specialistCall = modelCalls.find((params) => params.route?.agentId === "calendar")!;
 
 // Phase 5 (B04): the same bounded recent window whatever the request says; no pronoun gate.
-// Earlier conversation only: before this turn's own message (then Aadi's hand-off call and its result).
+// Earlier conversation only: before this turn's own message.
 const windowed = specialistCall?.messages.findIndex((message) => message.role === "user" && message.content === "What's on my calendar on Friday afternoon please") ?? -1;
 assert(specialistCall !== undefined && windowed > 1 && windowed <= RECENT_MESSAGES, `a standalone request gives the specialist the bounded recent window (${windowed} earlier messages)`);
 const standaloneText = JSON.stringify(specialistCall.messages);
 assert(standaloneText.includes("Earlier answer 29") && !standaloneText.includes("Earlier question 3 "), "the latest exchanges, not the older conversation");
-const standalone = db.prepare(`SELECT ctx_original_tokens, ctx_compressed_tokens FROM metric_agent_runs WHERE agent_id = 'calendar' AND kind = 'turn' ORDER BY id DESC LIMIT 1`).get() as {
-  ctx_original_tokens: number;
-  ctx_compressed_tokens: number;
-};
-assert(standalone.ctx_original_tokens > 1000 && standalone.ctx_compressed_tokens <= standalone.ctx_original_tokens && standalone.ctx_compressed_tokens <= RECENT_TOTAL_CHARS / 4 + 700, `the turn records what was avoided, within the window budget (${JSON.stringify(standalone)})`);
-// Every turn enters Aadi first, so Aadi's own fold of a long unfolded history (tool-less
-// summary calls, saved once) runs before its first call; the specialist's window is cut in code.
-const firstAgentCall = modelCalls.findIndex((params) => params.tools.length > 0);
-assert(firstAgentCall >= 0 && modelCalls.slice(firstAgentCall).every((params) => params.tools.length > 0) && modelCalls.length - callsBefore - firstAgentCall === 2,
-  `the specialist's window needed no model call of its own: Aadi's hand-off and Calendar's answer (${modelCalls.length - callsBefore} calls, ${firstAgentCall} of them Aadi's history fold)`);
+const standalone = calendarRun.context!;
+assert(standalone.originalTokens > 1000 && standalone.compressedTokens <= standalone.originalTokens && standalone.compressedTokens <= RECENT_TOTAL_CHARS / 4 + 700, `the turn records what was avoided, within the window budget (${JSON.stringify(standalone)})`);
+assert(modelCalls.length === 1 && modelCalls[0]!.tools.length > 0, `the specialist's window needed no model call of its own (${modelCalls.length} calls)`);
 saveMessage("user", "Find Hardik's latest email.");
 saveMessage("tool", '{"id":"18c92abcdef01234","from":"hardik@pinnacle.in","account":"work"} [work]', "search_emails");
 saveMessage("assistant", "Hardik asked for the renewal terms by Friday.");
 modelCalls.length = 0;
-script = [handOffTo("email")];
-await say("Draft a reply to that email saying Thursday works");
+await asSpecialist("email", "Draft a reply to that email saying Thursday works");
 const followCall = modelCalls.find((params) => params.route?.agentId === "email")!;
-assert(modelCalls.filter((params) => params.tools.length === 0).length <= 1, "Aadi's fold was saved: the next turn folds at most one new block, not the whole history again");
 const followText = JSON.stringify(followCall.messages) + JSON.stringify(followCall.system);
 assert(followCall.messages.length >= 2 && followText.includes("Hardik asked for the renewal terms"), "a follow-up gets the previous exchange");
 assert(!followText.includes("Earlier question 3 "), "but not the older conversation");

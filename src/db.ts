@@ -3829,6 +3829,11 @@ export function searchNotes(
     .all(pattern, pattern, pattern) as NoteRecord[];
 }
 
+/** Every note, newest first. */
+export function allNotes(): NoteRecord[] {
+  return db.prepare(`SELECT ${NOTE_COLUMNS} FROM notes ORDER BY created_at DESC, id DESC`).all() as NoteRecord[];
+}
+
 export type AttachmentAlertStatus = "pending" | "reviewed" | "ignored";
 
 export interface AttachmentAlertRecord {
@@ -4548,12 +4553,13 @@ export interface AccountRecord {
   next_step: string;
   next_step_due: string | null;
   waiting_on: WaitingOn;
-  last_activity_at: string | null;
   created_at: string;
 }
 
+// The table also has last_activity_at, which nothing reads or writes any more: when something last
+// happened with an account is read from mail, calendar and notes (account_activity.ts).
 const ACCOUNT_COLUMNS = `id, name, aliases, email_domains, relationship, via_partner_id,
-              people, stage, next_step, next_step_due, waiting_on, last_activity_at, created_at`;
+              people, stage, next_step, next_step_due, waiting_on, created_at`;
 
 export function createAccount(input: {
   name: string;
@@ -4600,7 +4606,7 @@ export function getAccounts(): AccountRecord[] {
     .prepare(
       `SELECT ${ACCOUNT_COLUMNS}
        FROM accounts
-       ORDER BY last_activity_at IS NULL DESC, last_activity_at ASC, name ASC`,
+       ORDER BY name ASC, id ASC`,
     )
     .all() as AccountRecord[];
 }
@@ -4653,27 +4659,6 @@ export function updateAccount(
     id,
   );
   return getAccount(id);
-}
-
-export function updateAccountActivity(
-  id: number,
-  lastActivityAt: string,
-): void {
-  const current = getAccount(id);
-  if (!current) {
-    return;
-  }
-  if (
-    current.last_activity_at &&
-    new Date(current.last_activity_at).getTime() >=
-      new Date(lastActivityAt).getTime()
-  ) {
-    return;
-  }
-  db.prepare(`UPDATE accounts SET last_activity_at = ? WHERE id = ?`).run(
-    lastActivityAt,
-    id,
-  );
 }
 
 export function removeAccount(id: number): boolean {

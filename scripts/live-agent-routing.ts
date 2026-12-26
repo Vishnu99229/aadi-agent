@@ -91,7 +91,7 @@ const PHRASES = [
   "Remind me to call the bank at 5pm tomorrow.",
   "Start a follow-up sequence for Rahul.",
   "What are my open tasks?",
-  "Check if Armaan replied about the meeting and book it if he confirmed a time",
+  "Ask the agents to check if Armaan replied about the meeting and book it if he confirmed a time",
   "ok thanks, that's all for now",
 ];
 
@@ -127,15 +127,8 @@ async function turn(phrase: string): Promise<Measured> {
     route: picked,
   });
   const value = picked.value;
-  const handedTo = picked.report?.handedOffTo;
   const route =
-    value?.kind === "specialist"
-      ? `aadi -> ${value.agentId} agent`
-      : handedTo
-        ? `aadi -> ${handedTo} agent -> handed back to Aadi`
-        : toolCalls.length > 0 && config.agentRouting === "full" && phrase.startsWith("Check if")
-          ? "aadi -> delegated"
-          : "aadi";
+    toolCalls.length > 0 && config.agentRouting === "full" && phrase.startsWith("Ask the agents") ? `${value?.kind} -> delegated` : "aadi";
   const ms = Date.now() - startedAt;
   const usage = usageSince(before);
   const sum = (pick: (row: UsageRow) => number) => usage.reduce((total, row) => total + pick(row), 0);

@@ -1,7 +1,9 @@
 import type { LlmTool } from "../llm.js";
-import { confirmAction } from "../receipt.js";
+import { confirmAction, toolOutcome } from "../receipt.js";
 import { quoted } from "../confirm_text.js";
 import { getTask, markTaskDone } from "../db.js";
+import { openSchedulesForTask, unauthorizedScheduleChange } from "../action_context.js";
+import type { ToolTurn } from "./index.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -20,7 +22,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   },
 };
 
-export function handler(input: unknown): string {
+export function handler(input: unknown, turn?: ToolTurn): string {
   const values = input as { id?: unknown };
   if (
     typeof values.id !== "number" ||
@@ -41,6 +43,10 @@ export function handler(input: unknown): string {
       status: "done",
       already_done: true,
     });
+  }
+  const unauthorized = unauthorizedScheduleChange(openSchedulesForTask(task.id), turn);
+  if (unauthorized) {
+    return toolOutcome("refused", `Not marked done: ${unauthorized}`);
   }
   if (!markTaskDone(task.id)) {
     throw new Error(`Task ${task.id} could not be completed.`);

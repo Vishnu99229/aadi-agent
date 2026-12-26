@@ -78,6 +78,14 @@ export const SENSITIVE_REFUSAL =
 export const OWN_MESSAGE_ONLY =
   "Not changed: memories are saved, changed or forgotten only from Vishnu's own typed or voice message.";
 
+/** His own typed or voice message: the chat turn itself, or an agent he asked for working on
+ *  it. The dispatcher sets both marks, never a caller. */
+export function onOwnMessage<T extends { confirmation?: unknown; ownTurn?: boolean; forOwner?: boolean }>(
+  turn: T,
+): turn is T & { confirmation: NonNullable<T["confirmation"]> } {
+  return (turn.ownTurn === true || turn.forOwner === true) && turn.confirmation !== undefined;
+}
+
 let telegram: Api | undefined;
 
 export function setMemoryTestHooks(hooks: { telegram?: Api }): void {

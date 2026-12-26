@@ -3,7 +3,7 @@
  *
  * 1. Gemini multi-turn function calling must echo thought_signature.
  * 2. A plain lookup stays on Aadi.
- * 3. A complex judgment, with no mention of delegation, is handed to two goals.
+ * 3. A complex judgment for which he asks for the agents is given to two goals.
  *
  *   npm run live:goal-delegation
  */
@@ -117,12 +117,12 @@ const phrases = [
   {
     name: "judgment",
     expectGoals: 2,
-    text: "I need two judgments before I talk to anyone. From the official A2A release list, decide whether the latest stable release is a breaking change a client would care about, and keep any prerelease out of that decision. Then decide whether a company we have never tracked, called Northwind, is worth a first conversation about that release, using the release decision. Don't email anyone and don't change the calendar.",
+    text: "Use your specialist agents for this: I need two judgments before I talk to anyone. From the official A2A release list, decide whether the latest stable release is a breaking change a client would care about, and keep any prerelease out of that decision. Then decide whether a company we have never tracked, called Northwind, is worth a first conversation about that release, using the release decision. Don't email anyone and don't change the calendar.",
   },
 ];
 assert(
-  !phrases.some((phrase) => /\b(?:delegate|delegation|goal|specialist|agents?)\b/i.test(phrase.text)),
-  "the prompts must not mention delegation",
+  phrases.every((phrase) => /specialist agents/.test(phrase.text) === phrase.expectGoals > 0),
+  "only the job that expects goals asks for the agents",
 );
 
 interface UsageRow {

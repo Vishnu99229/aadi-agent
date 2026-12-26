@@ -653,6 +653,7 @@ const met = await say("When did I last meet Rohan?", [
 assert(met.at(-1)!.text === "You last met Rohan Mehta of Orbit on 3 November.", `the Calendar Agent answers (${texts(met)})`);
 const resolvedFor = JSON.stringify(modelCalls[1]!.messages.at(-1));
 assert(/One match for .*Rohan Mehta <rohan@orbit\.in>, Orbit/.test(resolvedFor), `resolve_contact told it who Rohan is (${resolvedFor.slice(0, 200)})`);
+assert((db.prepare("SELECT COUNT(*) AS n FROM canonical_contacts").get() as { n: number }).n === 0, "and looking Rohan up saved no contact");
 
 const whoCalendar = await say("When did I last meet Hardik?", [{ tools: [{ name: "resolve_contact", input: { name: "Hardik" } }] }]);
 assert(whoCalendar.length === 1 && whoCalendar[0]!.text === HARDIK_QUESTION && !toolsRun.includes("list_events"), `the Calendar Agent asks too (${texts(whoCalendar)})`);
@@ -663,13 +664,14 @@ passed.push("reusable: resolve_contact is shared by the Email, Calendar and Sale
 
 // Through Aadi's own loop: a delegated goal that hits two Hardiks ends the whole turn on the question.
 forget();
-const viaAadi = await say("Find the latest email from Hardik and add a task to chase him", [
+const viaAadi = await say("Ask the email agent to find the latest email from Hardik, and add a task to chase him", [
   {
     tools: [
       {
         name: "delegate_tasks",
         input: {
           title: "Hardik's email",
+          owner_request: "Ask the email agent to find the latest email from Hardik",
           tasks: [{ key: "mail", agent: "email", capability: "goal", input: { goal: "Find the latest email from Hardik and summarise it" } }],
         },
       },

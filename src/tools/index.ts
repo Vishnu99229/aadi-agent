@@ -106,12 +106,25 @@ export interface ToolTurn {
   /** Set only by the agent loop on the model's own tool calls. The command-guarantee
    *  fallback, workflows and other code paths never set it. */
   modelCalled?: boolean;
+  /** Set only by dispatch: the call is made inside a job's step. A file read there is kept
+   *  only when the step asks for that. */
+  delegated?: boolean;
+  /** Set only by dispatch: one of Aadi's own agents, on his own live message. It stands in for
+   *  ownTurn where his message is what counts (memories, a build card), never for a send. */
+  forOwner?: boolean;
+  /** Set only by dispatch: he asked for nothing to be changed, so only reads run. */
+  noChanges?: boolean;
+  /** Set only by dispatch, inside a job's step: the scheduled emails, by id, he authorized the
+   *  job to change. Undefined on any other turn. */
+  scheduledChanges?: readonly number[];
   /** Telegram context for the current user message (react only). */
   ctx?: { react: (emoji: string) => Promise<unknown> };
 }
 
 export interface RegisteredTool {
   definition: Extract<LlmTool, { type: "function" }>;
+  /** How a job's step is offered it, when it works differently there (ToolTurn.delegated). */
+  taskDefinition?: Extract<LlmTool, { type: "function" }>;
   handler: (input: unknown, turn: ToolTurn) => string | Promise<string>;
 }
 
@@ -296,14 +309,8 @@ export const TOOL_ORDER = [
   "find_crm_leads",
   "request_lead_call",
   "lead_call_status",
-] as const;
-
-/**
- * Tools only a specialist's own loop is offered. They are not in TOOL_ORDER, so
- * Aadi's tool list and its cached prefix are unchanged: Aadi reaches them by
- * routing the turn to that specialist or delegating a goal to it.
- */
-export const SPECIALIST_ONLY_TOOLS = [
+  // Aadi's own code, once reached only through the Build Agent. prepare_build posts a card;
+  // nothing starts, merges or deploys without his tap.
   "get_build",
   "list_recent_builds",
   "get_build_checks",
@@ -353,7 +360,7 @@ function withRetryOfOption(name: string, tool: RegisteredTool): RegisteredTool {
 }
 
 export const tools: Record<string, RegisteredTool> = Object.fromEntries(
-  [...TOOL_ORDER, ...SPECIALIST_ONLY_TOOLS].map((name) => [
+  TOOL_ORDER.map((name) => [
     name,
     withRetryOfOption(name, withFreshOption(name, modules[name])),
   ]),

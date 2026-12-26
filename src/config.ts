@@ -421,11 +421,11 @@ export interface ModelCostRates {
 export type AgentRouting = "off" | "full";
 
 /**
- * Whether Aadi may hand chat work to the specialist agents. Every chat turn starts
- * with Aadi's own loop either way; nothing routes a turn by its wording.
- * off  = Aadi's own loop handles every turn (tools still run through their owners);
- * full = Aadi may also hand a whole turn to one specialist (hand_off_to_agent) or a
- *        multi-step job to the agents (delegate_tasks), from its own reading.
+ * Whether the specialist agents may be given chat work. Aadi's own loop handles every
+ * chat turn either way; nothing routes a turn by its wording.
+ * off  = never (tools still run through their owners);
+ * full = when he asks for the agents in his own message, Aadi may start a job for them
+ *        (delegate_tasks). Code checks the request is in that message.
  * The former "fast" value (direct answers by phrase) no longer exists and reads as off.
  */
 function readAgentRouting(): AgentRouting {

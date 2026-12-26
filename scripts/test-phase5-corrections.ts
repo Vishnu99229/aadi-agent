@@ -43,8 +43,8 @@ const emails = (header: string | undefined) => parseAddressList(header ?? "").ma
 const authored = (draftId: string) => (gmailDrafts.get(draftId)?.body ?? "").split("\n\n-- \n")[0]!;
 
 /**
- * One owner turn. The model makes the planned tool calls (handing the turn to Aadi first if
- * its agent lacks them), optionally repeats them once after seeing the results, then replies.
+ * One owner turn. The model makes the planned tool calls, optionally repeats them once after
+ * seeing the results, then replies.
  */
 async function turn(words: string, plan: Plan, options: { repeat?: boolean; forwarded?: boolean; replyTo?: number } = {}) {
   const results: string[] = [];
@@ -53,9 +53,6 @@ async function turn(words: string, plan: Plan, options: { repeat?: boolean; forw
   const step = (call: ModelCall): Step => {
     const planned = plan(call);
     if (typeof planned === "string") return { text: planned };
-    if (!planned.every((tool) => call.tools.includes(tool.name))) {
-      return { tools: [{ name: "escalate_to_aadi", input: { reason: `needs ${planned.map((tool) => tool.name).join(", ")}` } }] };
-    }
     rounds += 1;
     return { tools: planned };
   };
@@ -64,10 +61,6 @@ async function turn(words: string, plan: Plan, options: { repeat?: boolean; forw
     return step(call);
   });
   setAfterTools((out, call) => {
-    if (out.some((result) => result.startsWith("You are now Aadi"))) {
-      given = call;
-      return step(call);
-    }
     results.push(...out);
     return options.repeat && rounds === 1 ? step(call) : { text: out.join("\n") };
   });
@@ -128,11 +121,11 @@ console.log("- contract: the evidence fields and the edit mode the model is offe
   check(/needs no new_email_intent/.test(recreation.description ?? ""), "the recreation contract says it needs no new_email_intent");
   check(/sent \(status sent, not discarded\)/.test(props.new_email_intent?.description ?? "") && /Not for recreating a discarded draft/.test(props.new_email_intent?.description ?? ""),
     "new_email_intent is reserved for a recipient on the most recent sent email");
-  for (const file of ["prompts/system.md", "prompts/agents/_core.md"]) {
+  for (const file of ["prompts/system.md", "prompts/agents/email.md"]) {
     const prompt = readFileSync(file, "utf8");
     check(prompt.includes("recreate_discarded_draft with its draft_id and his whole current message, copied unchanged") &&
       prompt.includes("do not put names he did not type now into new_email_intent") && prompt.includes("a recreation needs no new_email_intent") &&
-      prompt.includes("or you are unsure he wants it now, ask him before writing anything"), `${file}: the shared recreation instruction names the right evidence and says to ask when unsure`);
+      /or you are unsure he wants it now, ask him(?: \(request_input\))? before writing anything/.test(prompt), `${file}: the shared recreation instruction names the right evidence and says to ask when unsure`);
   }
   const update = updateDraftDefinition.inputSchema.properties as Record<string, { type?: string; description?: string }>;
   check(update.body_edits?.type === "array" && /Everything outside those passages stays exactly as it is/.test(update.body_edits.description ?? ""),

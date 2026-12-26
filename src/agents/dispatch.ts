@@ -26,6 +26,7 @@ import {
 } from "../email_outcomes.js";
 import { assertTestSeam } from "../test_seam.js";
 import { tools as toolRegistry, type ToolTurn } from "../tools/index.js";
+import { readsOnce } from "../documents.js";
 import { authorize, type AuthGrant } from "./auth.js";
 import { toolOwnership } from "./registry.js";
 import {
@@ -35,6 +36,7 @@ import {
   openInlineWorkflow,
   type WorkflowOrigin,
 } from "./store.js";
+import { changesNothing, currentTaskRules, NO_CHANGES_MESSAGE, NO_RULES, withTaskRules } from "./task_scope.js";
 import { CORE_OWNER } from "./types.js";
 import { cacheBypassed, cacheGet, cachePut, invalidateOwner, isCacheable } from "./cache.js";
 import { contactQuestionAsked, contactQuestionMark } from "../contact_questions.js";
@@ -172,6 +174,32 @@ export function takeWorkflowToolRuns(workflowId: string): WorkflowToolRun[] {
   return runs;
 }
 
+/**
+ * What a job's agents already did, or are doing right now, by the same key as the per-turn
+ * guard: two agents of one job, or one that starts over after his answer, don't make the
+ * identical change twice. In memory, for the jobs of this process.
+ */
+interface JobWrites {
+  done: Map<string, { content: string; status: ToolStatus }>;
+  inflight: Map<string, Promise<ToolOutcome>>;
+}
+const jobWrites = new Map<string, JobWrites>();
+
+function jobWritesFor(ctx: TurnContext): JobWrites | undefined {
+  if (!ctx.workflowId || !ctx.parentTaskId) return undefined;
+  let writes = jobWrites.get(ctx.workflowId);
+  if (!writes) {
+    if (jobWrites.size >= MAX_TRACKED_WORKFLOWS) {
+      jobWrites.delete(jobWrites.keys().next().value!);
+    }
+    writes = { done: new Map(), inflight: new Map() };
+    jobWrites.set(ctx.workflowId, writes);
+  }
+  return writes;
+}
+
+const ALREADY_DONE_IN_JOB = "\n\nThis was already done in this job, so it was not done a second time.";
+
 export interface TurnContext {
   /** Whose loop is asking: Aadi, or a specialist by id. */
   actor: string;
@@ -190,6 +218,8 @@ export interface TurnContext {
   correlationId?: string;
   /** The call is already a recorded task of its own, so don't record it again. */
   skipRecord?: boolean;
+  /** He asked for no changes in this message: from here on the turn only reads. */
+  noChanges?: boolean;
   /** Results of writes already done this turn, so a repeated call can't do it twice. */
   doneWrites: Map<string, { content: string; status: ToolStatus }>;
   /** Every successful call this turn, so a provider fallback can be handed the same result. */
@@ -224,6 +254,12 @@ export function isOwnChatTurn(
     Number.isSafeInteger(confirmation.chatId) &&
     Number.isSafeInteger(confirmation.messageId)
   );
+}
+
+/** A job's step carried out on his own live message, by one of Aadi's own agents: for what
+ *  needs his message but not the chat turn itself (memories, a build card). */
+function isForOwner(ctx: TurnContext, confirmation: ToolTurn["confirmation"]): boolean {
+  return ctx.parentTaskId !== undefined && ctx.grant?.source === "owner_chat" && confirmation !== undefined;
 }
 
 export function newTurnContext(input: {
@@ -369,7 +405,7 @@ export async function dispatchTool(
       recordEmailRecovery(ctx.emailTurn, emailRecoveryUpdate);
     }
     const outcome: ToolOutcome = { content, status: "refused", isError: true, emailRecovery: recovery, executionId: operationId, emailRecoveryUpdate };
-    // On record, so the same operation allowed later (another agent's tool, after a hand-off) resolves it.
+    // On record, so the same operation allowed later (by Aadi, after a step was refused it) resolves it.
     recordExecution(ctx, toolExecution(operationId, call.name, key, input, outcome.status));
     noteWorkflowToolRun(ctx, { tool: call.name, ok: false, ...outcome });
     return outcome;
@@ -381,6 +417,13 @@ export async function dispatchTool(
   const ownership = toolOwnership(call.name);
   if (!tool || !ownership) {
     return { content: `Unknown tool: ${call.name}`, status: "refused", isError: true };
+  }
+  // He asked for no changes: on this turn, or for the job this call is made in, wherever inside
+  // it that is (its agent's loop, a fixed capability's step, or work one of its tools started).
+  if ((ctx.noChanges === true || currentTaskRules()?.noChanges === true) && !changesNothing(call.name, ownership.effect)) {
+    ctx.refused += 1;
+    console.log(`agent dispatch: refused agent=${ownership.owner} capability=${call.name} reason=no_changes`);
+    return deny(NO_CHANGES_MESSAGE, "not_authorized");
   }
   // Under another agent's request, only a tool that is itself open to other agents runs.
   const decision = authorize(ctx.grant, {
@@ -415,10 +458,17 @@ export async function dispatchTool(
     );
     return { content: prior.content, status: prior.status };
   }
+  const job = repeatable ? undefined : jobWritesFor(ctx);
+  const doneInJob = job?.done.get(key);
+  if (doneInJob) {
+    ctx.trace.push({ tool: call.name, owner: ownership.owner, ok: true, reused: true, ms: 0 });
+    console.log(`agent dispatch: duplicate skipped agent=${ownership.owner} capability=${call.name} scope=job`);
+    return { content: doneInJob.content + ALREADY_DONE_IN_JOB, status: doneInJob.status };
+  }
 
   // The same write started twice in one step (parallel calls): the second waits
   // for the first and gets its result instead of doing it again.
-  const running = ctx.inflight.get(key);
+  const running = ctx.inflight.get(key) ?? job?.inflight.get(key);
   if (running && (!repeatable || ctx.suppressRepeat)) {
     const first = await running;
     ctx.trace.push({ tool: call.name, owner: ownership.owner, ok: toolSucceeded(first.status), reused: true, ms: 0 });
@@ -428,10 +478,12 @@ export async function dispatchTool(
   const operationId = beginExecution();
   const execution = captureDiscard(operationId, () => runCall(call, input, key, repeatable, fresh, retryOf, operationId, ownership, turn, ctx));
   ctx.inflight.set(key, execution);
+  job?.inflight.set(key, execution);
   try {
     return await execution;
   } finally {
     ctx.inflight.delete(key);
+    job?.inflight.delete(key);
   }
 }
 
@@ -448,10 +500,18 @@ async function runCall(
   ctx: TurnContext,
 ): Promise<ToolOutcome> {
   const tool = toolRegistry[call.name]!;
+  // Whatever the caller said, these marks come from the turn context and the job's rules.
+  const rules = currentTaskRules();
+  const delegated = rules !== undefined;
+  const noChanges = ctx.noChanges === true || rules?.noChanges === true;
+  const marks = { delegated, noChanges, forOwner: isForOwner(ctx, turn.confirmation), scheduledChanges: rules?.scheduledChanges };
+  // A file read without keeping it leaves no document, no cached text and no excerpt in the
+  // call's record. A read that stores the file is a different result, so neither gets the other's.
+  const readOnce = ownership.keepsCopy === true && readsOnce(marks, input);
   // The shared cache, behind every check above: only a caller allowed this tool
   // under its own grant ever sees a cached result for it. Whether he wants the current
   // state rather than a cached copy is the model's reading, passed as `fresh`.
-  const cacheable = repeatable && isCacheable(call.name, input);
+  const cacheable = repeatable && !readOnce && isCacheable(call.name, input);
   const wantsFresh = fresh;
   if (cacheable && wantsFresh) {
     cacheBypassed(call.name, ctx.actor);
@@ -502,6 +562,8 @@ async function runCall(
   const tracksRecovery = hasEmailRecovery(call.name);
   const observation: EmailToolObservation = { writes: [], recoveryTool: tracksRecovery ? call.name : undefined };
   let stubbed = false;
+  /** One of the read's sources couldn't be read (noteIncompleteRead). */
+  let partial = false;
   // A test stand-in that throws is simulating a crash, not a tool error: it is
   // recorded like any failure and then thrown on, as it always was.
   let crash: { error: unknown } | undefined;
@@ -510,9 +572,8 @@ async function runCall(
   try {
     // The test seam stands in for the handler only: every check above still ran.
     let intercepted: string | undefined;
-    // Whatever the caller said, the own-turn mark comes from the turn context.
     checkExecution();
-    const handlerTurn: ToolTurn = { ...turn, ownTurn: isOwnChatTurn(ctx, turn.confirmation) };
+    const handlerTurn: ToolTurn = { ...turn, ...marks, ownTurn: isOwnChatTurn(ctx, turn.confirmation) };
     try {
       intercepted = toolInterceptor?.(call, handlerTurn);
       stubbed = intercepted !== undefined;
@@ -529,7 +590,7 @@ async function runCall(
       executionId: operationId, operation: call.name, resource: null, source: "tool",
       origin: turnConfirmation ? `telegram:${turnConfirmation.chatId}:${turnConfirmation.messageId}` : ctx.correlationId ?? currentCorrelation() ?? null,
     };
-    const { value: content, status, confirmation, confirmationResources, withdrawn } = intercepted !== undefined ? { value: intercepted, status: undefined, confirmation: undefined, confirmationResources: undefined, withdrawn: undefined } : await runToolCall(() =>
+    const { value: content, status, confirmation, confirmationResources, withdrawn, incomplete } = intercepted !== undefined ? { value: intercepted, status: undefined, confirmation: undefined, confirmationResources: undefined, withdrawn: undefined, incomplete: undefined } : await runToolCall(() =>
       withExecutionScope(execution, () => withEmailTurn(ctx.emailTurn, () =>
         observeEmailTool(observation, () => {
           if (!repeatable && ctx.emailTurn.uncertain) {
@@ -539,11 +600,15 @@ async function runCall(
             wrote = true;
             ctx.emailTurn.openWrites += 1;
           }
-          return tool.handler(input, handlerTurn);
+          // On a turn he limited to reading, work the tool starts is held to it as well.
+          return ctx.noChanges && !delegated
+            ? withTaskRules(() => ({ ...NO_RULES, noChanges: true }), () => tool.handler(input, handlerTurn))
+            : tool.handler(input, handlerTurn);
         }),
       )),
     );
     outcome = { content, status: status ?? legacyToolStatus(content) };
+    partial = incomplete === true;
     if (confirmation && outcome.status === "ok") {
       outcome.confirmation = confirmation;
       if (confirmationResources?.length) outcome.confirmationResources = confirmationResources;
@@ -639,12 +704,14 @@ async function runCall(
     ctx.doneCalls.set(key, { content: outcome.content, status: outcome.status });
     if (!repeatable) {
       ctx.doneWrites.set(key, { content: outcome.content, status: outcome.status });
+      jobWritesFor(ctx)?.done.set(key, { content: outcome.content, status: outcome.status });
       // Something changed: this agent's cached reads may no longer be true.
       invalidateOwner(ownership.owner);
     }
   }
   // A read that asked Vishnu "which one?" opened a question; its answer isn't a reusable result.
-  if (ok && cacheable && !contactQuestionAsked(askChat, askMark)) {
+  // Neither is one that couldn't read all its sources: the next call may.
+  if (ok && cacheable && !partial && !contactQuestionAsked(askChat, askMark)) {
     try {
       cachePut(call.name, input, outcome.content, ctx.actor);
     } catch (error) {
@@ -658,7 +725,7 @@ async function runCall(
     try {
       endInlineTask(taskId, {
         state: outcome.isError ? "failed" : "completed",
-        preview: outcome.content.slice(0, PREVIEW_CHARS),
+        preview: readOnce ? "Read once, not kept." : outcome.content.slice(0, PREVIEW_CHARS),
         ...(outcome.isError
           ? {
               error: {

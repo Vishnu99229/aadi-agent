@@ -17,9 +17,10 @@ export const knowledgeAgent: SpecialistDefinition = {
   tools: [
     { name: "read_document", effect: "read", retry: "safe" },
     { name: "list_documents", effect: "read", retry: "safe" },
-    { name: "read_attachment", effect: "read", retry: "safe" },
+    // These two save the file among his documents when Aadi runs them; a job's step does so only when asked to.
+    { name: "read_attachment", effect: "read", retry: "safe", keepsCopy: true },
     { name: "list_attachments", effect: "read", retry: "safe" },
-    { name: "read_drive_file", effect: "read", retry: "safe" },
+    { name: "read_drive_file", effect: "read", retry: "safe", keepsCopy: true },
     { name: "search_drive", effect: "read", retry: "safe" },
     { name: "read_sheet", effect: "read", retry: "safe" },
     { name: "search_qa_bank", effect: "read", retry: "safe" },

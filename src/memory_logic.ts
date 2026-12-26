@@ -127,9 +127,11 @@ export interface CaptureTurn {
   ownMessage: boolean;
   /** A memory write tool ran on this turn. */
   memoryWriteRan: boolean;
+  /** He asked for nothing to be changed on this turn. */
+  noChanges?: boolean;
 }
 
-export type CaptureSkip = "not_own_message" | "empty" | "memory_write_ran";
+export type CaptureSkip = "not_own_message" | "empty" | "no_changes" | "memory_write_ran";
 
 /** Why auto-capture leaves a message alone, from structure only: whose message it
  *  is, whether it has any text, and what already ran. Nothing here reads the words, and
@@ -141,6 +143,9 @@ export function autoCaptureSkip(text: string, turn: CaptureTurn): CaptureSkip | 
   }
   if (!text.trim()) {
     return "empty";
+  }
+  if (turn.noChanges) {
+    return "no_changes";
   }
   if (turn.memoryWriteRan) {
     return "memory_write_ran";

@@ -1430,6 +1430,7 @@ async function handleUserText(
   void captureFromUserMessage(userText, {
     ownMessage: confirmation !== undefined,
     memoryWriteRan: ranMemoryWrite(routed.report?.tools ?? []),
+    noChanges: routed.report?.noChanges === true,
   }).catch((error: unknown) => {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`Memory capture failed (${errorType}).`);

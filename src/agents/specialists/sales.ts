@@ -1,7 +1,5 @@
 import type { SpecialistDefinition } from "../specialist.js";
 
-const DAY_MS = 86_400_000;
-
 /**
  * The Sales Agent: the Epicode deal records. It decides which accounts need
  * attention. It never sends email: follow-ups go to the Email Agent.
@@ -39,7 +37,7 @@ export const salesAgent: SpecialistDefinition = {
   capabilities: [
     {
       name: "pipeline",
-      description: "Every tracked account on one line each: stage, next step and who is waiting on whom.",
+      description: "Every tracked account on one line each, most stale first: stage, who is waiting on whom, next step, when something last happened with it and the next meeting.",
       kind: "workflow",
       effect: "read",
       retry: "safe",
@@ -48,13 +46,13 @@ export const salesAgent: SpecialistDefinition = {
       examples: ["Show my accounts.", "How does the pipeline look?"],
       handler: async () => {
         const { formatAccountsList } = await import("../../accounts.js");
-        return { text: formatAccountsList() };
+        return { text: await formatAccountsList() };
       },
     },
     {
       name: "accounts_needing_followup",
       description:
-        "The accounts where Epicode is waiting on the other side and nothing has happened for a while. Returns each account's name, stage and days of silence.",
+        "A plain check, without judgment: of the accounts where Epicode is waiting on the other side, which had no work mail, meeting or note for a while, as things are now. Returns each one's stage, next step, days of silence and next meeting, and apart from them the recently active ones and the ones that couldn't be checked. When who deserves a follow-up has to be weighed, give this agent a goal instead: it looks into the accounts and says why.",
       kind: "workflow",
       effect: "read",
       retry: "safe",
@@ -62,7 +60,7 @@ export const salesAgent: SpecialistDefinition = {
       inputSchema: {
         type: "object",
         properties: {
-          quiet_days: { type: "integer", description: "Days without activity that count as quiet. Defaults to 5." },
+          quiet_days: { type: "integer", description: "Days without activity that count as quiet for this request. 5 when he doesn't say and nothing suggests another." },
         },
         additionalProperties: false,
       },
@@ -73,31 +71,55 @@ export const salesAgent: SpecialistDefinition = {
       },
       handler: async (input) => {
         const { decodedAccounts } = await import("../../accounts.js");
+        const { accountActivity } = await import("../../account_activity.js");
+        const { accountSilence, activityLabel } = await import("../../account_logic.js");
         const { accountIsIgnored } = await import("../../ignore.js");
         const quietDays = typeof input.quiet_days === "number" && input.quiet_days > 0 ? input.quiet_days : 5;
+        const waiting = decodedAccounts().filter((account) => account.waiting_on === "them" && !accountIsIgnored(account));
+        if (waiting.length === 0) {
+          return { text: "No account is waiting on a reply.", output: { accounts: [] } };
+        }
+        // Read now, from his mail, calendar and notes: nothing saved says when they were last in touch.
+        const activity = await accountActivity(waiting);
         const now = Date.now();
-        const quiet = decodedAccounts()
-          .filter((account) => account.waiting_on === "them" && !accountIsIgnored(account))
-          .map((account) => {
-            const last = account.last_activity_at ? Date.parse(account.last_activity_at) : Number.NaN;
-            const silentDays = Number.isNaN(last) ? undefined : Math.floor((now - last) / DAY_MS);
-            return { name: account.name, stage: account.stage, next_step: account.next_step, silent_days: silentDays };
-          })
-          .filter((account) => account.silent_days === undefined || account.silent_days >= quietDays)
-          .sort((left, right) => (right.silent_days ?? 9999) - (left.silent_days ?? 9999));
+        const checked = waiting.map((account) => {
+          const found = activity.get(account.id)!;
+          const silence = accountSilence(found, quietDays, now);
+          const meeting = found.upcoming[0];
+          return {
+            state: silence.state,
+            days: "days" in silence ? silence.days : Number.MAX_VALUE,
+            facts: {
+              name: account.name,
+              stage: account.stage,
+              next_step: account.next_step,
+              ...(account.next_step_due ? { next_step_due: account.next_step_due } : {}),
+              ...(silence.state === "quiet" ? { silent_days: silence.days } : {}),
+              last_activity: activityLabel({ ...found, upcoming: [] }),
+              ...(meeting ? { next_meeting: `${meeting.date} (${meeting.text})` } : {}),
+            },
+          };
+        });
+        checked.sort((left, right) => right.days - left.days);
+        const inState = (...states: string[]) => checked.filter((item) => states.includes(item.state)).map((item) => item.facts);
+        // Every waiting account is in one of these. A meeting ahead is a fact about it, not a
+        // reason to leave it out; only silence that couldn't be established is kept apart.
+        const quiet = inState("quiet", "none");
+        const active = inState("active");
+        const unchecked = inState("unknown");
+        const line = (account: (typeof quiet)[number], what: string): string =>
+          `${account.name} (${account.stage || "no stage"}): ${[what, account.last_activity, account.next_meeting ? `next meeting ${account.next_meeting}` : ""].filter(Boolean).join(", ")}`;
         return {
-          text:
-            quiet.length === 0
-              ? "No account is waiting on a reply."
-              : quiet
-                  .map(
-                    (account) =>
-                      `${account.name} (${account.stage || "no stage"}): ${
-                        account.silent_days === undefined ? "no activity on record" : `quiet ${account.silent_days} days`
-                      }`,
-                  )
-                  .join("\n"),
-          output: { accounts: quiet },
+          text: [
+            ...quiet.map((account) => line(account, account.silent_days === undefined ? "" : `quiet ${account.silent_days} days`)),
+            ...active.map((account) => line(account, `active in the last ${quietDays} days`)),
+            ...unchecked.map((account) => line(account, "can't tell whether it is quiet")),
+          ].join("\n"),
+          output: {
+            accounts: quiet,
+            ...(active.length > 0 ? { recently_active: active } : {}),
+            ...(unchecked.length > 0 ? { unchecked } : {}),
+          },
         };
       },
     },

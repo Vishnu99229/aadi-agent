@@ -3,10 +3,12 @@ import { randomUUID } from "node:crypto";
 import {
   draftChange,
   lockedScheduleForDraft,
+  openSchedulesForDraft,
   scheduleSyncNotice,
   syncBoundSchedules,
   syncDraftRecipient,
   tooLateText,
+  unauthorizedScheduleChange,
   type ScheduleSync,
 } from "../action_context.js";
 import { DRAFT_REPLACED, queueDraftApproval } from "../approvals.js";
@@ -121,8 +123,10 @@ function safeHeader(value: string): string {
   return value.replace(/[\r\n]+/g, " ").trim();
 }
 
-function unavailableDraft(draftId: string, account: GoogleAccountId): string | undefined {
+function unavailableDraft(draftId: string, account: GoogleAccountId, turn: ToolTurn | undefined): string | undefined {
   const linked = { account, draftId };
+  const unauthorized = unauthorizedScheduleChange(openSchedulesForDraft(draftId, account), turn);
+  if (unauthorized) return noteEmailFailure(new EmailOperationError(`Not changed: ${unauthorized}`, "not_authorized", linked));
   const locked = lockedScheduleForDraft(draftId, account);
   const closed = recordedClosedEmail(linked);
   if (locked) return noteEmailFailure(new EmailOperationError(tooLateText(locked),
@@ -209,7 +213,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   // The email this draft was scheduled as may already be going out, or gone. Its history
   // stays as sent: say so before reading or changing the draft.
   if (hintedAccount) {
-    const unavailable = unavailableDraft(draftId, hintedAccount);
+    const unavailable = unavailableDraft(draftId, hintedAccount, turn);
     if (unavailable) return unavailable;
   }
   const { account, draft: existing } = await emailProviderRead(
@@ -220,7 +224,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
       throw error;
     }), "I couldn't read the Gmail draft. No edit was attempted.", { draftId, account: hintedAccount },
   );
-  const unavailable = unavailableDraft(draftId, account.id);
+  const unavailable = unavailableDraft(draftId, account.id, turn);
   if (unavailable) return unavailable;
   const gmail = gmailClient(account);
   const message = existing.message;
@@ -313,7 +317,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     current.signed ? await emailProviderRead(() => signatureHtmlFor(account),
       "I couldn't read the mailbox signature. No edit was attempted.", { draftId, account: account.id, recipient: to }) : "",
   );
-  const beforeWrite = unavailableDraft(draftId, account.id);
+  const beforeWrite = unavailableDraft(draftId, account.id, turn);
   if (beforeWrite) return beforeWrite;
   const writeThreadId = leavesThread ? null : threadId;
   noteEmailTarget("update_draft", {

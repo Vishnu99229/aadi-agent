@@ -7,6 +7,7 @@ import {
   RestTransportFactory,
   type Client,
 } from "@a2a-js/sdk/client";
+import { redactAllSecrets } from "../../chat_history.js";
 import { config, type RemoteAgentConfig } from "../../config.js";
 import { authorize } from "../auth.js";
 import type { AgentHandle, ExecutionEnv, ReconcileVerdict } from "../handle.js";
@@ -36,7 +37,8 @@ import { chooseTransport, pollDelayMs, type TransportChoice } from "./transport.
  * instruction, and the grant for the turn never leaves this process.
  *
  * What it is sent: a small structured task (goal, constraints, relevant input,
- * expected output, correlation id, deadline), never the Telegram conversation.
+ * expected output, correlation id, deadline), only what Aadi wrote for it on his request.
+ * Never the Telegram conversation, his message, his memories, or what another agent found.
  *
  * After a lost connection it never sends the request again: it resubscribes to
  * the task when the agent streams, waits for a push when one was arranged, and
@@ -136,13 +138,50 @@ export interface TaskEnvelope {
   deadline?: string;
 }
 
+/** Text on its way out: one-time codes, passwords, keys and account numbers are taken out. A
+ *  phone number written with its + stays, since it can look like one of those. */
+function outgoing(text: string): string {
+  return text
+    .split(/(\+\d[\d ()-]{7,16}\d)/)
+    .map((part, index) => (index % 2 === 1 ? part : redactAllSecrets(part)))
+    .join("");
+}
+
 function shortValue(value: unknown): unknown {
   if (typeof value === "string") {
-    return value.slice(0, MAX_FIELD_CHARS);
+    return outgoing(value).slice(0, MAX_FIELD_CHARS);
   }
-  const text = JSON.stringify(value) ?? "";
-  return text.length <= MAX_FIELD_CHARS ? value : text.slice(0, MAX_FIELD_CHARS);
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  const text = outgoing(JSON.stringify(value) ?? "");
+  if (text.length > MAX_FIELD_CHARS) {
+    return text.slice(0, MAX_FIELD_CHARS);
+  }
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return text;
+  }
 }
+
+/** Every limit reaches the agent, whichever way it was written: a list, one line, or fields. */
+function constraintLines(constraints: unknown): string[] {
+  const lines = Array.isArray(constraints)
+    ? constraints.map(String)
+    : typeof constraints === "string"
+      ? [constraints]
+      : constraints && typeof constraints === "object"
+        ? Object.entries(constraints).map(([key, value]) => `${key}: ${typeof value === "string" ? value : JSON.stringify(value)}`)
+        : [];
+  return lines.filter((line) => line.trim()).map(outgoing);
+}
+
+/** What Aadi writes for its own agents or for its own checks: never part of what leaves. */
+const OWN_FIELDS: ReadonlySet<string> = new Set([
+  "refs", "complexity", "reason", "objective", "background", "owner_request", "remote_request",
+  "no_changes", "scheduled_changes", "depends_on",
+]);
 
 /**
  * The structured task an agent is sent. Only the task's own input goes in:
@@ -151,17 +190,17 @@ function shortValue(value: unknown): unknown {
 export function buildEnvelope(request: DelegationRequest): TaskEnvelope {
   const { text, goal, constraints, expected_output: expected, long_running: _long, ...rest } = request.input;
   const relevant: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(rest).slice(0, 20)) {
+  for (const [key, value] of Object.entries(rest).filter(([name]) => !OWN_FIELDS.has(name)).slice(0, 20)) {
     relevant[key] = shortValue(value);
   }
   return {
-    goal: String(goal ?? text ?? "").slice(0, 8_000),
-    constraints: (Array.isArray(constraints) ? constraints : typeof constraints === "string" ? [constraints] : [])
-      .map((item) => String(item).slice(0, 300))
-      .slice(0, 10),
+    goal: outgoing(String(goal ?? text ?? "")).slice(0, 8_000),
+    constraints: constraintLines(constraints),
     relevant_input: relevant,
     expected_output:
-      typeof expected === "string" && expected.trim() ? expected.slice(0, 500) : "A short answer in text, with structured data where it helps.",
+      typeof expected === "string" && expected.trim()
+        ? outgoing(expected).slice(0, MAX_FIELD_CHARS)
+        : "A short answer in text, with structured data where it helps.",
     correlation_id: request.correlationId,
     ...(request.deadline ? { deadline: request.deadline } : {}),
   };
@@ -383,7 +422,7 @@ export class RemoteA2AAgent implements AgentHandle {
     const message = newMessage({
       role: "user",
       parts: remoteTaskId
-        ? [textPart(followUpText.slice(0, 8_000))]
+        ? [textPart(outgoing(followUpText).slice(0, 8_000))]
         : [textPart(envelope.goal), dataPart({ skill: request.capability, input: envelope.relevant_input, task: envelope })],
       taskId: remoteTaskId,
       contextId: remoteTaskId ? env.checkpoint.get<string>(REMOTE_CONTEXT) : undefined,

@@ -1,8 +1,8 @@
 # Aadi's agents
 
 Aadi is one process with one user-facing assistant and six specialist agents.
-Aadi reads Vishnu's message, decides who handles it, holds his approval, and
-writes the reply. Each specialist owns one domain: its tools, its prompt and its
+Aadi reads Vishnu's message, does the work with its own tools, holds his approval,
+and writes the reply. The specialists work only when he asks for them. Each owns one domain: its tools, its prompt and its
 coded workflows. Every agent, Aadi included, thinks with its own configured
 model, which is a setting of the agent and not its identity. Agents talk
 through one typed task interface, in-process today and over A2A (Agent2Agent
@@ -10,22 +10,18 @@ through one typed task interface, in-process today and over A2A (Agent2Agent
 
 ```
 Vishnu -> Aadi orchestrator
-       -> code answers it when it can (no model)
-       -> otherwise the specialist that owns it, or Aadi's plan of goals
-       -> that agent's own model (primary, then fallback)
-       -> that agent's own tools and workflows
-       -> result back to Aadi -> Aadi's reply
+       -> Aadi's own model and tools -> Aadi's reply
+       -> only when he asks for the agents: Aadi's plan of steps for them
+          -> each agent's own model (primary, then fallback), prompt and tools, working on its own
+          -> results back to Aadi -> Aadi's reply
 ```
 
 ```mermaid
 flowchart TD
   V[Vishnu on Telegram] --> B[bot.ts: owner lock, commands, cards]
   B --> O[Aadi orchestrator<br/>src/agents/orchestrator.ts]
-  O -->|1. direct answer, no model| R[Registry<br/>agents, capabilities, tool owners]
-  O -->|2. one-domain turn| S1[that specialist's model loop]
-  O -->|3. everything else| A[Aadi's model loop<br/>delegate_tasks / continue_task / cancel_task]
-  A --> E[Workflow engine<br/>src/agents/engine.ts]
-  S1 --> D
+  O --> A[Aadi's model loop, every turn]
+  A -->|he asked for the agents: delegate_tasks| E[Workflow engine<br/>src/agents/engine.ts]
   A --> D[Dispatcher<br/>allowlist, owner, authorization, duplicate guard, record]
   E --> H{AgentHandle}
   H --> L[Local specialists<br/>email, calendar, sales, knowledge, operations, build]
@@ -51,7 +47,7 @@ The tool code in `src/tools/` did not move; ownership is declared in
 | Sales | account_status, list_accounts, add_account, update_account, remove_account, list_sales_facts, add_sales_fact, remove_sales_fact, find_crm_leads (only with CRM_LEADS_ENABLED), request_lead_call and lead_call_status (only with VOICE_CALLS_ENABLED as well) | pipeline, accounts_needing_followup |
 | Knowledge | read_document, list_documents, read_attachment, list_attachments, read_drive_file, search_drive, read_sheet, search_qa_bank, learn_qa_bank, web_search, latest_release, search_memories, list_memories, remember, update_memory, forget_memory, search_history, search_notes | extract_bill |
 | Operations | list_tasks, add_task, complete_task, delete_task, list_reminders, set_reminder, cancel_reminder, list_dates, list_upcoming_dates, add_date, remove_date, list_bills, mark_bill_paid, ignore_bill | track_bill_with_reminder |
-| Build | get_build, list_recent_builds, get_build_checks, get_repo_state, prepare_build (offered only to the Build Agent's loop) | request_build, list_builds, build_status |
+| Build | get_build, list_recent_builds, get_build_checks, get_repo_state, prepare_build (Aadi has them too, like every other tool) | request_build, list_builds, build_status |
 
 Each agent publishes three kinds of capability:
 
@@ -90,8 +86,6 @@ this agent reason with now", and every reasoning path asks it:
 | Path | Model |
 | --- | --- |
 | Aadi's own turn, a forwarded message | Aadi's |
-| A one-domain turn on a specialist's loop | that specialist's |
-| A specialist that hands the turn back (`escalate_to_aadi`) | Aadi's from that step |
 | A delegated goal, its resume after a question, a goal after its dependencies | that specialist's |
 | A direct answer, a coded workflow, a tool run as a task | none: no model is called |
 
@@ -156,8 +150,8 @@ work for a fast, correct answer. Deterministic code goes first wherever it can
 do the job reliably.
 
 **Typed messages** (`src/agents/protocol.ts`). The engine hands each agent an
-`AgentMessage` object: goal, references, constraints, compact dependency
-results, expected output, priority, deadline and an authorization *reference*.
+`AgentMessage` object: goal, references, constraints, the results of earlier
+steps, expected output, priority, deadline and an authorization *reference*.
 Inside the process it is never serialized to travel; its JSON size is only
 measured. Results come back as `AgentResult`: status, summary, data,
 confidence, references, suggested next steps. A goal loop can end with
@@ -176,14 +170,13 @@ workflow the engine passes a finished step's result straight to the steps that
 depend on it, with no Aadi model call in between, and runs independent steps
 side by side.
 
-**Context compression** (`src/agents/context.ts`), all in code, no model call:
+**Context** (`src/agents/context.ts`, `src/agents/job_brief.ts`), all in code, no model call:
 
-- a delegated goal gets its typed message, with earlier steps as summary,
-  data and references instead of their raw text and tool traces;
-- a specialist's own turn gets no chat history for a request that stands on
-  its own, and only the previous exchange (clipped, earlier tool output turned
-  into references) when the request plainly follows on from it; plus the
-  sentences of the running summary that share a word with the request;
+- a goal of a job he asked for gets what "What each agent is told" lists below, the
+  same shared part for every agent of the job, read once;
+- earlier steps reach the next agent whole: conclusions, data, references and next
+  steps, without tool traces. Only a raw tool result over 24,000 characters is cut,
+  and it says how much is missing;
 - Aadi keeps its full window.
 
 Original and compressed context tokens, and the time spent compressing, are
@@ -200,8 +193,9 @@ normalized arguments, result, times, freshness class, source references and
 the agent that made them. The cache sits behind the dispatcher's allowlist and
 authorization, so a caller only sees results for tools it may call. Writes are
 never cached, a successful write clears that agent's changeable reads (mail,
-calendar, accounts, contacts), a read that opened a "which one?" question is
-not kept, and a tool call can pass `fresh: true`. Words like "again", "now" or
+calendar, accounts, contacts), a read that opened a "which one?" question or
+couldn't reach one of its sources is not kept, and a tool call can pass
+`fresh: true`. Words like "again", "now" or
 "latest" in Vishnu's message skip the cache for mail, calendar, accounts,
 contacts and builds.
 
@@ -240,6 +234,30 @@ button, or the same request again within three minutes are tied to the
 previous turn's agent, model, route and tools. Ordinary follow-ups ("and
 also…", "no thanks") are not counted.
 
+## Account activity
+
+When something last happened with an account is read each time from his work mail,
+his work calendar and his meeting notes (`src/account_activity.ts`). It is used by
+`account_status`, `list_accounts`, the accounts panel and `accounts_needing_followup`.
+Nothing is saved, so no job has to refresh it and no model call is made. The old
+`accounts.last_activity_at` column stays in the table but nothing uses it.
+
+- `account_status` covers the timeframe the caller gives (`since`, `until`), chosen from the
+  request: every thread, meeting and note in it, and the last one before it when it holds
+  none. Without one it covers the whole history. The lists look for the last thing that
+  happened, however long ago.
+- There is no limit on accounts, emails opened, pages or how far back or ahead it looks, and
+  no time limit of its own. Each Google request has its own timeout, at most eight run at once,
+  and the turn or job it runs in still has its limits.
+- Mail counts in either direction, drafts don't. A meeting counts once it has started,
+  when someone from outside his team is on it and he didn't decline. Repeating events are
+  read as one event, then by occurrence only for the accounts they are with.
+- A source that couldn't be read to the end is named ("work email not fully checked"), and what
+  was read is kept. Something recent still shows the account is active. Otherwise it is "can't
+  tell", never quiet, and `prepare_followups` is not given it.
+- A meeting ahead is reported with the account and never leaves it out. The Sales Agent weighs
+  it with the rest when it is given a goal; `accounts_needing_followup` is a plain check.
+
 ## Build Agent
 
 The Build Agent has its own goal loop, prompt and model. It reads builds
@@ -249,22 +267,72 @@ title, summary, annotations and failed steps), and the repository
 protected areas it touches). With these it explains failures (code, test or
 CI), judges whether a build looks ready, and names affected components and
 risks. `prepare_build` writes a Cursor request and shows the Start / Cancel
-card; it refuses unless Vishnu's own words ask for a change, so a review never
-prepares one. Nothing in the agent starts, merges, deploys, reverts or
+card; it runs only on Vishnu's own message, in Aadi's turn or in a job he asked for. Nothing in the agent starts, merges, deploys, reverts or
 discards: Start and Deploy stay Vishnu's taps in `src/builds.ts`. `/build`, the
 build callbacks and the "show my latest build" fast path are unchanged.
 
 ## How a message is routed
 
-`pickRoute` uses registry data only. No model call decides the route.
+Every chat turn is Aadi's own loop, with every tool. Nothing in code sorts a message
+by its words, and a complex request is not a reason to involve the agents.
 
-1. **Direct answer.** The text matches a capability's `triggers` ("What's my next meeting?", "Show my scheduled emails.", "Show my latest Cursor build."). Code runs it. No model call.
-2. **One domain.** The text matches exactly one agent's routing patterns. That agent's loop runs the turn with its own tools and prompt. If it needs anything else it calls `escalate_to_aadi`, and the same turn continues with Aadi's full prompt and tools.
-3. **Everything else** goes to Aadi's loop, which can call `delegate_tasks` with a small plan: tasks, each naming an agent and capability, with `depends_on` between them.
+`delegate_tasks` starts a job for one or more specialists only when Vishnu asks for them:
 
-`AGENT_ROUTING` sets how much of this is on: `full` (default), `fast` (direct
-answers only), `off` (Aadi's loop takes every turn). Tools run through their
-owner in every mode.
+- **Whether he asked** is the model's reading of his message, in any language.
+- **`owner_request`** carries the words in which he asked. Code (`src/agents/owner_request.ts`)
+  checks that they are in the message he just sent and starts nothing otherwise. It looks
+  for no particular word and doesn't judge what the passage means.
+- **How the work is done** is the agent's to decide. It has all its tools and may prepare and
+  change what its task needs, in its own domain. Aadi describes the outcome, not the steps.
+
+**What each agent is told.** Its goal, the limits he set and what a good answer contains; why Aadi
+hands it over (`reason`), what he wants out of it (`objective`), what Aadi already knows
+(`background`), and what the other steps do; his complete message, with the message he replied to;
+the recent conversation (up to 30 messages and about 16,000 characters), the summary of what came
+before it and what ran in it; the memories that bear on his message; and what is open now (drafts,
+approvals, the meeting or email being worked on). The brief is stored with the task. The
+conversation, memories and current state are read again for each run, so nothing he had forgotten
+in between comes back, and a goal that goes on after his answer also sees what was said since.
+
+**What still needs him.** The checks that apply to Aadi's own calls apply to an agent's:
+
+- An email or follow-up sequence an agent prepares leaves a Send, Confirm or Start card. Confirming
+  a draft in the chat, changing or resuming a sequence, lead calls and offering meeting slots work
+  only in his own chat turn with Aadi.
+- `prepare_build` shows its Start card, and the memory tools keep all their rules. An agent can use
+  them only while his own message is live (`forOwner`), so not after a restart.
+- **A scheduled email goes out without another tap.** An agent can change, move or cancel one only
+  with his authorization for that exact email: `scheduled_changes` on `delegate_tasks` or
+  `continue_task`, its number and his words, which code checks are in his current message. That
+  covers every way to do it: `edit_scheduled_email`, `cancel_scheduled_send`, `update_draft` or
+  `discard_pending_draft` on the draft it was scheduled from, and closing its task. Without it the
+  call is refused before anything is touched, and the agent can ask him.
+
+**When he asks for no changes** (`no_changes`, `src/agents/task_scope.ts`), the whole job only reads:
+
+- The rule is stored with every step, in the same transaction, and read from there on each check:
+  the first run, a retry, the run after his answer, and recovery after a restart. An agent can't
+  write that record. One that can't be read counts as "no changes".
+- The dispatcher refuses every tool that isn't a read, whichever loop or capability made the call,
+  and work started from inside a step is under the same rule. A step that can't be kept to reading
+  (a fixed capability that writes, a remote agent) is not planned, and would not start.
+- `"everything"` holds Aadi's own turn to reading as well, from the calls made together with that
+  one on, and nothing is auto-saved to memory from the message. `"agents"` is for a message that
+  also asks Aadi itself for a change. The rule can be added to a waiting job, never taken off.
+
+**Duplicates.** The identical change is made once per job: a second agent, or a goal that starts
+over after his answer, gets the first result with a note. In memory, so for this process only.
+
+**Files.** In a job `read_attachment` and `read_drive_file` return the text and keep nothing, unless
+the agent passes `keep` because the task needs the file saved. Under `no_changes` nothing is kept.
+
+**Remote agents** get only the goal, constraints, input and expected output Aadi writes for them,
+and only when his message asks for that agent (`remote_request`, checked like `owner_request`). His
+message, the conversation, memories, records and other agents' results are never attached, and
+one-time codes, passwords, keys and account numbers are taken out of what is sent.
+
+`AGENT_ROUTING` is `full` (default) or `off` (the agents are never given chat work). Tools
+run through their owner either way.
 
 Settings said in plain words ("Turn voice replies off.") are handled in
 `bot.ts` before routing (`src/settings_logic.ts`).
@@ -446,7 +514,7 @@ chosen today.
 - At boot, and every minute until it succeeds, Aadi fetches the agent card from that URL, keeps only HTTP+JSON interfaces on the same origin, and registers each skill as a capability. Redirects are refused. The token is sent to that origin only.
 - Nothing in a card is trusted: skill text is capped and only shown to the model as a description, and every remote skill counts as acting outside Aadi, so it needs Vishnu's own turn.
 - A delegated task becomes an A2A task. The remote `taskId` is stored on the local task and the conversation's `contextId` is reused, so a follow-up goes to the same remote task. Streaming is used when the card offers it, otherwise a blocking send.
-- A task is sent as a small structured message: a text part with the goal and a data part `{ skill, input, task: { goal, constraints, relevant_input, expected_output, correlation_id, deadline } }`. No grant, token or chat history.
+- A task is sent as a small structured message: a text part with the goal and a data part `{ skill, input, task: { goal, constraints, relevant_input, expected_output, correlation_id, deadline } }`. No grant, token or chat history, and nothing another agent found.
 - After a lost stream or a restart Aadi never sends the request again: it resubscribes to the task when the agent streams, waits for a push when one was arranged, and otherwise reads the status with backoff. If the request may or may not have arrived, the task ends as `uncertain_outcome`.
 - What the agent says back is framed as information. It can't authorize anything: every send, booking, deletion or deploy still needs Vishnu's own turn and the gates in `src/security/`.
 
@@ -515,8 +583,8 @@ delegation, each agent's model and the A2A endpoint's state.
 
 **In this process**
 
-1. Create `src/agents/specialists/<id>.ts` exporting a `SpecialistDefinition`: `id`, `name`, `description`, `promptFile`, `tools` (each with `effect` and `retry`), `capabilities` (coded workflows with an input schema and a `run`), and `routing` patterns.
-2. Add `prompts/agents/<id>.md` with what only this agent needs to know.
+1. Create `src/agents/specialists/<id>.ts` exporting a `SpecialistDefinition`: `id`, `name`, `description`, `promptFile`, `tools` (each with `effect` and `retry`), and `capabilities` (coded workflows with an input schema and a handler).
+2. Add `prompts/agents/<id>.md` with what only this agent needs to know. Name only tools it has.
 3. Add the definition to `SPECIALISTS` in `src/agents/index.ts`.
 
 That is all. The orchestrator, engine and dispatcher have no per-agent code:
@@ -535,7 +603,7 @@ Its skills then appear to Aadi as `<id>` capabilities marked (remote).
 | Command | What it proves |
 | --- | --- |
 | `npm run test:agent-engine` | dependencies, bounded parallel runs, retries, lost acknowledgment, reconcile, idempotency, claims, cancel, deadlines, authorization, multi-turn, recovery after `kill -9` |
-| `npm run test:agent-routing` | one owner per tool, routing table, zero-model direct answers, specialist loop and hand-back, dispatcher authorization, the command menu |
+| `npm run test:agent-routing` | one owner per tool, every chat turn in Aadi's own loop, a specialist's tool scope, dispatcher authorization, the command menu |
 | `npm run test:agent-scenarios` | scenarios A to E with a scripted model and fixture tools |
 | `npm run test:a2a` | real HTTP on loopback against a separately running example agent, and Aadi's own endpoint |
 | `npm run test:contacts` | who a name means: unique, duplicate, full and unknown names, the follow-up answer by text and by tap, the three agents, who may ask and answer, and a read-only summary delivered as written. Real bot handlers and tools; scripted model, fake Telegram, Gmail and Calendar |
@@ -545,7 +613,7 @@ Its skills then appear to Aadi as `<id>` capabilities marked (remote).
 | `npm run test:agent-models` | registry, per-agent primary and fallback, Auto, unavailable and paused providers, settings persisted across a real restart, the model on every reasoning path and on none of the fast paths, identity unchanged when the model changes, provider fallback after a tool ran, all six goal loops, the Build Agent's own review, measurements, the settings screen |
 | `npm run test:model-adapters` | OpenAI (Responses), Claude, Gemini, DeepSeek and Kimi adapters against local stand-ins for each API; provider state kept per provider; route fallback on auth errors, missing keys and images |
 | `npm run test:a2a-v1` | card discovery, per-client credentials, HTTP+JSON, SSE states, a dropped stream resumed by task id without re-running, a repeated message not re-run, tasks kept across a restart, push for a long task, the structured outgoing message, a hostile remote reply, private skills refused, the log |
-| `npm run test:optimizations` | references and their permissions, the typed protocol and report_result, context compression, the shared cache (reuse, TTL, fresh, invalidation, writes never cached), the scheduler's priority queue and background hold, the global goal-loop cap, circuit breakers with one probe, corrections, recommendations with Accept/Reject, a parallel workflow with direct handoffs, and the report |
+| `npm run test:optimizations` | references and their permissions, the typed protocol and report_result, whole findings between agents, the shared cache (reuse, TTL, fresh, invalidation, writes never cached), the scheduler's priority queue and background hold, the global goal-loop cap, circuit breakers with one probe, corrections, recommendations with Accept/Reject, a parallel workflow with direct handoffs, and the report |
 | `npm run live:models` | asks each provider with a key for its model list and checks every registry id; no completion, nothing spent |
 
 All the `test:` suites above are part of `npm test`.

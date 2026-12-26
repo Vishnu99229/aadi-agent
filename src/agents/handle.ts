@@ -1,4 +1,5 @@
 import type { AuthGrant } from "./auth.js";
+import type { JobBrief } from "./job_brief.js";
 import type { AgentMessage } from "./protocol.js";
 import type {
   AgentManifest,
@@ -47,6 +48,8 @@ export interface ExecutionEnv {
   attempt: number;
   /** The typed task message for this run (refs, constraints, dependency results). */
   message?: AgentMessage;
+  /** What Aadi told its own agents about the job. Never given to an agent outside Aadi. */
+  brief?: JobBrief;
 }
 
 export type ReconcileVerdict = "done" | "not_done" | "unknown";

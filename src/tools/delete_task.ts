@@ -1,7 +1,9 @@
 import type { LlmTool } from "../llm.js";
-import { confirmAction } from "../receipt.js";
+import { confirmAction, toolOutcome } from "../receipt.js";
 import { quoted } from "../confirm_text.js";
 import { getTask, getTasks, markTaskDone, type TaskRecord } from "../db.js";
+import { openSchedulesForTask, unauthorizedScheduleChange } from "../action_context.js";
+import type { ToolTurn } from "./index.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -32,7 +34,7 @@ function findByQuery(query: string) {
   );
 }
 
-export function handler(input: unknown): string {
+export function handler(input: unknown, turn?: ToolTurn): string {
   const values = input as { id?: unknown; query?: unknown };
 
   // An explicit id is the only target: an invalid or unknown id fails, never falls back to
@@ -45,7 +47,7 @@ export function handler(input: unknown): string {
     if (!task) {
       throw new Error(`Task ${values.id} was not found. Use list_tasks to see what's there.`);
     }
-    return dismissTask(task);
+    return dismissTask(task, turn);
   }
 
   const hasQuery = typeof values.query === "string" && values.query.trim();
@@ -70,10 +72,10 @@ export function handler(input: unknown): string {
       })),
     });
   }
-  return dismissTask(matches[0]!);
+  return dismissTask(matches[0]!, turn);
 }
 
-function dismissTask(task: TaskRecord): string {
+function dismissTask(task: TaskRecord, turn: ToolTurn | undefined): string {
   if (task.status === "done") {
     return JSON.stringify({
       id: task.id,
@@ -83,6 +85,10 @@ function dismissTask(task: TaskRecord): string {
     });
   }
 
+  const unauthorized = unauthorizedScheduleChange(openSchedulesForTask(task.id), turn);
+  if (unauthorized) {
+    return toolOutcome("refused", `Not removed: ${unauthorized}`);
+  }
   if (!markTaskDone(task.id)) {
     throw new Error(`Task ${task.id} could not be dismissed.`);
   }

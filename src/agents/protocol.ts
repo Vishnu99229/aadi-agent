@@ -11,7 +11,7 @@ import type { AgentId, AgentTaskResult, DelegationRequest } from "./types.js";
  * envelope in a2a/remote.ts.
  *
  * Agents exchange conclusions, evidence references, constraints, tool outputs
- * and suggested next actions. Never reasoning transcripts.
+ * and suggested next actions, whole. Never reasoning transcripts.
  */
 export type MessagePriority = "urgent" | "high" | "normal" | "background";
 
@@ -60,21 +60,25 @@ export interface AgentResult {
   cacheRefs?: string[];
 }
 
-const SUMMARY_CHARS = 700;
-const DATA_CHARS = 900;
+/** Room for a whole raw tool result, such as a long document's pages. An agent's own findings
+ *  never reach it: one model answer is shorter than this. */
+const RAW_CHARS = 24_000;
 /** Keys that are bookkeeping, not findings: never forwarded to another agent. */
 const INTERNAL_KEYS = new Set(["tools", "run", "buttons", "asked"]);
 
-function clip(text: string | undefined, max: number): string | undefined {
-  if (!text) {
+/** A result's text as another model gets it: whole, or with how much is missing said in it. */
+export function wholeText(text: string | undefined, max = RAW_CHARS): string | undefined {
+  const flat = text?.replace(/\s+\n/g, "\n").trim();
+  if (!flat) {
     return undefined;
   }
-  const flat = text.replace(/\s+\n/g, "\n").trim();
-  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
+  return flat.length <= max
+    ? flat
+    : `${flat.slice(0, max)}\n[${flat.length - max} more characters are not shown. Open the source itself for the rest.]`;
 }
 
-/** The findings in an output, small: internal keys dropped, long values clipped. */
-export function compactData(output: Record<string, unknown> | undefined, max = DATA_CHARS): Record<string, unknown> | undefined {
+/** The findings in an output: internal keys dropped, the rest whole. What doesn't fit is named. */
+export function compactData(output: Record<string, unknown> | undefined, max = RAW_CHARS): Record<string, unknown> | undefined {
   if (!output) {
     return undefined;
   }
@@ -86,8 +90,8 @@ export function compactData(output: Record<string, unknown> | undefined, max = D
     }
     const text = typeof value === "string" ? value : JSON.stringify(value);
     if (used + text.length > max) {
-      out[key] = typeof value === "string" ? clip(value, Math.max(40, max - used)) : "(omitted: too large)";
-      break;
+      out[key] = `(${text.length} characters, not shown: open the source itself)`;
+      continue;
     }
     out[key] = value;
     used += text.length;
@@ -95,8 +99,8 @@ export function compactData(output: Record<string, unknown> | undefined, max = D
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function stringList(value: unknown, max: number): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string").slice(0, max) : [];
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
 
 /** A task result in the protocol's shape. */
@@ -111,18 +115,20 @@ export function toAgentResult(result: Pick<AgentTaskResult, "state" | "text" | "
           ? "auth-required"
           : "failed";
   const refs = new Set<ResourceRef>([
-    ...stringList(output.refs, 12).filter((ref) => parseRef(ref) !== undefined),
-    ...extractRefs(result.text ?? ""),
+    ...stringList(output.refs).filter((ref) => parseRef(ref) !== undefined),
+    ...extractRefs(result.text ?? "", 50),
   ]);
+  const nextSteps = stringList(output.suggested_next_steps);
+  const cacheRefs = stringList(output.cache_refs);
   const confidence = typeof output.confidence === "number" && output.confidence >= 0 && output.confidence <= 1 ? output.confidence : undefined;
   return {
     status,
-    summary: clip(typeof output.summary === "string" ? output.summary : result.text ?? result.error?.message, SUMMARY_CHARS),
+    summary: wholeText(typeof output.summary === "string" ? output.summary : result.text ?? result.error?.message),
     data: compactData(typeof output.data === "object" && output.data ? (output.data as Record<string, unknown>) : output),
     ...(confidence !== undefined ? { confidence } : {}),
     ...(refs.size > 0 ? { artifacts: [...refs] } : {}),
-    ...(stringList(output.suggested_next_steps, 5).length > 0 ? { suggestedNextSteps: stringList(output.suggested_next_steps, 5) } : {}),
-    ...(stringList(output.cache_refs, 10).length > 0 ? { cacheRefs: stringList(output.cache_refs, 10) } : {}),
+    ...(nextSteps.length > 0 ? { suggestedNextSteps: nextSteps } : {}),
+    ...(cacheRefs.length > 0 ? { cacheRefs } : {}),
   };
 }
 
@@ -164,7 +170,7 @@ export function taskMessage(
 ): AgentMessage {
   const input = request.input;
   const refs = new Set<ResourceRef>([
-    ...stringList(input.refs, 12).filter((ref) => parseRef(ref) !== undefined),
+    ...stringList(input.refs).filter((ref) => parseRef(ref) !== undefined),
     ...request.contextRefs.map(fromContextRef).filter((ref): ref is ResourceRef => ref !== undefined),
   ]);
   const constraints =

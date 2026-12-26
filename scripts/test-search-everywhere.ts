@@ -148,7 +148,7 @@ passed.push("failures: a timed-out or failing source is listed as failed and the
 }
 passed.push("redaction: OTPs, codes, passwords and card numbers never appear");
 
-// ---------------------------------------------------------------- end to end: Aadi hands the lookup to Knowledge's cloud model
+// ---------------------------------------------------------------- end to end: Aadi does the lookup itself
 gmail = (query) => {
   const q = query.toLowerCase();
   if (q.includes("shriram")) {
@@ -165,15 +165,11 @@ setCompleteForTests(async (params) => {
     return modelReply({ text: '{"facts":[]}' });
   }
   cloudCalls.push({ agent: params.route?.agentId ?? "?", tools: params.tools.map((tool) => ("name" in tool ? tool.name : "?")) });
-  // Aadi takes every turn first; in these turns it hands the lookup to Knowledge (its own reading, scripted here).
-  if (cloudPlay && params.route?.agentId === "aadi" && !params.messages.some((message) => message.role === "tool")) {
-    return modelReply({ tools: [{ name: "hand_off_to_agent", input: { agent: "knowledge", reason: "a lookup across his records" } }] });
-  }
   return cloudPlay?.(params) ?? modelReply({ text: "Cloud answer." });
 });
-/** The last tool result, other than Aadi's hand-off to Knowledge. */
+/** The last tool result. */
 const lastTool = (params: CompleteParams) => {
-  const message = [...params.messages].reverse().find((item) => item.role === "tool" && !item.content.startsWith("You are now the"));
+  const message = [...params.messages].reverse().find((item) => item.role === "tool");
   return message && message.role === "tool" ? message.content : undefined;
 };
 const CHAT = 91;
@@ -193,7 +189,7 @@ async function owner(text: string): Promise<{ reply: string; route?: Route }> {
 {
   const called: unknown[] = [];
   cloudPlay = (params) => {
-    if (params.route?.agentId !== "knowledge") {
+    if (params.route?.agentId !== "aadi") {
       return undefined;
     }
     const result = lastTool(params);
@@ -205,13 +201,13 @@ async function owner(text: string): Promise<{ reply: string; route?: Route }> {
     return modelReply({ text: `It's in your email, in the thread "${thread}".` });
   };
   const { reply, route: picked } = await owner("Can you find my notes on the Shriram brd");
-  assert(picked?.kind === "specialist" && picked.agentId === "knowledge", `the turn goes to Knowledge (${JSON.stringify(picked)})`);
+  assert(picked?.kind === "aadi", `Aadi keeps the turn (${JSON.stringify(picked)})`);
   assert(called.length === 1, "search_everywhere ran once");
   assert(reply.includes(SHRIRAM_THREAD), `the reply cites the email thread (${reply})`);
 }
 {
   cloudPlay = (params) => {
-    if (params.route?.agentId !== "knowledge") {
+    if (params.route?.agentId !== "aadi") {
       return undefined;
     }
     const result = lastTool(params);
@@ -223,7 +219,7 @@ async function owner(text: string): Promise<{ reply: string; route?: Route }> {
     return modelReply({ text: `Nothing from Munil about pricing. ${checked}. Closest: ${closest}.` });
   };
   const { reply, route: picked } = await owner("What did munil say about pricing");
-  assert(picked?.kind === "specialist" && picked.agentId === "knowledge", "the turn goes to Knowledge");
+  assert(picked?.kind === "aadi", "Aadi keeps the turn");
   assert(reply.includes(ALL_SOURCES), `the reply names the sources checked (${reply})`);
   assert(reply.includes(`the only thread with Munil: "${MUNIL_THREAD}"`) && reply.includes("no reply from them"), `and the only Munil thread, with no reply (${reply})`);
 }

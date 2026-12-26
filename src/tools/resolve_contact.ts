@@ -27,7 +27,8 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   if (typeof name !== "string" || !name.trim()) {
     throw new Error("name must be the person's name as Vishnu said it.");
   }
-  const resolution = await resolveContact(name);
+  // Declared a read, so the lookup saves no contact.
+  const resolution = await resolveContact(name, { remember: false });
   if (resolution.kind === "one") {
     noteShownPeople(turn, resolution.contact.emails.map((email) => ({ email, name: resolution.contact.name })), "contact", name.trim().toLowerCase());
     const seen = resolution.contact.sources.length > 0 ? ` Seen in: ${resolution.contact.sources.join(", ")}.` : "";

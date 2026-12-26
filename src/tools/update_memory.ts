@@ -6,6 +6,7 @@ import {
   memoryPresentedThisTurn,
   noteDeliberateMemoryWrite,
   notePresentedMemories,
+  onOwnMessage,
   OWN_MESSAGE_ONLY,
   SENSITIVE_REFUSAL,
 } from "../memory.js";
@@ -46,8 +47,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 };
 
 export function handler(input: unknown, turn: ToolTurn): string {
-  // Set by the dispatcher from the turn's grant, never by a caller: his own chat turn only.
-  if (turn.ownTurn !== true || !turn.confirmation) {
+  if (!onOwnMessage(turn)) {
     return OWN_MESSAGE_ONLY;
   }
   const values = input as {

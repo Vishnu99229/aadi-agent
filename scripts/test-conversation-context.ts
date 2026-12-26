@@ -188,14 +188,8 @@ async function draftThrough(to: string, subject: string, body: string): Promise<
   return gmailLog.created.at(-1)!;
 }
 async function discardThrough(draftId: string, words = "Discard that draft.", forget = false): Promise<void> {
-  // As a model would: an agent without the discard tool hands the turn back to Aadi.
-  setDecide((_text, call): Step => call.tools.includes("discard_pending_draft")
-    ? { tools: [{ name: "discard_pending_draft", input: { draft_id: draftId, ...(forget ? { forget_content: true } : {}) } }] }
-    : { tools: [{ name: "escalate_to_aadi", input: { reason: "Discarding a draft needs discard_pending_draft." } }] });
-  // Handed back, Aadi's loop continues with the discard tool available.
-  setAfterTools((results, call): Step => call.tools.includes("discard_pending_draft") && !results.some((result) => /discard/i.test(result))
-    ? { tools: [{ name: "discard_pending_draft", input: { draft_id: draftId, ...(forget ? { forget_content: true } : {}) } }] }
-    : { text: results.join("\n") });
+  setDecide((): Step => ({ tools: [{ name: "discard_pending_draft", input: { draft_id: draftId, ...(forget ? { forget_content: true } : {}) } }] }));
+  setAfterTools((results): Step => ({ text: results.join("\n") }));
   await say(words);
 }
 /** The bodies of the drafts shown in this call's context, newest last. */
