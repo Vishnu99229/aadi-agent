@@ -29,6 +29,7 @@ import {
 } from "../src/contacts.ts";
 import { createAccount, createMemory, db } from "../src/db.ts";
 import { setGoogleAccountForTests, type LoadedGoogleAccount } from "../src/google/auth.ts";
+import { fromClause, senderFilterOf, withoutPlainName } from "../src/gmail_query.ts";
 import { setGmailClientForTests } from "../src/google/mail.ts";
 import { setCompleteForTests, type CompleteParams } from "../src/llm.ts";
 import { FORWARDED_TOOLS, TOOL_ORDER, tools } from "../src/tools/index.ts";
@@ -780,6 +781,81 @@ assert(savedContacts() === 0, `a search saves no contact (${savedContacts()})`);
 mailbox.splice(-2);
 clearContactCacheForTests();
 passed.push("companies: a brand is searched as written, a person by address; every result states its scope; no search saves a contact");
+
+// =====================================================================
+// 8c. Who sent it, or what it says: the sender argument and what a result states
+// =====================================================================
+forget();
+for (const [query, filter] of [
+  ["newer_than:7d Solstice India", "none"],
+  ["from:solstice newer_than:7d", "applied"],
+  ["from:(a@x.com OR b@x.com) invoice", "applied"],
+  ["from:a@x.com OR from:b@x.com newer_than:7d", "applied"],
+  ["(from:a@x.com OR from:b@x.com) (invoice OR receipt)", "applied"],
+  ["{from:a@x.com from:b@x.com}", "applied"],
+  ["from:hardik OR to:hardik", "partial"],
+  ["{from:a@x.com subject:invoice}", "partial"],
+  ["is:sent -from:epicode.in", "none"],
+  ["-(from:a@x.com) invoice", "none"],
+  ['"reply from: the bank"', "none"],
+] as const) {
+  assert(senderFilterOf(query) === filter, `${query}: ${senderFilterOf(query)}, expected ${filter}`);
+}
+assert(fromClause('Solstice "India" OR (x)') === "from:(Solstice India or x)" && fromClause("  -(  ") === "" && fromClause("a@x.com, b@x.com") === "from:(a@x.com OR b@x.com)", "a name never brings Gmail syntax with it");
+assert(
+  withoutPlainName('newer_than:7d Solstice India subject:"Solstice India"', "solstice india") === 'newer_than:7d subject:"Solstice India"',
+  "only plain words are the repeated name",
+);
+interface Checked extends Scoped {
+  search: Scoped["search"] & { sender_filter: string; unused_arguments?: Array<{ argument: string; value?: string }> };
+  candidate_senders?: { note: string; senders?: Array<{ from: string; matched_words: string[]; emails_seen: number }> };
+}
+const checked = async (input: Record<string, unknown>): Promise<Checked> => (await scoped(input)) as Checked;
+// A shop that signs as "Solstice.in", a stranger who shares the other word, and a bank alert that mentions the shop.
+mailbox.push(
+  { id: "s1", from: "Solstice.in <ship@solstice.example>", to: ME, subject: "Shipped", snippet: "On its way", at: ago(1) },
+  { id: "s2", from: "Fly India <news@flyindia.example>", to: ME, subject: "Fares", snippet: "Sale", at: ago(2) },
+  { id: "s3", from: "Bank Alerts <alerts@bank.example>", to: ME, subject: "Card used", snippet: "Rs 503 at SOLSTICE India", at: ago(1) },
+);
+clearContactCacheForTests();
+const org = await checked({ query: "newer_than:7d Solstice India", sender: { name: "Solstice India", kind: "organization" } });
+assert(
+  org.search.gmail_query === "from:(Solstice India) newer_than:7d Solstice India" && org.search.sender_filter === "applied" && org.emails.length === 0,
+  `an organization is a from: filter (${JSON.stringify(org.search)})`,
+);
+assert(
+  org.candidate_senders!.senders!.map((item) => `${item.from}:${item.matched_words.join("+")}`).join("|") ===
+    "Solstice.in <ship@solstice.example>:solstice|Fly India <news@flyindia.example>:india" && /not confirmed/.test(org.candidate_senders!.note),
+  `senders with one word are candidates, and a mention is not one (${JSON.stringify(org.candidate_senders)})`,
+);
+const mention = await checked({ query: "newer_than:7d Solstice India", organizations: ["Solstice India"] });
+assert(
+  idsOf(mention) === "s3" && mention.search.sender_filter === "none" && mention.search.unused_arguments![0]!.value === "Solstice India" && !mention.candidate_senders,
+  `a content search says it checked no sender and used no organization (${JSON.stringify(mention.search)})`,
+);
+const byAddress = await checked({ sender: { name: "ship@solstice.example", kind: "organization" } });
+assert(idsOf(byAddress) === "s1" && !byAddress.candidate_senders, "a sender alone is enough, and an address is exact");
+const priyaSender = await checked({ query: "newer_than:30d", sender: { name: "Priya", kind: "person" } });
+assert(priyaSender.search.gmail_query === "from:(priya@acme.com) newer_than:30d", `a person in sender is resolved as in from: (${priyaSender.search.gmail_query})`);
+const bothWays = await checked({ query: "newer_than:30d", sender: { name: "Priya", kind: "person" }, organizations: ["Priya"] });
+assert(
+  bothWays.search.gmail_query === "from:(priya@acme.com) newer_than:30d" && bothWays.search.unused_arguments![0]!.argument === "organizations",
+  `organizations never overrides a person in sender (${JSON.stringify(bothWays.search)})`,
+);
+for (const sender of ["Solstice", { name: "Solstice" }, { name: "", kind: "person" }]) {
+  const refused = await checked({ query: "newer_than:7d", sender }).then(() => "", (error: Error) => error.message);
+  assert(/^Nothing was searched/.test(refused), `a sender that can't be read is refused, not dropped (${JSON.stringify(sender)})`);
+}
+assert(savedContacts() === 0, "none of it saves a contact");
+const senderAsked = await say(ASK, [{ tools: [{ name: "search_emails", input: { query: "newer_than:7d", sender: { name: "Hardik", kind: "person" }, account: "work" } }] }]);
+assert(
+  senderAsked[0]!.text === HARDIK_QUESTION && !queries.some((query) => query.includes("newer_than:7d")) && hasOpenContactQuestion(CHAT),
+  `two Hardiks in sender are asked about too, before any search (${texts(senderAsked)})`,
+);
+forget();
+mailbox.splice(-3);
+clearContactCacheForTests();
+passed.push("sender: a person is resolved or asked about, an organization is searched as written with similar senders as candidates; every result says whether the sender was checked and what was not used");
 
 // =====================================================================
 // 9. Who may ask, and who may answer

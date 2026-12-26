@@ -25,8 +25,12 @@ export interface CachePolicy {
   cacheableInput?: (input: Record<string, unknown>) => boolean;
 }
 
-/** Every from:/to:/cc: in a Gmail query is an exact address. */
+/** Every from:/to:/cc: in a Gmail search is an exact address, the sender argument included. */
 export function addressOnlyQuery(input: Record<string, unknown>): boolean {
+  const sender = input.sender as { name?: unknown } | null | undefined;
+  if (sender !== undefined && sender !== null && !(typeof sender.name === "string" && sender.name.includes("@"))) {
+    return false;
+  }
   const query = typeof input.query === "string" ? input.query : "";
   const operands = [...query.matchAll(/\b(?:from|to|cc|bcc):\(?([^\s)]+)/gi)].map((match) => match[1]!);
   return operands.every((operand) => operand.includes("@"));

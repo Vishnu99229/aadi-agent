@@ -3,6 +3,7 @@ import { addressIn } from "../../command_logic.js";
 import { resolveForSearch } from "../../contacts.js";
 import { buttonRows, extractFields } from "../helpers.js";
 import { JOB } from "../../model_settings.js";
+import { senderCheck } from "../../gmail_query.js";
 import type { SearchedName, SearchScope } from "../../tools/search_emails.js";
 import type { CapabilityContext, SpecialistDefinition, Stoppable } from "../specialist.js";
 import { AgentTaskError, InputRequiredSignal } from "../types.js";
@@ -220,7 +221,7 @@ export const emailAgent: SpecialistDefinition = {
               retryable: false,
             });
           }
-          const base: SearchScope = result.search ?? { gmail_query: query, mailboxes: [], max_per_mailbox: 5 };
+          const base: SearchScope = result.search ?? { gmail_query: query, mailboxes: [], max_per_mailbox: 5, ...senderCheck(query) };
           const names = [...(narrowed ? [narrowed] : []), ...(base.names ?? [])];
           return { emails: result.emails, scope: { ...base, ...(names.length > 0 ? { names } : {}) } };
         };
