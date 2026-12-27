@@ -2,9 +2,9 @@ import { stubLongToolOutputs, turnRecordsContext } from "../chat_history.js";
 import type { ExecutionEvidence, StoredMessage } from "../db.js";
 import { SHOWN_DRAFT_MARK } from "../reply_context.js";
 import type { DependencyResult } from "./handle.js";
-import { coverageText, findingView } from "./findings.js";
+import { coverageText, findingLinks, findingView, type FindingLinks } from "./findings.js";
 import type { BriefFact, JobBrief } from "./job_brief.js";
-import { type AgentMessage, type Finding } from "./protocol.js";
+import type { AgentMessage, AgentResultRef, Finding } from "./protocol.js";
 import { describeRef, extractRefs, inMailbox, parseRef, sameSource } from "./refs.js";
 import type { Mailbox } from "./registry.js";
 import type { Coverage } from "./research.js";
@@ -57,20 +57,20 @@ function rawDependencyText(deps: Record<string, DependencyResult>): string {
 
 /** A finding as the next agent gets it. The limit to one mailbox is on what an agent may open and
  *  search, not on what it is told: one from the other mailbox is passed on whole, and marked. */
-function findingFor(finding: Finding, mailbox: Mailbox | undefined): Finding & { shared_with_you?: string } {
+function findingFor(finding: Finding, links: FindingLinks, mailbox: Mailbox | undefined): Finding & { shared_with_you?: string } {
   const source = finding.ref ? parseRef(finding.ref) : undefined;
   return source && !inMailbox(source, mailbox)
-    ? { ...findingView(finding), shared_with_you: `from his ${source.account} mailbox, for this task only. You can't open it.` }
-    : findingView(finding);
+    ? { ...findingView(finding, links), shared_with_you: `from his ${source.account} mailbox, for this task only. You can't open it.` }
+    : findingView(finding, links);
 }
 
 /** What an earlier step looked at, as code recorded it, and the searches it left unfinished. Of a
  *  mailbox this agent can't read only the counts are told: how it was searched is no finding, and
  *  nothing here could go on from it. */
-function coverageFor({ line, searches }: Coverage, findings: readonly Finding[] | undefined, mailbox: Mailbox | undefined): string {
+function coverageFor({ line, searches }: Coverage, findings: readonly Finding[] | undefined, links: FindingLinks, mailbox: Mailbox | undefined): string {
   const readable = searches.filter((search) => (mailbox === undefined || search.mailbox === mailbox) && (!line || search.more_not_seen));
   return [
-    line ? `What it looked at, recorded by code: ${coverageText(line, findings)}.` : "",
+    line ? `What it looked at, recorded by code: ${coverageText(line, findings, links)}.` : "",
     readable.length > 0 ? `${line ? "Searches it left unfinished; next_page goes on from there" : "Searches it made, recorded by code"}: ${JSON.stringify(readable)}` : "",
   ].filter(Boolean).join("\n");
 }
@@ -78,15 +78,15 @@ function coverageFor({ line, searches }: Coverage, findings: readonly Finding[] 
 /** What an earlier step found, as the next agent's task holds it: what it looked at and found,
  *  each with its source, before what that agent made of it. Its words are marked as its view only
  *  where its findings stand on their own; a plain answer or a fixed report is the result itself. */
-function stepFindings(dep: NonNullable<AgentMessage["dependencyResults"]>[number], allowedTools: ReadonlySet<string>, mailbox?: Mailbox): string {
+function stepFindings(dep: AgentResultRef, links: FindingLinks, allowedTools: ReadonlySet<string>, mailbox?: Mailbox): string {
   // A source stands on its finding, so only what no finding names is listed beside them.
   const refs = (dep.refs ?? []).filter((ref) => !dep.findings?.some((finding) => finding.ref && sameSource(finding.ref, ref)));
   const opens = allowedTools.has("read_email") ? " (read_email opens an email's ref: email:work:<id> is its id and account work)" : "";
   return [
     dep.missing ? `Not finished: ${dep.missing}` : "",
-    dep.coverage ? coverageFor(dep.coverage, dep.findings, mailbox) : "",
+    dep.coverage ? coverageFor(dep.coverage, dep.findings, links, mailbox) : "",
     dep.notCovered && dep.notCovered.length > 0 ? `It says it could not look at: ${dep.notCovered.join("; ")}` : "",
-    dep.findings ? `findings${opens}: ${JSON.stringify(dep.findings.map((finding) => findingFor(finding, mailbox)))}` : "",
+    dep.findings ? `findings${opens}: ${JSON.stringify(dep.findings.map((finding) => findingFor(finding, links, mailbox)))}` : "",
     dep.otherNames && dep.otherNames.length > 0 ? `names of the same client: ${dep.otherNames.map(({ client, names }) => `${client} = ${names.join(" = ")}`).join("; ")}` : "",
     dep.data ? `data: ${JSON.stringify(dep.data)}` : "",
     refs.length > 0 ? `refs: ${refs.map((ref) => describeRef(ref, allowedTools, mailbox)).join("; ")}` : "",
@@ -117,11 +117,18 @@ function factLine(given: BriefFact, allowedTools: ReadonlySet<string>, mailbox?:
   return `- ${given.fact} (${source || "where it comes from isn't given"})`;
 }
 
+/** What the earlier steps say of each other's findings. */
+function linksBetween(steps: readonly AgentResultRef[]): FindingLinks {
+  return findingLinks(steps.flatMap(({ findings = [] }) => findings));
+}
+
 /** The parts of that task that may be shown as pages when it is too long for the agent's model
  *  (context_window.ts), in the order they stand in it, each with the id it is read on by. */
 export function findingsInTask(message: AgentMessage, allowedTools: ReadonlySet<string>, mailbox?: Mailbox): Array<{ ref: string; text: string }> {
-  return (message.dependencyResults ?? [])
-    .map((dep, index) => ({ ref: `step${index + 1}`, text: stepFindings(dep, allowedTools, mailbox) }))
+  const steps = message.dependencyResults ?? [];
+  const links = linksBetween(steps);
+  return steps
+    .map((dep, index) => ({ ref: `step${index + 1}`, text: stepFindings(dep, links, allowedTools, mailbox) }))
     .filter(({ text }) => text !== "");
 }
 
@@ -179,8 +186,9 @@ export function formatTaskForAgent(
         'A step marked "incomplete" ended before its work did: what it found is there, with why it ended. Decide first whether that is enough for this task to be done properly. If it is, go on, and say in your result what your work rests on that was not finished. If you can find what is missing yourself, do. If neither, do not go ahead on it: report that this task could not be done and exactly what is missing.',
       );
     }
+    const links = linksBetween(message.dependencyResults);
     for (const dep of message.dependencyResults) {
-      lines.push(`<step name="${dep.key}" agent="${dep.agentId}" status="${dep.status}">\n${stepFindings(dep, allowedTools, extras.mailbox)}\n</step>`);
+      lines.push(`<step name="${dep.key}" agent="${dep.agentId}" status="${dep.status}">\n${stepFindings(dep, links, allowedTools, extras.mailbox)}\n</step>`);
     }
   }
   if (extras.before) {

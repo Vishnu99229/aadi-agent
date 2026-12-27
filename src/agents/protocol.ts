@@ -44,6 +44,11 @@ export interface Finding {
   matter?: string;
   /** What isn't certain about it, in words. */
   uncertain?: string;
+  /** Numbers of findings, its own or an earlier step's, that no longer hold because of this one, as the
+   *  agent that reports it sees it. */
+  supersedes?: string[];
+  /** Numbers of findings this one disagrees with, where that agent can't tell which is right. */
+  contradicts?: string[];
   /** Added by code: how the source it names was looked at in this job (research.ts). */
   source_check?: string;
   /** Added by code: whether the quoted words are in that source, as quoted. It says nothing about what
@@ -51,6 +56,10 @@ export interface Finding {
   quote_check?: string;
   /** Added by code: where this agent had been given this source, an earlier step's finding or Aadi's brief. */
   already_in?: string[];
+  /** Added by code where a job is read (findings.ts), never kept with the finding: the numbers of those
+   *  that supersede or contradict this one. */
+  superseded_by?: string[];
+  contradicted_by?: string[];
 }
 
 /** Other names one client goes by in what an agent read. */
