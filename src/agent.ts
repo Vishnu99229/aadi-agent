@@ -275,6 +275,8 @@ export interface DelegationContext {
   shared?: SharedContext;
   /** What earlier steps found, as it stands in the task's text (agents/context.ts). */
   findings?: ReadonlyArray<{ ref: string; text: string }>;
+  /** Told of each tool call that succeeded, with its result (agents/research.ts). */
+  onResult?: (tool: string, input: unknown, content: string) => void;
 }
 
 function sendIntentContext(confirmation: SendConfirmation | undefined): string {
@@ -585,11 +587,17 @@ async function summariseOlderMessages(
   return { summary, input, cloudBackend, cloudModel };
 }
 
+/** Before each of Aadi's earlier replies, as a specialist reads them (prompts/agents/_core.md). */
+const EARLIER_REPLY_TAG = "[Aadi's reply then]";
+
 /** Earlier conversation for the model: his messages and the replies he was shown, nothing
  *  else. His messages carry the time he sent them (messageTimeTag), so how old a question
  *  or detail is can be read; this turn's own message is added by the caller without one.
- *  `earlier`: the calls of the turns whose records are whole, when they are kept (tool_history.ts). */
-function storedToLlmMessages(stored: StoredMessage[], earlier: EarlierCalls = NO_EARLIER_CALLS): LlmMessage[] {
+ *  `earlier`: the calls of the turns whose records are whole, when they are kept (tool_history.ts).
+ *  `forSpecialist`: the replies are marked as Aadi's, which that agent neither wrote nor checked. */
+function storedToLlmMessages(
+  stored: StoredMessage[], earlier: EarlierCalls = NO_EARLIER_CALLS, forSpecialist = false,
+): LlmMessage[] {
   const out: LlmMessage[] = [];
   for (const message of stored) {
     // A stored tool result is the system's record of a call, not Aadi's words. It is never a
@@ -604,12 +612,13 @@ function storedToLlmMessages(stored: StoredMessage[], earlier: EarlierCalls = NO
       continue;
     }
     const last = out.at(-1);
+    const content = forSpecialist ? `${EARLIER_REPLY_TAG}\n${message.content}` : message.content;
     if (last && last.role === "assistant") {
-      last.textParts.push(message.content);
+      last.textParts.push(content);
     } else {
       out.push({
         role: "assistant",
-        textParts: [message.content],
+        textParts: [content],
         toolCalls: [],
       });
     }
@@ -1029,7 +1038,7 @@ async function runAgentLoop(
     dynamic: dynamicContext(history.summary, historyRefs, history.records ?? ""),
   };
 
-  const messages: LlmMessage[] = storedToLlmMessages(history.messages, history.earlier);
+  const messages: LlmMessage[] = storedToLlmMessages(history.messages, history.earlier, specialist !== undefined);
   const findings = options.delegation?.findings ?? [];
   messages.push({ role: "user", content: userText, request: true, ...(findings.length > 0 ? { findings } : {}) });
 
@@ -1508,6 +1517,9 @@ async function runAgentLoop(
           // execution id for it (recordEmailRecovery with { operation, recovery }).
           recoveryRecorded: result.emailRecovery !== undefined && result.executionId !== undefined,
         });
+        if (success && !metaTools.has(call.name)) {
+          options.delegation?.onResult?.(call.name, call.input, result.content);
+        }
         const draftBody = draftBodyFromCall(call.name, call.input, success);
         if (draftBody) {
           draftBodies.push(draftBody);

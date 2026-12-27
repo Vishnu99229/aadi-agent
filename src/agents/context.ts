@@ -57,7 +57,8 @@ function stepFindings(dep: NonNullable<AgentMessage["dependencyResults"]>[number
     dep.missing ? `Not finished: ${dep.missing}` : "",
     dep.summary ?? "",
     dep.data ? `data: ${JSON.stringify(dep.data)}` : "",
-    dep.confidence !== undefined ? `confidence: ${dep.confidence}` : "",
+    dep.findings ? `findings: ${JSON.stringify(dep.findings)}` : "",
+    dep.coverage ? `searches it made, recorded by code: ${JSON.stringify(dep.coverage.searches)}` : "",
     dep.refs && dep.refs.length > 0 ? `refs: ${dep.refs.map((ref) => describeRef(ref, allowedTools, mailbox)).join("; ")}` : "",
     dep.suggestedNextSteps && dep.suggestedNextSteps.length > 0 ? `suggested next: ${dep.suggestedNextSteps.join(", ")}` : "",
   ]

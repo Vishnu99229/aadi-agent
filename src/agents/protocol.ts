@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DependencyResult } from "./handle.js";
 import { extractRefs, fromContextRef, parseRef, type ResourceRef } from "./refs.js";
+import type { Coverage } from "./research.js";
 import type { AgentId, AgentTaskResult, DelegationRequest } from "./types.js";
 
 /**
@@ -15,6 +16,24 @@ import type { AgentId, AgentTaskResult, DelegationRequest } from "./types.js";
  */
 export type MessagePriority = "urgent" | "high" | "normal" | "background";
 
+/** What a finding rests on, as the agent that made it says. */
+export const FINDING_BASES = ["read", "preview", "record", "earlier_step", "earlier_chat", "inferred"] as const;
+
+/** One thing an agent found, with where it comes from. */
+export interface Finding {
+  statement: string;
+  basis?: (typeof FINDING_BASES)[number];
+  ref?: ResourceRef;
+  /** The date of the source, or of what the finding is about. */
+  date?: string;
+  said_by?: string;
+  client?: string;
+  /** The one deal, promise, test or draft it is about. */
+  matter?: string;
+  /** Added by code: how the source it names was looked at in this job (research.ts). */
+  source_check?: string;
+}
+
 export interface AgentResultRef {
   /** The step's key in the workflow. */
   key: string;
@@ -25,7 +44,9 @@ export interface AgentResultRef {
   missing?: string;
   summary?: string;
   data?: Record<string, unknown>;
-  confidence?: number;
+  findings?: Finding[];
+  /** What its searches covered, recorded by code (research.ts). */
+  coverage?: Coverage;
   refs?: ResourceRef[];
   suggestedNextSteps?: AgentAction[];
 }
@@ -57,14 +78,17 @@ export interface AgentResult {
   status: "completed" | "incomplete" | "input-required" | "auth-required" | "failed";
   summary?: string;
   data?: Record<string, unknown>;
-  confidence?: number;
+  findings?: Finding[];
+  coverage?: Coverage;
   artifacts?: ResourceRef[];
   suggestedNextSteps?: AgentAction[];
   cacheRefs?: string[];
 }
 
 /** Keys that are bookkeeping, not findings: never forwarded to another agent. */
-const INTERNAL_KEYS = new Set(["tools", "run", "buttons", "asked"]);
+const INTERNAL_KEYS = new Set(["tools", "run", "buttons", "asked", "sources"]);
+/** Keys of a report that have a field of their own in the protocol. */
+const REPORT_KEYS = new Set(["summary", "findings", "coverage", "refs", "suggested_next_steps", "cache_refs"]);
 
 /** A result's text as another model gets it: whole. A request too large for that model is fitted
  *  to it when it is sent (context_window.ts). */
@@ -101,18 +125,22 @@ export function toAgentResult(result: Pick<AgentTaskResult, "state" | "text" | "
           : result.state === "auth-required"
             ? "auth-required"
             : "failed";
+  const findings = Array.isArray(output.findings) ? (output.findings as Finding[]) : [];
+  const coverage = output.coverage as Coverage | undefined;
   const refs = new Set<ResourceRef>([
     ...stringList(output.refs).filter((ref) => parseRef(ref) !== undefined),
     ...extractRefs(result.text ?? ""),
   ]);
   const nextSteps = stringList(output.suggested_next_steps);
   const cacheRefs = stringList(output.cache_refs);
-  const confidence = typeof output.confidence === "number" && output.confidence >= 0 && output.confidence <= 1 ? output.confidence : undefined;
   return {
     status,
     summary: wholeText(typeof output.summary === "string" ? output.summary : result.text ?? result.error?.message),
-    data: compactData(typeof output.data === "object" && output.data ? (output.data as Record<string, unknown>) : output),
-    ...(confidence !== undefined ? { confidence } : {}),
+    data: compactData(typeof output.data === "object" && output.data
+      ? (output.data as Record<string, unknown>)
+      : Object.fromEntries(Object.entries(output).filter(([key]) => !REPORT_KEYS.has(key)))),
+    ...(findings.length > 0 ? { findings } : {}),
+    ...(coverage ? { coverage } : {}),
     ...(refs.size > 0 ? { artifacts: [...refs] } : {}),
     ...(nextSteps.length > 0 ? { suggestedNextSteps: nextSteps } : {}),
     ...(cacheRefs.length > 0 ? { cacheRefs } : {}),
@@ -130,7 +158,8 @@ export function toResultRef(dep: DependencyResult): AgentResultRef {
     ...(result.status === "incomplete" && dep.error ? { missing: dep.error.message } : {}),
     ...(result.summary ? { summary: result.summary } : {}),
     ...(result.data ? { data: result.data } : {}),
-    ...(result.confidence !== undefined ? { confidence: result.confidence } : {}),
+    ...(result.findings ? { findings: result.findings } : {}),
+    ...(result.coverage ? { coverage: result.coverage } : {}),
     ...(result.artifacts ? { refs: result.artifacts } : {}),
     ...(result.suggestedNextSteps ? { suggestedNextSteps: result.suggestedNextSteps } : {}),
   };

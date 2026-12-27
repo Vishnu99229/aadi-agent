@@ -20,8 +20,9 @@ import { formatPendingAction, getPendingAction } from "../action_context.js";
 import { activeMeetingNote } from "../owner_calendar.js";
 import { presentedItemsContext } from "../referents.js";
 import { leadCallsContext } from "../voice_calls.js";
-import { taskMessage } from "./protocol.js";
+import { FINDING_BASES, taskMessage, type Finding } from "./protocol.js";
 import { parseRef } from "./refs.js";
+import { ResearchLog, type SavedResearch } from "./research.js";
 import { findCapability, onlyReads, type Mailbox } from "./registry.js";
 import { currentTaskRules } from "./task_scope.js";
 import { acquire } from "../governor.js";
@@ -117,6 +118,8 @@ export interface SpecialistDefinition {
 
 export { GOAL_CAPABILITY };
 const DIALOGUE_CHECKPOINT = "goal_dialogue";
+const REPORT_CHECKPOINT = "goal_report";
+const RESEARCH_CHECKPOINT = "goal_research";
 
 interface GoalTurn {
   question: string;
@@ -146,6 +149,14 @@ function changesBefore(taskId: string): string {
     .filter((call) => call.state === "completed" && !onlyReads(call.tool))
     .map((call) => `- ${call.tool}: ${call.preview}`);
   return lines.length > 0 ? `Already done in this task before it paused. Go on from there and don't do it again:\n${lines.join("\n")}` : "";
+}
+
+/** What it reported in parts before it paused, so the rest is added and nothing is said twice. */
+function reportedBefore(ctx: CapabilityContext): string {
+  const kept = ctx.checkpoint.get<ReportDraft>(REPORT_CHECKPOINT);
+  return kept && hasContent(kept)
+    ? `Already kept for your report before it paused. Add only what is new: ${JSON.stringify({ summary: kept.summary, findings: kept.findings, data: kept.data })}`
+    : "";
 }
 
 /** Why an agent has no model to work with right now, or undefined when it has one. */
@@ -234,11 +245,13 @@ async function runGoal(
     mailbox,
     brief: ctx.brief,
     asked,
-    before: resumed ? changesBefore(ctx.request.taskId) : "",
+    before: resumed ? [changesBefore(ctx.request.taskId), reportedBefore(ctx)].filter(Boolean).join("\n\n") : "",
   });
   const contextMeasure = measureTask(message, ctx.dependencies, text, compressStarted);
   addMeasure(contextMeasure, shared?.history.measure);
-  const reported: { value?: StructuredReport } = {};
+  // What it reported in parts before it paused is kept, and goes on from there.
+  const reported = ctx.checkpoint.get<ReportDraft>(REPORT_CHECKPOINT) ?? emptyReport();
+  const research = new ResearchLog(ctx.checkpoint.get<SavedResearch>(RESEARCH_CHECKPOINT));
   const startedAt = Date.now();
   let reply = "";
   let failure: unknown;
@@ -278,6 +291,7 @@ async function runGoal(
         signal: ctx.signal,
         shared,
         findings: findingsInTask(message, allowed, mailbox),
+        onResult: (tool, given, content) => research.note(tool, given, content),
       },
       metaTools: [requestInputTool, reportResultTool(reported)],
     });
@@ -296,9 +310,15 @@ async function runGoal(
     failure = new AgentTaskError({ code: "failed", message: failure.message, retryable: false });
   }
   ctx.onUsage({ llmCalls: report.llmCalls, costUsd: report.costUsd });
+  const canceled = failure instanceof TurnStopped || (failure instanceof AgentTaskError && failure.detail.code === "canceled");
+  if (failure !== undefined && !canceled && hasContent(reported)) {
+    // What it had already reported is kept: the step ends unfinished, not empty.
+    report.incomplete ??= failure instanceof Error ? failure.message.replace(/\.$/, "") : "it failed";
+    failure = undefined;
+  }
   const outcome: TaskState =
     failure === undefined
-      ? reported.value
+      ? reported.done
         ? "completed"
         : report.incomplete !== undefined
           ? "failed"
@@ -324,7 +344,7 @@ async function runGoal(
   const tools = report.tools.map((entry) => ({ tool: entry.tool, agent: entry.owner, ok: entry.ok }));
   const errorCode = failure instanceof AgentTaskError ? failure.detail.code
     : failure !== undefined ? "failed"
-    : report.incomplete !== undefined && !reported.value ? "incomplete" : null;
+    : report.incomplete !== undefined && !reported.done ? "incomplete" : null;
   recordAgentRun({
     agentId: run.agent,
     kind: "goal",
@@ -363,27 +383,23 @@ async function runGoal(
   if (failure !== undefined) {
     throw failure;
   }
-  if (reported.value) {
-    // A structured result: conclusions, data and references, not a transcript.
-    const value = reported.value;
-    return {
-      text: value.summary,
-      output: {
-        summary: value.summary,
-        ...(value.data ? { data: value.data } : {}),
-        ...(value.confidence !== undefined ? { confidence: value.confidence } : {}),
-        ...(value.refs.length > 0 ? { refs: value.refs } : {}),
-        ...(value.suggestedNextSteps.length > 0 ? { suggested_next_steps: value.suggestedNextSteps } : {}),
-        tools,
-        run,
-      },
-    };
+  // Conclusions, findings with their sources, data and references, not a transcript.
+  const coverage = research.coverage();
+  const output = {
+    ...reportOutput(reported, (ref) => research.standing(ref, ctx.dependencies)),
+    ...(coverage ? { coverage } : {}),
+    sources: research.lookedAt(),
+    tools,
+    run,
+  };
+  if (reported.done) {
+    return { text: reported.summary, output: { ...output, summary: reported.summary } };
   }
   if (report.incomplete !== undefined) {
     // It could not go on. What it had found goes back as it is, never as a finished result.
     return {
-      text: reply,
-      output: { tools, run },
+      text: [reported.summary, reply].filter(Boolean).join("\n\n"),
+      output,
       incomplete: `The ${agent.definition.name} did not finish this: ${report.incomplete}.`,
     };
   }
@@ -395,9 +411,11 @@ async function runGoal(
   if (report.stopped !== undefined) {
     dialogue.push({ question: report.stopped });
     ctx.checkpoint.set(DIALOGUE_CHECKPOINT, dialogue);
+    if (hasContent(reported)) ctx.checkpoint.set(REPORT_CHECKPOINT, reported);
+    ctx.checkpoint.set(RESEARCH_CHECKPOINT, research.save());
     throw new InputRequiredSignal({ question: report.stopped, from: "user" });
   }
-  return { text: reply, output: { tools, run } };
+  return { text: [reported.summary, reply].filter(Boolean).join("\n\n"), output };
 }
 
 const requestInputTool: MetaTool = {
@@ -420,61 +438,137 @@ const requestInputTool: MetaTool = {
   },
 };
 
-interface StructuredReport {
+/** A report as it is written, in one call of report_result or several. */
+interface ReportDraft {
   summary: string;
+  findings: Finding[];
   data?: Record<string, unknown>;
-  confidence?: number;
   refs: string[];
   suggestedNextSteps: string[];
+  /** The agent said it is complete. */
+  done: boolean;
+}
+
+function emptyReport(): ReportDraft {
+  return { summary: "", findings: [], refs: [], suggestedNextSteps: [], done: false };
+}
+
+function hasContent(report: ReportDraft): boolean {
+  return report.summary !== "" || report.findings.length > 0 || report.data !== undefined;
+}
+
+/** The report's fields in a task's output, each finding with how its source was looked at. */
+function reportOutput(report: ReportDraft, standing: (ref: string) => string | undefined): Record<string, unknown> {
+  const findings = report.findings.map((finding) => {
+    const check = finding.ref ? standing(finding.ref) : undefined;
+    return check ? { ...finding, source_check: check } : finding;
+  });
+  const refs = [...new Set([...report.refs, ...report.findings.flatMap(({ ref }) => (ref && parseRef(ref) ? [ref] : []))])];
+  return {
+    ...(findings.length > 0 ? { findings } : {}),
+    ...(report.data ? { data: report.data } : {}),
+    ...(refs.length > 0 ? { refs } : {}),
+    ...(report.suggestedNextSteps.length > 0 ? { suggested_next_steps: report.suggestedNextSteps } : {}),
+  };
+}
+
+/** A finding as the agent gave it. What doesn't fit the fields is kept as its statement, never dropped. */
+function findingFrom(value: unknown): Finding | undefined {
+  if (typeof value === "string") return value.trim() ? { statement: value.trim() } : undefined;
+  if (!value || typeof value !== "object") return undefined;
+  const given = value as Record<string, unknown>;
+  const text = (key: string): string | undefined => {
+    const field = given[key];
+    return typeof field === "string" && field.trim() ? field.trim() : undefined;
+  };
+  const basis = FINDING_BASES.find((item) => item === given.basis);
+  const fields = { ref: text("ref"), date: text("date"), said_by: text("said_by"), client: text("client"), matter: text("matter") };
+  return {
+    statement: text("statement") ?? JSON.stringify(given),
+    ...(basis ? { basis } : {}),
+    ...Object.fromEntries(Object.entries(fields).filter(([, field]) => field !== undefined)),
+  };
 }
 
 /**
- * How a goal loop hands back a structured result: its conclusions, the facts as data, a
- * confidence, references to what it used, and next steps for Aadi to decide on. A next step
- * names another agent's capability; the specialist never calls that agent itself.
+ * How a goal loop hands back a structured result: its conclusion, what it found with the source
+ * of each finding, and next steps for Aadi to decide on. A next step names another agent's
+ * capability; the specialist never calls that agent itself. A long report can come in parts:
+ * each part is kept as it arrives, so its length is not bound by one answer of the model, and
+ * nothing already reported is lost when the run can't finish.
  */
-function reportResultTool(into: { value?: StructuredReport }): MetaTool {
+function reportResultTool(into: ReportDraft): MetaTool {
   return {
     definition: {
       type: "function",
       name: "report_result",
       description:
-        "Finish the task with a structured result for Aadi, and for the agents whose work builds on yours: everything you concluded, the facts behind it as data, how confident you are (0 to 1), references to what you used (like email:work:<id>), and suggested next steps as agent.capability for Aadi to decide on (you don't call other agents yourself). Leave out nothing that matters to the task: what isn't here is lost to them. No reasoning transcript.",
+        "Finish the task with a structured result for Aadi, and for the agents whose work builds on yours. summary is the answer and what it means; findings are the facts behind it, each with its source; suggested next steps are agent.capability for Aadi to decide on (you don't call other agents yourself). Write each fact once, in findings, and don't repeat them in summary or data. Leave out nothing that matters to the task: what isn't here is lost to them. A long report can come in parts: give some of it with more_to_come true, which keeps it, and call again with the rest. No reasoning transcript.",
       inputSchema: {
         type: "object",
         properties: {
-          summary: { type: "string", description: "What you found, did and concluded, complete: the answer first, then what supports it and what stays open." },
-          data: { type: "object", description: "The key facts, as fields." },
-          confidence: { type: "number", description: "0 to 1." },
-          refs: { type: "array", items: { type: "string" }, description: "References to what you used." },
+          summary: { type: "string", description: "The answer first, then what you did and concluded, what is uncertain and why, and what stays open or was not covered. Needed by the last call." },
+          findings: {
+            type: "array",
+            description: "What you found, one entry for each fact, decision, commitment or draft that matters.",
+            items: {
+              type: "object",
+              properties: {
+                statement: { type: "string", description: "The finding itself, in a sentence." },
+                basis: {
+                  type: "string",
+                  enum: [...FINDING_BASES],
+                  description:
+                    "What it rests on. read: you opened the source in this task. preview: you only saw it in a list or search result. record: Aadi's saved records or current state. earlier_step: another agent's result in this job. earlier_chat: only something said earlier in the chat. inferred: your own conclusion.",
+                },
+                ref: { type: "string", description: "The source, like email:work:<id>, account:<name> or document:<id>." },
+                date: { type: "string", description: "The source's date, or the date it is about." },
+                said_by: { type: "string", description: "Who said or wrote it." },
+                client: { type: "string", description: "The client it belongs to, by one name for all its other names." },
+                matter: { type: "string", description: "The one deal, promise, test or draft it is about, when the client has several." },
+              },
+              required: ["statement"],
+            },
+          },
+          data: { type: "object", description: "Only what the task asked for as fields and isn't in findings." },
+          refs: { type: "array", items: { type: "string" }, description: "Other references that matter, not already on a finding." },
           suggested_next_steps: { type: "array", items: { type: "string" }, description: 'For example "calendar.goal" or "email.goal".' },
+          more_to_come: { type: "boolean", description: "True when the rest of the report follows in another call. Leave it out of the last one." },
         },
-        required: ["summary"],
+        required: [],
       },
     },
     handler: (raw) => {
-      const values = (raw ?? {}) as Record<string, unknown>;
+      const values = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
       const summary = typeof values.summary === "string" ? values.summary.trim() : "";
-      if (!summary) {
-        return { content: "A summary is required.", isError: true };
+      const more = values.more_to_come === true;
+      const known = new Set(into.findings.map((finding) => JSON.stringify(finding)));
+      for (const item of Array.isArray(values.findings) ? values.findings : []) {
+        const finding = findingFrom(item);
+        if (finding && !known.has(JSON.stringify(finding))) into.findings.push(finding);
       }
-      const confidence = typeof values.confidence === "number" && values.confidence >= 0 && values.confidence <= 1 ? values.confidence : undefined;
+      if (summary) into.summary = [into.summary, summary].filter(Boolean).join("\n\n");
+      if (values.data && typeof values.data === "object" && !Array.isArray(values.data)) {
+        into.data = { ...into.data, ...(values.data as Record<string, unknown>) };
+      }
       const refs = (Array.isArray(values.refs) ? values.refs : []).filter((ref): ref is string => typeof ref === "string" && parseRef(ref) !== undefined);
+      into.refs = [...new Set([...into.refs, ...refs])];
       // Only real capabilities of registered agents; anything else is dropped.
-      const suggestedNextSteps = (Array.isArray(values.suggested_next_steps) ? values.suggested_next_steps : [])
+      const nextSteps = (Array.isArray(values.suggested_next_steps) ? values.suggested_next_steps : [])
         .filter((step): step is string => typeof step === "string")
         .filter((step) => {
           const [agentId, capability] = step.split(".");
           return Boolean(agentId && capability && findCapability(agentId, capability));
         });
-      into.value = {
-        summary,
-        ...(values.data && typeof values.data === "object" && !Array.isArray(values.data) ? { data: values.data as Record<string, unknown> } : {}),
-        ...(confidence !== undefined ? { confidence } : {}),
-        refs,
-        suggestedNextSteps,
-      };
-      return { content: "Reported to Aadi.", stop: summary };
+      into.suggestedNextSteps = [...new Set([...into.suggestedNextSteps, ...nextSteps])];
+      if (more) {
+        return { content: `Kept: ${into.findings.length} findings so far. Go on with the rest, without repeating what is kept, and leave more_to_come out of the last call.` };
+      }
+      if (!into.summary) {
+        return { content: "Kept, but a summary is required to finish. Call again with the summary; don't repeat the findings.", isError: true };
+      }
+      into.done = true;
+      return { content: "Reported to Aadi.", stop: into.summary };
     },
   };
 }
