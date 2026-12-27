@@ -9,7 +9,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "resolve_contact",
   description:
-    "Find who Vishnu means by a person's name. Looks in known contacts, Gmail correspondence, calendar attendees and account records, matching a first name or a full name. Call it before you filter mail, events, accounts or sequences by a person he named. One match comes back with their address and company. If several people match, or nobody does, Vishnu is asked and the turn ends: never choose for him. Read-only: it does not approve sending to anyone.",
+    "Find who Vishnu means by a person's name, first name or full name, in known contacts, Gmail correspondence, calendar attendees and account records. One match comes back with their address and company. If several people match, or nobody does, Vishnu is asked and the turn ends: never choose for him. It does not approve sending to anyone.",
   inputSchema: {
     type: "object",
     properties: {

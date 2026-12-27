@@ -10,7 +10,7 @@ import type { LocalAgentModel } from "./models/local_agent_models.js";
 import { completeOnLocalModel, LocalModelUnavailable } from "./local_agent_backend.js";
 import type { ContextMeasure } from "./agents/context.js";
 import { withoutStoredCodes } from "./reply_context.js";
-import { readFile } from "node:fs/promises";
+import { promptFor } from "./prompts.js";
 import { JOB, noModelMessage } from "./model_settings.js";
 import { contactQuestionAsked, contactQuestionMark } from "./contact_questions.js";
 import { draftBodyFromCall, DRAFT_CARD_ONLY, REACTION_ONLY, shortenDraftReply } from "./draft_confirm.js";
@@ -140,34 +140,6 @@ const WRITTEN_ANSWER_NOTE =
 /** A voice turn: spoken by default; the model, reading what he said, may switch the answer
  *  to writing with answer_in_writing. No phrase list decides it. */
 const VOICE_ANSWER_NOTE = `${SPOKEN_ANSWER_NOTE} If he asks for the answer in writing (as text, written down, as a list he can keep), or says yes to your earlier offer to send something in writing, call answer_in_writing first and then give the full written answer instead: ${WRITTEN_ANSWER_NOTE}`;
-
-const SEND_ON_COMMAND_NOTE =
-  "Sending email: when Vishnu tells you in this message, in any language, to send an email or to reply to someone, call send_email straight away with the names as he said them. It finds the address and writes the email, so never ask him for an address or for wording first, and don't look the address up yourself. Ask him only when send_email tells you to. Use confirm_send_pending_draft for delivery of an existing draft. A bare affirmation can confirm only the live card the current message replies to. Resolve references to an existing email against its delivery record. Report a completed delivery when asked to act on that same email. Only a distinct owner request for another delivery can authorize composing again. When the owner asks for follow-ups on this turn’s delivery, call start_sequence with source current_send after the send tool returns. draft_new_email and draft_reply are for when he says draft, write or prepare. \"Remind me to email X\" stays set_reminder, and \"follow up on my email to X\" or \"remind me to follow up with X\" is start_sequence. Calendar: when he tells you to create an event, block his calendar or add something to it, call create_event right away, on the work calendar and 30 minutes unless he said otherwise, and don't ask which calendar or how long; to meet with someone, call book_meeting with the names as he said them; to delete, cancel or move an event, call delete_calendar_event or move_event. None of these needs a card or a tap, and create_meeting is unavailable. Use propose_calendar_event only when he says propose or park. For add_calendar_attendee, pass the name as he said it in attendee_email. Sending later: when he says send on Monday or a date or time, call send_email with send_on (and send_time if he gave one), and a short subject for a new email; these timers do exist. A date inside what the email should say isn't a send date. To cancel one, call cancel_scheduled_send; to change one that has no Gmail draft, call edit_scheduled_email (one scheduled from a draft changes with update_draft).";
-
-/**
- * What every turn of one agent is told, word for word the same on each turn: it goes after
- * the agent's prompt in the part providers cache, not into the per-turn context. Depends
- * only on the agent and the send-on-command setting, both fixed for the process, so the
- * cached prefix stays the same from turn to turn.
- */
-function standingInstructions(agent: ReturnType<typeof specialistFor>): string {
-  return [
-    "Report a delivery as new only after a send succeeded in this turn. When a mail lookup shows an earlier delivery, answer about that message and its date.",
-    // Aadi's alone: in an agent's task the same tools leave a card for his tap (prompts/agents/email.md).
-    config.sendOnCommandEnabled && !agent
-      ? SEND_ON_COMMAND_NOTE
-      : "",
-    // Aadi's own prompt says this already (Documents).
-    agent
-      ? "If Vishnu asked a specific question about a document or photo, answer only that question. Do not dump a full summary unless he asked for a summary."
-      : "",
-  ].filter(Boolean).join("\n");
-}
-
-/** An agent's prompt with its standing instructions: the system text that is cached. */
-function cacheablePrompt(prompt: string, agent: ReturnType<typeof specialistFor>): string {
-  return `${prompt.trim()}\n\n${standingInstructions(agent)}`;
-}
 
 function formatCurrentTime(): string {
   return new Intl.DateTimeFormat("en-IN", {
@@ -601,7 +573,7 @@ async function summariseOlderMessages(
   return { summary, input, cloudBackend, cloudModel };
 }
 
-/** Before each of Aadi's earlier replies, as a specialist reads them (prompts/agents/_core.md). */
+/** Before each of Aadi's earlier replies, as a specialist reads them (prompts/agents/_role.md). */
 const EARLIER_REPLY_TAG = "[Aadi's reply then]";
 
 /** Earlier conversation for the model: his messages and the replies he was shown, nothing
@@ -924,13 +896,10 @@ async function runAgentLoop(
     }
     return reply;
   };
-  const promptUrl = new URL("../prompts/system.md", import.meta.url);
   const specialist = options.agentId ? specialistFor(options.agentId) : undefined;
   if (options.agentId && !specialist) {
     throw new Error(`Unknown agent: ${options.agentId}`);
   }
-  // Aadi's own prompt is read only when Aadi's loop runs.
-  const readAadiPrompt = async (): Promise<string> => (await readFile(promptUrl, "utf8")).trim();
   const report = options.report;
   if (report) {
     report.agentId = specialist?.definition.id ?? "aadi";
@@ -968,7 +937,11 @@ async function runAgentLoop(
   // the dispatcher refuses the others there anyway (task_scope.ts).
   const readOnly = options.delegation !== undefined && currentTaskRules()?.noChanges === true;
   const ownScope = readOnly ? (fullScope ?? defaults).filter(onlyReads) : fullScope;
-  const basePrompt = specialist ? await specialist.prompt() : await readAadiPrompt();
+  // Aadi's names every tool this release offers, also in a run that is given fewer, so it stays
+  // word for word the same from turn to turn.
+  const instructions = specialist
+    ? await specialist.prompt(ownScope ?? specialist.toolNames(), !readOnly)
+    : await promptFor({ tools: defaults, changes: true });
   // An agent that can't open an uploaded document isn't told which ones there are.
   const recentUpload = !specialist || ownScope?.includes("read_document") ? recentUploadLine() : null;
   // Read before this turn is saved, so the recent turns are the ones before his message;
@@ -1011,7 +984,7 @@ async function runAgentLoop(
       {
         model: route.models[0]?.key,
         reads: roughTokens(userText) + fixedTokens({
-          system: { cacheable: cacheablePrompt(basePrompt, specialist), dynamic: options.extraContext },
+          system: { cacheable: instructions, dynamic: options.extraContext },
           tools: [...toolDefinitions, ...(options.metaTools ?? []).map((tool) => tool.definition)],
         }),
       });
@@ -1022,8 +995,8 @@ async function runAgentLoop(
   // call log (toolRecordsContext). A specialist has references instead of that log.
   const dynamicContext = (summary: string, refs: readonly string[], records = ""): string => [
       `Current date and time in ${TIME_ZONE}: ${formatCurrentTime()}`,
-      // The standing instructions (delivery, send on command, documents) are in the cached
-      // prompt (cacheablePrompt); only what changes from turn to turn is here.
+      // The instructions are in the part providers cache (prompts.ts); only what changes from
+      // turn to turn is here.
       options.extraContext ?? "",
       // The drafts' own list sits with the approvals and open email above: one current state.
       // A delegated task has them in its approval note (extraContext), and never sends one.
@@ -1048,7 +1021,7 @@ async function runAgentLoop(
       .filter(Boolean)
       .join("\n");
   const system = {
-    cacheable: cacheablePrompt(basePrompt, specialist),
+    cacheable: instructions,
     dynamic: dynamicContext(history.summary, historyRefs, history.records ?? ""),
   };
 

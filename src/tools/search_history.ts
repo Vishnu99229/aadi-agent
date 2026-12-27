@@ -11,7 +11,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "search_history",
   description:
-    "Search the Telegram chat by meaning, for what is not in your context. Use when Vishnu asks what was said or decided earlier. Returns nothing you should invent past.",
+    "Search the earlier Telegram chat by meaning, for what is not in your context.",
   inputSchema: {
     type: "object",
     properties: {

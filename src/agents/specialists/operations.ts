@@ -19,6 +19,7 @@ export const operationsAgent: SpecialistDefinition = {
     "Keeps tasks, reminders, bills and renewals, important dates and tracked promises, and sends the daily brief and weekly review.",
   version: "1.0.0",
   promptFile: "operations.md",
+  area: "operations",
   tools: [
     { name: "list_tasks", effect: "read", retry: "safe" },
     { name: "list_reminders", effect: "read", retry: "safe" },

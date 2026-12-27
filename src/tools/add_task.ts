@@ -7,7 +7,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "add_task",
   description:
-    "Add a task tagged as work or personal. Convert any natural-language due date to an exact ISO 8601 datetime in Asia/Kolkata before calling. Omit due_at if the task has no deadline.",
+    "Add a task tagged as work or personal. Give a due date as an exact ISO 8601 datetime in Asia/Kolkata; omit due_at if the task has no deadline.",
   inputSchema: {
     type: "object",
     properties: {

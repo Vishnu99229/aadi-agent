@@ -7,7 +7,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "move_reminder",
   description:
-    "Give a pending reminder a new time, by its numeric ID from list_reminders, when Vishnu wants a reminder that already exists at a different time. It stays the same reminder: its text, tag and repeat are kept and only its time changes, and a repeating reminder repeats from the new time. Call get_current_time first, then pass the new exact ISO 8601 datetime in Asia/Kolkata. Past times are rejected, and a reminder already sent or cancelled can't be moved.",
+    "Give a pending reminder, by its numeric ID from list_reminders, a new time. It stays the same reminder: its text, tag and repeat are kept, and a repeating reminder repeats from the new time. Past times are rejected, and a reminder already sent or cancelled can't be moved.",
   inputSchema: {
     type: "object",
     properties: {
@@ -75,7 +75,7 @@ export function handler(input: unknown): string {
   }
   if (at.getTime() <= Date.now()) {
     throw new Error(
-      "remind_at is in the past. Call get_current_time and choose a future Asia/Kolkata datetime.",
+      `remind_at is in the past: it is now ${confirmWhen(new Date().toISOString())} IST. Choose a future Asia/Kolkata datetime.`,
     );
   }
 

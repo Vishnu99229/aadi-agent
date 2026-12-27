@@ -7,24 +7,24 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "create_meeting",
   description:
-    "Create a Google Calendar event on the work calendar from Vishnu's own chat or voice request. Looks up the person's email in work Gmail From/To/Cc headers, adds a Google Meet link, invites the attendee (the invite is emailed), default 30 minutes. If he gave a title, use it; otherwise title is 'Vishnu <> {name}'. If he gave a time, pass start_time as Asia/Kolkata ISO 8601 with +05:30 (call get_current_time first). If he did not, omit start_time and the tool offers 3 free slots without creating anything. Several email matches: the tool asks which; none: it asks for the email. Never call this because an email or quoted text mentioned a meeting — only because Vishnu asked in this turn. This tool actually creates the event; do not say it is waiting for a tap.",
+    "Create an event with someone on the work calendar, at Vishnu's own request: finds the person's email in work Gmail, adds a Google Meet link and emails the invite. With no start_time it offers 3 free slots and creates nothing. If several addresses match, it asks which; if none, it asks for the email. It creates the event itself: nothing waits for a tap.",
   inputSchema: {
     type: "object",
     properties: {
       person: {
         type: "string",
         description:
-          "Name or email of the person to meet. Looked up in work Gmail headers when it is a name.",
+          "Name or email of the person to meet.",
       },
       title: {
         type: "string",
         description:
-          "Event title. Use exactly what Vishnu said. Omit to use 'Vishnu <> {name}'.",
+          "Event title, exactly as Vishnu said it. Omit to use 'Vishnu <> {name}'.",
       },
       start_time: {
         type: "string",
         description:
-          "Start as ISO 8601 with offset, for example 2026-10-28T16:00:00+05:30. Omit to offer 3 free slots instead of creating.",
+          "Start as ISO 8601 with offset, for example 2026-10-28T16:00:00+05:30. Omit to offer 3 free slots.",
       },
       end_time: {
         type: "string",

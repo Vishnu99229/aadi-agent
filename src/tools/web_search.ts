@@ -7,7 +7,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "web_search",
   description:
-    "Search the live web for current or time-sensitive facts (news, prices, scores, anything as-of-today). Returns titles, URLs and short summaries. Always cite those sources. Do not claim a live result unless this tool succeeded. For the latest version or release of software or a protocol, call latest_release as well: search results alone often describe an older release.",
+    "Search the live web for current or time-sensitive facts (news, prices, scores, anything as-of-today). Returns titles, URLs and short summaries. For the latest version or release of software or a protocol, use latest_release: search results alone often describe an older release.",
   inputSchema: {
     type: "object",
     properties: {

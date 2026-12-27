@@ -1,5 +1,5 @@
-import { readFile } from "node:fs/promises";
 import { runAgent, setToolInterceptorForTests } from "../src/agent.ts";
+import { aadiPromptText } from "./prompt_text.ts";
 import {
   discardPendingDraftByText,
   eligibleDrafts,
@@ -295,7 +295,7 @@ assert(
   "confirm tool requires draft_id",
 );
 
-const systemMd = await readFile(new URL("../prompts/system.md", import.meta.url), "utf8");
+const systemMd = await aadiPromptText();
 assert(
   systemMd.includes("Never claim you did something a tool did not confirm"),
   "honesty rule is in the system prompt",

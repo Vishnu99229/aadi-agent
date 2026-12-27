@@ -17,14 +17,14 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "update_memory",
   description:
-    "Update an existing long-term memory by id, when a saved fact changed (a demo moved, a deal stage changed). You decide this; code never merges memories. The old text is kept in the memory's history. The id must be one shown to you in this turn (the memories in context, search_memory, list_memories or save_memory's similar list), and expected_content must be that memory's current text exactly as shown: if either does not match the stored memory, nothing is changed and you find the intended memory again by meaning with search_memory, not by retrying the id.",
+    "Update a saved memory by id, when its fact changed (a demo moved, a deal stage changed). The old text is kept in its history. The id must be one shown to you in this turn (in context, or by search_memory, list_memories or save_memory), with expected_content exactly as shown: if either does not match the stored memory, nothing is changed and you find the intended memory again by meaning with search_memory, not by retrying the id.",
   inputSchema: {
     type: "object",
     properties: {
       id: { type: "number", description: "The memory to update." },
       expected_content: {
         type: "string",
-        description: "The memory's current text exactly as it was shown to you (the line after its #id). Nothing is changed if it differs from what is stored.",
+        description: "The memory's current text exactly as it was shown to you (the line after its #id).",
       },
       new_fact: { type: "string", description: "The fact as it is now, one short sentence." },
       category: {
@@ -39,7 +39,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       replaces_saved_id: {
         type: "number",
         description:
-          "When save_memory in this same turn saved the fact as new and you found it changes this memory instead: that new save's id. It is removed, so the fact isn't kept twice.",
+          "When save_memory in this same turn saved the fact as new and it changes this memory instead: that new save's id. It is removed, so the fact isn't kept twice.",
       },
     },
     required: ["id", "expected_content"],

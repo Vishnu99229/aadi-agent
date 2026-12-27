@@ -27,7 +27,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "ignore_item",
   description:
-    "Stop tracking a bill source, task, reminder, email alert, account follow-up, calendar notification or build alert until Vishnu asks to resume. Does not mark bills paid, complete tasks, delete emails or remove CRM accounts. Call it only when, reading his message and the conversation, he wants something ignored now: not when he says not to, asks what would happen, or quotes or forwards someone else's words. Name the target one way: query (its name), candidate_numbers (answering your open which-one question), or presented_items (items a list tool just showed him). Default is permanent; pass expires_at only when he gave a duration. If several things could match, ask which.",
+    "Stop tracking a bill source, task, reminder, email alert, account follow-up, calendar notification or build alert until Vishnu asks to resume. It stays on record: nothing is paid, completed, deleted or removed. Name the target one way: query (its name), candidate_numbers (answering your open which-one question), or presented_items (items a list tool just showed him). If several things could match, ask which.",
   inputSchema: {
     type: "object",
     properties: {
@@ -42,7 +42,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       },
       expires_at: {
         type: ["string", "null"],
-        description: "ISO 8601 end of a temporary ignore he asked for (e.g. end of today, until Monday). Omit for a permanent rule.",
+        description: "ISO 8601 end of a temporary ignore, only when he gave a duration (until Monday). Omit for a permanent rule.",
       },
       tag: {
         type: "string",
@@ -52,7 +52,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       candidate_numbers: {
         type: "array",
         items: { type: "integer" },
-        description: "When his message answers your open which-to-ignore question: the numbers he chose from that list (all of them when he chose all).",
+        description: "When his message answers your open which-to-ignore question: the numbers he chose from that list.",
       },
       excluded_numbers: {
         type: "array",

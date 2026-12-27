@@ -1,7 +1,7 @@
 import type { Api } from "grammy";
-import { readFile } from "node:fs/promises";
 import type { MetaTool } from "../agent.js";
 import { LlmChainError, type LlmTool, type ToolCall } from "../llm.js";
+import { promptFor, type Area } from "../prompts.js";
 import { toolSucceeded } from "../receipt.js";
 import { tools as toolRegistry, type ToolTurn } from "../tools/index.js";
 import { authorize } from "./auth.js";
@@ -103,8 +103,12 @@ export interface SpecialistDefinition {
   name: string;
   description: string;
   version: string;
-  /** File under prompts/agents/. Read only when the agent's model loop runs. */
+  /** File under prompts/agents/ with what only this agent is told. Read only when its model loop runs. */
   promptFile: string;
+  /** Its area of work: it follows the rules for reading and changing things there (prompts/areas/). */
+  area?: Area;
+  /** Areas of other agents it looks things up in. */
+  readsIn?: readonly Area[];
   /** Tools this agent owns. No other agent may own them. */
   tools: readonly OwnedTool[];
   /** Tools owned by Aadi or another agent that this agent may also call. */
@@ -625,17 +629,6 @@ function goalCapability(agent: LocalSpecialist): LocalCapability {
 }
 
 const TOOL_INPUT_FALLBACK: JsonSchema = { type: "object", properties: {} };
-const promptCache = new Map<string, string>();
-
-async function readPrompt(file: string): Promise<string> {
-  const cached = promptCache.get(file);
-  if (cached !== undefined) {
-    return cached;
-  }
-  const text = (await readFile(new URL(`../../prompts/agents/${file}`, import.meta.url), "utf8")).trim();
-  promptCache.set(file, text);
-  return text;
-}
 
 function toolDefinition(name: string): Extract<LlmTool, { type: "function" }> | undefined {
   return toolRegistry[name]?.definition;
@@ -774,10 +767,11 @@ export class LocalSpecialist implements AgentHandle {
     return [...this.definition.tools.map((tool) => tool.name), ...(this.definition.sharedTools ?? [])];
   }
 
-  /** The agent's own instructions. Read from disk the first time they're needed. */
-  async prompt(): Promise<string> {
-    const [core, domain] = await Promise.all([readPrompt("_core.md"), readPrompt(this.definition.promptFile)]);
-    return `${core}\n\n${domain}`;
+  /** This agent's instructions for a run (src/prompts.ts): the tools it is offered there, and
+   *  whether it may change anything. */
+  prompt(offered: readonly string[] = this.toolNames(), changes = true): Promise<string> {
+    const { promptFile: file, area, readsIn } = this.definition;
+    return promptFor({ agent: { file, area, readsIn }, tools: offered, changes });
   }
 
   getCapabilities(): CapabilityDescriptor[] {

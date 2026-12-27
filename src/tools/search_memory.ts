@@ -9,7 +9,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "search_memory",
   description:
-    "Search long-term memories by meaning, not by shared words. Each line starts with the memory's #id. Relevant memories are often already in context; use this for a broader search, a follow-up whose subject was set earlier in the conversation, or to find the ids before forget_memory. Saved memories can be out of date: current records (calendar, drafts, scheduled emails, settings) win over them.",
+    "Search long-term memories by meaning, not by shared words. Each line starts with the memory's #id. Relevant memories are often already in context; use this for a broader search, a follow-up whose subject was set earlier in the conversation, or to find the ids before forget_memory.",
   inputSchema: {
     type: "object",
     properties: {

@@ -5,7 +5,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "latest_release",
   description:
-    "Find the latest release of software, a library or a protocol from its official GitHub release list: it compares versions and dates and reports the latest stable and latest major release, any newer prerelease, the changelog, and the project's SDK versions, numbered separately. Use it whenever Vishnu asks for the latest or current version or release of something, or whether a version is out: a web search often returns an article about an older release. Pass repo when you know the official repository; otherwise only project, then choose the official repository from the candidates it returns. Report versions and dates exactly as returned.",
+    "Find the latest release of software, a library or a protocol from its official GitHub release list: the latest stable and latest major release, any newer prerelease, the changelog, and the project's SDK versions, numbered separately. Pass repo when you know the official repository; otherwise only project, then choose the official repository from the candidates it returns.",
   inputSchema: {
     type: "object",
     properties: {

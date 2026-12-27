@@ -21,14 +21,14 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "read_draft",
   description:
-    "Read a Gmail draft's exact plain-text body plus its To, Cc and Subject, to show it to Vishnu in chat or to revise its body with update_draft. A whole body comes with its body version: pass it to update_draft as base_version with the revised body or body_edits. Call it with the draft_id first whenever you have seen only part of the body or have no body version. Omit draft_id to read the latest draft waiting for his approval. Read-only; never sends.",
+    "Read a Gmail draft's exact plain-text body plus its To, Cc and Subject, to show it to him or to revise it with update_draft. A whole body comes with its body version, for base_version. Read it first whenever you have seen only part of the body or have no body version. Read-only.",
   inputSchema: {
     type: "object",
     properties: {
       draft_id: {
         type: "string",
         description:
-          "Gmail draft ID returned by draft_reply, draft_mom or update_draft. Omit for the latest pending draft.",
+          "The draft's id. Omit for the latest pending draft.",
       },
     },
     required: [],

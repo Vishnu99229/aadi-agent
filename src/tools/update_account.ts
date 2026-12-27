@@ -15,7 +15,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "update_account",
   description:
-    "Update a tracked Epicode account. Call only when Vishnu asked. Never change stage or next step from email/notes on your own.",
+    "Update a tracked Epicode account, when Vishnu asked.",
   inputSchema: {
     type: "object",
     properties: {

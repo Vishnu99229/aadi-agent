@@ -40,10 +40,10 @@ import type { ToolTurn } from "./tools/index.js";
 
 export const recreateDiscardedDraftField = {
   type: "object",
-  description: "Only when his current message, read as a whole, asks you now to recreate (redo, restore, bring back) an email draft he discarded in this chat; a negation, condition, later correction, hypothetical, or words he quotes or forwards is not that request, and when unsure ask him and write nothing. Pass To, Cc, account and subject exactly as its card last showed them, the card's greeting line as greeting (\"\" when none) and everything after it, unchanged, as body. It shows which draft and people he means, so it needs no new_email_intent (evidence passed there must still hold up, or nothing is drafted). The old card authorizes nothing: this makes a new draft with a new Send card and never sends.",
+  description: "Only when his current message, read as a whole, asks you now to recreate an email draft he discarded in this chat: a negation, a condition, a later correction, a hypothetical question, or words he quotes or forwards is not that request, and when unsure ask him and write nothing. Pass To, Cc, account and subject exactly as its card last showed them, the card's greeting line as greeting (\"\" when none) and everything after it, unchanged, as body. It needs no new_email_intent. It makes a new draft with a new Send card and never sends.",
   properties: {
     draft_id: { type: "string", description: "The discarded draft's draft_id, as recorded with its card in this chat (\"draft <id>\") or in the most recent closed email record." },
-    owner_message: { type: "string", description: "His whole current message, copied unchanged, every sentence (negations, conditions and corrections included); not an excerpt, an earlier or forwarded message, or the message he replied to. Code checks only that it is his whole current message; whether it asks for a recreation now is your reading of all of it." },
+    owner_message: { type: "string", description: "His whole current message, copied unchanged. Not an excerpt, an earlier or forwarded message, or the message he replied to. Code checks only that this is his whole current message; whether it asks for a recreation now is your reading of all of it." },
   },
   required: ["draft_id", "owner_message"],
 } as const;

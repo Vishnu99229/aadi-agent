@@ -9,19 +9,19 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "discard_pending_draft",
   description:
-    "Discard one pending email draft Vishnu already saw on its card, when his message asks for that draft to be discarded, cancelled or not sent at all. A request to change a draft, even one that also says not to send it yet, is a revision (update_draft), never a discard. Pass draft_id from the pending-draft list. Deletes the Gmail draft and drops it from the pending set. Use for 'discard the others' or 'discard the Sujoy ones' by calling once per matching id. Never invent an id. The draft he was shown stays in this conversation so he can ask about it or have it recreated later, unless he also asks you to forget what it said: then pass forget_content.",
+    "Discard one pending email draft, when his message asks for that draft to be discarded, cancelled or not sent at all: its Gmail draft is deleted. A request to change a draft, even one that also says not to send it yet, is a revision (update_draft), never a discard. For several, call it once per draft. He can still ask about the draft he was shown or have it recreated later, unless he also asks you to forget what it said: then pass forget_content.",
   inputSchema: {
     type: "object",
     properties: {
       draft_id: {
         type: "string",
         description:
-          "Gmail draft ID from the pending-draft list in context. Required.",
+          "The draft's id from the pending-draft list in context. Never invent one.",
       },
       forget_content: {
         type: "boolean",
         description:
-          "True only when he asks, in this message, for what the draft said to be forgotten as well. Its recorded content in this chat is then removed, and it can't be recreated from the chat.",
+          "True only when he asks, in this message, for what the draft said to be forgotten as well. Its recorded content is then removed, and it can't be recreated.",
       },
     },
     required: ["draft_id"],

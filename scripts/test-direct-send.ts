@@ -20,6 +20,7 @@ import {
   type GmailLog,
   type TelegramLog,
 } from "./fakes.ts";
+import { aadiPromptText } from "./prompt_text.ts";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) {
@@ -239,7 +240,7 @@ function clearLogs(): void {
 {
   const newSrc = await readFile(new URL("../src/tools/draft_new_email.ts", import.meta.url), "utf8");
   const replySrc = await readFile(new URL("../src/tools/draft_reply.ts", import.meta.url), "utf8");
-  const systemMd = await readFile(new URL("../prompts/system.md", import.meta.url), "utf8");
+  const systemMd = await aadiPromptText();
   const approvalsSrc = await readFile(new URL("../src/approvals.ts", import.meta.url), "utf8");
   assert(newSrc.includes("send_immediately"), "draft_new_email accepts send_immediately");
   assert(replySrc.includes("send_immediately"), "draft_reply accepts send_immediately");

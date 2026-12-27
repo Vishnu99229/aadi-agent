@@ -31,18 +31,18 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       email_id: {
         type: "string",
         description:
-          "The Gmail message ID being replied to, usually from search_emails.",
+          "The Gmail message ID being replied to, from search_emails.",
       },
       body: {
         type: "string",
         description:
-          "The complete plain-text reply body after the greeting, written as Vishnu. No sign-off or name: Gmail adds his signature.",
+          "The complete plain-text reply body after the greeting, written as Vishnu. No sign-off or name.",
       },
       account: {
         type: "string",
         enum: ["personal", "work"],
         description:
-          "Mailbox the original email is in (search_emails' account field when present).",
+          "Mailbox the original email is in.",
       },
       to: {
         description:
@@ -63,7 +63,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       send_immediately: {
         type: "boolean",
         description:
-          "True only when he explicitly asked in this message to send this reply: it then goes now, with no approval card. Omit when he asked to draft it, so sending needs his approval.",
+          "True only when his message asks to send this reply: it then goes now, with no approval card. Omit when he asked for a draft.",
       },
       recipient_names: recipientNamesField,
       greeting: {

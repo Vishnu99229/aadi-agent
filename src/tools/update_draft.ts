@@ -42,7 +42,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "update_draft",
   description:
-    "Revise an existing Gmail draft in place without sending it: its subject, To, Cc, plain-text body, or any combination. Pass every field his current message changes, and only those. His change is to the email, not to one field: when the subject states something he changes in the body (or the reverse), pass both, revised to agree; every field you omit stays exactly as it is in Gmail. A revision is not a new email: keep its purpose and every fact in it (people, prices, quantities, dates, deadlines, product names, commitments, and whether something is confirmed or only proposed) unless he changes that now. The current Gmail body already carries every change that landed, removals included: keep them unless he reverses one now, and never restore an earlier version's wording; an ask that was refused, withheld, cancelled or never written is applied only if he repeats it now. Keeps the same draft id and refreshes its approval card; the result's changed field lists what changed. If the draft belongs to a scheduled email, that email gets the same change, and the result's scheduled_email says what happened: pass it on to Vishnu. It never sends.",
+    "Revise an existing Gmail draft in place without sending it: its subject, To, Cc, plain-text body, or any combination. Pass every field his current message changes, and only those: every field you omit stays exactly as it is in Gmail. For part of the body, prefer body_edits with the smallest unique find passages. The draft id stays and its approval card is refreshed; changed lists what changed. If the draft belongs to a scheduled email, scheduled_email says what happened to that one: pass it on.",
   inputSchema: {
     type: "object",
     properties: {
@@ -52,11 +52,11 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       },
       subject: {
         type: "string",
-        description: "Replacement subject: pass it when his change alters something the subject states (a length or date he changed in the body), so the two agree; omit it to keep the subject. A new subject does not change the body: omit body unless his change also affects it.",
+        description: "Replacement subject, also when his change alters something the subject states. A new subject does not change the body: omit body unless his change also affects it.",
       },
       to: {
         description:
-          "Replacement To: addresses or RFC headers, replacing the whole line. Omit to keep it.",
+          "Replacement To: addresses or RFC headers, for the whole line. Omit to keep it.",
         oneOf: [
           { type: "string" },
           { type: "array", items: { type: "string" } },
@@ -65,12 +65,12 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       body: {
         type: "string",
         description:
-          "The complete replacement plain-text body, as Vishnu, revised from the draft's whole current body (what read_draft returned, the active draft's body when marked complete, or the selected draft you were given); pass that body's version as base_version. A partial preview is never the body: call read_draft first. A draft read_draft cannot return whole (no body version) keeps its body; only subject, To or Cc can change. Omit it to keep the current body exactly. A shorter or reworded body cuts or rewords the current one and adds no meeting, request, claim or commitment he did not ask for. No sign-off or name: Gmail adds his signature.",
+          "The complete replacement plain-text body, revised from the draft's whole current body (what read_draft returned, the active draft's body when marked complete, or the selected draft you were given), with that body's version as base_version. A partial preview is never the body: call read_draft first. A draft read_draft cannot return whole (no body version) keeps its body; only subject, To or Cc can change. Omit it to keep the current body exactly. A shorter or reworded body adds no meeting, request, claim or commitment he did not ask for. No sign-off or name.",
       },
       body_edits: {
         type: "array",
         description:
-          "Preferred for changing part of the body, instead of body: each item replaces one exact passage of the current body (find, copied exactly and found there once) with replace (\"\" deletes it); code keeps every character outside the finds, and the replace text is yours to get right. Use the smallest find that pins what this message changes (a time, a duration, one sentence or line), never a whole paragraph for one clause, and fold in no earlier edit unless he asks for it again now. Pass that body's version as base_version. Use body only when he asks to rewrite most of it. The greeting line is part of this body: to change it here, make it one edit (find the current greeting line, replace with the new one, with recipient_names when it names someone), and never pass greeting with body_edits.",
+          "Preferred for changing part of the body, instead of body: each item replaces one exact passage of the current body (find, copied exactly and found there once) with replace (\"\" deletes it). Everything outside those passages stays exactly as it is. Use the smallest find that uniquely identifies what this message changes (a time, a duration, one sentence or line), never a whole paragraph for one clause. Pass that body's version as base_version. The greeting line is part of this body: to change it here, make it one edit, with recipient_names when it names someone, and never pass greeting with body_edits.",
         items: {
           type: "object",
           properties: {
@@ -83,11 +83,11 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       base_version: {
         type: "string",
         description:
-          "Required with body or body_edits: the version of the body you revised from, exactly as read_draft, the active draft record (body_version) or the selected draft gave it. Written only if Gmail still holds that version; otherwise nothing is written and you read it again.",
+          "Required with body or body_edits: the version of the body you revised from, exactly as read_draft, the active draft record (body_version) or the selected draft gave it. If Gmail holds another version, nothing is written and you read it again.",
       },
       cc: {
         description:
-          "Replacement Cc: addresses or RFC headers, replacing the whole line, so include the current Cc (from read_draft) you keep. An empty list removes all Cc; omit to keep it.",
+          "Replacement Cc: addresses or RFC headers, for the whole line, so include the current Cc you keep. An empty list removes all Cc; omit to keep it.",
         oneOf: [
           { type: "string" },
           { type: "array", items: { type: "string" } },
@@ -95,12 +95,12 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       },
       recipient_names: {
         ...recipientNamesField,
-        description: `${recipientNamesField.description} Needed when To or Cc change and the greeting names someone, or when the greeting line itself changes to a new name.`,
+        description: `${recipientNamesField.description} Needed when To, Cc or the greeting line change and the greeting names someone.`,
       },
       requested_greeting: requestedGreetingField,
       greeting: {
         ...greetingField,
-        description: `${greetingField.description} Only together with body, which is then the whole body without its greeting; with body_edits it is refused (change the greeting line there as one edit instead). Omit both greeting and body to keep the greeting as it is.`,
+        description: `${greetingField.description} Only together with body, never with body_edits. Omit both greeting and body to keep the greeting as it is.`,
       },
     },
     required: ["draft_id"],

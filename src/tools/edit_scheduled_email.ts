@@ -8,7 +8,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "edit_scheduled_email",
   description:
-    "Change an email that is scheduled to send later: move it to another day or time (send_on, send_time), or change its subject, body or recipients. To move one, pass only the new time: the same scheduled email keeps its words, its people and his approval, so never cancel and schedule it again for that. The words and recipients of one scheduled from a Gmail draft change with update_draft on that draft; its time changes here. Call it only when, reading his message and the conversation, he wants that email changed now: not when he asks about it, says not to, or quotes or forwards someone else's words. Pass only what he changes: subject; body as the complete finished email (it replaces any earlier instruction and goes out as written, so keep every fact he did not ask to change); to or cc as the addresses he typed in this message. Omit target for the scheduled email open in this chat; otherwise pass its person, company or subject. Nothing is sent now, and a new address is held for his Confirm at send time.",
+    "Change an email that is scheduled to send later: its day or time, subject, body or recipients. Pass only what he changes. To move one, pass only the new time: the same scheduled email keeps its words, its people and his approval, so never cancel and schedule it again for that. The words and recipients of one scheduled from a Gmail draft change with update_draft on that draft; its time changes here. Nothing is sent now, and a new address is held for his Confirm at send time.",
   inputSchema: {
     type: "object",
     properties: {
@@ -16,17 +16,17 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       send_on: { type: "string", description: "The new day, as YYYY-MM-DD in IST. Omit to keep the day it has." },
       send_time: { type: "string", description: "The new time, as HH:MM in IST (24-hour). Omit to keep the time it has." },
       subject: { type: "string", description: "The new subject, exactly." },
-      body: { type: "string", description: "The complete new body, as it should go out." },
+      body: { type: "string", description: "The complete new body, as it should go out; it replaces any earlier instruction, so keep every fact he did not ask to change." },
       to: { type: "array", items: { type: "string" }, description: "Replacement To addresses, each typed by him in this message." },
       cc: { type: "array", items: { type: "string" }, description: "Replacement Cc addresses, each typed by him in this message; [] clears Cc." },
       recipient_names: {
         ...recipientNamesField,
-        description: `${recipientNamesField.description} Needed when To or Cc change and the greeting names someone, or when the body's greeting names someone new.`,
+        description: `${recipientNamesField.description} Needed when To, Cc or the greeting line change and the greeting names someone.`,
       },
       requested_greeting: requestedGreetingField,
       greeting: {
         ...greetingField,
-        description: `${greetingField.description} Only together with body, which is then the body without its greeting. Omit both to keep the greeting as it is.`,
+        description: `${greetingField.description} Only together with body. Omit both to keep the greeting as it is.`,
       },
     },
     required: [],

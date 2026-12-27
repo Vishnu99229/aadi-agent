@@ -26,7 +26,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "ignore_bill",
   description:
-    "Stop tracking a biller. Default is permanent: existing and future matching bills stay stored but drop out of reminders, briefs and weekly reviews until he asks to resume. Does not mark the bill paid. Call it only when, reading his message and the conversation, he wants it done now: not when he says not to, asks what would happen, or quotes or forwards someone else's words. Set skip_cycle only when he means just this month or this cycle.",
+    "Stop tracking a biller until he asks to resume: existing and future matching bills stay stored, not marked paid, but drop out of reminders, briefs and weekly reviews. Set skip_cycle only when he means just this month or this cycle.",
   inputSchema: {
     type: "object",
     properties: {

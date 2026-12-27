@@ -153,17 +153,17 @@ async function turn(phrase: string): Promise<Measured> {
 // What each loop sends before the conversation: its prompt and its tool list.
 const toolChars = (names: readonly string[]) => names.reduce((total, name) => total + JSON.stringify(tools[name]!.definition).length, 0);
 const { defaultToolNames } = await import("../src/agent.ts");
-const { readFile } = await import("node:fs/promises");
+const { aadiPromptText, agentPromptText } = await import("./prompt_text.ts");
 const aadiNames = defaultToolNames(config.sendOnCommandEnabled);
 const prefixes = [
-  { loop: "aadi", promptChars: (await readFile("prompts/system.md", "utf8")).length, tools: aadiNames.length, toolChars: toolChars(aadiNames) },
+  { loop: "aadi", promptChars: (await aadiPromptText()).length, tools: aadiNames.length, toolChars: toolChars(aadiNames) },
 ];
 for (const agent of localSpecialists()) {
   if (agent.definition.noGoal) {
     continue;
   }
   const names = agent.toolNames().filter((name) => aadiNames.includes(name));
-  prefixes.push({ loop: agent.definition.id, promptChars: (await agent.prompt()).length, tools: names.length, toolChars: toolChars(names) });
+  prefixes.push({ loop: agent.definition.id, promptChars: (await agentPromptText(agent.definition.id)).length, tools: names.length, toolChars: toolChars(names) });
 }
 
 const results: Measured[] = [];

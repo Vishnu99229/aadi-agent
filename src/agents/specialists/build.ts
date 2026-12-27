@@ -15,6 +15,7 @@ export const buildAgent: SpecialistDefinition = {
     "Reasons about changes to Aadi's own code: reads builds, pull requests, CI results and the repository, explains failures, judges whether a build looks ready, and prepares a Cursor build request for Vishnu's Start tap.",
   version: "2.0.0",
   promptFile: "build.md",
+  area: "build",
   // Reads, plus one tool that only prepares a card. Nothing here can start,
   // merge or deploy: those stay behind Vishnu's Start and Deploy taps.
   tools: [

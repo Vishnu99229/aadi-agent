@@ -7,7 +7,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "list_upcoming_dates",
   description:
-    "List important dates in the next N days (default 7, Asia/Kolkata). For the full saved list, including dates months away, use list_dates instead.",
+    "List important dates in the next N days (default 7). For the full saved list, including dates months away, use list_dates.",
   inputSchema: {
     type: "object",
     properties: {

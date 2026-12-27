@@ -674,7 +674,7 @@ function continueTool(chatId: number | undefined, postCard: CardPoster | undefin
       type: "function",
       name: "continue_task",
       description:
-        "Give a waiting task Vishnu's answer so it carries on. It is the same task, not a new one, and a job he asked not to change anything still can't: if he now wants a change there, make it yourself. Nor can a job try again a change of its own that isn't confirmed: if he now asks for that, do it yourself too. Pass his answer in his words, and fill in any field the task asked for (a time as ISO 8601 with +05:30; call get_current_time first if you need today's date).",
+        "Give a waiting task Vishnu's answer so it carries on. It is the same task, not a new one, and a job he asked not to change anything still can't: if he now wants a change there, make it yourself. Nor can a job try again a change of its own that isn't confirmed: if he now asks for that, do it yourself too. Pass his answer in his words, and fill in any field the task asked for (a time as ISO 8601 with +05:30).",
       inputSchema: {
         type: "object",
         properties: {

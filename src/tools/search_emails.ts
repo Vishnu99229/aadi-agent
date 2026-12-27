@@ -22,7 +22,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "search_emails",
   description:
-    'Search personal and work Gmail. Returns metadata and snippets, not full bodies. One-time and sign-in codes come back as [redacted]: he reads those in Gmail himself. Omit account to search both mailboxes. Who an email is from goes in sender. What it says or is about, its dates, labels and recipients go in query, in Gmail query syntax, e.g. "is:unread newer_than:1d": a name there matches every email that mentions it, whoever sent it. A person in sender, or a name in from: or to: (to:hardik, to:"hardik singh"), is resolved to that one person\'s address, and if several people share it Vishnu is asked which one. The result starts with what was really searched: the Gmail query, the mailboxes, sender_filter (whether who sent the mail was checked), whether each name was narrowed to one contact\'s addresses, and any argument that had no effect. When more emails match than were returned, more_matching names the mailboxes and next_page continues exactly this search from where it stopped: for a question about a period, a client or everything of a kind, go on with next_page until nothing more matches, or say what was left unread. An empty result says only that nothing matched that search. candidate_senders, when given, are a sample of senders who share only part of the name. They are not matches: judge from each name and address whether one is who he means. A sample never shows that a company sent nothing. If a name was narrowed to a contact he did not mean, search again with it as an organization. If a closest_contact is given and he plainly meant that person, search again with their address.',
+    "Search personal and work Gmail. Returns metadata and snippets, not full bodies. One-time and sign-in codes come back as [redacted]. Who an email is from goes in sender. What it says or is about, its dates, labels and recipients go in query, in Gmail query syntax, e.g. \"is:unread newer_than:1d\": a name there matches every email that mentions it, whoever sent it. A person in sender, or a name in from: or to: (to:hardik, to:\"hardik singh\"), is resolved to that one person's address, and if several people share it Vishnu is asked which one. The result starts with what was really searched, and names any argument that had no effect. When more emails match than were returned, more_matching names the mailboxes and next_page continues exactly this search from where it stopped. An empty result says only that nothing matched that search. candidate_senders, when given, are a sample of senders who share only part of the name. They are not matches: judge from each name and address whether one is who he means. A sample never shows that a company sent nothing. If a name was narrowed to a contact he did not mean, search again with it as an organization. If a closest_contact is given and he plainly meant that person, search again with their address.",
   inputSchema: {
     type: "object",
     properties: {
@@ -34,7 +34,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       sender: {
         type: "object",
         description:
-          "Who the mail is from, whenever he asks for mail from someone, however he puts it. Not for mail that only mentions them. Don't repeat the name in query.",
+          "Who the mail is from, whenever he asks for mail from someone. Not for mail that only mentions them. Don't repeat the name in query.",
         properties: {
           name: { type: "string", description: "The name as he said it, or an exact address or domain." },
           kind: {
@@ -60,13 +60,13 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
         type: "string",
         enum: ["personal", "work"],
         description:
-          "Optional mailbox filter. Omit to search both connected accounts.",
+          "Limit the search to one mailbox. Omit to search both.",
       },
       organizations: {
         type: "array",
         items: { type: "string" },
         description:
-          "Only for names in query's own to:, cc: or from: that mean a company, brand or service rather than a person, spelled as there. They are searched as written. It filters nothing by itself: for mail from a company, use sender. Never list a person here.",
+          "Only for names in query's own to:, cc: or from: that mean a company, brand or service rather than a person, spelled as there. They are searched as written. It filters nothing by itself. Never list a person here.",
       },
     },
   },

@@ -14,6 +14,7 @@ export const knowledgeAgent: SpecialistDefinition = {
     "Reads uploaded documents, Drive files, sheets and email attachments, searches the web, looks up the latest release of software or a protocol from its official release list, and keeps the Q&A bank, long-term memory and call notes.",
   version: "1.0.0",
   promptFile: "knowledge.md",
+  area: "knowledge",
   tools: [
     { name: "read_document", effect: "read", retry: "safe" },
     { name: "list_documents", effect: "read", retry: "safe" },

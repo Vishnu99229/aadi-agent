@@ -72,7 +72,7 @@ export const CACHEABLE_TOOLS: readonly string[] = Object.keys(CACHE_POLICIES);
 /** The extra argument a cacheable tool takes to skip the cache. */
 export const FRESH_PROPERTY = {
   type: "boolean",
-  description: "True to bypass the shared cache for the latest data: after a change, or when he asks to check again or what's new.",
+  description: "True for the newest data instead of a recent copy.",
 } as const;
 
 /**
@@ -81,8 +81,7 @@ export const FRESH_PROPERTY = {
  */
 export const RETRY_OF_PROPERTY = {
   type: "string",
-  description:
-    "Only when this call is another attempt at one failed email write from this turn (the same email, corrected arguments included): that failure's operation id from its Email recovery block, whose rule says when it clears. Never for a different email. Grants no send authority and skips no check.",
+  description: "Only for another attempt at one email that failed this turn: the operation id its result gave.",
 } as const;
 
 export function ttlSeconds(tool: string): number {

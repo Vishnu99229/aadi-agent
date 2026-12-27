@@ -38,7 +38,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "list_events",
   description:
-    "List calendar events for an inclusive YYYY-MM-DD range. Each date is a full Asia/Kolkata day, midnight to midnight. Omit account to read both the personal and work calendars. Use this before answering any meeting, schedule, or calendar question.",
+    "List calendar events for an inclusive YYYY-MM-DD range. Each date is a full Asia/Kolkata day, midnight to midnight. Omit account to read both calendars.",
   inputSchema: {
     type: "object",
     properties: {

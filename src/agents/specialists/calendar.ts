@@ -56,6 +56,7 @@ export const calendarAgent: SpecialistDefinition = {
     "Reads the work and personal calendars, checks availability and conflicts, and creates, moves and deletes events and meetings.",
   version: "1.0.0",
   promptFile: "calendar.md",
+  area: "calendar",
   tools: [
     { name: "list_events", effect: "read", retry: "safe" },
     { name: "propose_calendar_event", effect: "draft", retry: "never" },

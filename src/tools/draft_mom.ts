@@ -5,7 +5,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "draft_mom",
   description:
-    'Draft a new MoM email from work mail to meeting attendees (excluding Vishnu). Not a reply. Sending needs Telegram approval.',
+    "Draft a new minutes-of-meeting email from work mail to the meeting's attendees (excluding Vishnu). Not a reply. It waits for his approval.",
   inputSchema: {
     type: "object",
     properties: {
