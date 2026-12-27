@@ -13,7 +13,7 @@ import { assertTestSeam } from "../test_seam.js";
  *   HALF_OPEN  the cooldown is over: one small test request is sent. Success
  *              closes the circuit; failure opens it again for longer.
  *
- * Credit and auth failures keep their own six-hour pause (llm_fallback.ts).
+ * Credit and auth failures keep their own pause (llm_fallback.ts).
  * Switching provider never repeats a tool side effect: the dispatcher replays
  * a call that already succeeded in the turn.
  */

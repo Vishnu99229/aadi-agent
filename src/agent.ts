@@ -29,7 +29,7 @@ import {
   toolArgumentsFor,
 } from "./db.js";
 import { complete, MAX_TOKENS, promptTokens } from "./llm.js";
-import type { UsageTask } from "./usage.js";
+import { costLabel, modelHasPrice, type UsageTask } from "./usage.js";
 import { memoryContextBlock } from "./memory.js";
 import { recentUploadLine } from "./recent_upload.js";
 import {
@@ -212,6 +212,8 @@ export interface RunReport {
   agentId: string;
   llmCalls: number;
   costUsd: number;
+  /** Some calls were answered by a model with no price set, so costUsd leaves them out. */
+  costUnknown?: boolean;
   /** Context size of the first call. */
   inputTokens: number;
   /** Every call's input, cache included, and output. */
@@ -457,6 +459,15 @@ const GO_ON_PROMPT =
 /** After an answer cut off before its tool call, or anything else, was complete. */
 const CUT_CALL_PROMPT =
   "[Code: your last answer reached the length limit before it was complete, so it was dropped and no tool call in it ran. Make the call again with less in it, or do the work in smaller parts.]";
+const CUT_REPORT_PROMPT = "[Code: a report can be given in parts: report_result with more_to_come true keeps each one.]";
+
+/** Room for one answer of a delegated goal, whose report is long. Only where it starts: an answer
+ *  that doesn't fit gets more, and a report can go on over several answers. */
+const GOAL_OUTPUT_ROOM = 2 * MAX_TOKENS;
+
+/** How far that room grows for a model whose longest answer isn't known. One that takes less
+ *  says so, and the size it names is used (llm.ts answerFitted). */
+const UNKNOWN_OUTPUT_ROOM = 8 * MAX_TOKENS;
 
 /** Closes a turn he stopped. */
 const STOPPED_PROMPT =
@@ -1328,8 +1339,12 @@ async function runAgentLoop(
   };
   /** A reply that reached the length limit of one answer, so far. The next answer goes on from it. */
   let unfinished = "";
-  /** Room for the next answer, after one was cut off before its tool call was complete. */
-  let outputRoom: number | undefined;
+  /** Room for the next answer. It grows after one was cut off before its tool call was complete. */
+  const startingRoom = options.delegation
+    ? Math.min(GOAL_OUTPUT_ROOM, limitsFor(primaryKey).outputTokens ?? GOAL_OUTPUT_ROOM)
+    : undefined;
+  let outputRoom = startingRoom;
+  let cutAnswers = 0;
   let cutOffTold = false;
 
   try {
@@ -1397,6 +1412,8 @@ async function runAgentLoop(
     for (const name of calledTools) {
       toolsUsed.add(name);
     }
+    // The laptop's own model costs nothing.
+    const unpriced = !local && response.servedModel !== undefined && !modelHasPrice(response.servedModel);
     if (report && response.queueMs) {
       report.queueMs = (report.queueMs ?? 0) + response.queueMs;
     }
@@ -1412,6 +1429,7 @@ async function runAgentLoop(
       }
       report.llmCalls += 1;
       report.costUsd += response.usage.estimatedCostUsd;
+      report.costUnknown ||= unpriced;
       // Counted the provider's way: some providers include cache tokens in input, others don't.
       const prompt = promptTokens(response.usage);
       report.totalInputTokens += prompt;
@@ -1424,7 +1442,7 @@ async function runAgentLoop(
     const cacheReadTokens = response.usage.cacheReadInputTokens ?? 0;
 
     console.log(
-      `Agent iteration ${iteration}: agent=${turnContext.actor}, backend=${response.servedBy ?? primaryKey}, tools_offered=${iterationTools.length}, tools=[${calledTools.join(", ")}], input_tokens=${response.usage.inputTokens}, output_tokens=${response.usage.outputTokens}, cache_creation_input_tokens=${cacheCreationTokens}, cache_read_input_tokens=${cacheReadTokens}, estimated_cost_usd=${response.usage.estimatedCostUsd.toFixed(6)}`,
+      `Agent iteration ${iteration}: agent=${turnContext.actor}, backend=${response.servedBy ?? primaryKey}, tools_offered=${iterationTools.length}, tools=[${calledTools.join(", ")}], input_tokens=${response.usage.inputTokens}, output_tokens=${response.usage.outputTokens}, cache_creation_input_tokens=${cacheCreationTokens}, cache_read_input_tokens=${cacheReadTokens}, estimated_cost_usd=${costLabel(response.usage.estimatedCostUsd, unpriced)}`,
     );
 
     if (cutOff && response.toolCalls.length === 0 && response.textParts.join("").trim()) {
@@ -1437,16 +1455,22 @@ async function runAgentLoop(
     if (cutOff) {
       // A call in an answer that was cut off may be cut itself, so none of them runs: the same
       // step is asked for again with more room, as far as the model can write.
-      const most = limitsFor(response.servedBy ?? primaryKey).outputTokens ?? 2 * MAX_TOKENS;
-      const next = Math.min(most, 2 * (outputRoom ?? MAX_TOKENS));
-      if (next > (outputRoom ?? MAX_TOKENS)) {
-        outputRoom = next;
-      } else if (!cutOffTold) {
+      const most = limitsFor(response.servedBy ?? primaryKey).outputTokens ?? UNKNOWN_OUTPUT_ROOM;
+      const room = outputRoom ?? MAX_TOKENS;
+      outputRoom = Math.min(most, 2 * room);
+      const grew = outputRoom > room;
+      cutAnswers += 1;
+      if (!cutOffTold && (!grew || cutAnswers > 1)) {
         cutOffTold = true;
-        messages.push({ role: "user", content: CUT_CALL_PROMPT });
-      } else {
+        messages.push({ role: "user", content: options.delegation ? `${CUT_CALL_PROMPT}\n${CUT_REPORT_PROMPT}` : CUT_CALL_PROMPT });
+      } else if (!grew) {
         console.log("agent loop: the answer did not fit the model's longest output twice; reply is partial");
         if (unfinished.trim()) collectedText.push(unfinished.trim());
+        // What a report held when it was cut is kept as it is, for Aadi to judge.
+        const cut = options.delegation ? response.toolCalls.filter((call) => metaTools.has(call.name)) : [];
+        for (const { name, input } of cut) {
+          collectedText.push(`Its ${name}, cut off before it was complete: ${typeof input === "string" ? input : JSON.stringify(input)}`);
+        }
         succeeded = false;
         return leaveIncomplete("its answer was longer than its model can write at once") ?? savePartial();
       }
@@ -1454,7 +1478,8 @@ async function runAgentLoop(
       continue;
     }
     unfinished = "";
-    outputRoom = undefined;
+    outputRoom = startingRoom;
+    cutAnswers = 0;
     cutOffTold = false;
 
     if (response.stopReason === "tool_use") {

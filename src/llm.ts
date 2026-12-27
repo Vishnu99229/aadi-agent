@@ -18,9 +18,12 @@ import type {
 } from "openai/resources/chat/completions";
 import { config } from "./config.js";
 import {
+  clearProviderFlag,
   flagProvider,
   isCreditOrAuthError,
   modelUnavailableReason,
+  noteOtherFailure,
+  noteProviderTry,
   shortBackendReason,
 } from "./llm_fallback.js";
 import { memoryDeletionCount } from "./db.js";
@@ -30,7 +33,7 @@ import { listModels, providerApiKey, specFor, type ModelSpec } from "./models/re
 import { circuitAllows, classifyFailure, recordCall, setCircuitProbe, type CallOutcome } from "./models/circuit.js";
 import { acquire, providerPool } from "./governor.js";
 import { canReadOn, fitMessages, fixedTokens, messagesTokens, READ_RESULT_TOOL } from "./context_window.js";
-import { isTooLong, learnContextLimit, limitsFor, sizesIn } from "./models/limits.js";
+import { isTooLong, learnContextLimit, learnOutputLimit, limitsFor, outputRefused, sizesIn } from "./models/limits.js";
 import { assertTestSeam } from "./test_seam.js";
 import {
   estimateLlmCostUsd,
@@ -1065,7 +1068,7 @@ async function completeWithOpenAiCompatible(
     model,
     {
       inputTokens: response.usage?.prompt_tokens ?? 0,
-      outputTokens: response.usage?.completion_tokens ?? 0,
+      outputTokens: (response.usage?.completion_tokens ?? 0) + hiddenThinkingTokens(label, response.usage),
       cacheCreationInputTokens: promptDetails?.cache_write_tokens,
       cacheReadInputTokens: promptDetails?.cached_tokens,
     },
@@ -1083,6 +1086,14 @@ async function completeWithOpenAiCompatible(
       ? { providerItems: { provider: "kimi", items: [reasoningText] } }
       : {}),
   };
+}
+
+/**
+ * What Gemini wrote while thinking. Its OpenAI-compatible endpoint counts it in total_tokens but
+ * in neither of the other two, though it is billed as output. Zero when the counts add up.
+ */
+function hiddenThinkingTokens(label: string, usage: OpenAI.CompletionUsage | undefined): number {
+  return label === "gemini" && usage ? Math.max(0, (usage.total_tokens ?? 0) - usage.prompt_tokens - usage.completion_tokens) : 0;
 }
 
 /** OpenAI through the Responses API (openai_responses.ts does the translation). */
@@ -1333,10 +1344,12 @@ function roomForMessages(spec: ModelSpec, params: CompleteParams): number | unde
 /**
  * One model's answer to the request, fitted to what that model takes in (context_window.ts). When
  * the provider still says it is too long, its size is noted and a smaller request goes to the same
- * model, until it is taken or there is nothing left to take out.
+ * model, until it is taken or there is nothing left to take out. Asked for a longer answer than it
+ * can write, it gets the same request with the length it can.
  */
 async function answerFitted(spec: ModelSpec, params: CompleteParams, send: (fitted: CompleteParams) => Promise<CompleteResult>): Promise<CompleteResult> {
   const fixed = fixedTokens(params);
+  let { maxTokens } = params;
   let room = roomForMessages(spec, params);
   let refusedAt = Infinity;
   for (;;) {
@@ -1347,11 +1360,18 @@ async function answerFitted(spec: ModelSpec, params: CompleteParams, send: (fitt
     }
     const readable = fitted && params.tools.length > 0 && canReadOn(messages);
     try {
-      const result = await send({ ...params, messages, tools: readable ? [...params.tools, READ_RESULT_TOOL] : params.tools });
+      const result = await send({ ...params, maxTokens, messages, tools: readable ? [...params.tools, READ_RESULT_TOOL] : params.tools });
       const counted = promptTokens(result.usage) / (size + fixed);
       if (size + fixed > 2_000 && counted > 0) countedPerEstimate.set(spec.key, Math.min(4, Math.max(0.5, counted)));
       return result;
     } catch (error) {
+      const most = isTooLong(error) ? undefined : outputRefused(error, maxTokens ?? MAX_TOKENS, MAX_TOKENS);
+      if (most !== undefined) {
+        // It can't write that much at once: the same request goes again with what it can.
+        learnOutputLimit(spec.key, most);
+        maxTokens = most;
+        continue;
+      }
       if (!isTooLong(error) || refusedAt <= size) throw error;
       refusedAt = size;
       const said = sizesIn(error);
@@ -1366,8 +1386,9 @@ async function answerFitted(spec: ModelSpec, params: CompleteParams, send: (fitt
 /**
  * Tries an agent's models in order. A model whose key is missing or whose
  * provider is paused after a credit error is skipped. A credit or auth failure
- * pauses that provider for everyone. When a message holds an image or a PDF no
- * model on the route can read, the system's own chain for that is used.
+ * pauses that provider for everyone, until a later try answers (llm_fallback.ts).
+ * When a message holds an image or a PDF no model on the route can read, the
+ * system's own chain for that is used.
  */
 async function completeOnRoute(params: CompleteParams): Promise<CompleteResult> {
   const route = params.route!;
@@ -1399,6 +1420,7 @@ async function completeOnRoute(params: CompleteParams): Promise<CompleteResult> 
       structured.push({ provider: spec.provider, model: spec.key, outcome: unusableOutcome(reason) });
       continue;
     }
+    noteProviderTry(spec.provider);
     try {
       const result = await answerFitted(spec, { ...params, messages }, (fitted) =>
         governedCall(spec.provider, spec.key, () =>
@@ -1415,6 +1437,7 @@ async function completeOnRoute(params: CompleteParams): Promise<CompleteResult> 
       if (failures.length > 0) {
         console.error(`LLM: agent=${route.agentId} using ${spec.key} after [${failures.join("; ")}].`);
       }
+      clearProviderFlag(spec.provider);
       return { ...result, servedBy: spec.key, servedModel: spec.modelId };
     } catch (error) {
       checkExecution();
@@ -1423,6 +1446,8 @@ async function completeOnRoute(params: CompleteParams): Promise<CompleteResult> 
       console.error(`LLM: agent=${route.agentId} model ${spec.key} failed (${reason}); trying next.`);
       if (isCreditOrAuthError(error)) {
         flagProvider(spec.provider, reason);
+      } else {
+        noteOtherFailure(spec.provider, error);
       }
       failures.push(`${spec.key}:${reason}`);
       structured.push({ provider: spec.provider, model: spec.key, outcome: classifyFailure(error) });

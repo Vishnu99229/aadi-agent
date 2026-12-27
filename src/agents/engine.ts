@@ -41,6 +41,7 @@ import {
 } from "./store.js";
 import { canOnlyRead, currentTaskRules, isOwnGoal, NO_RULES, rulesWithin, withTaskRules, type TaskRules } from "./task_scope.js";
 import { goalLimits } from "./goal_policy.js";
+import { costLabel } from "../usage.js";
 import { leftFindings, messageBytes, resultMessage, taskMessage, toAgentResult, toMessagePriority } from "./protocol.js";
 import { recordAgentMessage, recordWorkflowRun } from "../metrics.js";
 import { currentPriority } from "../governor.js";
@@ -203,7 +204,7 @@ function dependencyResults(task: TaskRecord): Record<string, DependencyResult> {
   return out;
 }
 
-function buildEnv(task: TaskRecord, controller: AbortController, usage: { llmCalls: number; costUsd: number }): ExecutionEnv {
+function buildEnv(task: TaskRecord, controller: AbortController, usage: { llmCalls: number; costUsd: number; costUnknown?: boolean }): ExecutionEnv {
   const resume = getCheckpoint<Record<string, unknown>>(task.task_id, RESUME_CHECKPOINT);
   return {
     grant: resolveGrant(task.auth_ref ?? undefined),
@@ -223,6 +224,7 @@ function buildEnv(task: TaskRecord, controller: AbortController, usage: { llmCal
     onUsage: (delta) => {
       usage.llmCalls += delta.llmCalls;
       usage.costUsd += delta.costUsd;
+      usage.costUnknown ||= delta.costUnknown;
     },
     attempt: task.attempts,
   };
@@ -273,7 +275,7 @@ async function resolveUncertain(
 }
 
 async function executeClaimed(task: TaskRecord): Promise<void> {
-  const usage = { llmCalls: 0, costUsd: 0 };
+  const usage: { llmCalls: number; costUsd: number; costUnknown?: boolean } = { llmCalls: 0, costUsd: 0 };
   const entry = running.get(task.task_id);
   const agent = getAgent(task.agent_id);
   if (!agent) {
@@ -446,7 +448,7 @@ async function executeClaimed(task: TaskRecord): Promise<void> {
     });
   }
   console.log(
-    `agent engine: task=${task.task_id} agent=${task.agent_id} capability=${task.capability} state=${state} attempt=${task.attempts} llm_calls=${usage.llmCalls} cost_usd=${usage.costUsd.toFixed(6)}`,
+    `agent engine: task=${task.task_id} agent=${task.agent_id} capability=${task.capability} state=${state} attempt=${task.attempts} llm_calls=${usage.llmCalls} cost_usd=${costLabel(usage.costUsd, usage.costUnknown)}`,
   );
 }
 

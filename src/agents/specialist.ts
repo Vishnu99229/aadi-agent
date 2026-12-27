@@ -13,6 +13,7 @@ import { recordGoalRun, toolCallsOf } from "./store.js";
 import { getAgentModelSetting, isReasoningTier, resolveAgentModel, type ResolvedAgentModel } from "../models/agent_models.js";
 import { getModel } from "../models/registry.js";
 import { recordAgentRun } from "../metrics.js";
+import { costLabel } from "../usage.js";
 import { addMeasure, findingsInTask, formatTaskForAgent, measureTask } from "./context.js";
 import { sharedContext } from "./job_brief.js";
 import { approvalStateNote } from "../approval_state.js";
@@ -309,7 +310,7 @@ async function runGoal(
     // By its own records it only read, so there is nothing in doubt about what it changed.
     failure = new AgentTaskError({ code: "failed", message: failure.message, retryable: false });
   }
-  ctx.onUsage({ llmCalls: report.llmCalls, costUsd: report.costUsd });
+  ctx.onUsage({ llmCalls: report.llmCalls, costUsd: report.costUsd, costUnknown: report.costUnknown });
   const canceled = failure instanceof TurnStopped || (failure instanceof AgentTaskError && failure.detail.code === "canceled");
   if (failure !== undefined && !canceled && hasContent(reported)) {
     // What it had already reported is kept: the step ends unfinished, not empty.
@@ -378,7 +379,7 @@ async function runGoal(
     console.error(`agent goal: record failed (${errorType}).`);
   }
   console.log(
-    `agent goal: task=${ctx.request.taskId} workflow=${ctx.request.workflowId} agent=${run.agent} tier=${tier} backend=${run.backend}${served !== backend ? ` requested=${backend}` : ""} model=${run.model} llm_calls=${run.llm_calls} input_tokens=${run.input_tokens} output_tokens=${run.output_tokens} cost_usd=${run.cost_usd.toFixed(6)} ms=${run.ms} outcome=${outcome}${errorCode ? ` error=${errorCode}` : ""} tools=[${tools.map((entry) => entry.tool).join(", ")}]`,
+    `agent goal: task=${ctx.request.taskId} workflow=${ctx.request.workflowId} agent=${run.agent} tier=${tier} backend=${run.backend}${served !== backend ? ` requested=${backend}` : ""} model=${run.model} llm_calls=${run.llm_calls} input_tokens=${run.input_tokens} output_tokens=${run.output_tokens} cost_usd=${costLabel(run.cost_usd, report.costUnknown)} ms=${run.ms} outcome=${outcome}${errorCode ? ` error=${errorCode}` : ""} tools=[${tools.map((entry) => entry.tool).join(", ")}]`,
   );
   if (failure !== undefined) {
     throw failure;

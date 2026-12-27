@@ -2,6 +2,8 @@ import { trace } from "../execution_trace.js";
 import { createHash } from "node:crypto";
 import { runAgent, newRunReport, type MetaTool, type RunAgentOptions, type RunReport } from "../agent.js";
 import { config } from "../config.js";
+import { kolkataClock, pausedProviders } from "../llm_fallback.js";
+import { MODEL_AGENT_IDS, resolveAgentModel } from "../models/agent_models.js";
 import { getScheduledSend } from "../db.js";
 import { withoutStoredCodes } from "../reply_context.js";
 import type { ToolTurn } from "../tools/index.js";
@@ -43,7 +45,8 @@ import {
   type WorkflowOrigin,
 } from "./store.js";
 import type { AgentTaskResult } from "./types.js";
-import { newTurnMeter, recordTurn, type TurnMeter, type TurnWorkflow } from "../metrics.js";
+import { costLabel } from "../usage.js";
+import { newTurnMeter, recordTurn, runCostUnknown, type TurnMeter, type TurnWorkflow } from "../metrics.js";
 import { leftFindings, toAgentResult, wholeText, type AgentResult } from "./protocol.js";
 import { parseRef } from "./refs.js";
 import { approvalStateNote } from "../approval_state.js";
@@ -236,7 +239,7 @@ function logGoalTotals(summary: WorkflowSummary): void {
   const cost = runs.reduce((total, run) => total + run.cost_usd, 0);
   const slowest = runs.reduce((most, run) => Math.max(most, run.latency_ms), 0);
   console.log(
-    `agent orchestrator: workflow=${summary.workflowId} state=${summary.state} goal_loops=${runs.length} agents=[${runs.map((run) => `${run.agent_id}:${run.backend}`).join(", ")}] goal_llm_calls=${calls} goal_cost_usd=${cost.toFixed(6)} slowest_goal_ms=${slowest}`,
+    `agent orchestrator: workflow=${summary.workflowId} state=${summary.state} goal_loops=${runs.length} agents=[${runs.map((run) => `${run.agent_id}:${run.backend}`).join(", ")}] goal_llm_calls=${calls} goal_cost_usd=${costLabel(cost, runs.some((run) => runCostUnknown({ served_model: run.backend, input_tokens: run.input_tokens, cost_usd: run.cost_usd })))} slowest_goal_ms=${slowest}`,
   );
 }
 
@@ -742,6 +745,25 @@ function cancelTool(chatId: number | undefined): MetaTool {
   };
 }
 
+/**
+ * A provider that refuses for payment or a bad key, and which agents that leaves without a model
+ * or on their second one. As data, for Aadi to say in its own words: code writes him nothing.
+ */
+function pausedProvidersNote(): string {
+  const paused = pausedProviders();
+  if (paused.length === 0) return "";
+  const lines = paused.flatMap(({ provider, reason, nextTryAt }) => {
+    const mark = `${provider}:`;
+    const hit = MODEL_AGENT_IDS.map((id) => ({ id, route: resolveAgentModel(id) }))
+      .filter(({ route }) => route.requested.some((key) => key.startsWith(mark)));
+    if (hit.length === 0) return [];
+    const stuck = hit.filter(({ route }) => route.primarySet && route.models.length === 0 && !route.local).map(({ id }) => id);
+    const moved = hit.filter(({ route }) => route.models.length > 0 && route.requested[0]!.startsWith(mark) && !route.models[0]!.key.startsWith(mark)).map(({ id }) => id);
+    return [`- ${provider}: last refused with ${reason}${nextTryAt ? `; tried again with the first request after ${kolkataClock(nextTryAt)}` : "; the next request tries it again"}.${stuck.length > 0 ? ` Can't work now: ${stuck.join(", ")}.` : ""}${moved.length > 0 ? ` On their fallback model: ${moved.join(", ")}.` : ""}`];
+  });
+  return lines.length === 0 ? "" : `Model providers refusing for a payment or key problem that only Vishnu can fix (from records):\n${lines.join("\n")}\nIf the recent conversation doesn't show that he knows, mention it once with your answer, briefly and in your own words. Don't repeat it otherwise, unless it affects what he asks now.`;
+}
+
 /** What is waiting for his approval (records, every turn) and the chat's pending action.
  *  The same text goes to Aadi and to a specialist the turn is routed to. */
 /**
@@ -757,6 +779,7 @@ function actionContext(chatId: number | undefined, confirmation?: RunAgentOption
   const ignoreQuestion = pendingIgnoreContext(chatId);
   return [
     approvals,
+    confirmation ? pausedProvidersNote() : "",
     pending ? formatPendingAction(pending) : "",
     meeting,
     contactQuestion,
@@ -909,7 +932,7 @@ export async function runOwnerTurn(modelText: string, options: OwnerTurnOptions)
     throw failure;
   }
   console.log(
-    `agent routing: route=aadi (${route.reason}) llm_calls=${report.llmCalls} first_input_tokens=${report.inputTokens} cost_usd=${report.costUsd.toFixed(6)} tools=[${report.tools.map((entry) => `${entry.owner}.${entry.tool}`).join(", ")}] ms=${Date.now() - startedAt}`,
+    `agent routing: route=aadi (${route.reason}) llm_calls=${report.llmCalls} first_input_tokens=${report.inputTokens} cost_usd=${costLabel(report.costUsd, report.costUnknown)} tools=[${report.tools.map((entry) => `${entry.owner}.${entry.tool}`).join(", ")}] ms=${Date.now() - startedAt}`,
   );
   return reply;
 }

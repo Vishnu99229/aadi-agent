@@ -101,6 +101,12 @@ export function modelHasPrice(model: string): boolean {
   return ratesForModel(model) !== undefined;
 }
 
+/** A cost for a log line: a model with no price set cost something, but not a known amount. */
+export function costLabel(costUsd: number, unknown = false): string {
+  const known = costUsd.toFixed(6);
+  return !unknown ? known : costUsd > 0 ? `${known}+unknown` : "unknown";
+}
+
 /** Zero when the model has no price set: the cost is unknown, not free. */
 export function estimateLlmCostUsd(
   usage: TokenUsage,

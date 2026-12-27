@@ -42,7 +42,8 @@ export interface ExecutionEnv {
   remoteTaskId?: string;
   setRemoteTaskId(remoteTaskId: string): void;
   onStatus(message: string): void;
-  onUsage(usage: { llmCalls: number; costUsd: number }): void;
+  /** costUnknown: some of it was answered by a model with no price set. */
+  onUsage(usage: { llmCalls: number; costUsd: number; costUnknown?: boolean }): void;
   /** Which attempt this is, from 1. */
   attempt: number;
   /** The typed task message for this run (refs, constraints, dependency results). */

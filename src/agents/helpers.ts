@@ -1,4 +1,5 @@
 import type { InlineKeyboard } from "grammy";
+import { modelHasPrice } from "../usage.js";
 import type { CapabilityContext } from "./specialist.js";
 
 /** A Telegram button in a form that can be stored and sent between agents. */
@@ -72,7 +73,11 @@ export async function extractFields<T extends Record<string, unknown>>(
       },
     ],
   });
-  ctx.onUsage({ llmCalls: 1, costUsd: result.usage.estimatedCostUsd });
+  ctx.onUsage({
+    llmCalls: 1,
+    costUsd: result.usage.estimatedCostUsd,
+    costUnknown: result.servedModel !== undefined && !modelHasPrice(result.servedModel),
+  });
   const raw = result.textParts.join("\n").trim();
   const start = raw.indexOf("{");
   const end = raw.lastIndexOf("}");
