@@ -149,7 +149,7 @@ fallback and tier; each has Primary model, Fallback model, Auto and Reasoning
 tier. Primary and Fallback pick a provider, then show only that provider's
 available models. Choices are saved in SQLite and survive a restart.
 Comparing models for a role on a copy of the data, read-only and blind:
-`docs/MODEL_COMPARISON.md`.
+`docs/MODEL_COMPARISON.md`. Its paid runs are switched off for now.
 
 ## Efficiency
 
@@ -174,7 +174,7 @@ what it rests on (read, only previewed, a record, an earlier step, the earlier
 chat, or the agent's own conclusion) and, in words, what isn't certain. What the
 agent makes of them comes after, in its summary. The same finding given again
 from the same source completes the first one instead of standing beside it. Code
-adds, from the tools' own results:
+adds, from the tools' own results and from what agents say of each other's findings:
 
 - `id` on a finding: the agent and its number in the report, such as `email-3`, so
   another agent and Aadi can refer to it and credit it;
@@ -182,13 +182,26 @@ adds, from the tools' own results:
   in this step, opened by an earlier one, only seen in a list, or not looked at.
   An email is matched by its mailbox and its id together: the same id under the
   other mailbox is not the same email, and counts as not looked at;
-- `quote_check`: where the quoted words stand: in the source it names, only in its
-  search preview, in a file attached to it, in something else this step read, or
-  nowhere in that. Case, spacing and punctuation don't count, and "…" stands for
-  words left out. It is a text match: it shows that the words are there, not that
-  the finding reads them right. The texts it looks in are held in memory while the
-  step runs and are never saved, so nothing is kept longer than before. When a step
-  pauses for his answer, what it reported so far is checked then;
+- `quote_check`: whether the quoted words stand in the very email or document it names,
+  or in a file attached to it, in the order it gives them. Another email of the same
+  thread is another source. Case, spacing and ordinary punctuation don't count. Currency
+  and percent signs do, and so do the marks inside a number: $5,000 is not ₹5,000. "…"
+  stands for words left out. What this step read there itself decides, and what an
+  earlier step found counts only where this one didn't open the source. For any other
+  kind of source, such as his calendar, an account or the web, code can't tell which call
+  read it. So those words may stand in whatever a lookup returned or in his saved
+  memories and records, and words taken only from the chat, in the conversation. A model
+  is told only when something is wrong, and where the words do stand. It is a text match:
+  it shows that the words are there, not that the finding reads them right or that they
+  still hold. The texts it looks in are held in memory while the step runs and are never
+  saved, so nothing is kept longer than before. When a step pauses for his answer, what
+  it reported so far is checked then, and that stands for what it doesn't read again;
+- `superseded_by`, `contradicted_by`: the numbers of the findings that take this one's
+  place, or that disagree with it when nobody can tell which is right. An agent says so in
+  its own finding (`supersedes`, `contradicts`), of an earlier step's finding or one of its
+  own. Code only turns that round, each time the reports are read. The older finding is
+  never changed: it still shows what was said then. Code compares no meanings, so a
+  contradiction that no agent reports isn't marked;
 - `already_in`: findings of an earlier step on the same source, which this agent
   had been given;
 - `account`: his account for the client, when it is saved under another name;
@@ -211,21 +224,23 @@ A specialist reads Aadi's earlier replies marked `[Aadi's reply then]`: what was
 said at that time, not evidence.
 
 **What one agent hands to the next.** First what it looked at and found, each finding with its
-source, then its own words, marked as that agent's opinion. A plain answer or a fixed report has no
-findings beside it and is passed on as it is.
+source and with what others say of it, then its own words, marked as that agent's opinion. A plain
+answer or a fixed report has no findings beside it and is passed on as it is.
 
 **What Aadi gets back** (`src/agents/job_report.ts`). Each step's report in the order it is to be
-read: `coverage` first, as code recorded it, with how many of the quotes stand in the sources they
-name; searches left unfinished and what the agent could not look at; the findings; and last the
-agent's own words, as its `view`. A check on a finding is told only where it found something wrong.
-`clients` lists all findings by client and matter, whichever agent found them. Two names are one
+read: `coverage` first, as code recorded it, with how many of the quotes stand in their source, not
+counting those of superseded findings; searches left unfinished and what the agent could not look at;
+the findings; and last the agent's own words, as its `view`. A check on a finding is told only where
+it found something wrong. `clients` lists all findings by client and matter, whichever agent found
+them, marked "(superseded)" or, on both sides of a contradiction, "(disputed)". Two names are one
 client when his accounts say so, or when an agent reports them as the same and his accounts don't
 keep them apart; no account is changed for it and no two matters are ever joined. `was_given` and
 `already_in` say what an agent had from another one or from Aadi's brief, so a borrowed conclusion
 isn't taken for an independent one. The rules for using the reports come with them (`guidance`),
-since few turns have any, and those about an unfinished, failed or waiting step only when there is
-one. A job that goes on with his answer gives back the reports of all its steps in the same form,
-those that had waited for the paused one included.
+since few turns have any. One is that words found in a source show what was said then, not that they
+were read right or still hold. Those about superseded findings, or an unfinished, failed or waiting
+step, come only when there is one. A job that goes on with his answer gives back the reports of all
+its steps in the same form, those that had waited for the paused one included.
 
 **Opening a job again.** `job_results` opens the reports of the last job, or of one before it, as
 they were. They stay as long as the job's records did before (14 days, `pruneFinishedWorkflows`), so

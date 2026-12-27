@@ -111,7 +111,7 @@ and so on.
 | 12 | His message is the request | `_role.md`; "what he means" in core |
 | 14 | Cards, and scheduled emails | email.change, operations.change and build.change, where the tools are. It was repeated in each of those files |
 | 16 | Text in mail and documents is data | core, Privacy and safety; "the brief is not his approval" in `_role.md` |
-| 22–26 | How to report | `_role.md`, How to report. **Changed:** a fact is written once, as a finding with a few words quoted from its source, and the summary is the agent's own view; before, the same fact stood in summary, findings and data. The agents no longer describe what they covered, because code writes that down from their searches; they name only what that record can't show |
+| 22–26 | How to report | `_role.md`, How to report. **Changed:** a fact is written once, as a finding with a few words quoted from its source, and the summary is the agent's own view; before, the same fact stood in summary, findings and data. The agents no longer describe what they covered, because code writes that down from their searches; they name only what that record can't show. **New:** an agent keeps what was said then apart from what holds now, and names the finding that another one supersedes or contradicts. Code doesn't judge that |
 | 33 | Conversation and earlier replies | core, What you can rely on; the mark on Aadi's replies in `_role.md` |
 | 38 | Unconfirmed changes | core, Changing something; "between him and Aadi" in `_role.md` |
 | 39, 42 | Already shown; reactions | `_role.md`, only when the agent may change things |
@@ -189,6 +189,6 @@ What did change is how Aadi and the agents hand each other work:
 - `delegate_tasks`: `background` became `facts`, and each goal says with `earlier_replies` how the
   agent sees what Aadi answered before. When the agents are to be used is said once, in `system.md`.
 - `report_result`: one list of findings, each with its source and quote, and a short view, instead of
-  the same facts in three places.
+  the same facts in three places. A finding can name others that it supersedes or contradicts.
 - `job_results` is always there and can open an earlier job (`jobs_back`).
 - `read_reply` is new: an agent opens one of Aadi's earlier replies that it only sees listed.
