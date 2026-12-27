@@ -544,8 +544,8 @@ function askKeyboard(proposalId: number, slotCount: number): InlineKeyboard {
   return keyboard;
 }
 
-export function notReplyingText(fromName: string, confidence: number): string {
-  return `${fromName} might be asking to meet (confidence ${confidence}).`;
+export function notReplyingText(fromName: string): string {
+  return `${fromName} might be asking to meet.`;
 }
 
 export function meetingCardAlreadySent(
@@ -694,7 +694,6 @@ async function sendVendorFyi(
   inboundId: number,
   card: CardPayload,
   senderType: SenderType,
-  confidence: number,
 ): Promise<void> {
   setMeetingCardState(inboundId, JSON.stringify(card));
   upsertMeetingThread({
@@ -709,7 +708,7 @@ async function sendVendorFyi(
   });
   await sendOwner(
     api,
-    notReplyingText(card.fromName, confidence),
+    notReplyingText(card.fromName),
     vendorFyiKeyboard(inboundId),
   );
   console.log(`Meeting fyi: inbound=${inboundId} sender_type=${senderType}`);
@@ -1638,7 +1637,6 @@ async function alertNotReplying(
   inboundId: number,
   card: CardPayload,
   senderType: SenderType,
-  confidence: number,
 ): Promise<void> {
   if (meetingCardAlreadySent(getMeetingThread(card.threadId), card.kind, senderType)) {
     setMeetingInboundProcessedAs(inboundId, "skip");
@@ -1648,7 +1646,7 @@ async function alertNotReplying(
     return;
   }
   setMeetingInboundProcessedAs(inboundId, "ask");
-  await sendVendorFyi(api, inboundId, card, senderType, confidence);
+  await sendVendorFyi(api, inboundId, card, senderType);
 }
 
 export async function processInboundMeetingMessage(
@@ -1832,7 +1830,6 @@ export async function processInboundMeetingMessage(
       inbound.id,
       card,
       detection.sender_type,
-      detection.confidence,
     );
     return;
   }
@@ -1842,7 +1839,6 @@ export async function processInboundMeetingMessage(
       inbound.id,
       card,
       detection.sender_type,
-      detection.confidence,
     );
     return;
   }
@@ -1853,7 +1849,6 @@ export async function processInboundMeetingMessage(
         inbound.id,
         card,
         detection.sender_type,
-        detection.confidence,
       );
       return;
     }
@@ -1864,7 +1859,6 @@ export async function processInboundMeetingMessage(
         inbound.id,
         card,
         detection.sender_type,
-        detection.confidence,
       );
       return;
     }
@@ -1884,7 +1878,6 @@ export async function processInboundMeetingMessage(
         inbound.id,
         card,
         detection.sender_type,
-        detection.confidence,
       );
     }
     return;

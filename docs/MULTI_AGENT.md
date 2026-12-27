@@ -114,8 +114,11 @@ SQLite. `npm run live:models` checks every id against the providers' own lists.
 | Kimi | OpenAI-compatible through the same loop as Gemini and DeepSeek; no forced tool_choice |
 
 **Fallback.** Models are tried in the agent's order. A missing key skips one
-without a call; a credit or auth failure pauses that provider for six hours for
-every agent. If a provider fails after a tool already ran, the fallback model
+without a call; a credit or auth failure pauses that provider for every agent.
+After 15 minutes, or a restart, one real request tries it again; an answer ends
+the pause at once, another refusal starts it anew (`src/llm_fallback.ts`). While
+it lasts, Aadi's turn holds which provider refuses and which agents that
+affects, as data, for Aadi to mention once in its own words. If a provider fails after a tool already ran, the fallback model
 is handed the same history, and an identical tool call is answered from the
 first result, never run again (`suppressRepeat` in the dispatcher). A message
 with an image or PDF skips models that can't read it. When nothing the agent
@@ -153,10 +156,119 @@ do the job reliably.
 `AgentMessage` object: goal, references, constraints, the results of earlier
 steps, expected output, priority, deadline and an authorization *reference*.
 Inside the process it is never serialized to travel; its JSON size is only
-measured. Results come back as `AgentResult`: status, summary, data,
-confidence, references, suggested next steps. A goal loop can end with
+measured. Results come back as `AgentResult`: status, summary, findings, data,
+search coverage, references, suggested next steps. A goal loop can end with
 `report_result` to return exactly that. Agents exchange conclusions,
 evidence references and next actions, never reasoning transcripts.
+
+**Evidence** (`src/agents/research.ts`). Each finding in a report names what it
+rests on (read, only previewed, a record, an earlier step, the earlier chat, or
+the agent's own conclusion), its source, date, who said it, the client and the
+matter. Code keeps its own log of the run beside it, from the tools' results:
+
+- `source_check` on a finding: whether the email or document it names was opened
+  in this step, opened by an earlier one, only seen in a list, or not looked at.
+  An email is matched by its mailbox and its id together: the same id under the
+  other mailbox is not the same email, and counts as not looked at;
+- `searches`: one entry for each run through a search in one mailbox, with how
+  many emails it returned and how many of them were opened, how far back it got,
+  and `more_not_seen` with `next_page` when more match.
+
+An entry covers only itself. The same search made again starts a new run, so an
+earlier one that reached the end never hides that a later one didn't; both are
+listed, numbered by `run`, unless the later one holds all the earlier returned. A
+page asked for again changes nothing. A search taken over from an earlier step's
+`next_page` says `from_page`, because the pages before it aren't in it.
+
+Nothing is rejected or rewritten for it, and no model is called. Agents and Aadi
+say in words what is uncertain; no report or reply carries a confidence number.
+A specialist reads Aadi's earlier replies marked `[Aadi's reply then]`: what was
+said at that time, not evidence.
+
+**Long reports.** `report_result` with `more_to_come` keeps a part and the run
+goes on. A run that then fails, or can't finish, hands back what it had reported
+as an incomplete step, and one that pauses for his answer goes on from it.
+
+**Email research.** `search_emails` returns `next_page` when more emails match
+than it returned; it continues the same query from Gmail's own place in each
+mailbox. The place is kept in memory, so after a restart the search is made
+again. `read_email` opens one email, several, or whole threads in one call, and
+names the attachments, which it does not read.
+
+**One mailbox only.** An agent's definition can hold it to one mailbox
+(`mailbox`). The Sales Agent shares the Email Agent's two mail reading tools, for
+the work mailbox. The dispatcher sets that mailbox on every such call of the
+agent before any check, cache or handler, so searches, next pages, single
+emails, batches and threads all stay in it, and refuses a call that names the
+other one. References to the other mailbox are shown as not its to open.
+
+The limit is on what the agent can open and search, not on what it is told. Aadi's
+`background` and an earlier step's findings may hold something from his personal
+mail when the job needs it, and code passes that on whole and doesn't filter it.
+What code does with it, for an agent held to one mailbox:
+
+- a finding whose source is in the other mailbox is marked `shared_with_you`: shared
+  for this task, not to be opened;
+- searches of the other mailbox are only counted, without their queries or `next_page`.
+
+The rest is the agents' judgment, from their prompts: the one that reads personal
+mail passes on what the job needs, names the mailbox and leaves private matters
+out, and the one that gets it uses it for that task and says where it is from.
+
+**When an agent can't work.** A goal whose agent has no usable model ends at once
+with `agent_unavailable` and the reason. Steps that don't depend on it run as
+planned, and only those that do end with `dependency_failed`. Every step states
+its `depends_on`, `[]` included. Aadi may then recover what was to be read, with
+its own tools or by giving the goal again.
+
+**What may run again** (`src/agents/task_changes.ts`). A step that can change
+something runs once for a message. Given again, it runs only when it is proven to
+have changed nothing: it never started, or it wrote at its own end that it started
+no change and its calls' records agree. Before a step starts, "unsure" is written,
+so a crash, a run given up on at a deadline, a record that is missing or one that
+couldn't be written all leave it unproven, and the earlier result is returned with
+why. A capability of an agent's own that changes something can't prove it.
+
+One message's jobs and Aadi's own turn share a record of the changes made for it
+(`jobWrites` in the dispatcher). A change goes on it before it starts:
+
+- done: the identical call is answered with the first result;
+- not known to have gone through: nothing that could repeat or cut across it is
+  changed for the rest of the request, by any run. A look doesn't lift that. The runs
+  read what is there now and say what they found, Aadi asks him, and only a new
+  message of his allows another attempt;
+- known not to have happened: nothing is held back, and the change may be tried again
+  at once.
+
+Which of these it is comes from the write itself (`trackExternalWrite`), whatever the
+tool's text says. A refusal by the provider, or a request that never reached it (no DNS,
+no connection), did nothing. No answer, a server error, a conflict, or a request still
+under way when the call ended is not known. A tool doesn't repeat such a write by itself
+either. A call that broke off before it sent anything can be made again at once by the
+same run. Another run may not make the identical call, as it may have stopped part-way
+in Aadi's own records.
+
+What could repeat or cut across a change is everything the same agent changes outside
+Aadi or prepares for that (`heldBack`): code can't tell the same change under other
+words, or made with another tool, from a different one. So an unrelated calendar change
+in the same message waits for him too. Aadi's own records are held back only from the
+tool in doubt. Changes that had already started side by side aren't stopped. Reads of
+that agent's data are never answered from the cache or from an earlier call while the
+doubt stands. Email writes keep their own, stricter rule within a run: after an
+unconfirmed one it only reads.
+
+His next message is a new request: Aadi, or a job it gives for that message, may make
+the change once he asks for it. A job that goes on with his answer may not, since its
+goal was given before the doubt and an answer to its question doesn't ask for the
+change again. Aadi then makes it itself. A job's result lists the tools in doubt
+(`unconfirmed_changes`) from its calls' records, however its report puts it.
+
+Other earlier calls of a run keep the rules they had (`retry_of`, email recovery). For
+a job that goes on after a restart the record is read back from its calls' rows,
+which keep how each change ended as the dispatcher knew it, and which earlier calls
+it resolved. It is never worked out from a call's text or state, and a row without
+it counts as not known. A goal is also told what was already changed for the message
+outside its job.
 
 **References** (`src/agents/refs.ts`): `email:work:<id>`, `calendar:work:<id>@<date>`,
 `account:<name>`, `document:<id>`, `memory:<query>`, `draft:<id>`, `build:<id>`,
@@ -193,7 +305,10 @@ in is it shown as pages. Whatever was put out of view stays whole for the
 turn, and the model opens it again with `read_result`. The size comes from the provider's own
 model list (Claude, Gemini, Kimi), from `MODEL_CONTEXT_TOKENS`, or from the refusal when a
 request was too long, which is then made smaller and sent again. A reply cut off at the output
-limit goes on from where it stopped, and a tool call cut off in the middle never runs.
+limit goes on from where it stopped, and a tool call cut off in the middle never runs: the
+model is asked again with twice the room, up to the longest answer it can write, and told to do
+it in parts. An agent's goal starts with room for 8,192 tokens in one answer. A provider that
+refuses the length asked for names what it takes; that is remembered and the request sent again.
 
 **The chat history** is kept word for word while the model has room for it and while it is the
 smaller part of what the turn reads. Past that, the oldest finished exchanges fold into the
@@ -205,7 +320,7 @@ recorded for every run.
 **Shared result cache** (`src/agents/cache.ts`, policies in
 `cache_policy.ts`). Expensive reads only: latest releases (30 min), web
 research (30 min), Drive search and file reads (10 min), stored documents and
-emails by id (24 h / 10 min), account lookups (5 min), contact resolution
+emails by id (24 h / 10 min; never whole threads, which grow), account lookups (5 min), contact resolution
 (2 min), calendar snapshots (1 min), build checks (1 min), and Gmail searches
 on exact addresses (1 min; a search that names a person depends on remembered
 "which one?" choices, so it is never cached). Entries keep key, tool,
@@ -234,7 +349,7 @@ provider formatted badly, latency and failures in a row. CLOSED, then OPEN
 after too many failures or severe latency (new work goes to the agent's
 fallback), then HALF_OPEN after the cooldown with one small health probe:
 success closes it, failure reopens it for longer. Credit and auth failures
-keep their own six-hour pause. Switching provider never repeats a tool that
+keep their own pause (see Fallback). Switching provider never repeats a tool that
 already ran in the turn. Health is in `/health` and `/agents`.
 
 **Evaluation and recommendations** (`src/models/evaluation.ts`). Every agent
@@ -511,7 +626,7 @@ never started        -> rejected          (not authorized, unknown capability, b
 Retries and repeats:
 
 - **Reads** retry on network errors and timeouts with capped exponential backoff.
-- **Writes to Aadi's own records** are not repeated within a turn (same tool, same input, runs once).
+- **Writes to Aadi's own records** are not repeated within a turn (same tool, same input, runs once), nor by another job of the same message.
 - **Anything that sends, books or deletes** is never retried on its own. If the outcome is unknown the agent's `reconcile` is asked whether it happened. If it can't tell, the task ends as `failed` with `uncertain_outcome` and Vishnu is told to check. A lost acknowledgment does not cause a second email.
 - An `idempotency_key` returns the first result for a repeated request.
 

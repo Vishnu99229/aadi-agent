@@ -47,7 +47,7 @@ The [verification and state-transition report](B07_progress.md) records the revi
 1. The requested backend (from the model settings panel or the caller).
 2. Then `FALLBACK_CHAIN` or the default rest: **`deepseek`, `gemini`, `haiku`, `claude`**.
 
-Skip a backend if it has no API key, or if it is Anthropic (`claude` / `haiku`) and either side is **credit-flagged**. Credit/auth errors (402, insufficient credit, invalid key, unauthorized) set `llm_backend_flags` for **6 hours**; flagging Haiku also flags Claude and vice versa. DeepSeek/Gemini network failures cascade to the next usable backend; they do **not** jump straight to Claude if a non-Anthropic option remains.
+Skip a backend if it has no API key, or if it is Anthropic (`claude` / `haiku`) and either side is **credit-flagged**. Credit/auth errors (402, insufficient credit, invalid key, unauthorized) set `llm_backend_flags`, and the provider is tried again by one request after **15 minutes** or a restart (`src/llm_fallback.ts`); flagging Haiku also flags Claude and vice versa. DeepSeek/Gemini network failures cascade to the next usable backend; they do **not** jump straight to Claude if a non-Anthropic option remains.
 
 `completeBackground()` (classification: bills, follow-ups, etc.) prefers DeepSeek when `DEEPSEEK_API_KEY` is set, else the brief backend from the model settings panel.
 
@@ -113,7 +113,7 @@ DeepSeek reports cache-read tokens; Gemini cache rates are zero in config. Tool 
 - The fold uses the stored rows, so references survive stubbing.
 - `extractRefs` takes each email's mailbox from the tool's own metadata:
   - for `read_email`, its header alone (`Account`, `Tag`, `Message record`, `Thread ID`, before From and the body), for the message and its thread;
-  - for `search_emails`, its JSON;
+  - for `search_emails`, and `read_email` with several emails or whole threads, its JSON;
   - otherwise a pattern.
 - Records quoted in a body never affect it. Before, every email reference said `work`.
 - What can still be retrieved, and what is no longer available: `docs/PR70_HISTORICAL_CONTEXT.md`.

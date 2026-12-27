@@ -23,8 +23,12 @@ export interface ToolOwnership {
   keepsCopy?: boolean;
 }
 
+/** One of his two mailboxes, which an agent can be held to. */
+export type Mailbox = "work" | "personal";
+
 interface Registration {
   handle: AgentHandle;
+  mailbox?: Mailbox;
 }
 
 const agents = new Map<AgentId, Registration>();
@@ -62,6 +66,8 @@ export function registerAgent(
   options: {
     /** The tools this agent owns. Each tool has exactly one owner. */
     ownedTools?: ReadonlyArray<{ name: string; effect: CapabilityEffect; retry: RetryPolicy; remoteExposed?: boolean; keepsCopy?: boolean }>;
+    /** The only mailbox this agent may read, whatever a call of it asks for. */
+    mailbox?: Mailbox;
   } = {},
 ): void {
   const id = handle.manifest.id;
@@ -84,7 +90,12 @@ export function registerAgent(
       ...(tool.keepsCopy ? { keepsCopy: true } : {}),
     });
   }
-  agents.set(id, { handle });
+  agents.set(id, { handle, mailbox: options.mailbox });
+}
+
+/** The one mailbox an agent is held to, or undefined: Aadi and most agents may use both. */
+export function mailboxLimit(id: AgentId): Mailbox | undefined {
+  return agents.get(id)?.mailbox;
 }
 
 export function unregisterAgent(id: AgentId): void {

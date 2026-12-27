@@ -11,12 +11,21 @@ import { circuitAllows } from "./models/circuit.js";
 
 /**
  * Provider health for the models the roles are set to. A credit or auth
- * failure pauses that provider for six hours; nothing here picks a model. A
- * role's fallback is the model Vishnu set for it, never one chosen here.
+ * failure pauses that provider; nothing here picks a model. A role's fallback
+ * is the model Vishnu set for it, never one chosen here.
+ *
+ * Only he can fix such a refusal, and nothing says when he has. So the pause is
+ * short: when it is over, or after a restart, the first real request tries the
+ * provider again while the others still leave it alone. An answer clears the
+ * refusal at once; another refusal starts the pause again.
  */
-export const CREDIT_FLAG_MS = 6 * 60 * 60 * 1000;
+export const RETRY_AFTER_MS = 15 * 60 * 1000;
 
-const memory = new Map<string, { reason: string; flaggedAt: number }>();
+/** A refusal older than this says nothing about now: nobody has asked that provider since. */
+const REFUSAL_KEPT_MS = 24 * 60 * 60 * 1000;
+
+/** When a provider that refused may be tried again. Kept in memory: a restart allows a try. */
+const nextTry = new Map<string, number>();
 
 export function isCreditOrAuthError(error: unknown): boolean {
   const text = error instanceof Error ? error.message : String(error);
@@ -41,59 +50,75 @@ export function shortBackendReason(error: unknown): string {
   return text.slice(0, 80);
 }
 
-function isFlagged(key: string, now = Date.now()): boolean {
-  const mem = memory.get(key);
-  if (mem) {
-    if (now - mem.flaggedAt < CREDIT_FLAG_MS) {
-      return true;
-    }
-    memory.delete(key);
-  }
-  const row = getLlmBackendFlag(key);
-  if (!row) {
-    return false;
-  }
-  const flaggedAt = Date.parse(row.flagged_at);
-  if (!Number.isFinite(flaggedAt) || now - flaggedAt >= CREDIT_FLAG_MS) {
-    return false;
-  }
-  memory.set(key, { reason: row.reason, flaggedAt });
-  return true;
+export interface PausedProvider {
+  provider: string;
+  reason: string;
+  /** Undefined when the next request may already try it. */
+  nextTryAt?: number;
 }
 
-export function listActiveCreditFlags(
-  now = Date.now(),
-): Array<{ backend: string; reason: string; flaggedAt: number }> {
-  const out: Array<{ backend: string; reason: string; flaggedAt: number }> = [];
-  for (const row of listLlmBackendFlags()) {
-    const flaggedAt = Date.parse(row.flagged_at);
-    if (!Number.isFinite(flaggedAt) || now - flaggedAt >= CREDIT_FLAG_MS) {
-      continue;
-    }
-    out.push({ backend: row.backend, reason: row.reason, flaggedAt });
-  }
-  return out;
+/** Providers whose last answer was a credit or auth refusal, within the last day. */
+export function pausedProviders(now = Date.now()): PausedProvider[] {
+  return listLlmBackendFlags().filter((row) => isRecent(row, now)).map((row) => {
+    const at = nextTry.get(row.backend);
+    return { provider: row.backend, reason: row.reason, ...(at !== undefined && at > now ? { nextTryAt: at } : {}) };
+  });
+}
+
+function isRecent(row: { flagged_at: string }, now: number): boolean {
+  return now - Date.parse(row.flagged_at) < REFUSAL_KEPT_MS;
+}
+
+/** A time today as he reads it, like "14:05". */
+export function kolkataClock(at: number): string {
+  return new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit" }).format(at);
 }
 
 export function formatCreditHealthLine(now = Date.now()): string {
-  const flags = listActiveCreditFlags(now);
-  if (flags.length === 0) {
+  const paused = pausedProviders(now);
+  if (paused.length === 0) {
     return "llm credit: ok";
   }
-  return `llm credit: ${flags
-    .map((flag) => `${flag.backend} (${flag.reason})`)
+  return `llm credit: ${paused
+    .map(({ provider, reason, nextTryAt }) => `${provider} (${reason}; ${nextTryAt ? `tried again after ${kolkataClock(nextTryAt)}` : "tried again with the next request"})`)
     .join(", ")}`;
 }
 
-/** A credit or auth failure takes the whole provider out for six hours. */
+/** A credit or auth failure takes the whole provider out until its next try. */
 export function flagProvider(provider: ProviderId, reason: string, now = Date.now()): void {
   const trimmed = reason.replace(/\s+/g, " ").trim().slice(0, 80);
-  memory.set(provider, { reason: trimmed, flaggedAt: now });
+  nextTry.set(provider, now + RETRY_AFTER_MS);
   upsertLlmBackendFlag(provider, trimmed, new Date(now).toISOString());
 }
 
+/** A request is about to go to this provider. If it refused lately, this one request is its try. */
+export function noteProviderTry(provider: ProviderId, now = Date.now()): void {
+  const row = getLlmBackendFlag(provider);
+  if (row && isRecent(row, now)) nextTry.set(provider, now + RETRY_AFTER_MS);
+}
+
+/** The provider took a request: whatever it refused before is over. */
+export function clearProviderFlag(provider: ProviderId): void {
+  nextTry.delete(provider);
+  if (getLlmBackendFlag(provider)) {
+    deleteLlmBackendFlag(provider);
+    console.log(`LLM: ${provider} takes requests again; its credit or auth pause is over.`);
+  }
+}
+
+/**
+ * A request failed for something other than credit or a key. Refusing what was asked (its size, its
+ * form) means the account itself was accepted. A timeout, a rate limit or a server error says
+ * nothing about it.
+ */
+export function noteOtherFailure(provider: ProviderId, error: unknown): void {
+  if ([400, 404, 413, 422].includes(Number((error as { status?: unknown } | null)?.status))) {
+    clearProviderFlag(provider);
+  }
+}
+
 export function isProviderFlagged(provider: ProviderId, now = Date.now()): boolean {
-  return isFlagged(provider, now);
+  return (nextTry.get(provider) ?? 0) > now;
 }
 
 /** Has a key and is not flagged: worth trying. */
@@ -107,7 +132,8 @@ export function modelUnavailableReason(spec: ModelSpec, now = Date.now()): strin
     return "no API key";
   }
   if (isProviderFlagged(spec.provider, now)) {
-    return "paused after a credit or auth error";
+    const reason = getLlmBackendFlag(spec.provider)?.reason;
+    return `paused after a credit or auth error${reason ? ` (${reason})` : ""}, tried again after ${kolkataClock(nextTry.get(spec.provider)!)}`;
   }
   // An open circuit whose cooldown is over starts its health probe here, so a
   // provider an agent routes around still gets tested and can come back.
@@ -120,12 +146,12 @@ export function modelUnavailableReason(spec: ModelSpec, now = Date.now()): strin
 
 export function clearLlmBackendFlagsForTests(): void {
   assertTestSeam("clearLlmBackendFlagsForTests");
-  memory.clear();
+  nextTry.clear();
   deleteAllLlmBackendFlags();
 }
 
 export function unflagProviderForTests(provider: string): void {
   assertTestSeam("unflagProviderForTests");
-  memory.delete(provider);
+  nextTry.delete(provider);
   deleteLlmBackendFlag(provider);
 }

@@ -29,7 +29,7 @@ import {
   toolArgumentsFor,
 } from "./db.js";
 import { complete, MAX_TOKENS, promptTokens } from "./llm.js";
-import type { UsageTask } from "./usage.js";
+import { costLabel, modelHasPrice, type UsageTask } from "./usage.js";
 import { memoryContextBlock } from "./memory.js";
 import { recentUploadLine } from "./recent_upload.js";
 import {
@@ -54,6 +54,7 @@ import { specialistFor } from "./agents/index.js";
 import { onlyReads, toolOwnership } from "./agents/registry.js";
 import { conversationWindow, LOCAL_WINDOW_CHARS, MEMORY_SEARCH_FAILED, type SharedContext } from "./agents/job_brief.js";
 import { currentTaskRules, NO_CHANGES_MESSAGE } from "./agents/task_scope.js";
+import { inMailbox, parseRef } from "./agents/refs.js";
 import { AgentTaskError } from "./agents/types.js";
 import type { ReactionSession } from "./contextual_react.js";
 import { legacyToolStatus, toolSucceeded, type ToolReceipt, type ToolStatus } from "./receipt.js";
@@ -211,6 +212,8 @@ export interface RunReport {
   agentId: string;
   llmCalls: number;
   costUsd: number;
+  /** Some calls were answered by a model with no price set, so costUsd leaves them out. */
+  costUnknown?: boolean;
   /** Context size of the first call. */
   inputTokens: number;
   /** Every call's input, cache included, and output. */
@@ -274,6 +277,8 @@ export interface DelegationContext {
   shared?: SharedContext;
   /** What earlier steps found, as it stands in the task's text (agents/context.ts). */
   findings?: ReadonlyArray<{ ref: string; text: string }>;
+  /** Told of each tool call that succeeded, with its result (agents/research.ts). */
+  onResult?: (tool: string, input: unknown, content: string) => void;
 }
 
 function sendIntentContext(confirmation: SendConfirmation | undefined): string {
@@ -301,6 +306,8 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   executionId?: string;
   /** Earlier executions this completed call resolved, as the dispatcher established them. */
   resolves?: string[];
+  /** Refused only because an earlier change for this request may have gone through. */
+  held?: true;
   /** A failed or refused call a later call may link to with retry_of: the record-id argument it must keep. */
   retryLink?: string;
   /** Ids of the outcomes the tool's write recorded (deliveries, cards). */
@@ -323,7 +330,7 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
  * they leave out. Built from the outcome records, never from the reply's words.
  */
 function toolResultForModel(result: AgentToolResult): LlmMessage {
-  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ...raw } = result;
+  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, held: _held, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ...raw } = result;
   const content = emailRecovery
     ? raw.content.replace(/\bTry again\./gi, "").trim() + emailRecoveryForModel(emailRecovery, executionId)
     : raw.content + (retryLink && executionId ? retryLinkForModel(executionId, retryLink) : "");
@@ -388,7 +395,7 @@ async function runTool(
   const outcome = await dispatchTool(call, turn, state.turnContext);
   // His confirmation is code's to show: the model is told it is already on screen.
   const shown = [...ownerVisibleOutcomes(outcome.emailOutcomes ?? []), ...(outcome.confirmation ? [outcome.confirmation] : [])];
-  const retryLink = outcome.executionId && !outcome.emailRecovery && LINKABLE_FAILURE.has(outcome.status) && acceptsRetryLink(call.name)
+  const retryLink = outcome.executionId && !outcome.held && !outcome.emailRecovery && LINKABLE_FAILURE.has(outcome.status) && acceptsRetryLink(call.name)
     ? retryRecordArgument(call.name)
     : undefined;
   return {
@@ -398,6 +405,7 @@ async function runTool(
     status: outcome.status,
     ...(outcome.executionId ? { executionId: outcome.executionId } : {}),
     ...(outcome.resolves?.length ? { resolves: outcome.resolves } : {}),
+    ...(outcome.held ? { held: outcome.held } : {}),
     ...(retryLink ? { retryLink } : {}),
     ...(outcome.emailRecovery ? { emailRecovery: outcome.emailRecovery } : {}),
     ...(outcome.emailOutcomes?.length ? { recordIds: outcome.emailOutcomes.map((item) => item.id) } : {}),
@@ -454,6 +462,15 @@ const GO_ON_PROMPT =
 /** After an answer cut off before its tool call, or anything else, was complete. */
 const CUT_CALL_PROMPT =
   "[Code: your last answer reached the length limit before it was complete, so it was dropped and no tool call in it ran. Make the call again with less in it, or do the work in smaller parts.]";
+const CUT_REPORT_PROMPT = "[Code: a report can be given in parts: report_result with more_to_come true keeps each one.]";
+
+/** Room for one answer of a delegated goal, whose report is long. Only where it starts: an answer
+ *  that doesn't fit gets more, and a report can go on over several answers. */
+const GOAL_OUTPUT_ROOM = 2 * MAX_TOKENS;
+
+/** How far that room grows for a model whose longest answer isn't known. One that takes less
+ *  says so, and the size it names is used (llm.ts answerFitted). */
+const UNKNOWN_OUTPUT_ROOM = 8 * MAX_TOKENS;
 
 /** Closes a turn he stopped. */
 const STOPPED_PROMPT =
@@ -584,11 +601,17 @@ async function summariseOlderMessages(
   return { summary, input, cloudBackend, cloudModel };
 }
 
+/** Before each of Aadi's earlier replies, as a specialist reads them (prompts/agents/_core.md). */
+const EARLIER_REPLY_TAG = "[Aadi's reply then]";
+
 /** Earlier conversation for the model: his messages and the replies he was shown, nothing
  *  else. His messages carry the time he sent them (messageTimeTag), so how old a question
  *  or detail is can be read; this turn's own message is added by the caller without one.
- *  `earlier`: the calls of the turns whose records are whole, when they are kept (tool_history.ts). */
-function storedToLlmMessages(stored: StoredMessage[], earlier: EarlierCalls = NO_EARLIER_CALLS): LlmMessage[] {
+ *  `earlier`: the calls of the turns whose records are whole, when they are kept (tool_history.ts).
+ *  `forSpecialist`: the replies are marked as Aadi's, which that agent neither wrote nor checked. */
+function storedToLlmMessages(
+  stored: StoredMessage[], earlier: EarlierCalls = NO_EARLIER_CALLS, forSpecialist = false,
+): LlmMessage[] {
   const out: LlmMessage[] = [];
   for (const message of stored) {
     // A stored tool result is the system's record of a call, not Aadi's words. It is never a
@@ -603,12 +626,13 @@ function storedToLlmMessages(stored: StoredMessage[], earlier: EarlierCalls = NO
       continue;
     }
     const last = out.at(-1);
+    const content = forSpecialist ? `${EARLIER_REPLY_TAG}\n${message.content}` : message.content;
     if (last && last.role === "assistant") {
-      last.textParts.push(message.content);
+      last.textParts.push(content);
     } else {
       out.push({
         role: "assistant",
-        textParts: [message.content],
+        textParts: [content],
         toolCalls: [],
       });
     }
@@ -972,7 +996,11 @@ async function runAgentLoop(
       ? local ? shared.newest() : shared.history
       : conversationWindow(options.guardText ?? userText, undefined, local ? LOCAL_WINDOW_CHARS : undefined);
     history = { summary: compressed.summary, messages: compressed.messages, records: compressed.records };
-    historyRefs = compressed.refs;
+    // An agent held to one mailbox isn't pointed at mail in the other.
+    historyRefs = compressed.refs.filter((ref) => {
+      const parsed = parseRef(ref);
+      return !parsed || inMailbox(parsed, specialist.definition.mailbox);
+    });
     if (report) {
       report.context = compressed.measure;
     }
@@ -1024,7 +1052,7 @@ async function runAgentLoop(
     dynamic: dynamicContext(history.summary, historyRefs, history.records ?? ""),
   };
 
-  const messages: LlmMessage[] = storedToLlmMessages(history.messages, history.earlier);
+  const messages: LlmMessage[] = storedToLlmMessages(history.messages, history.earlier, specialist !== undefined);
   const findings = options.delegation?.findings ?? [];
   messages.push({ role: "user", content: userText, request: true, ...(findings.length > 0 ? { findings } : {}) });
 
@@ -1106,6 +1134,7 @@ async function runAgentLoop(
         noteToolReceipt({ name: run.tool, success: toolSucceeded(run.status), status: run.status, content: run.content }, {
           executionId: run.executionId,
           resolves: run.resolves,
+          held: run.held,
           confirmation: run.confirmation,
           confirmationResources: run.confirmationResources,
           withdrawn: run.withdrawn,
@@ -1135,6 +1164,8 @@ async function runAgentLoop(
       executionId?: string;
       /** Earlier executions this completed call resolved, as the dispatcher established them. */
       resolves?: readonly string[];
+      /** Refused only because an earlier change for this request may have gone through. */
+      held?: true;
       /** The tool's own confirmation of a completed change (confirmAction). */
       confirmation?: string;
       /** The records that confirmation is about, when the tool named them. */
@@ -1183,7 +1214,11 @@ async function runAgentLoop(
       // A lead call's text can name the lead, which is kept out of the log.
       const detail = isModelExplained(receipt.name) ? "" : `: ${(receipt.content ?? "").replace(/\s+/g, " ").slice(0, 200)}`;
       console.log(`agent loop: ${receipt.name} did not finish status=${status}${detail}`);
-      if (line) {
+      // One held back because an earlier change isn't confirmed gets no line beside that one's:
+      // the two would read as if they said different things about the same change.
+      if (extra.held && turnTools.some((other) => other.status === "uncertain" && toolOwnership(other.name)?.owner === toolOwnership(receipt.name)?.owner)) {
+        shownByCode = true;
+      } else if (line) {
         turnContext.emailTurn.notices.add(line);
         noteNoticeKind(turnContext.emailTurn, line, status === "uncertain" ? "uncertain" : "failed");
         shownByCode = true;
@@ -1314,8 +1349,12 @@ async function runAgentLoop(
   };
   /** A reply that reached the length limit of one answer, so far. The next answer goes on from it. */
   let unfinished = "";
-  /** Room for the next answer, after one was cut off before its tool call was complete. */
-  let outputRoom: number | undefined;
+  /** Room for the next answer. It grows after one was cut off before its tool call was complete. */
+  const startingRoom = options.delegation
+    ? Math.min(GOAL_OUTPUT_ROOM, limitsFor(primaryKey).outputTokens ?? GOAL_OUTPUT_ROOM)
+    : undefined;
+  let outputRoom = startingRoom;
+  let cutAnswers = 0;
   let cutOffTold = false;
 
   try {
@@ -1383,6 +1422,8 @@ async function runAgentLoop(
     for (const name of calledTools) {
       toolsUsed.add(name);
     }
+    // The laptop's own model costs nothing.
+    const unpriced = !local && response.servedModel !== undefined && !modelHasPrice(response.servedModel);
     if (report && response.queueMs) {
       report.queueMs = (report.queueMs ?? 0) + response.queueMs;
     }
@@ -1398,6 +1439,7 @@ async function runAgentLoop(
       }
       report.llmCalls += 1;
       report.costUsd += response.usage.estimatedCostUsd;
+      report.costUnknown ||= unpriced;
       // Counted the provider's way: some providers include cache tokens in input, others don't.
       const prompt = promptTokens(response.usage);
       report.totalInputTokens += prompt;
@@ -1410,7 +1452,7 @@ async function runAgentLoop(
     const cacheReadTokens = response.usage.cacheReadInputTokens ?? 0;
 
     console.log(
-      `Agent iteration ${iteration}: agent=${turnContext.actor}, backend=${response.servedBy ?? primaryKey}, tools_offered=${iterationTools.length}, tools=[${calledTools.join(", ")}], input_tokens=${response.usage.inputTokens}, output_tokens=${response.usage.outputTokens}, cache_creation_input_tokens=${cacheCreationTokens}, cache_read_input_tokens=${cacheReadTokens}, estimated_cost_usd=${response.usage.estimatedCostUsd.toFixed(6)}`,
+      `Agent iteration ${iteration}: agent=${turnContext.actor}, backend=${response.servedBy ?? primaryKey}, tools_offered=${iterationTools.length}, tools=[${calledTools.join(", ")}], input_tokens=${response.usage.inputTokens}, output_tokens=${response.usage.outputTokens}, cache_creation_input_tokens=${cacheCreationTokens}, cache_read_input_tokens=${cacheReadTokens}, estimated_cost_usd=${costLabel(response.usage.estimatedCostUsd, unpriced)}`,
     );
 
     if (cutOff && response.toolCalls.length === 0 && response.textParts.join("").trim()) {
@@ -1423,16 +1465,22 @@ async function runAgentLoop(
     if (cutOff) {
       // A call in an answer that was cut off may be cut itself, so none of them runs: the same
       // step is asked for again with more room, as far as the model can write.
-      const most = limitsFor(response.servedBy ?? primaryKey).outputTokens ?? 2 * MAX_TOKENS;
-      const next = Math.min(most, 2 * (outputRoom ?? MAX_TOKENS));
-      if (next > (outputRoom ?? MAX_TOKENS)) {
-        outputRoom = next;
-      } else if (!cutOffTold) {
+      const most = limitsFor(response.servedBy ?? primaryKey).outputTokens ?? UNKNOWN_OUTPUT_ROOM;
+      const room = outputRoom ?? MAX_TOKENS;
+      outputRoom = Math.min(most, 2 * room);
+      const grew = outputRoom > room;
+      cutAnswers += 1;
+      if (!cutOffTold && (!grew || cutAnswers > 1)) {
         cutOffTold = true;
-        messages.push({ role: "user", content: CUT_CALL_PROMPT });
-      } else {
+        messages.push({ role: "user", content: options.delegation ? `${CUT_CALL_PROMPT}\n${CUT_REPORT_PROMPT}` : CUT_CALL_PROMPT });
+      } else if (!grew) {
         console.log("agent loop: the answer did not fit the model's longest output twice; reply is partial");
         if (unfinished.trim()) collectedText.push(unfinished.trim());
+        // What a report held when it was cut is kept as it is, for Aadi to judge.
+        const cut = options.delegation ? response.toolCalls.filter((call) => metaTools.has(call.name)) : [];
+        for (const { name, input } of cut) {
+          collectedText.push(`Its ${name}, cut off before it was complete: ${typeof input === "string" ? input : JSON.stringify(input)}`);
+        }
         succeeded = false;
         return leaveIncomplete("its answer was longer than its model can write at once") ?? savePartial();
       }
@@ -1440,7 +1488,8 @@ async function runAgentLoop(
       continue;
     }
     unfinished = "";
-    outputRoom = undefined;
+    outputRoom = startingRoom;
+    cutAnswers = 0;
     cutOffTold = false;
 
     if (response.stopReason === "tool_use") {
@@ -1494,6 +1543,7 @@ async function runAgentLoop(
         noteToolReceipt({ name: call.name, success, status, content: result.content }, {
           executionId: result.executionId,
           resolves: result.resolves,
+          held: result.held,
           confirmation: result.confirmation,
           confirmationResources: result.confirmationResources,
           withdrawn: result.withdrawn,
@@ -1503,6 +1553,9 @@ async function runAgentLoop(
           // execution id for it (recordEmailRecovery with { operation, recovery }).
           recoveryRecorded: result.emailRecovery !== undefined && result.executionId !== undefined,
         });
+        if (success && !metaTools.has(call.name)) {
+          options.delegation?.onResult?.(call.name, call.input, result.content);
+        }
         const draftBody = draftBodyFromCall(call.name, call.input, success);
         if (draftBody) {
           draftBodies.push(draftBody);

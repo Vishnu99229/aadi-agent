@@ -82,8 +82,9 @@ export function notePublishedLimits(provider: string, models: ReadonlyArray<{ id
   let changed = false;
   for (const model of models) {
     const contextTokens = whole(model.context);
-    const outputTokens = whole(model.output);
     const key = `${provider}:${model.id}`;
+    // One learned from a refusal stands where the list names none.
+    const outputTokens = whole(model.output) ?? all[key]?.outputTokens;
     if (contextTokens && (all[key]?.contextTokens !== contextTokens || all[key]?.outputTokens !== outputTokens)) {
       all[key] = { contextTokens, ...(outputTokens ? { outputTokens } : {}) };
       changed = true;
@@ -102,6 +103,32 @@ export function learnContextLimit(key: string, contextTokens: number): void {
   all[key] = { ...known, contextTokens: Math.floor(contextTokens), learned: true };
   setSetting(SETTING, JSON.stringify(all));
   console.log(`model limits: ${key} takes about ${Math.floor(contextTokens)} tokens, from the provider's refusal`);
+}
+
+/** The longest answer a model takes a request for, from its refusal of a longer one. */
+export function learnOutputLimit(key: string, outputTokens: number): void {
+  const all = stored();
+  const known = all[key];
+  all[key] = { ...known, outputTokens: Math.floor(outputTokens), ...(known && !known.learned ? {} : { learned: true as const }) };
+  setSetting(SETTING, JSON.stringify(all));
+  console.log(`model limits: ${key} writes at most about ${Math.floor(outputTokens)} tokens at once, from the provider's refusal`);
+}
+
+const OUTPUT_LIMIT = /max_(?:output_|completion_)?tokens/i;
+const OVER_LIMIT = /too (?:large|high|big)|at most|maximum|exceed|greater|less than|range|>/i;
+
+/**
+ * When the provider refused the request for the length of answer it asked for: the length to ask
+ * for instead, as the refusal names it, or half. Undefined for any other error, and once the
+ * request asks for no more than `least`.
+ */
+export function outputRefused(error: unknown, asked: number, least: number): number | undefined {
+  const { status, message } = (error ?? {}) as { status?: unknown; message?: unknown };
+  if (asked <= least || ![400, 422].includes(Number(status)) || !OUTPUT_LIMIT.test(String(message ?? "")) || !OVER_LIMIT.test(String(message))) return undefined;
+  const named = (String(message).match(/\d[\d,]*/g) ?? [])
+    .map((value) => Number(value.replace(/,/g, "")))
+    .filter((value) => value >= least && value < asked);
+  return named.length > 0 ? Math.max(...named) : Math.max(least, Math.floor(asked / 2));
 }
 
 const TOO_LONG =

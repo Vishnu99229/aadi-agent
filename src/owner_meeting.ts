@@ -3,6 +3,7 @@ import { google, type calendar_v3, type gmail_v1 } from "googleapis";
 import { config } from "./config.js";
 import {
   claimCommandSend,
+  getCommandSendByKey,
   markCommandSendUnconfirmed,
   recordCommandSendSent,
   releaseCommandSend,
@@ -18,7 +19,8 @@ import {
 import { isSelfEmail } from "./mom_logic.js";
 import { allowOwnerChatCreateEvent } from "./security/send_approval.js";
 import { assertTestSeam } from "./test_seam.js";
-import { confirmAction } from "./receipt.js";
+import { confirmAction, toolOutcome } from "./receipt.js";
+import { beforeWriting, writeDidNotHappen } from "./lifecycle.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 const WORK_SEARCH = "-in:chats";
@@ -470,7 +472,7 @@ async function insertCommandEvent(
   if (testHooks.insertCommand) {
     return testHooks.insertCommand(event);
   }
-  const account = await getGoogleAccount(event.account === "personal" ? "personal" : "work");
+  const account = await beforeWriting(() => getGoogleAccount(event.account === "personal" ? "personal" : "work"));
   const calendar = google.calendar({ version: "v3", auth: account.client });
   const invites = event.attendees.length > 0;
   const created = await calendar.events.insert({
@@ -564,24 +566,29 @@ export async function createCommandEvent(input: {
     return { ok: false, text: `a delivery check refused it (${gate.reason}).` };
   }
   if (!claimCommandSend({ key: input.key, account: input.event.account === "personal" ? "personal" : "work", threadId: null })) {
-    return { ok: false, text: "this command was already handled." };
+    return {
+      ok: false,
+      text: getCommandSendByKey(input.key)?.status === "unconfirmed"
+        ? "an earlier attempt at exactly this isn't confirmed, so it isn't made a second time for the same message."
+        : "this command was already handled.",
+    };
   }
   const clash = await clashNote(input.event.startIso, input.event.endIso);
   let created: { id?: string; hangoutLink?: string };
   try {
     created = await insertCommandEvent(input.event);
   } catch (error) {
-    const status = httpStatus(error);
-    if (status !== undefined && status >= 400 && status < 500 && status !== 408) {
+    if (writeDidNotHappen(error)) {
+      const status = httpStatus(error);
       releaseCommandSend(input.key);
-      console.error(`Command event: provider=calendar status=rejected code=${status}`);
-      return { ok: false, text: `Google Calendar refused it (${status}).` };
+      console.error(`Command event: provider=calendar status=rejected code=${status ?? "none"}`);
+      return { ok: false, text: status === undefined ? "Google Calendar couldn't be reached." : `Google Calendar refused it (${status}).` };
     }
     markCommandSendUnconfirmed(input.key);
     console.error("Command event: provider=calendar status=unconfirmed");
     return {
       ok: false,
-      text: "Google Calendar didn't answer, so it may or may not exist. I won't try again. Check your calendar.",
+      text: toolOutcome("uncertain", "Google Calendar gave no clear answer, so the event may or may not exist."),
     };
   }
   recordCommandSendSent(input.key, created.id ?? "unknown");

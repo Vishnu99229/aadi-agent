@@ -39,8 +39,10 @@ import {
   type WorkflowOrigin,
   type WorkflowRecord,
 } from "./store.js";
+import { changedNothing, closeTaskChanges, openTaskChanges } from "./task_changes.js";
 import { canOnlyRead, currentTaskRules, isOwnGoal, NO_RULES, rulesWithin, withTaskRules, type TaskRules } from "./task_scope.js";
 import { goalLimits } from "./goal_policy.js";
+import { costLabel } from "../usage.js";
 import { leftFindings, messageBytes, resultMessage, taskMessage, toAgentResult, toMessagePriority } from "./protocol.js";
 import { recordAgentMessage, recordWorkflowRun } from "../metrics.js";
 import { currentPriority } from "../governor.js";
@@ -203,7 +205,7 @@ function dependencyResults(task: TaskRecord): Record<string, DependencyResult> {
   return out;
 }
 
-function buildEnv(task: TaskRecord, controller: AbortController, usage: { llmCalls: number; costUsd: number }): ExecutionEnv {
+function buildEnv(task: TaskRecord, controller: AbortController, usage: { llmCalls: number; costUsd: number; costUnknown?: boolean }): ExecutionEnv {
   const resume = getCheckpoint<Record<string, unknown>>(task.task_id, RESUME_CHECKPOINT);
   return {
     grant: resolveGrant(task.auth_ref ?? undefined),
@@ -213,7 +215,7 @@ function buildEnv(task: TaskRecord, controller: AbortController, usage: { llmCal
     checkpoint: {
       get: (name) => getCheckpoint(task.task_id, name),
       set: (name, value) => {
-        if (RESERVED_CHECKPOINTS.has(name)) throw new Error("A task can't change its own rules or brief.");
+        if (RESERVED_CHECKPOINTS.has(name)) throw new Error("A task can't change its own rules, brief or record of changes.");
         setCheckpoint(task.task_id, name, value);
       },
     },
@@ -223,12 +225,16 @@ function buildEnv(task: TaskRecord, controller: AbortController, usage: { llmCal
     onUsage: (delta) => {
       usage.llmCalls += delta.llmCalls;
       usage.costUsd += delta.costUsd;
+      usage.costUnknown ||= delta.costUnknown;
     },
     attempt: task.attempts,
   };
 }
 
+/** Turned away before its agent was given it, so this attempt changed nothing. */
 function reject(task: TaskRecord, state: "rejected" | "failed", error: TaskError): void {
+  openTaskChanges(task.task_id, task.attempts);
+  closeTaskChanges(task.task_id);
   settleTask(task.task_id, WORKER_ID, { state, error, statusMessage: error.message });
 }
 
@@ -273,7 +279,7 @@ async function resolveUncertain(
 }
 
 async function executeClaimed(task: TaskRecord): Promise<void> {
-  const usage = { llmCalls: 0, costUsd: 0 };
+  const usage: { llmCalls: number; costUsd: number; costUnknown?: boolean } = { llmCalls: 0, costUsd: 0 };
   const entry = running.get(task.task_id);
   const agent = getAgent(task.agent_id);
   if (!agent) {
@@ -446,7 +452,7 @@ async function executeClaimed(task: TaskRecord): Promise<void> {
     });
   }
   console.log(
-    `agent engine: task=${task.task_id} agent=${task.agent_id} capability=${task.capability} state=${state} attempt=${task.attempts} llm_calls=${usage.llmCalls} cost_usd=${usage.costUsd.toFixed(6)}`,
+    `agent engine: task=${task.task_id} agent=${task.agent_id} capability=${task.capability} state=${state} attempt=${task.attempts} llm_calls=${usage.llmCalls} cost_usd=${costLabel(usage.costUsd, usage.costUnknown)}`,
   );
 }
 
@@ -529,7 +535,7 @@ async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
         forceTaskState(task.task_id, "failed", {
           error: {
             code: "dependency_failed",
-            message: `Not run: it depends on "${broken?.task_key ?? "a missing task"}", which ${broken?.state ?? "is missing"}.`,
+            message: `Not run: it needs the result of "${broken?.task_key ?? "a missing task"}", which ${broken ? `ended ${broken.state}` : "is missing"}.${broken && parseTaskError(broken) ? ` ${parseTaskError(broken)!.message}` : ""}`,
             retryable: false,
           },
         });
@@ -599,11 +605,14 @@ async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
   return { ...summary, tasks: summary.tasks.map((task) => withChangeRecord(task, toolsRun)), toolsRun };
 }
 
-/** A step that failed after one of its own calls changed something may be partly done, and says so. */
-function withChangeRecord(task: TaskSummary, toolsRun: readonly WorkflowToolRun[]): TaskSummary {
-  return task.error && !task.error.uncertain && toolsRun.some((run) => run.taskId === task.taskId && mayHaveChanged(run))
-    ? { ...task, error: { ...task.error, uncertain: true } }
-    : task;
+/** A step that failed after one of its own calls changed something may be partly done, and says
+ *  so. So does a goal that isn't proven to have changed nothing. */
+function withChangeRecord(task: TaskSummary, toolsRun: readonly WorkflowToolRun[] = []): TaskSummary {
+  if (!task.error || task.error.uncertain) return task;
+  const capability = findCapability(task.agentId, task.capability);
+  const changed = toolsRun.some((run) => run.taskId === task.taskId && mayHaveChanged(run)) ||
+    (capability !== undefined && isOwnGoal(capability) && !changedNothing({ task_id: task.taskId, attempts: task.attempts }));
+  return changed ? { ...task, error: { ...task.error, uncertain: true } } : task;
 }
 
 /**
@@ -654,7 +663,7 @@ export async function startWorkflow(plan: WorkflowPlan): Promise<WorkflowSummary
   }
   // A task that already existed under its idempotency key is reported, not re-run.
   const reused = [...created.reused.entries()].map(([key, task]) => ({
-    ...summarizeTask(getTask(task.task_id) ?? task, true),
+    ...withChangeRecord(summarizeTask(getTask(task.task_id) ?? task, true)),
     key,
   }));
   return { ...summary, tasks: [...summary.tasks, ...reused] };

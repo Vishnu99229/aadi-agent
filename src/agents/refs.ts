@@ -1,3 +1,4 @@
+import type { Mailbox } from "./registry.js";
 import type { ContextRef } from "./types.js";
 
 /**
@@ -75,7 +76,7 @@ export function parseRef(ref: string): ParsedRef | undefined {
     if (colon <= 0) {
       return undefined;
     }
-    account = rest.slice(0, colon);
+    account = rest.slice(0, colon).toLowerCase();
     rest = rest.slice(colon + 1);
   }
   const id = decodeURIComponent(rest);
@@ -243,8 +244,13 @@ function parseJson(text: string): unknown {
   }
 }
 
+/** Whether an agent held to one mailbox may open what the reference points to. */
+export function inMailbox(ref: ParsedRef, mailbox: Mailbox | undefined): boolean {
+  return mailbox === undefined || ref.account === undefined || ref.account === mailbox;
+}
+
 /** How a reference is shown to an agent: what it is and, if allowed, how to open it. */
-export function describeRef(ref: ResourceRef, allowedTools: ReadonlySet<string>): string {
+export function describeRef(ref: ResourceRef, allowedTools: ReadonlySet<string>, mailbox?: Mailbox): string {
   const parsed = parseRef(ref);
   if (!parsed) {
     return `${ref} (unrecognised)`;
@@ -253,7 +259,7 @@ export function describeRef(ref: ResourceRef, allowedTools: ReadonlySet<string>)
   if (!reader) {
     return parsed.kind === "artifact" || parsed.kind === "cache" ? `${ref} (given below if needed)` : `${ref}`;
   }
-  return allowedTools.has(reader.tool)
+  return allowedTools.has(reader.tool) && inMailbox(parsed, mailbox)
     ? `${ref} (open with ${reader.tool} ${JSON.stringify(reader.input)} if you need its content)`
     : `${ref} (not yours to open)`;
 }

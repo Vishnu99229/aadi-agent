@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { db } from "../db.js";
+import type { ToolStatus } from "../receipt.js";
 import type { JobBrief } from "./job_brief.js";
 import { NO_RULES, type TaskRules } from "./task_scope.js";
 import {
@@ -286,6 +287,8 @@ export interface NewTask {
   dependsOn?: string[];
   parentTaskId?: string;
   idempotencyKey?: string;
+  /** Whether an ended task under the same key may be run anew. Omitted: never. */
+  mayRunAgain?: (earlier: TaskRecord) => boolean;
   authRef?: string;
   durable?: boolean;
   depth?: number;
@@ -309,7 +312,8 @@ export interface CreatedWorkflow {
 /**
  * Writes a workflow, its tasks and their dependencies in one transaction, before
  * anything is dispatched. A task whose idempotency key was already used is not
- * created: the earlier task is returned in its place.
+ * created: the earlier task is returned in its place, unless the caller finds that one
+ * may be run again (mayRunAgain). The key then names the new task.
  */
 export function createWorkflow(input: {
   title: string;
@@ -352,7 +356,7 @@ export function createWorkflow(input: {
           .prepare(`SELECT task_id FROM agent_idempotency WHERE idem_key = ?`)
           .get(task.idempotencyKey) as { task_id: string } | undefined;
         const earlierTask = earlier ? getTask(earlier.task_id) : undefined;
-        if (earlierTask) {
+        if (earlierTask && !(isTerminal(earlierTask.state) && task.mayRunAgain?.(earlierTask))) {
           idByKey.set(task.key, earlierTask.task_id);
           reused.set(task.key, earlierTask);
           continue;
@@ -391,7 +395,8 @@ export function createWorkflow(input: {
       );
       if (task.idempotencyKey) {
         db.prepare(
-          `INSERT INTO agent_idempotency (idem_key, task_id, created_at) VALUES (?, ?, ?)`,
+          `INSERT INTO agent_idempotency (idem_key, task_id, created_at) VALUES (?, ?, ?)
+           ON CONFLICT(idem_key) DO UPDATE SET task_id = excluded.task_id, created_at = excluded.created_at`,
         ).run(task.idempotencyKey, taskId, at);
       }
       db.prepare(
@@ -493,9 +498,43 @@ export function beginInlineTask(input: {
   return taskId;
 }
 
+/**
+ * How a call that can change something ended, as the dispatcher knew it then: the change was made,
+ * nothing was changed, it may have been, or it broke off part-way in Aadi's own records. The
+ * call's state and text can't tell: one that reports a failure in words still ends "completed".
+ */
+export interface InlineEnding {
+  status: ToolStatus;
+  change: "done" | "none" | "unknown" | "threw";
+  /** The call's execution id, and those of the earlier calls it resolved: a validated retry of
+   *  them went through, so they leave nothing open. */
+  execution?: string;
+  resolves?: string[];
+}
+
+const CHANGES: ReadonlySet<unknown> = new Set<InlineEnding["change"]>(["done", "none", "unknown", "threw"]);
+
+/** That ending from a call's record, or undefined when it holds none: then nothing is known. */
+export function inlineEnding(row: Pick<TaskRecord, "result_json">): InlineEnding | undefined {
+  try {
+    const ended = (JSON.parse(row.result_json ?? "null") as { ended?: Partial<InlineEnding> } | null)?.ended;
+    return ended && typeof ended.status === "string" && CHANGES.has(ended.change) ? (ended as InlineEnding) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The calls among these that a later one resolved, by execution id. */
+export function resolvedExecutions(rows: ReadonlyArray<Pick<TaskRecord, "result_json">>): Set<string> {
+  return new Set(rows.flatMap((row) => {
+    const resolves = inlineEnding(row)?.resolves;
+    return Array.isArray(resolves) ? resolves : [];
+  }));
+}
+
 export function endInlineTask(
   taskId: string,
-  outcome: { state: Extract<TaskState, "completed" | "failed" | "rejected">; preview: string; error?: TaskError },
+  outcome: { state: Extract<TaskState, "completed" | "failed" | "rejected">; preview: string; error?: TaskError; ended?: InlineEnding },
 ): void {
   const at = nowIso();
   db.prepare(
@@ -505,7 +544,7 @@ export function endInlineTask(
      WHERE task_id = ? AND state = 'working'`,
   ).run(
     outcome.state,
-    JSON.stringify({ text: outcome.preview }),
+    JSON.stringify({ text: outcome.preview, ...(outcome.ended ? { ended: outcome.ended } : {}) }),
     outcome.error ? JSON.stringify(outcome.error) : null,
     at,
     at,
@@ -936,8 +975,10 @@ export function setCheckpoint(taskId: string, name: string, value: unknown): voi
 
 const TASK_RULES = "task_rules";
 const JOB_BRIEF = "job_brief";
-/** Written by code, with the task or on his later word. An agent can't write them (engine.ts buildEnv). */
-export const RESERVED_CHECKPOINTS: ReadonlySet<string> = new Set([TASK_RULES, JOB_BRIEF]);
+/** Whether the task's run may have changed something (task_changes.ts). */
+export const TASK_CHANGES = "task_changes";
+/** Written by code, with the task, as it runs or on his later word. An agent can't write them (engine.ts buildEnv). */
+export const RESERVED_CHECKPOINTS: ReadonlySet<string> = new Set([TASK_RULES, JOB_BRIEF, TASK_CHANGES]);
 
 function saveTaskRules(taskId: string, rules: TaskRules): void {
   setCheckpoint(taskId, TASK_RULES, { no_changes: rules.noChanges, scheduled_changes: rules.scheduledChanges });
@@ -981,11 +1022,20 @@ export function jobBrief(taskId: string): JobBrief | undefined {
 }
 
 /** The tool calls a task made, oldest first, as their own records hold them. */
-export function toolCallsOf(taskId: string): Array<{ tool: string; state: TaskState; preview: string }> {
+export function toolCallsOf(taskId: string): Array<{
+  tool: string; state: TaskState; preview: string; change?: InlineEnding["change"]; resolved: boolean;
+}> {
   const rows = db
     .prepare(`SELECT * FROM agent_tasks WHERE parent_task_id = ? AND inline = 1 ORDER BY rowid`)
     .all(taskId) as TaskRecord[];
-  return rows.map((row) => ({ tool: row.capability, state: row.state, preview: parseTaskResult(row)?.text ?? "" }));
+  const resolved = resolvedExecutions(rows);
+  return rows.map((row) => {
+    const ended = inlineEnding(row);
+    return {
+      tool: row.capability, state: row.state, preview: parseTaskResult(row)?.text ?? "", change: ended?.change,
+      resolved: ended?.execution !== undefined && resolved.has(ended.execution),
+    };
+  });
 }
 
 export function getCheckpoint<T = unknown>(taskId: string, name: string): T | undefined {
