@@ -167,44 +167,25 @@ search coverage, references, suggested next steps. A goal loop can end with
 evidence references and next actions, never reasoning transcripts.
 
 **Evidence** (`src/agents/research.ts`, `src/agents/findings.ts`). A report holds
-each thing an agent found once, as a finding: its kind (deal, term, deadline,
-commitment, draft, obligation), what it says, a few words quoted from the source,
-the source and its date, who said it, when it is due, the client and the matter,
-what it rests on (read, only previewed, a record, an earlier step, the earlier
-chat, or the agent's own conclusion) and, in words, what isn't certain. What the
-agent makes of them comes after, in its summary. The same finding given again
-from the same source completes the first one instead of standing beside it. Code
-adds, from the tools' own results and from what agents say of each other's findings:
+what an agent found, one finding for each thing: its kind (deal, term, deadline,
+commitment, draft, obligation), what it says, the source and its date, who said it,
+when it is due, the client and the matter, what it rests on (read, only previewed, a
+record, an earlier step, the earlier chat, or the agent's own conclusion) and, in
+words, what isn't certain. It can hold a few words of the source, as the agent copied
+them. What the agent makes of its findings comes after, in its summary.
+
+Code compares no quote with its source, merges no findings and doesn't look for
+contradictions. What a source means, whether it still holds and which of two sources
+is right is for the agents and Aadi to judge, and they say so in words. Code adds only
+where things come from and what was looked at:
 
 - `id` on a finding: the agent and its number in the report, such as `email-3`, so
   another agent and Aadi can refer to it and credit it;
-- `source_check`: whether the email or document it names was opened
-  in this step, opened by an earlier one, only seen in a list, or not looked at.
+- `source_check`, only where the step didn't open the email or document it names: that an
+  earlier step opened it, that another email of its thread was opened, that only a file
+  attached to it was read, that it was only seen in a list, or that it wasn't looked at.
   An email is matched by its mailbox and its id together: the same id under the
   other mailbox is not the same email, and counts as not looked at;
-- `quote_check`: whether the quoted words stand in the very email or document it names, or
-  in a file attached to it, in the order it gives them. Another email of the same thread
-  is another source. Case, spacing and ordinary punctuation don't count. A minus does, and
-  so do currency and percent signs and the marks inside a number: -5% is not 5%, and
-  $5,000 is not ₹5,000. A dash is a minus when it stands right in front of a number or its
-  currency and doesn't join two things, as it does in 4-5. A negative written in brackets,
-  (500), reads as 500. "…" stands for words left out. What this step read there itself
-  decides, and what an earlier step found counts only where this one didn't open the
-  source. For any other kind of source, such as his calendar, an account or the web, code
-  can't tell which call read it. So those words may stand in whatever a lookup returned or
-  in his saved memories and records, and words taken only from the chat, in the
-  conversation. A model is told only when something is wrong, and where the words do
-  stand. It is a text match: it shows that the words are there, not that the finding reads
-  them right or that they still hold. The texts it looks in are held in memory while the
-  step runs and are never saved, so nothing is kept longer than before. When a step pauses
-  for his answer, what it reported so far is checked then, and that stands for what it
-  doesn't read again;
-- `superseded_by`, `contradicted_by`: the numbers of the findings that take this one's
-  place, or that disagree with it when nobody can tell which is right. An agent says so in
-  its own finding (`supersedes`, `contradicts`), of an earlier step's finding or one of its
-  own. Code only turns that round, each time the reports are read. The older finding is
-  never changed: it still shows what was said then. Code compares no meanings, so a
-  contradiction that no agent reports isn't marked;
 - `already_in`: findings of an earlier step on the same source, which this agent
   had been given;
 - `account`: his account for the client, when it is saved under another name;
@@ -227,23 +208,20 @@ A specialist reads Aadi's earlier replies marked `[Aadi's reply then]`: what was
 said at that time, not evidence.
 
 **What one agent hands to the next.** First what it looked at and found, each finding with its
-source and with what others say of it, then its own words, marked as that agent's opinion. A plain
-answer or a fixed report has no findings beside it and is passed on as it is.
+source, then its own words, marked as that agent's opinion. A plain answer or a fixed report has no
+findings beside it and is passed on as it is.
 
 **What Aadi gets back** (`src/agents/job_report.ts`). Each step's report in the order it is to be
-read: `coverage` first, as code recorded it, with how many of the quotes stand in their source, not
-counting those of superseded findings; searches left unfinished and what the agent could not look at;
-the findings; and last the agent's own words, as its `view`. A check on a finding is told only where
-it found something wrong. `clients` lists all findings by client and matter, whichever agent found
-them, marked "(superseded)" or, on both sides of a contradiction, "(disputed)". Two names are one
-client when his accounts say so, or when an agent reports them as the same and his accounts don't
-keep them apart; no account is changed for it and no two matters are ever joined. `was_given` and
-`already_in` say what an agent had from another one or from Aadi's brief, so a borrowed conclusion
-isn't taken for an independent one. The rules for using the reports come with them (`guidance`),
-since few turns have any. One is that words found in a source show what was said then, not that they
-were read right or still hold. Those about superseded findings, or an unfinished, failed or waiting
-step, come only when there is one. A job that goes on with his answer gives back the reports of all
-its steps in the same form, those that had waited for the paused one included.
+read: `coverage` first, as code recorded it; searches left unfinished and what the agent could not
+look at; the findings; and last the agent's own words, as its `view`. `clients` lists all findings by
+client and matter, whichever agent found them. Two names are one client when his accounts say so, or
+when an agent reports them as the same and his accounts don't keep them apart; no account is changed
+for it and no two matters are ever joined. `was_given` and `already_in` say what an agent had from
+another one or from Aadi's brief, so a borrowed conclusion isn't taken for an independent one. The
+rules for using the reports come with them (`guidance`), since few turns have any. Those about an
+unfinished, failed or waiting step come only when there is one. A job that goes on with his answer
+gives back the reports of all its steps in the same form, those that had waited for the paused one
+included.
 
 **Opening a job again.** `job_results` opens the reports of the last job, or of one before it, as
 they were. They stay as long as the job's records did before (14 days, `pruneFinishedWorkflows`), so
@@ -560,7 +538,9 @@ over after his answer, gets the first result with a note. In memory, so for this
 **Files.** In a job `read_attachment` and `read_drive_file` return the text and keep nothing, unless
 the agent passes `keep` because the task needs the file saved. Under `no_changes` nothing is kept.
 An attachment's answer also names the mailbox its email was found in, since a call may leave that
-open. The record of sources goes by that answer and guesses no mailbox.
+open. The record of sources goes by that answer and guesses no mailbox. A file that is kept comes
+back as a `summary` made by a model. One that is read once comes back as `text`: its own words, or
+for a picture without any, what a model sees in it.
 
 **Remote agents** get only the goal, constraints, input and expected output Aadi writes for them,
 and only when his message asks for that agent (`remote_request`, checked like `owner_request`). His

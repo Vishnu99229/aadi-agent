@@ -3,31 +3,14 @@ import type { DependencyResult } from "./handle.js";
 import type { BriefFact } from "./job_brief.js";
 import { words } from "./owner_request.js";
 import type { Finding, OtherNames } from "./protocol.js";
-import { sameWords } from "./quotes.js";
 import { parseRef, sameSource, type ResourceRef } from "./refs.js";
-import { quoteStands, SOURCE_OPENED } from "./research.js";
 
 /**
- * What code does with the findings agents report: each is kept once, tied to an earlier step's
- * findings on the same source and to those an agent says it supersedes or contradicts, and its client
- * recognised under another name. Then all of a job's are listed by client and matter. Names, sources,
- * numbers and order only: what a finding says, whether it is right and whether it still holds is the
- * agents' and Aadi's to judge.
+ * What code adds to the findings agents report: which of them share a source with what the agent had
+ * been given, and a list of a job's findings by client and matter, with a client recognised under
+ * another name. Sources, names and numbers only. What a finding says, whether it is right and whether
+ * two of them disagree is the agents' and Aadi's to judge.
  */
-
-/** Adds a finding to a report and tells its place there. One that already says this from the same source
- *  is completed instead, with what the later one gives, so nothing stands in a report twice. */
-export function addFinding(into: Finding[], finding: Finding): number {
-  const at = into.findIndex((other) => sameWords(other.statement, finding.statement) &&
-    (!other.ref || !finding.ref || sameSource(other.ref, finding.ref)));
-  if (at < 0) return into.push(finding) - 1;
-  const { quote_check: checked, ...before } = into[at]!;
-  const completed = { ...before, ...finding };
-  // A quote checked before the task paused stays checked only while it is the same quote from the same source.
-  const same = completed.quote === before.quote && completed.ref === before.ref;
-  into[at] = { ...completed, ...(checked && same ? { quote_check: checked } : {}) };
-  return at;
-}
 
 /** Where this agent had been given this source: an earlier step's findings, by their numbers, or
  *  Aadi's own brief. What it reports from there is no independent find. */
@@ -39,57 +22,6 @@ export function alreadyIn(ref: ResourceRef | undefined, earlier: Record<string, 
       .flatMap((finding) => (finding.id && finding.ref && sameSource(finding.ref, ref) ? [finding.id] : [])),
     ...(facts.some((fact) => fact.ref && sameSource(fact.ref, ref)) ? ["Aadi's brief"] : []),
   ];
-}
-
-/** The numbers of a job's findings that others supersede or contradict, each with the numbers of those. */
-export interface FindingLinks {
-  superseded: ReadonlyMap<string, readonly string[]>;
-  contradicted: ReadonlyMap<string, readonly string[]>;
-  /** Both sides of every contradiction, since nobody has settled which is right. */
-  disputed: ReadonlySet<string>;
-}
-
-/** What agents said of each other's findings and their own, turned round to stand with the finding it
- *  is about. It is told with the reports and never written into the older finding, which stays as it
- *  was found. */
-export function findingLinks(findings: readonly Finding[]): FindingLinks {
-  const numbered = new Set(findings.map(({ id }) => id));
-  const turned = (field: "supersedes" | "contradicts"): Map<string, string[]> => {
-    const by = new Map<string, string[]>();
-    for (const { id, [field]: others = [] } of findings) {
-      for (const other of others) {
-        if (id && other !== id && numbered.has(other)) by.set(other, [...(by.get(other) ?? []), id]);
-      }
-    }
-    return by;
-  };
-  const contradicted = turned("contradicts");
-  return { superseded: turned("supersedes"), contradicted, disputed: new Set([...contradicted].flat(2)) };
-}
-
-/** A finding as a model reads it, with what others say of it. Most checks find nothing wrong, so one is
- *  told only where it does. */
-export function findingView({ source_check: source, quote_check: quote, ...finding }: Finding, links: FindingLinks): Finding {
-  const superseded = links.superseded.get(finding.id ?? "");
-  const contradicted = links.contradicted.get(finding.id ?? "");
-  return {
-    ...finding,
-    ...(source && source !== SOURCE_OPENED ? { source_check: source } : {}),
-    ...(quote && !quoteStands(quote) ? { quote_check: quote } : {}),
-    ...(superseded ? { superseded_by: [...superseded] } : {}),
-    ...(contradicted ? { contradicted_by: [...contradicted] } : {}),
-  };
-}
-
-/** What was looked at, with how many of the report's quotes stand where they are taken from. One of a
- *  superseded finding still shows what was said then, and doesn't count for how things stand. */
-export function coverageText(line: string, findings: readonly Finding[] | undefined, links: FindingLinks): string {
-  const quoted = (findings ?? []).filter(({ quote }) => quote);
-  if (quoted.length === 0) return line;
-  const current = quoted.filter(({ id }) => !links.superseded.has(id ?? ""));
-  const found = current.filter(({ quote_check: check }) => quoteStands(check)).length;
-  const older = quoted.length - current.length;
-  return `${line}; quotes that stand in their source: ${found} of ${current.length}${older > 0 ? `, not counting ${older} of superseded findings` : ""}`;
 }
 
 /** A client name as it may stand in his accounts: whole, or as either part of "Name (Other name)" and "Name / Other". */
@@ -115,15 +47,13 @@ interface Client {
 
 /**
  * All of a job's findings by client, one line for each: its names, then the numbers of what was
- * found on each of its matters, whichever agent found it, marked where an agent said that it no
- * longer holds or is disputed. Two names are one client when his accounts say so, or when an agent
- * reports them as the same and his accounts don't keep them apart. Nothing is written to the
- * accounts, and no two matters are ever joined.
+ * found on each of its matters, whichever agent found it. Two names are one client when his accounts
+ * say so, or when an agent reports them as the same and his accounts don't keep them apart. Nothing is
+ * written to the accounts, and no two matters are ever joined.
  */
 export function clientLines(
   reports: ReadonlyArray<{ findings?: readonly Finding[]; otherNames?: readonly OtherNames[] }>,
   accounts: readonly AccountRecord[],
-  links: FindingLinks,
 ): string[] {
   const clients: Client[] = [];
   const clientOf = (name: string): Client => {
@@ -149,14 +79,13 @@ export function clientLines(
   for (const { id, client: name, matter } of reports.flatMap(({ findings = [] }) => findings)) {
     if (!id || !name) continue;
     const client = clientOf(name);
-    const number = `${id}${links.superseded.has(id) ? " (superseded)" : links.disputed.has(id) ? " (disputed)" : ""}`;
     if (!matter) {
-      client.other.push(number);
+      client.other.push(id);
       continue;
     }
     const key = words(matter).join(" ");
     const about = client.matters.get(key) ?? { name: matter, ids: [] };
-    about.ids.push(number);
+    about.ids.push(id);
     client.matters.set(key, about);
   }
   return clients.flatMap(({ account, names, matters, other }) => {

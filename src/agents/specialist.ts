@@ -23,10 +23,10 @@ import { activeMeetingNote } from "../owner_calendar.js";
 import { presentedItemsContext } from "../referents.js";
 import { leadCallsContext } from "../voice_calls.js";
 import { decodedAccounts } from "../accounts.js";
-import { accountNamed, addFinding, alreadyIn, findingLinks, findingView, otherNamesFrom } from "./findings.js";
+import { accountNamed, alreadyIn, otherNamesFrom } from "./findings.js";
 import { FINDING_BASES, FINDING_KINDS, taskMessage, type Finding, type OtherNames } from "./protocol.js";
 import { parseRef } from "./refs.js";
-import { checkFindings, ResearchLog, type SavedResearch } from "./research.js";
+import { ResearchLog, type SavedResearch } from "./research.js";
 import { findCapability, onlyReads, type Mailbox } from "./registry.js";
 import { currentTaskRules } from "./task_scope.js";
 import { acquire } from "../governor.js";
@@ -178,13 +178,11 @@ function changesBeforeJob(ctx: CapabilityContext): string {
 }
 
 /** What it reported in parts before it paused, so the rest is added and nothing is said twice. */
-function reportedBefore(ctx: CapabilityContext, numbers: FindingNumbers): string {
+function reportedBefore(ctx: CapabilityContext): string {
   const kept = ctx.checkpoint.get<ReportDraft>(REPORT_CHECKPOINT);
   if (!kept || !hasContent(kept)) return "";
-  const numbered = kept.findings.map((finding, index): Finding => ({ id: numbers.of(index), ...finding }));
-  const links = findingLinks(numbered);
   return `Already kept for your report before it paused. Add only what is new: ${JSON.stringify({
-    findings: numbered.map((finding) => findingView(finding, links)),
+    findings: kept.findings,
     other_names: kept.otherNames, not_covered: kept.notCovered, summary: kept.summary, data: kept.data,
   })}`;
 }
@@ -271,12 +269,11 @@ async function runGoal(
   const usable = noChanges ? agent.toolNames().filter(onlyReads) : agent.toolNames();
   const allowed = new Set(usable);
   const { mailbox } = agent.definition;
-  const numbers = findingNumbers(ctx);
   const text = formatTaskForAgent(message, allowed, {
     mailbox,
     brief: ctx.brief,
     asked,
-    before: [changesBeforeJob(ctx), ...(resumed ? [changesBefore(ctx.request.taskId), reportedBefore(ctx, numbers)] : [])].filter(Boolean).join("\n\n"),
+    before: [changesBeforeJob(ctx), ...(resumed ? [changesBefore(ctx.request.taskId), reportedBefore(ctx)] : [])].filter(Boolean).join("\n\n"),
   });
   const contextMeasure = measureTask(message, ctx.dependencies, text, compressStarted);
   addMeasure(contextMeasure, shared?.history.measure);
@@ -293,9 +290,6 @@ async function runGoal(
     // For a task from his own chat, the same records Aadi had, so both report one current state.
     // Nothing of it goes to any other caller.
     const openNow = confirmation ? currentState(confirmation.chatId) : "";
-    const { history, memories } = shared ?? {};
-    for (const said of [ctx.brief?.request, asked, history?.summary, ...(history?.messages ?? []).map(({ content }) => content)]) research.given("chat", said);
-    for (const kept of [memories, history?.records, openNow]) research.given("record", kept);
     reply = await runAgent(text, {
       agentId: agent.definition.id,
       modelAgent: agent.definition.id,
@@ -331,8 +325,8 @@ async function runGoal(
       metaTools: [
         requestInputTool,
         // Only where there is a reply or a summary that the goal's conversation leaves out.
-        ...(ctx.brief && shared?.history.note ? [readReplyTool(ctx.brief, resumed, mailbox, (said) => research.given("chat", said))] : []),
-        reportResultTool(reported, numbers),
+        ...(ctx.brief && shared?.history.note ? [readReplyTool(ctx.brief, resumed, mailbox)] : []),
+        reportResultTool(reported),
       ],
     });
   } catch (error) {
@@ -430,7 +424,7 @@ async function runGoal(
   // Findings with their sources, what the agent makes of them, data and references, not a transcript.
   const coverage = research.coverage();
   const output = {
-    ...reportOutput(reported, research, ctx, numbers),
+    ...reportOutput(reported, research, ctx),
     ...(coverage ? { coverage } : {}),
     sources: research.lookedAt(),
     tools,
@@ -455,10 +449,7 @@ async function runGoal(
   if (report.stopped !== undefined) {
     dialogue.push({ question: report.stopped });
     ctx.checkpoint.set(DIALOGUE_CHECKPOINT, dialogue);
-    if (hasContent(reported)) {
-      // Its quotes are checked now: what the sources said isn't kept while it waits.
-      ctx.checkpoint.set(REPORT_CHECKPOINT, { ...reported, findings: checkFindings(reported.findings, research, ctx.dependencies) });
-    }
+    if (hasContent(reported)) ctx.checkpoint.set(REPORT_CHECKPOINT, reported);
     ctx.checkpoint.set(RESEARCH_CHECKPOINT, research.save());
     throw new InputRequiredSignal({ question: report.stopped, from: "user" });
   }
@@ -490,7 +481,7 @@ const requestInputTool: MetaTool = {
  * the stored conversation this goal has and nothing else, and is part of the task's plumbing, not
  * of the agent's own tools.
  */
-function readReplyTool(brief: JobBrief, resumed: boolean, mailbox: Mailbox | undefined, onOpened: (said: string) => void): MetaTool {
+function readReplyTool(brief: JobBrief, resumed: boolean, mailbox: Mailbox | undefined): MetaTool {
   return {
     definition: {
       type: "function",
@@ -505,9 +496,9 @@ function readReplyTool(brief: JobBrief, resumed: boolean, mailbox: Mailbox | und
     handler: (raw) => {
       const which = String((raw as { reply?: unknown }).reply ?? "").trim();
       const opened = openEarlierReply(brief, resumed, which, mailbox);
-      if (opened === undefined) return { content: `Nothing in this conversation has the number "${which}".`, isError: true };
-      onOpened(opened);
-      return { content: opened };
+      return opened === undefined
+        ? { content: `Nothing in this conversation has the number "${which}".`, isError: true }
+        : { content: opened };
     },
   };
 }
@@ -533,43 +524,28 @@ function hasContent(report: ReportDraft): boolean {
   return report.summary !== "" || report.findings.length > 0 || report.data !== undefined;
 }
 
-/** The numbers of a report's findings: the agent, and the step as well when the job gives that agent
- *  another one, with the finding's place in the report. */
-interface FindingNumbers {
-  of(index: number): string;
-  /** A number as an agent gave it. Its own finding it may name by the place or by its name alone. */
-  read(given: string): string;
-}
-
-function findingNumbers({ request, brief, dependencies }: CapabilityContext): FindingNumbers {
+/** What the numbers of this report's findings start with: the agent, and the step as well when the job
+ *  gives that agent another one. */
+function findingPrefix({ request, brief }: CapabilityContext): string {
   const key = brief?.others.some((other) => other.agent === request.agentId) ? getTask(request.taskId)?.task_key : undefined;
-  const prefix = key ? `${request.agentId}.${key}` : request.agentId;
-  const earlier = new Set(Object.values(dependencies)
-    .flatMap((step) => (Array.isArray(step.output?.findings) ? (step.output.findings as Finding[]) : []))
-    .map(({ id }) => id));
-  return {
-    of: (index) => `${prefix}-${index + 1}`,
-    read: (given) => {
-      if (earlier.has(given)) return given;
-      const start = [`${prefix}-`, `${request.agentId}-`].find((own) => given.startsWith(own)) ?? "";
-      const place = given.slice(start.length);
-      return /^\d+$/.test(place) ? `${prefix}-${Number(place)}` : given;
-    },
-  };
+  return key ? `${request.agentId}.${key}` : request.agentId;
 }
 
 /** The report's fields in a task's output, each finding numbered under its agent, with how its
- *  source was looked at, whether its quote is there, and what an earlier step had found in the
- *  same source. */
-function reportOutput(report: ReportDraft, log: ResearchLog, ctx: CapabilityContext, numbers: FindingNumbers): Record<string, unknown> {
+ *  source was looked at where it wasn't opened, and what an earlier step had found in the same
+ *  source. */
+function reportOutput(report: ReportDraft, log: ResearchLog, ctx: CapabilityContext): Record<string, unknown> {
+  const prefix = findingPrefix(ctx);
   const accounts = report.findings.some(({ client }) => client) ? decodedAccounts() : [];
-  const findings = checkFindings(report.findings, log, ctx.dependencies).map((finding, index): Finding => {
+  const findings = report.findings.map((finding, index): Finding => {
     const account = accountNamed(finding.client, accounts)?.name;
+    const source = finding.ref ? log.standing(finding.ref, ctx.dependencies) : undefined;
     const before = alreadyIn(finding.ref, ctx.dependencies, ctx.brief?.facts);
     return {
-      id: numbers.of(index),
+      id: `${prefix}-${index + 1}`,
       ...finding,
       ...(account && account.toLowerCase() !== finding.client?.toLowerCase() ? { account } : {}),
+      ...(source ? { source_check: source } : {}),
       ...(before.length > 0 ? { already_in: before } : {}),
     };
   });
@@ -585,7 +561,7 @@ function reportOutput(report: ReportDraft, log: ResearchLog, ctx: CapabilityCont
 }
 
 /** A finding as the agent gave it. What doesn't fit the fields is kept as its statement, never dropped. */
-function findingFrom(value: unknown, numbers: FindingNumbers): Finding | undefined {
+function findingFrom(value: unknown): Finding | undefined {
   if (typeof value === "string") return value.trim() ? { statement: value.trim() } : undefined;
   if (!value || typeof value !== "object") return undefined;
   const given = value as Record<string, unknown>;
@@ -593,17 +569,11 @@ function findingFrom(value: unknown, numbers: FindingNumbers): Finding | undefin
     const field = given[key];
     return typeof field === "string" && field.trim() ? field.trim() : undefined;
   };
-  const others = (key: string): string[] | undefined => {
-    const field: unknown[] = Array.isArray(given[key]) ? given[key] : [given[key]];
-    const named = field.flatMap((item) => (typeof item === "number" || (typeof item === "string" && item.trim()) ? [numbers.read(String(item).trim())] : []));
-    return named.length > 0 ? [...new Set(named)] : undefined;
-  };
   const kind = FINDING_KINDS.find((item) => item === given.kind);
   const basis = FINDING_BASES.find((item) => item === given.basis);
   const fields = {
     quote: text("quote"), ref: text("ref"), date: text("date"), said_by: text("said_by"), due: text("due"),
     client: text("client"), matter: text("matter"), uncertain: text("uncertain"),
-    supersedes: others("supersedes"), contradicts: others("contradicts"),
   };
   return {
     ...(kind ? { kind } : {}),
@@ -620,7 +590,7 @@ function findingFrom(value: unknown, numbers: FindingNumbers): Finding | undefin
  * each part is kept as it arrives, so its length is not bound by one answer of the model, and
  * nothing already reported is lost when the run can't finish.
  */
-function reportResultTool(into: ReportDraft, numbers: FindingNumbers): MetaTool {
+function reportResultTool(into: ReportDraft): MetaTool {
   return {
     definition: {
       type: "function",
@@ -643,7 +613,7 @@ function reportResultTool(into: ReportDraft, numbers: FindingNumbers): MetaTool 
                     "deal: an opportunity and where it stands. term: a price, scope or condition offered or agreed. deadline: a date something is due. commitment: what someone said they would do. draft: something written and not sent. obligation: something owed that isn't a sale.",
                 },
                 statement: { type: "string", description: "The finding itself, in a sentence." },
-                quote: { type: "string", description: "The few words of the source that show it, copied exactly and in its order, an amount with its currency, with … where some are left out." },
+                quote: { type: "string", description: "The few words of the source that show it, copied exactly." },
                 basis: {
                   type: "string",
                   enum: [...FINDING_BASES],
@@ -657,16 +627,6 @@ function reportResultTool(into: ReportDraft, numbers: FindingNumbers): MetaTool 
                 client: { type: "string", description: "The client it belongs to, by one name for all its other names." },
                 matter: { type: "string", description: "The one deal, promise, test or draft it is about, when the client has several." },
                 uncertain: { type: "string", description: "What isn't certain about it, in words. Leave it out when nothing is." },
-                supersedes: {
-                  type: "array",
-                  items: { type: "string" },
-                  description: "Numbers of findings that no longer hold because of this one, such as email-3: an earlier step's or your own, which are numbered in the order you give them. They stay in the report as what was said then.",
-                },
-                contradicts: {
-                  type: "array",
-                  items: { type: "string" },
-                  description: "Numbers of findings this one disagrees with, where you can't tell which is right.",
-                },
               },
               required: ["statement"],
             },
@@ -702,10 +662,9 @@ function reportResultTool(into: ReportDraft, numbers: FindingNumbers): MetaTool 
       const values = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
       const summary = typeof values.summary === "string" ? values.summary.trim() : "";
       const more = values.more_to_come === true;
-      const kept = new Set<string>();
       for (const item of Array.isArray(values.findings) ? values.findings : []) {
-        const finding = findingFrom(item, numbers);
-        if (finding) kept.add(numbers.of(addFinding(into.findings, finding)));
+        const finding = findingFrom(item);
+        if (finding) into.findings.push(finding);
       }
       const names = otherNamesFrom(values.other_names);
       if (names.length > 0) into.otherNames = [...(into.otherNames ?? []), ...names];
@@ -727,7 +686,7 @@ function reportResultTool(into: ReportDraft, numbers: FindingNumbers): MetaTool 
         });
       into.suggestedNextSteps = [...new Set([...into.suggestedNextSteps, ...nextSteps])];
       if (more) {
-        return { content: `Kept${kept.size > 0 ? ` as ${[...kept].join(", ")}` : ""}: ${into.findings.length} findings so far. Go on with the rest, without repeating what is kept, and leave more_to_come out of the last call.` };
+        return { content: `Kept: ${into.findings.length} findings so far. Go on with the rest, without repeating what is kept, and leave more_to_come out of the last call.` };
       }
       if (!into.summary) {
         return { content: "Kept, but a summary is required to finish. Call again with the summary; don't repeat the findings.", isError: true };
