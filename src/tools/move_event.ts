@@ -7,7 +7,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "move_event",
   description:
-    "Move a calendar event to a new time now, with no card, when he tells you to. Searches both calendars by title. One match moves it, keeping its length unless he gave an end, and tells any attendees. Several matches lists them so you can ask him. Call it only when, reading his message and the conversation, he wants this done now: not when he says not to, asks whether he should, describes his own plan, asks to be reminded, or asks to propose or park it.",
+    "Move a calendar event to a new time now, with no card. Searches both calendars by title. One match moves it, keeping its length unless he gave an end, and tells any attendees. Several matches are listed so you can ask him.",
   inputSchema: {
     type: "object",
     properties: {

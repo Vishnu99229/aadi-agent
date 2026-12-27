@@ -1,11 +1,12 @@
 import type { DependencyResult } from "./handle.js";
-import { extractRefs, makeRef, parseRef, type ResourceRef } from "./refs.js";
+import { extractRefs, identityOf, makeRef, parseRef, type ResourceRef } from "./refs.js";
+import { isCoreTool, onlyReads } from "./registry.js";
 
 /**
  * What one goal looked at, kept by code from its tools' own results as it works: which searches
  * ran and how far each got, and which emails and documents it opened or only saw listed. It goes
  * with the agent's report, so whoever builds on it sees what the work rests on whatever the agent
- * wrote. It adds facts and judges nothing: no finding is rejected or changed for it.
+ * wrote. It adds facts and judges nothing: what a source says and means is the models' to read.
  */
 export interface SearchCoverage {
   query: string;
@@ -26,6 +27,8 @@ export interface SearchCoverage {
 }
 
 export interface Coverage {
+  /** What was looked at, in a line. None on a result from before there was one. */
+  line?: string;
   searches: SearchCoverage[];
 }
 
@@ -59,6 +62,8 @@ interface EmailRecord {
   id?: unknown;
   account?: unknown;
   thread_id?: unknown;
+  date?: unknown;
+  attachments_not_read?: unknown;
 }
 
 interface SearchedScope {
@@ -72,6 +77,7 @@ interface SearchedScope {
 
 const READ_RECORD = /^Message record: (\{[^\n]*\})$/m;
 const READ_THREAD = /^Thread ID: ([^\n]+)$/m;
+const UNREAD_ATTACHMENTS = /^Attachments, not read: ([^\n]+)$/m;
 
 /** The kinds of reference whose reading code can tell from the tools' results. */
 const CHECKED_KINDS: ReadonlySet<string> = new Set(["email", "document"]);
@@ -95,11 +101,15 @@ function text(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
-/** What a reference points to: for an email its mailbox and its id, since an id says nothing
- *  outside its own mailbox. */
-function identityOf(ref: ResourceRef): string | undefined {
-  const parsed = parseRef(ref);
-  return parsed ? `${parsed.kind}:${parsed.account ?? ""}:${parsed.id}` : undefined;
+/** A date further ahead than this is a wrong clock on the sender's side, not a newer email. */
+const DAY_MS = 86_400_000;
+
+function counted(count: number, one: string, many = `${one}s`): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+function day(iso: string): string {
+  return new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", year: "numeric" }).format(new Date(iso));
 }
 
 function identities(refs: Iterable<ResourceRef>): Set<string> {
@@ -122,6 +132,10 @@ export interface SavedResearch {
   opened: ResourceRef[];
   threads: ResourceRef[];
   seen: ResourceRef[];
+  newest?: Array<[string, string]>;
+  attachments?: Array<[string, string[]]>;
+  attachmentsRead?: Array<[string, string[]]>;
+  lookups?: Array<[string, number]>;
 }
 
 export class ResearchLog {
@@ -130,12 +144,23 @@ export class ResearchLog {
   private readonly opened: Set<ResourceRef>;
   private readonly threads: Set<ResourceRef>;
   private readonly seen: Set<ResourceRef>;
+  /** The date of the newest email listed, by mailbox. */
+  private readonly newest: Map<string, string>;
+  /** By email: the attachments named on it when it was opened, and those that were read. */
+  private readonly attachments: Map<string, Set<string>>;
+  private readonly attachmentsRead: Map<string, Set<string>>;
+  /** Calls of the other tools that only read. */
+  private readonly lookups: Map<string, number>;
 
   constructor(saved?: SavedResearch) {
     this.searches = (saved?.searches ?? []).map((search) => ({ ...search, ids: new Set(search.ids), markers: new Set(search.markers) }));
     this.opened = new Set(saved?.opened);
     this.threads = new Set(saved?.threads);
     this.seen = new Set(saved?.seen);
+    this.newest = new Map(saved?.newest);
+    this.attachments = new Map((saved?.attachments ?? []).map(([email, names]) => [email, new Set(names)]));
+    this.attachmentsRead = new Map((saved?.attachmentsRead ?? []).map(([email, names]) => [email, new Set(names)]));
+    this.lookups = new Map(saved?.lookups);
   }
 
   save(): SavedResearch {
@@ -144,6 +169,10 @@ export class ResearchLog {
       opened: [...this.opened],
       threads: [...this.threads],
       seen: [...this.seen],
+      newest: [...this.newest],
+      attachments: [...this.attachments].map(([email, names]) => [email, [...names]]),
+      attachmentsRead: [...this.attachmentsRead].map(([email, names]) => [email, [...names]]),
+      lookups: [...this.lookups],
     };
   }
 
@@ -155,24 +184,43 @@ export class ResearchLog {
     }
     if (tool === "search_emails") {
       const value = json(content);
-      for (const { id, account } of emailRecords(value)) {
-        if (typeof id === "string" && typeof account === "string") this.seen.add(makeRef("email", id, { account }));
+      for (const { id, account, date } of emailRecords(value)) {
+        if (typeof id !== "string" || typeof account !== "string") continue;
+        this.seen.add(makeRef("email", id, { account }));
+        const at = Date.parse(text(date) ?? "");
+        if (at > Date.parse(this.newest.get(account) ?? "1970-01-01") && at < Date.now() + DAY_MS) this.newest.set(account, new Date(at).toISOString());
       }
       this.noteSearch(value, text((input as { next_page?: unknown } | null)?.next_page));
     } else if (tool === "read_email") {
       const value = json(content);
       const [header = ""] = content.split("\nFrom: ", 1);
-      const records = value ? emailRecords(value) : [
-        { ...json(READ_RECORD.exec(header)?.[1] ?? ""), thread_id: READ_THREAD.exec(header)?.[1]?.trim() },
-      ];
-      for (const { id, account, thread_id: thread } of records) {
+      const [senderHeaders = ""] = content.slice(header.length).split("\n\n", 1);
+      const records: EmailRecord[] = value ? emailRecords(value) : [{
+        ...json(READ_RECORD.exec(header)?.[1] ?? ""), thread_id: READ_THREAD.exec(header)?.[1]?.trim(),
+        attachments_not_read: UNREAD_ATTACHMENTS.exec(senderHeaders)?.[1]?.split("; "),
+      }];
+      for (const { id, account, thread_id: thread, attachments_not_read: files } of records) {
         if (typeof id !== "string" || typeof account !== "string") continue;
-        this.opened.add(makeRef("email", id, { account }));
+        const ref = makeRef("email", id, { account });
+        this.opened.add(ref);
         if (typeof thread === "string" && thread) this.threads.add(makeRef("email", thread, { account }));
+        if (Array.isArray(files) && files.length > 0) this.attachments.set(identityOf(ref)!, new Set(files.map(String)));
       }
     } else if (tool === "read_document") {
       const id = (input as { id?: unknown } | null)?.id;
       if (id !== undefined) this.opened.add(makeRef("document", String(id)));
+    } else if (tool === "read_attachment") {
+      const { email_id: id, attachment } = (input ?? {}) as { email_id?: unknown; attachment?: unknown };
+      const file = json(content);
+      // The mailbox the tool found the email in. A call may leave it open, and it is never guessed here.
+      const account = text(file?.account);
+      if (!account) return;
+      const email = identityOf(makeRef("email", String(id), { account }))!;
+      // By its file name, so one opened by its id and again by its name counts once.
+      const read = this.attachmentsRead.get(email) ?? new Set();
+      this.attachmentsRead.set(email, read.add(text(file?.file_name) ?? String(attachment)));
+    } else if (onlyReads(tool) && !isCoreTool(tool)) {
+      this.lookups.set(tool, (this.lookups.get(tool) ?? 0) + 1);
     }
   }
 
@@ -218,11 +266,49 @@ export class ResearchLog {
     }
   }
 
+  /** The searches worth telling: a run that a later one of the same search takes in is left out. */
+  private told(): Traversal[] {
+    return this.searches.filter((search, index) => !this.searches.slice(index + 1).some((later) => supersedes(later, search)));
+  }
+
+  /** What was looked at, in a line written from this record. */
+  private line(): string {
+    const told = this.told();
+    const emails = [...this.opened].map(parseRef).filter((ref) => ref?.kind === "email");
+    const documents = [...this.opened].filter((ref) => parseRef(ref)?.kind === "document").length;
+    const mailboxes = [...new Set([...told.map(({ mailbox }) => mailbox), ...emails.map((ref) => ref!.account ?? "work")])];
+    const mail = mailboxes.map((mailbox) => {
+      const runs = told.filter((search) => search.mailbox === mailbox);
+      const listed = new Set(runs.flatMap(({ ids }) => [...ids])).size;
+      const oldest = runs.flatMap((search) => search.oldest ?? []).sort()[0];
+      const newest = this.newest.get(mailbox);
+      const from = oldest ? day(oldest) : undefined;
+      const to = newest ? day(newest) : undefined;
+      const dates = from && to && from !== to ? `, dated ${from} to ${to}` : from ?? to ? `, dated ${from ?? to}` : "";
+      const unfinished = runs.filter(({ complete }) => !complete).length;
+      const opened = emails.filter((ref) => (ref!.account ?? "work") === mailbox).length;
+      return [
+        `${mailbox} mail: ${runs.length === 0 ? "no search of its own" : `${counted(runs.length, "search", "searches")} listed ${counted(listed, "email")}${listed > 0 ? dates : ""}`}`,
+        `${opened === 0 ? "none" : counted(opened, "email")} opened`,
+        ...(unfinished > 0 ? [`${unfinished === runs.length && runs.length === 1 ? "more emails match that search" : `more emails match ${unfinished} of these searches`} and were not listed`] : []),
+      ].join(", ");
+    });
+    const unread = [...this.attachments].reduce((sum, [email, names]) => sum + Math.max(0, names.size - (this.attachmentsRead.get(email)?.size ?? 0)), 0);
+    return [
+      ...mail,
+      ...(unread > 0 ? [`${counted(unread, "attachment")} on the opened emails not read`] : []),
+      ...(documents > 0 ? [`${counted(documents, "document")} opened`] : []),
+      ...(this.lookups.size > 0 ? [`other lookups: ${[...this.lookups].map(([tool, count]) => (count > 1 ? `${tool} ${count} times` : tool)).join(", ")}`] : []),
+    ].join("; ");
+  }
+
   coverage(): Coverage | undefined {
-    if (this.searches.length === 0) return undefined;
+    const line = this.line();
+    if (!line) return undefined;
     const opened = identities(this.opened);
-    const told = this.searches.filter((search, index) => !this.searches.slice(index + 1).some((later) => supersedes(later, search)));
+    const told = this.told();
     return {
+      line,
       searches: told.map((search) => {
         const { query, mailbox, fromPage, ids, oldest, complete, nextPage } = search;
         const runs = told.filter((other) => sameSearch(other, search));
@@ -248,13 +334,15 @@ export class ResearchLog {
     };
   }
 
-  /** How a source a finding names was looked at, or undefined for a kind code can't tell. The
-   *  same id in another mailbox is another email, and says nothing about this one. */
+  /** How a source a finding names was looked at when this run didn't open it itself. Undefined when it
+   *  did, or for a kind code can't tell. The same id in another mailbox is another email, and says
+   *  nothing about this one. */
   standing(ref: ResourceRef, earlier: Record<string, DependencyResult>): string | undefined {
     const parsed = parseRef(ref);
     if (!parsed || !CHECKED_KINDS.has(parsed.kind)) return undefined;
     const source = identityOf(ref)!;
-    if (identities(this.opened).has(source)) return "opened";
+    if (identities(this.opened).has(source)) return undefined;
+    if (this.attachmentsRead.has(source)) return "a file attached to it was read, not the email itself";
     if (identities(this.threads).has(source)) return "an email of this thread was opened";
     const steps = Object.values(earlier).map((step) => ({ step: step.key, looked: step.output?.sources as Partial<LookedAt> | undefined }));
     const by = (kind: keyof LookedAt) => steps.find(({ looked }) => identities(looked?.[kind] ?? []).has(source))?.step;

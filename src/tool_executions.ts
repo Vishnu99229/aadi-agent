@@ -94,8 +94,7 @@ export function retryRecordArgument(tool: string): string | undefined {
  *  When the link clears a failure is said with the failure itself (retryLinkForModel). */
 export const RETRY_LINK_PROPERTY = {
   type: "string",
-  description:
-    "Only when redoing one change that failed earlier this turn, on the same record id with corrected values (an update supplies the same arguments): the execution id its result gave. It clears that failure only if this call completes. Grants no authority and skips no check.",
+  description: "Only for redoing one change that failed this turn: the execution id its result gave.",
 } as const;
 
 function canonical(value: unknown): string {

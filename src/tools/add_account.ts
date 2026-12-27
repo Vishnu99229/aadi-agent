@@ -16,7 +16,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "add_account",
   description:
-    "Add an Epicode deal. End clients need via_partner. aliases/email_domains match mail. Only when Vishnu asked or confirmed. Stage/next step stay empty unless he gave them. When the name is already an account's name or other name, nothing is added and that account is returned.",
+    "Add an Epicode deal, when Vishnu asked or confirmed. Leave stage and next step out unless he gave them. When the name is already an account's name or other name, nothing is added and that account is returned.",
   inputSchema: {
     type: "object",
     properties: {
@@ -29,34 +29,34 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       aliases: {
         type: "string",
         description:
-          "Optional comma-separated names used to match email and notes (company names, not partner contacts on an end client).",
+          "Comma-separated names used to match email and notes (company names, not partner contacts on an end client).",
       },
       email_domains: {
         type: "string",
         description:
-          "Optional comma-separated email domains that belong to this account only.",
+          "Comma-separated email domains that belong to this account only.",
       },
       people: {
         type: "string",
         description:
-          "Optional comma-separated people involved, for display only. Not used for matching.",
+          "Comma-separated people involved, for display only.",
       },
       relationship: {
         type: "string",
         enum: ["partner", "end_client"],
         description:
-          "partner = a channel partner. end_client = a customer, including a sales prospect (stage Prospect). A prospect is never a partner. via_partner is only needed when he names the partner.",
+          "partner = a channel partner. end_client = a customer or a sales prospect (stage Prospect).",
       },
       via_partner: {
         type: "string",
         description:
-          "Partner account name when relationship is end_client, e.g. Pinnacle Teleservices.",
+          "The partner's account name for an end_client, when he names the partner.",
       },
-      stage: { type: "string", description: "Optional free-text stage." },
+      stage: { type: "string", description: "Free-text stage, when he gave one." },
       next_step: { type: "string" },
       next_step_due: {
         type: ["string", "null"],
-        description: "Optional ISO 8601 datetime with offset, or null.",
+        description: "ISO 8601 datetime with offset, or null.",
       },
       waiting_on: {
         type: "string",

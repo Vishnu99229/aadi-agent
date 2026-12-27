@@ -32,7 +32,7 @@ import { buildResponsesRequest, parseResponsesOutput, responsesOutputBudget } fr
 import { listModels, providerApiKey, specFor, type ModelSpec } from "./models/registry.js";
 import { circuitAllows, classifyFailure, recordCall, setCircuitProbe, type CallOutcome } from "./models/circuit.js";
 import { acquire, providerPool } from "./governor.js";
-import { canReadOn, fitMessages, fixedTokens, messagesTokens, READ_RESULT_TOOL } from "./context_window.js";
+import { canReadOn, fitMessages, fixedTokens, messagesTokens, READ_RESULT_TOOL, splitAtRequest } from "./context_window.js";
 import { isTooLong, learnContextLimit, learnOutputLimit, limitsFor, outputRefused, sizesIn } from "./models/limits.js";
 import { assertTestSeam } from "./test_seam.js";
 import {
@@ -850,62 +850,69 @@ export function readGeminiThoughtSignature(toolCall: unknown): string | undefine
   return typeof signature === "string" && signature.length > 0 ? signature : undefined;
 }
 
+/**
+ * A provider reuses a request from its start up to the first thing that differs from an earlier
+ * one, so the instructions are always first and what changes from turn to turn (the time, open
+ * drafts, memories) comes after them. With contextAfterHistory it comes after the earlier chat
+ * too, directly before the request. It is a system message in either place.
+ */
 export function toOpenRouterMessages(
   system: LlmSystemPrompt,
   messages: LlmMessage[],
-  options: { preserveThoughtSignatures?: boolean; reasoningProvider?: string } = {},
+  options: { preserveThoughtSignatures?: boolean; reasoningProvider?: string; contextAfterHistory?: boolean } = {},
 ): ChatCompletionMessageParam[] {
+  const toMessage = (message: LlmMessage): ChatCompletionMessageParam => {
+    if (message.role === "user") {
+      return { role: "user", content: toOpenAiUserContent(message.content) };
+    }
+
+    if (message.role === "tool") {
+      return {
+        role: "tool",
+        tool_call_id: message.toolCallId,
+        content: message.isError
+          ? `Tool error: ${message.content}`
+          : message.content,
+      };
+    }
+
+    const assistant: ChatCompletionMessageParam = {
+      role: "assistant",
+      content:
+        message.textParts.length > 0 ? message.textParts.join("\n") : null,
+    };
+    // Kimi's thinking models need their reasoning text back within a turn.
+    // Only the provider that wrote it is sent it.
+    const reasoningText =
+      options.reasoningProvider && message.providerItems?.provider === options.reasoningProvider
+        ? message.providerItems.items.find((item): item is string => typeof item === "string")
+        : undefined;
+    if (reasoningText) {
+      (assistant as { reasoning_content?: string }).reasoning_content = reasoningText;
+    }
+    if (Array.isArray(message.toolCalls) && message.toolCalls.length > 0) {
+      assistant.tool_calls = message.toolCalls.map((toolCall) => ({
+        type: "function" as const,
+        id: toolCall.id,
+        function: {
+          name: toolCall.name,
+          arguments: JSON.stringify(toolCall.input),
+        },
+        // Only Gemini validates this, and only the signature it issued. Other
+        // providers must not be sent a vendor field they didn't ask for.
+        ...(options.preserveThoughtSignatures && toolCall.thoughtSignature
+          ? { extra_content: { google: { thought_signature: toolCall.thoughtSignature } } }
+          : {}),
+      }));
+    }
+    return assistant;
+  };
+  const [earlier, current] = options.contextAfterHistory ? splitAtRequest(messages) : [[], messages];
   return [
     { role: "system", content: system.cacheable },
-    ...(system.dynamic
-      ? ([{ role: "system", content: system.dynamic }] satisfies ChatCompletionMessageParam[])
-      : []),
-    ...messages.map((message): ChatCompletionMessageParam => {
-      if (message.role === "user") {
-        return { role: "user", content: toOpenAiUserContent(message.content) };
-      }
-
-      if (message.role === "tool") {
-        return {
-          role: "tool",
-          tool_call_id: message.toolCallId,
-          content: message.isError
-            ? `Tool error: ${message.content}`
-            : message.content,
-        };
-      }
-
-      const assistant: ChatCompletionMessageParam = {
-        role: "assistant",
-        content:
-          message.textParts.length > 0 ? message.textParts.join("\n") : null,
-      };
-      // Kimi's thinking models need their reasoning text back within a turn.
-      // Only the provider that wrote it is sent it.
-      const reasoningText =
-        options.reasoningProvider && message.providerItems?.provider === options.reasoningProvider
-          ? message.providerItems.items.find((item): item is string => typeof item === "string")
-          : undefined;
-      if (reasoningText) {
-        (assistant as { reasoning_content?: string }).reasoning_content = reasoningText;
-      }
-      if (Array.isArray(message.toolCalls) && message.toolCalls.length > 0) {
-        assistant.tool_calls = message.toolCalls.map((toolCall) => ({
-          type: "function" as const,
-          id: toolCall.id,
-          function: {
-            name: toolCall.name,
-            arguments: JSON.stringify(toolCall.input),
-          },
-          // Only Gemini validates this, and only the signature it issued. Other
-          // providers must not be sent a vendor field they didn't ask for.
-          ...(options.preserveThoughtSignatures && toolCall.thoughtSignature
-            ? { extra_content: { google: { thought_signature: toolCall.thoughtSignature } } }
-            : {}),
-        }));
-      }
-      return assistant;
-    }),
+    ...earlier.map(toMessage),
+    ...(system.dynamic ? [{ role: "system" as const, content: system.dynamic }] : []),
+    ...current.map(toMessage),
   ];
 }
 
@@ -1030,6 +1037,8 @@ async function completeWithOpenAiCompatible(
       messages: toOpenRouterMessages(system, params.messages, {
         preserveThoughtSignatures: label === "gemini",
         reasoningProvider: label === "kimi" ? "kimi" : undefined,
+        // Gemini's two parts are one by now, and stay in front.
+        contextAfterHistory: config.contextAfterHistoryModels.has(model),
       }),
       ...(tools.length > 0 ? { tools } : {}),
       ...(forced ? { tool_choice: forced } : {}),

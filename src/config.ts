@@ -300,6 +300,12 @@ const meetingTestSenders = (process.env.MEETING_TEST_SENDERS ?? "")
   .split(",")
   .map((item) => item.trim().toLowerCase())
   .filter(Boolean);
+const contextAfterHistoryModels: ReadonlySet<string> = new Set(
+  (process.env.CONTEXT_AFTER_HISTORY_MODELS ?? "")
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean),
+);
 const sendOnCommandEnabled =
   process.env.SEND_ON_COMMAND_ENABLED?.trim().toLowerCase() === "true";
 const sequencesEnabled = process.env.SEQUENCES_ENABLED?.trim().toLowerCase() === "true";
@@ -626,6 +632,12 @@ export const config = {
   voiceRepliesEnabled: parseBool(process.env.VOICE_REPLIES_ENABLED, false),
   /** Shadow-only Ollama fold summaries, on the local role's model. Never used for replies or tools. */
   localModelEnabled: parseBool(process.env.LOCAL_MODEL_ENABLED, false),
+  /**
+   * Models that get what changes from turn to turn after the earlier chat instead of before it
+   * (toOpenRouterMessages in llm.ts). None by default: whether it lets a model reuse more of a
+   * request depends on where its provider puts the tools (docs/PROMPT_CACHING.md).
+   */
+  contextAfterHistoryModels,
   /** Earlier turns keep their real memory-tool calls in Aadi's history (tool_history.ts). Off by default. */
   compactToolHistoryEnabled: parseBool(process.env.COMPACT_TOOL_HISTORY_ENABLED, false),
   localModelUrl:

@@ -7,7 +7,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "search_notes",
   description:
-    "Search saved meeting notes. Omit query to list recent notes. Search all notes unless Vishnu asked for a time window.",
+    "Search saved meeting notes. Omit query to list recent ones.",
   inputSchema: {
     type: "object",
     properties: {
@@ -19,7 +19,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       since_days: {
         type: "number",
         description:
-          "Only if Vishnu asked for a recency window. Days back from today in Asia/Kolkata.",
+          "Only if Vishnu asked for a recency window. Days back from today.",
       },
     },
     required: [],

@@ -2612,7 +2612,7 @@ for (const domain of ["supertronindia.com", "mail.supertronindia.com", "supertro
   assert((TOOL_ORDER as readonly string[]).includes("set_sequence_timezone"), "the tool is registered");
   assert(!(FORWARDED_TOOLS as readonly string[]).includes("set_sequence_timezone"), "it isn't offered on forwarded messages");
   const description = String(tools.set_sequence_timezone!.definition.description);
-  assert(description.includes("Munil is in New York") && description.includes("set Jeff's timezone to Pacific"), "the description names both phrasings");
+  assert(description.includes("Rahul is in New York") && description.includes("set Jeff's timezone to Pacific"), "the description names both phrasings");
   let threw = false;
   try {
     handler({ target: "Munil", timezone: "New York" }, {});

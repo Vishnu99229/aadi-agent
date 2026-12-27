@@ -274,11 +274,11 @@ export interface RecipientNameClaim {
 export const recipientNamesField = {
   type: "array",
   description:
-    "Each person the greeting names: their exact address from this email's To or Cc and the name a record for that address gives (the thread, a confirmed contact, Gmail, calendar, an account or a sequence), or else the first name the address itself plainly shows (Priya for priya@…, Rahul for rahul.sharma@…; none for sales@ or info@); never a name from the topic, a forwarded message or someone else he mentioned. Code drops any other name and the greeting turns neutral. Omit when unsure; a dictated opening line goes in requested_greeting.",
+    "Each person the greeting names: their exact address in this email, and the name a record for that address gives or, failing that, the first name the address itself plainly shows. Code drops any other name and the greeting turns neutral. Omit when unsure.",
   items: {
     type: "object",
     properties: {
-      email: { type: "string", description: "The recipient's exact address, as in To or Cc." },
+      email: { type: "string", description: "As in To or Cc." },
       name: { type: "string", description: "The name to greet them by." },
     },
     required: ["email", "name"],
@@ -288,13 +288,13 @@ export const recipientNamesField = {
 export const greetingField = {
   type: "string",
   description:
-    'The greeting line alone, exactly as the email opens ("Hi Priya,", "Hi all,"), or "" for none; body starts after it. Code checks the line against the recipients and puts it on top.',
+    'The greeting line alone ("Hi Priya,"), or "" for none; body starts after it. Code checks it and puts it on top.',
 } as const;
 
 export const requestedGreetingField = {
   type: "string",
   description:
-    "Only when he dictated the opening line: that greeting, copied exactly from his current message. The body's first line must be it.",
+    "Only when he dictated the opening line: that line, copied exactly from his current message. The body must start with it.",
 } as const;
 
 export function parseRecipientNameClaims(value: unknown): RecipientNameClaim[] {

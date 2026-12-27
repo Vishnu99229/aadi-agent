@@ -6,7 +6,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "react_to_message",
   description:
-    "Add an emoji reaction to Vishnu's current Telegram message. Use sparingly for emotional context, not on every turn. ❤️ when he thanks you, apologizes, or says something nice. 👍 when he confirms a task is done or says yes. 🤔 on a complex question (react first, then answer in text). 🔥 for good news or a win. 🙏 when he is grateful or the moment calls for it. Never react to your own messages. Never announce the reaction in chat.",
+    "Add an emoji reaction to Vishnu's current Telegram message, when he asks for a specific emoji: ordinary reactions are applied automatically. Never announce the reaction in chat.",
   inputSchema: {
     type: "object",
     properties: {

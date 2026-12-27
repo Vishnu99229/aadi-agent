@@ -7,6 +7,7 @@
 import "dotenv/config";
 import { readFileSync } from "node:fs";
 import { runAgent, setToolInterceptorForTests, type RunReport } from "../src/agent.ts";
+import { aadiPromptText } from "./prompt_text.ts";
 import { issueGrant } from "../src/agents/auth.ts";
 import { setGoalLimitsForTests } from "../src/agents/goal_policy.ts";
 import { dispatchTool, newTurnContext } from "../src/agents/dispatch.ts";
@@ -147,7 +148,7 @@ assert(calendarTools.every((name) => calendar.toolNames().includes(name)) && cal
 assert(toolCalls.join(",") === "list_events", `another agent's tool is refused (${toolCalls.join(",")})`);
 assert(/belongs to another agent/.test(JSON.stringify(modelCalls[1]!.messages.at(-1))), "and the refusal says whose it is not");
 const calendarPrompt = JSON.stringify(modelCalls[0]!.system);
-const aadiPrompt = readFileSync("prompts/system.md", "utf8");
+const aadiPrompt = await aadiPromptText();
 assert(calendarPrompt.length < aadiPrompt.length * 0.75, `a smaller prompt (${calendarPrompt.length} vs ${aadiPrompt.length} chars)`);
 passed.push("a specialist's loop: only its own tools and prompt; a tool outside its domain is refused");
 

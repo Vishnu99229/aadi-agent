@@ -6,7 +6,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "list_ignored",
   description:
-    "List what Vishnu has asked Aadi to ignore. Does not resume anything. Use when he asks what is ignored, or before resuming an item.",
+    "List what Vishnu has asked Aadi to ignore, for when he asks, or before resuming an item.",
   inputSchema: {
     type: "object",
     properties: {},

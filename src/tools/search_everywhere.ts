@@ -20,17 +20,17 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "search_everywhere",
   description:
-    'Look something up everywhere at once: saved notes, past chat, long-term memories, uploaded documents, Google Drive file names and Gmail (both accounts). Call it first for "find my notes on X", "what did <person> say about X" and "where is the X doc". Returns, per source, how many matched and the hits themselves, then which sources were checked and which failed. Read-only.',
+    "Look something up everywhere at once: saved notes, past chat, long-term memories, uploaded documents, Google Drive file names and Gmail (both accounts). Returns, per source, how many matched and the hits themselves, then which sources were checked and which failed.",
   inputSchema: {
     type: "object",
     properties: {
       query: {
         type: "string",
-        description: 'What to look for, in a few words, without the person\'s name: "pricing", "Shriram BRD".',
+        description: 'What to look for, in a few words, without the person\'s name: "pricing", "Acme BRD".',
       },
       person: {
         type: "string",
-        description: 'Optional: who it is from or about, as Vishnu named them: "Munil".',
+        description: 'Optional: who it is from or about, as Vishnu named them: "Rahul".',
       },
     },
     required: ["query"],

@@ -516,7 +516,7 @@ folder). None of it ever lives inside a release.
 | `logs/` | supervisor, deploy | `aadi.log`, `supervisor.log`, deploy logs. Not rotated yet. |
 | `supervisor/` | supervisor, deploy | `supervisor.lock`, PIDs, `stop.lock`, `hold`, `stopped`. |
 
-**Read-only, from the release folder:** `prompts/system.md`, `prompts/agents/*.md`,
+**Read-only, from the release folder:** everything in `prompts/`,
 `docs/sales_facts.md` (added sales facts live in the database), `package.json`
 (`aadiRelease`), `RELEASE_SHA` and `VERSION`.
 

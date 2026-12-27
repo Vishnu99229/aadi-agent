@@ -83,6 +83,18 @@ export function parseRef(ref: string): ParsedRef | undefined {
   return id ? { kind, account, id, ...(hint ? { hint } : {}) } : undefined;
 }
 
+/** What a reference points to: for an email its mailbox and its id, since an id says nothing
+ *  outside its own mailbox. */
+export function identityOf(ref: ResourceRef): string | undefined {
+  const parsed = parseRef(ref);
+  return parsed ? `${parsed.kind}:${parsed.account ?? ""}:${parsed.id}` : undefined;
+}
+
+export function sameSource(a: ResourceRef, b: ResourceRef): boolean {
+  const source = identityOf(a);
+  return source !== undefined && source === identityOf(b);
+}
+
 /** The tool that opens a reference and the input it takes, or undefined for Aadi's own records. */
 export function readerFor(ref: ParsedRef): { tool: string; input: Record<string, unknown> } | undefined {
   switch (ref.kind) {

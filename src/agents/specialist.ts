@@ -1,7 +1,7 @@
 import type { Api } from "grammy";
-import { readFile } from "node:fs/promises";
 import type { MetaTool } from "../agent.js";
 import { LlmChainError, type LlmTool, type ToolCall } from "../llm.js";
+import { promptFor, type Area } from "../prompts.js";
 import { toolSucceeded } from "../receipt.js";
 import { tools as toolRegistry, type ToolTurn } from "../tools/index.js";
 import { authorize } from "./auth.js";
@@ -9,20 +9,22 @@ import { changesElsewhere, dispatchTool, newTurnContext, recordDirectChange, typ
 import type { AgentHandle, ExecutionEnv, ReconcileVerdict } from "./handle.js";
 import { validateSchema } from "./schema.js";
 import { goalLimits } from "./goal_policy.js";
-import { recordGoalRun, toolCallsOf } from "./store.js";
+import { getTask, recordGoalRun, toolCallsOf } from "./store.js";
 import { closeTaskChanges, openTaskChanges, taskChanges } from "./task_changes.js";
 import { getAgentModelSetting, isReasoningTier, resolveAgentModel, type ResolvedAgentModel } from "../models/agent_models.js";
 import { getModel } from "../models/registry.js";
 import { recordAgentRun } from "../metrics.js";
 import { costLabel } from "../usage.js";
-import { addMeasure, findingsInTask, formatTaskForAgent, measureTask } from "./context.js";
-import { sharedContext } from "./job_brief.js";
+import { addMeasure, EARLIER_SUMMARY, findingsInTask, formatTaskForAgent, measureTask, READ_REPLY } from "./context.js";
+import { openEarlierReply, sharedContext, type JobBrief } from "./job_brief.js";
 import { approvalStateNote } from "../approval_state.js";
 import { formatPendingAction, getPendingAction } from "../action_context.js";
 import { activeMeetingNote } from "../owner_calendar.js";
 import { presentedItemsContext } from "../referents.js";
 import { leadCallsContext } from "../voice_calls.js";
-import { FINDING_BASES, taskMessage, type Finding } from "./protocol.js";
+import { decodedAccounts } from "../accounts.js";
+import { accountNamed, alreadyIn, otherNamesFrom } from "./findings.js";
+import { FINDING_BASES, FINDING_KINDS, taskMessage, type Finding, type OtherNames } from "./protocol.js";
 import { parseRef } from "./refs.js";
 import { ResearchLog, type SavedResearch } from "./research.js";
 import { findCapability, onlyReads, type Mailbox } from "./registry.js";
@@ -103,8 +105,12 @@ export interface SpecialistDefinition {
   name: string;
   description: string;
   version: string;
-  /** File under prompts/agents/. Read only when the agent's model loop runs. */
+  /** File under prompts/agents/ with what only this agent is told. Read only when its model loop runs. */
   promptFile: string;
+  /** Its area of work: it follows the rules for reading and changing things there (prompts/areas/). */
+  area?: Area;
+  /** Areas of other agents it looks things up in. */
+  readsIn?: readonly Area[];
   /** Tools this agent owns. No other agent may own them. */
   tools: readonly OwnedTool[];
   /** Tools owned by Aadi or another agent that this agent may also call. */
@@ -174,9 +180,11 @@ function changesBeforeJob(ctx: CapabilityContext): string {
 /** What it reported in parts before it paused, so the rest is added and nothing is said twice. */
 function reportedBefore(ctx: CapabilityContext): string {
   const kept = ctx.checkpoint.get<ReportDraft>(REPORT_CHECKPOINT);
-  return kept && hasContent(kept)
-    ? `Already kept for your report before it paused. Add only what is new: ${JSON.stringify({ summary: kept.summary, findings: kept.findings, data: kept.data })}`
-    : "";
+  if (!kept || !hasContent(kept)) return "";
+  return `Already kept for your report before it paused. Add only what is new: ${JSON.stringify({
+    findings: kept.findings,
+    other_names: kept.otherNames, not_covered: kept.notCovered, summary: kept.summary, data: kept.data,
+  })}`;
 }
 
 /** Why an agent has no model to work with right now, or undefined when it has one. */
@@ -279,6 +287,9 @@ async function runGoal(
   const slot = await acquire("goal_loops");
   report.queueMs = slot.waitedMs;
   try {
+    // For a task from his own chat, the same records Aadi had, so both report one current state.
+    // Nothing of it goes to any other caller.
+    const openNow = confirmation ? currentState(confirmation.chatId) : "";
     reply = await runAgent(text, {
       agentId: agent.definition.id,
       modelAgent: agent.definition.id,
@@ -297,9 +308,7 @@ async function runGoal(
         rules && rules.scheduledChanges.length > 0
           ? `Scheduled emails he authorized this task to change: ${rules.scheduledChanges.map((id) => `#${id}`).join(", ")}. No other one.`
           : "",
-        // For a task from his own chat, the same records Aadi had, so both report one current
-        // state. Nothing of it goes to any other caller.
-        confirmation ? currentState(confirmation.chatId) : "",
+        openNow,
       ].filter(Boolean).join("\n\n"),
       report,
       delegation: {
@@ -313,7 +322,12 @@ async function runGoal(
         findings: findingsInTask(message, allowed, mailbox),
         onResult: (tool, given, content) => research.note(tool, given, content),
       },
-      metaTools: [requestInputTool, reportResultTool(reported)],
+      metaTools: [
+        requestInputTool,
+        // Only where there is a reply or a summary that the goal's conversation leaves out.
+        ...(ctx.brief && shared?.history.note ? [readReplyTool(ctx.brief, resumed, mailbox)] : []),
+        reportResultTool(reported),
+      ],
     });
   } catch (error) {
     failure = error;
@@ -360,6 +374,7 @@ async function runGoal(
     model: getModel(served)?.modelId ?? served,
     llm_calls: report.llmCalls,
     input_tokens: report.totalInputTokens,
+    cached_tokens: report.cachedInputTokens,
     output_tokens: report.outputTokens,
     cost_usd: Number(report.costUsd.toFixed(6)),
     ms: Date.now() - startedAt,
@@ -401,15 +416,15 @@ async function runGoal(
     console.error(`agent goal: record failed (${errorType}).`);
   }
   console.log(
-    `agent goal: task=${ctx.request.taskId} workflow=${ctx.request.workflowId} agent=${run.agent} tier=${tier} backend=${run.backend}${served !== backend ? ` requested=${backend}` : ""} model=${run.model} llm_calls=${run.llm_calls} input_tokens=${run.input_tokens} output_tokens=${run.output_tokens} cost_usd=${costLabel(run.cost_usd, report.costUnknown)} ms=${run.ms} outcome=${outcome}${errorCode ? ` error=${errorCode}` : ""} tools=[${tools.map((entry) => entry.tool).join(", ")}]`,
+    `agent goal: task=${ctx.request.taskId} workflow=${ctx.request.workflowId} agent=${run.agent} tier=${tier} backend=${run.backend}${served !== backend ? ` requested=${backend}` : ""} model=${run.model} llm_calls=${run.llm_calls} input_tokens=${run.input_tokens} cached_tokens=${run.cached_tokens} output_tokens=${run.output_tokens} cost_usd=${costLabel(run.cost_usd, report.costUnknown)} ms=${run.ms} outcome=${outcome}${errorCode ? ` error=${errorCode}` : ""} tools=[${tools.map((entry) => entry.tool).join(", ")}]`,
   );
   if (failure !== undefined) {
     throw failure;
   }
-  // Conclusions, findings with their sources, data and references, not a transcript.
+  // Findings with their sources, what the agent makes of them, data and references, not a transcript.
   const coverage = research.coverage();
   const output = {
-    ...reportOutput(reported, (ref) => research.standing(ref, ctx.dependencies)),
+    ...reportOutput(reported, research, ctx),
     ...(coverage ? { coverage } : {}),
     sources: research.lookedAt(),
     tools,
@@ -461,10 +476,39 @@ const requestInputTool: MetaTool = {
   },
 };
 
+/**
+ * Opens one of Aadi's earlier replies for a goal that sees them only listed (context.ts). It reads
+ * the stored conversation this goal has and nothing else, and is part of the task's plumbing, not
+ * of the agent's own tools.
+ */
+function readReplyTool(brief: JobBrief, resumed: boolean, mailbox: Mailbox | undefined): MetaTool {
+  return {
+    definition: {
+      type: "function",
+      name: READ_REPLY,
+      description: "Open one of Aadi's earlier replies that the conversation only lists. It is what was said then, to understand what is referred to, and no evidence for a finding.",
+      inputSchema: {
+        type: "object",
+        properties: { reply: { type: "string", description: `The number given with the reply, or "${EARLIER_SUMMARY}" for what was said before the messages you see.` } },
+        required: ["reply"],
+      },
+    },
+    handler: (raw) => {
+      const which = String((raw as { reply?: unknown }).reply ?? "").trim();
+      const opened = openEarlierReply(brief, resumed, which, mailbox);
+      return opened === undefined
+        ? { content: `Nothing in this conversation has the number "${which}".`, isError: true }
+        : { content: opened };
+    },
+  };
+}
+
 /** A report as it is written, in one call of report_result or several. */
 interface ReportDraft {
   summary: string;
   findings: Finding[];
+  otherNames?: OtherNames[];
+  notCovered?: string[];
   data?: Record<string, unknown>;
   refs: string[];
   suggestedNextSteps: string[];
@@ -480,15 +524,36 @@ function hasContent(report: ReportDraft): boolean {
   return report.summary !== "" || report.findings.length > 0 || report.data !== undefined;
 }
 
-/** The report's fields in a task's output, each finding with how its source was looked at. */
-function reportOutput(report: ReportDraft, standing: (ref: string) => string | undefined): Record<string, unknown> {
-  const findings = report.findings.map((finding) => {
-    const check = finding.ref ? standing(finding.ref) : undefined;
-    return check ? { ...finding, source_check: check } : finding;
+/** What the numbers of this report's findings start with: the agent, and the step as well when the job
+ *  gives that agent another one. */
+function findingPrefix({ request, brief }: CapabilityContext): string {
+  const key = brief?.others.some((other) => other.agent === request.agentId) ? getTask(request.taskId)?.task_key : undefined;
+  return key ? `${request.agentId}.${key}` : request.agentId;
+}
+
+/** The report's fields in a task's output, each finding numbered under its agent, with how its
+ *  source was looked at where it wasn't opened, and what an earlier step had found in the same
+ *  source. */
+function reportOutput(report: ReportDraft, log: ResearchLog, ctx: CapabilityContext): Record<string, unknown> {
+  const prefix = findingPrefix(ctx);
+  const accounts = report.findings.some(({ client }) => client) ? decodedAccounts() : [];
+  const findings = report.findings.map((finding, index): Finding => {
+    const account = accountNamed(finding.client, accounts)?.name;
+    const source = finding.ref ? log.standing(finding.ref, ctx.dependencies) : undefined;
+    const before = alreadyIn(finding.ref, ctx.dependencies, ctx.brief?.facts);
+    return {
+      id: `${prefix}-${index + 1}`,
+      ...finding,
+      ...(account && account.toLowerCase() !== finding.client?.toLowerCase() ? { account } : {}),
+      ...(source ? { source_check: source } : {}),
+      ...(before.length > 0 ? { already_in: before } : {}),
+    };
   });
   const refs = [...new Set([...report.refs, ...report.findings.flatMap(({ ref }) => (ref && parseRef(ref) ? [ref] : []))])];
   return {
     ...(findings.length > 0 ? { findings } : {}),
+    ...(report.otherNames && report.otherNames.length > 0 ? { other_names: report.otherNames } : {}),
+    ...(report.notCovered && report.notCovered.length > 0 ? { not_covered: report.notCovered } : {}),
     ...(report.data ? { data: report.data } : {}),
     ...(refs.length > 0 ? { refs } : {}),
     ...(report.suggestedNextSteps.length > 0 ? { suggested_next_steps: report.suggestedNextSteps } : {}),
@@ -504,9 +569,14 @@ function findingFrom(value: unknown): Finding | undefined {
     const field = given[key];
     return typeof field === "string" && field.trim() ? field.trim() : undefined;
   };
+  const kind = FINDING_KINDS.find((item) => item === given.kind);
   const basis = FINDING_BASES.find((item) => item === given.basis);
-  const fields = { ref: text("ref"), date: text("date"), said_by: text("said_by"), client: text("client"), matter: text("matter") };
+  const fields = {
+    quote: text("quote"), ref: text("ref"), date: text("date"), said_by: text("said_by"), due: text("due"),
+    client: text("client"), matter: text("matter"), uncertain: text("uncertain"),
+  };
   return {
+    ...(kind ? { kind } : {}),
     statement: text("statement") ?? JSON.stringify(given),
     ...(basis ? { basis } : {}),
     ...Object.fromEntries(Object.entries(fields).filter(([, field]) => field !== undefined)),
@@ -514,8 +584,8 @@ function findingFrom(value: unknown): Finding | undefined {
 }
 
 /**
- * How a goal loop hands back a structured result: its conclusion, what it found with the source
- * of each finding, and next steps for Aadi to decide on. A next step names another agent's
+ * How a goal loop hands back a structured result: what it found, each finding once with its source,
+ * then what it makes of that, and next steps for Aadi to decide on. A next step names another agent's
  * capability; the specialist never calls that agent itself. A long report can come in parts:
  * each part is kept as it arrives, so its length is not bound by one answer of the model, and
  * nothing already reported is lost when the run can't finish.
@@ -526,36 +596,63 @@ function reportResultTool(into: ReportDraft): MetaTool {
       type: "function",
       name: "report_result",
       description:
-        "Finish the task with a structured result for Aadi, and for the agents whose work builds on yours. summary is the answer and what it means; findings are the facts behind it, each with its source; suggested next steps are agent.capability for Aadi to decide on (you don't call other agents yourself). Write each fact once, in findings, and don't repeat them in summary or data. Leave out nothing that matters to the task: what isn't here is lost to them. A long report can come in parts: give some of it with more_to_come true, which keeps it, and call again with the rest. No reasoning transcript.",
+        "Finish the task with your report. findings holds the facts, one entry each, and summary what you make of them. A long report can come in parts: give some of it with more_to_come true, which keeps it, and call again with the rest.",
       inputSchema: {
         type: "object",
         properties: {
-          summary: { type: "string", description: "The answer first, then what you did and concluded, what is uncertain and why, and what stays open or was not covered. Needed by the last call." },
           findings: {
             type: "array",
-            description: "What you found, one entry for each fact, decision, commitment or draft that matters.",
+            description: "What you found, one entry for each thing.",
             items: {
               type: "object",
               properties: {
+                kind: {
+                  type: "string",
+                  enum: [...FINDING_KINDS],
+                  description:
+                    "deal: an opportunity and where it stands. term: a price, scope or condition offered or agreed. deadline: a date something is due. commitment: what someone said they would do. draft: something written and not sent. obligation: something owed that isn't a sale.",
+                },
                 statement: { type: "string", description: "The finding itself, in a sentence." },
+                quote: { type: "string", description: "The few words of the source that show it, copied exactly." },
                 basis: {
                   type: "string",
                   enum: [...FINDING_BASES],
                   description:
                     "What it rests on. read: you opened the source in this task. preview: you only saw it in a list or search result. record: Aadi's saved records or current state. earlier_step: another agent's result in this job. earlier_chat: only something said earlier in the chat. inferred: your own conclusion.",
                 },
-                ref: { type: "string", description: "The source, like email:work:<id>, email:personal:<id>, account:<name> or document:<id>. An email's id counts only with the mailbox it is in." },
-                date: { type: "string", description: "The source's date, or the date it is about." },
+                ref: { type: "string", description: "The source, like email:work:<id>, email:personal:<id>, account:<name> or document:<id>. For an email the one the words are in, not another of its thread, with the mailbox it is in." },
+                date: { type: "string", description: "The source's date." },
                 said_by: { type: "string", description: "Who said or wrote it." },
+                due: { type: "string", description: "When it is due or happens, when that is known." },
                 client: { type: "string", description: "The client it belongs to, by one name for all its other names." },
                 matter: { type: "string", description: "The one deal, promise, test or draft it is about, when the client has several." },
+                uncertain: { type: "string", description: "What isn't certain about it, in words. Leave it out when nothing is." },
               },
               required: ["statement"],
             },
           },
-          data: { type: "object", description: "Only what the task asked for as fields and isn't in findings." },
+          other_names: {
+            type: "array",
+            description: "Clients that go by more than one name in what you read.",
+            items: {
+              type: "object",
+              properties: {
+                client: { type: "string", description: "The name you use in findings." },
+                names: { type: "array", items: { type: "string" }, description: "Its other names." },
+                ref: { type: "string", description: "A source that shows they are the same." },
+              },
+              required: ["client", "names"],
+            },
+          },
+          not_covered: {
+            type: "array",
+            items: { type: "string" },
+            description: "What bears on the task and you could not look at, such as a call or a file you have no access to. Searches, emails and attachments are recorded by code.",
+          },
+          summary: { type: "string", description: "The answer to the task and your own view, in a few sentences. Needed by the last call." },
+          data: { type: "object", description: "Only fields the task asked for by name that aren't in findings." },
           refs: { type: "array", items: { type: "string" }, description: "Other references that matter, not already on a finding." },
-          suggested_next_steps: { type: "array", items: { type: "string" }, description: 'For example "calendar.goal" or "email.goal".' },
+          suggested_next_steps: { type: "array", items: { type: "string" }, description: 'What another agent could do next, for Aadi to decide on, for example "calendar.goal".' },
           more_to_come: { type: "boolean", description: "True when the rest of the report follows in another call. Leave it out of the last one." },
         },
         required: [],
@@ -565,11 +662,15 @@ function reportResultTool(into: ReportDraft): MetaTool {
       const values = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
       const summary = typeof values.summary === "string" ? values.summary.trim() : "";
       const more = values.more_to_come === true;
-      const known = new Set(into.findings.map((finding) => JSON.stringify(finding)));
       for (const item of Array.isArray(values.findings) ? values.findings : []) {
         const finding = findingFrom(item);
-        if (finding && !known.has(JSON.stringify(finding))) into.findings.push(finding);
+        if (finding) into.findings.push(finding);
       }
+      const names = otherNamesFrom(values.other_names);
+      if (names.length > 0) into.otherNames = [...(into.otherNames ?? []), ...names];
+      const missed = (Array.isArray(values.not_covered) ? values.not_covered : [values.not_covered])
+        .filter((item): item is string => typeof item === "string" && item.trim() !== "");
+      if (missed.length > 0) into.notCovered = [...new Set([...(into.notCovered ?? []), ...missed])];
       if (summary) into.summary = [into.summary, summary].filter(Boolean).join("\n\n");
       if (values.data && typeof values.data === "object" && !Array.isArray(values.data)) {
         into.data = { ...into.data, ...(values.data as Record<string, unknown>) };
@@ -625,17 +726,6 @@ function goalCapability(agent: LocalSpecialist): LocalCapability {
 }
 
 const TOOL_INPUT_FALLBACK: JsonSchema = { type: "object", properties: {} };
-const promptCache = new Map<string, string>();
-
-async function readPrompt(file: string): Promise<string> {
-  const cached = promptCache.get(file);
-  if (cached !== undefined) {
-    return cached;
-  }
-  const text = (await readFile(new URL(`../../prompts/agents/${file}`, import.meta.url), "utf8")).trim();
-  promptCache.set(file, text);
-  return text;
-}
 
 function toolDefinition(name: string): Extract<LlmTool, { type: "function" }> | undefined {
   return toolRegistry[name]?.definition;
@@ -774,10 +864,11 @@ export class LocalSpecialist implements AgentHandle {
     return [...this.definition.tools.map((tool) => tool.name), ...(this.definition.sharedTools ?? [])];
   }
 
-  /** The agent's own instructions. Read from disk the first time they're needed. */
-  async prompt(): Promise<string> {
-    const [core, domain] = await Promise.all([readPrompt("_core.md"), readPrompt(this.definition.promptFile)]);
-    return `${core}\n\n${domain}`;
+  /** This agent's instructions for a run (src/prompts.ts): the tools it is offered there, and
+   *  whether it may change anything. */
+  prompt(offered: readonly string[] = this.toolNames(), changes = true): Promise<string> {
+    const { promptFile: file, area, readsIn } = this.definition;
+    return promptFor({ agent: { file, area, readsIn }, tools: offered, changes });
   }
 
   getCapabilities(): CapabilityDescriptor[] {

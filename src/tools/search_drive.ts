@@ -5,7 +5,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "search_drive",
   description:
-    "Search Vishnu's Google Drive by filename (case-insensitive). Returns up to 5 files with their webViewLink; use read_drive_file on a webViewLink to ingest a hit.",
+    "Search Vishnu's Google Drive by filename (case-insensitive). Returns up to 5 files with their webViewLink, to open with read_drive_file.",
   inputSchema: {
     type: "object",
     properties: {

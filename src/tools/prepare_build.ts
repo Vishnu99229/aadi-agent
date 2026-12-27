@@ -10,7 +10,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "prepare_build",
   description:
-    "Prepare a Cursor build request for a code change Vishnu asked for, and show him a card with Start and Cancel. Nothing starts until he taps Start. Only call it when, reading his message and the conversation, he wants a code change made; never to review, explain or check something, and not when he only mentions a build or a change.",
+    "Prepare a Cursor build request for a code change Vishnu asked for, and show him a card with Start and Cancel. Nothing starts until he taps Start. Never to review, explain or check something.",
   inputSchema: {
     type: "object",
     properties: {

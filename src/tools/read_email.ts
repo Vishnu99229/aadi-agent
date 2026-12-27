@@ -14,7 +14,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "read_email",
   description:
-    "Open Gmail messages by id from search_emails: one, several at once, or whole threads. Returns headers, a cleaned body (quoted replies stripped) and the names of attachments, which are not read. When you already know which emails you need, open them in one call. For where a conversation or deal stands, open its whole thread: what decides it is often in an older message. One-time and sign-in codes come back as [redacted]: he reads those in Gmail himself.",
+    "Open Gmail messages by id from search_emails: one, several at once, or whole threads. Returns headers, a cleaned body (quoted replies stripped) and the names of attachments, which are not read. One-time and sign-in codes come back as [redacted].",
   inputSchema: {
     type: "object",
     properties: {
@@ -216,7 +216,7 @@ function asText(email: OpenedEmail): string {
     ...(email.cc ? [`Cc: ${email.cc}`] : []),
     `Subject: ${email.subject}`,
     `Date: ${email.date}`,
-    ...(email.attachments.length > 0 ? [`Attachments, not read: ${email.attachments.join(", ")}`] : []),
+    ...(email.attachments.length > 0 ? [`Attachments, not read: ${email.attachments.join("; ")}`] : []),
     "",
     email.body,
   ].join("\n");

@@ -6,7 +6,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "forget_memory",
   description:
-    "Forget memories Vishnu asks you to forget, in his own message, in whatever words he uses. Pass the ids of the memories he means (from context or search_memory). One clearly matching id is deleted. When several memories could be what he means, pass all of them: he gets a card with a Forget button for each and nothing is deleted. When he answers a list you just showed him (\"both\", \"the first two\", \"1 and 3\"), pass the ids from that list: those are deleted. For everything, pass everything: true; he confirms on a card before anything is deleted.",
+    "Forget memories Vishnu asks you to forget. Pass the ids of the memories he means (from context or search_memory). One clearly matching id is deleted. When several memories could be what he means, pass all of them: he gets a card with a Forget button for each and nothing is deleted. When he answers a list you just showed him (\"both\", \"1 and 3\"), pass the ids he chose from that list: those are deleted. With everything: true he confirms on a card before anything is deleted.",
   inputSchema: {
     type: "object",
     properties: {

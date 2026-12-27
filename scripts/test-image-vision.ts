@@ -8,6 +8,7 @@ import {
   OCR_MIN_CHARS,
   setVisionOcrTestHook,
 } from "../src/vision_ocr.ts";
+import { aadiPromptText, agentPromptText } from "./prompt_text.ts";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) {
@@ -212,13 +213,12 @@ assert(
   "fallback caption agent is told not to dump a summary",
 );
 
-const agentSrc = await readFile(new URL("../src/agent.ts", import.meta.url), "utf8");
 assert(
-  agentSrc.includes("answer only that question"),
-  "agent context forbids dumping a document summary on a specific question",
+  (await agentPromptText("knowledge")).includes("answer only that question"),
+  "the Knowledge Agent is told not to dump a document summary on a specific question",
 );
 
-const systemMd = await readFile(new URL("../prompts/system.md", import.meta.url), "utf8");
+const systemMd = await aadiPromptText();
 assert(
   systemMd.includes("NEVER append a sign-off"),
   "drafting prompt forbids a model-written sign-off",

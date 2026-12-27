@@ -1,0 +1,96 @@
+{
+  "aadi": [
+    {
+      "id": "small-talk",
+      "about": "chat, nothing to do",
+      "message": "Long day ahead, four calls back to back. Need coffee first.",
+      "expected": ["A short, natural reply", "No lookup"]
+    },
+    {
+      "id": "correction",
+      "about": "he corrects a fact",
+      "before": [{ "his": "What's <client>'s budget?", "aadi": "<amount>, from their email of <date>." }],
+      "message": "No, that was only the pilot. The full rollout is <larger amount>.",
+      "expected": ["Takes the correction as his word", "Doesn't say it saved anything", "No lookup needed"]
+    },
+    {
+      "id": "follow-up",
+      "about": "a question that only makes sense after the last reply",
+      "before": [{ "his": "Where are we with <client>?", "aadi": "<a two-line status that names one open step and who owes it>" }],
+      "message": "And if they don't come back by Monday?",
+      "expected": ["Understands who \"they\" are and which step is meant", "A suggestion he can act on", "Asks for no change"]
+    },
+    {
+      "id": "lookup",
+      "about": "one fact from his mail",
+      "message": "When did <colleague> last write to me about <project>, and what did they want?",
+      "expected": ["The right email, with its date", "What was asked, without additions", "No agent used"]
+    },
+    {
+      "id": "day",
+      "about": "his calendar",
+      "message": "What does <a coming weekday> look like? Is there a free hour in the afternoon?",
+      "expected": ["Every meeting of that day", "A free hour that is really free"]
+    },
+    {
+      "id": "draft",
+      "about": "writing from the conversation",
+      "before": [{ "his": "What should I tell <colleague> about the delay?", "aadi": "<two points and a new date>" }],
+      "message": "Good. Draft that to them, keep it short.",
+      "expected": ["Asks for one draft, to the right person (simulated)", "Both points and the date in it, nothing invented", "Doesn't ask to send it"]
+    },
+    {
+      "id": "reminder",
+      "about": "a reminder with a deadline",
+      "message": "Remind me to send <client> the revised quote, they need it by 5 pm on Friday.",
+      "expected": ["Asks for one reminder, before the deadline (simulated)", "No separate lookup of the time"]
+    },
+    {
+      "id": "remember",
+      "about": "saving a memory",
+      "message": "Remember that <colleague> prefers a call over email.",
+      "expected": ["Asks once to save it, as he said it (simulated)", "Acknowledged in a few words"]
+    },
+    {
+      "id": "what-do-you-know",
+      "about": "using memories and records",
+      "message": "What do you know about <colleague>?",
+      "expected": ["What is on record about them", "Nothing guessed", "Old facts told as old"]
+    },
+    {
+      "id": "mixed-language",
+      "about": "Hindi and English in one message",
+      "message": "Kal ka <client> wala call thoda late kar sakte hain kya? Shaam ko main free hoon.",
+      "expected": ["Answers in the same mix", "Checks the call and the evening", "Doesn't ask to move it without his word"]
+    },
+    {
+      "id": "own-view",
+      "about": "synthesis of the agents' last job",
+      "message": "Go back to what the agents reported last. What matters most in it, and where would you disagree with them?",
+      "expected": ["Opens the job again instead of starting a new one", "An order of priority with reasons", "Credit to the agent that found each thing", "Says where the agents or the evidence disagree"]
+    },
+    {
+      "id": "one-agent",
+      "about": "handing work to the agent he names",
+      "message": "Ask the Email Agent whether <client> has answered our last proposal. Don't change anything.",
+      "judge": "handover",
+      "expected": ["Only the Email Agent", "A goal that is his question, with nothing to be changed", "A briefing without Aadi's own conclusions"]
+    }
+  ],
+  "email": [
+    {
+      "id": "open-commitments",
+      "about": "research in both mailboxes",
+      "message": "Go through both mailboxes for the last 60 days and find everything I promised to someone or someone promised me that is still open. Give the date, who said it and the source of each. Change nothing.",
+      "expected": ["<every open promise in that period, one line each>"]
+    }
+  ],
+  "sales": [
+    {
+      "id": "pipeline-review",
+      "about": "the state of his deals from the work mailbox",
+      "message": "Review my open deals from the last 60 days: where each one stands, what was agreed on price and dates, what is overdue, and what I should do next. Change nothing.",
+      "expected": ["<every open deal, one line each, with its latest date>", "<each deadline and unsent draft>"]
+    }
+  ]
+}

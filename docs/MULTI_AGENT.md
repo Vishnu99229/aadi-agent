@@ -53,7 +53,7 @@ Each agent publishes three kinds of capability:
 
 - **tool**: one of its tools, run by code. No model call.
 - **workflow**: coded steps over its tools (for example `check_reply`). At most one small extraction call.
-- **goal**: its own model loop with only its tools and its own prompt (`prompts/agents/<id>.md` on top of `_core.md`), on its own model. All six specialists have one.
+- **goal**: its own model loop with only its tools and its own prompt, on its own model. All six specialists have one. `src/prompts.ts` puts the prompt together from what everybody reads (`core.md`), what every agent reads (`agents/_role.md`), its area (`areas/`) and its own file (`docs/PROMPT_RULES_MAP.md`).
 
 Sales decides who to follow up and why; the Email Agent does every send, draft
 and sequence. Operations owns reminders. There is no second follow-up engine.
@@ -107,11 +107,14 @@ SQLite. `npm run live:models` checks every id against the providers' own lists.
 
 | Provider | Adapter |
 | --- | --- |
-| OpenAI | Responses API, stateless; encrypted reasoning items go back within a turn |
+| OpenAI | Responses API, stateless; instructions as a developer message, encrypted reasoning items go back within a turn |
 | Claude | Messages API (the existing adapter, with prompt caching) |
 | Gemini | OpenAI-compatible endpoint (thought signatures carried) |
 | DeepSeek | OpenAI-compatible; thinking only on the `deepseek:reasoner` slot |
 | Kimi | OpenAI-compatible through the same loop as Gemini and DeepSeek; no forced tool_choice |
+
+How each request is ordered so that its provider can reuse most of it, and what
+that is measured to be: `docs/PROMPT_CACHING.md`.
 
 **Fallback.** Models are tried in the agent's order. A missing key skips one
 without a call; a credit or auth failure pauses that provider for every agent.
@@ -121,8 +124,8 @@ it lasts, Aadi's turn holds which provider refuses and which agents that
 affects, as data, for Aadi to mention once in its own words. If a provider fails after a tool already ran, the fallback model
 is handed the same history, and an identical tool call is answered from the
 first result, never run again (`suppressRepeat` in the dispatcher). A message
-with an image or PDF skips models that can't read it. When nothing the agent
-asked for can run, the system chat model stands in and the log says so.
+with an image or PDF skips models that can't read it. When neither of an agent's
+models can run, no other model stands in for it.
 
 **Auto** picks from available models that can do the run, by tier (light: a
 fast class, deep: the strongest), then by cost. Auto's fallback prefers another
@@ -145,6 +148,8 @@ and overridden by Telegram):
 fallback and tier; each has Primary model, Fallback model, Auto and Reasoning
 tier. Primary and Fallback pick a provider, then show only that provider's
 available models. Choices are saved in SQLite and survive a restart.
+Comparing models for a role on a copy of the data, read-only and blind:
+`docs/MODEL_COMPARISON.md`. Its paid runs are switched off for now.
 
 ## Efficiency
 
@@ -161,15 +166,32 @@ search coverage, references, suggested next steps. A goal loop can end with
 `report_result` to return exactly that. Agents exchange conclusions,
 evidence references and next actions, never reasoning transcripts.
 
-**Evidence** (`src/agents/research.ts`). Each finding in a report names what it
-rests on (read, only previewed, a record, an earlier step, the earlier chat, or
-the agent's own conclusion), its source, date, who said it, the client and the
-matter. Code keeps its own log of the run beside it, from the tools' results:
+**Evidence** (`src/agents/research.ts`, `src/agents/findings.ts`). A report holds
+what an agent found, one finding for each thing: its kind (deal, term, deadline,
+commitment, draft, obligation), what it says, the source and its date, who said it,
+when it is due, the client and the matter, what it rests on (read, only previewed, a
+record, an earlier step, the earlier chat, or the agent's own conclusion) and, in
+words, what isn't certain. It can hold a few words of the source, as the agent copied
+them. What the agent makes of its findings comes after, in its summary.
 
-- `source_check` on a finding: whether the email or document it names was opened
-  in this step, opened by an earlier one, only seen in a list, or not looked at.
+Code compares no quote with its source, merges no findings and doesn't look for
+contradictions. What a source means, whether it still holds and which of two sources
+is right is for the agents and Aadi to judge, and they say so in words. Code adds only
+where things come from and what was looked at:
+
+- `id` on a finding: the agent and its number in the report, such as `email-3`, so
+  another agent and Aadi can refer to it and credit it;
+- `source_check`, only where the step didn't open the email or document it names: that an
+  earlier step opened it, that another email of its thread was opened, that only a file
+  attached to it was read, that it was only seen in a list, or that it wasn't looked at.
   An email is matched by its mailbox and its id together: the same id under the
   other mailbox is not the same email, and counts as not looked at;
+- `already_in`: findings of an earlier step on the same source, which this agent
+  had been given;
+- `account`: his account for the client, when it is saved under another name;
+- `coverage`: a line with what was looked at: for each mailbox the searches, how many
+  emails they listed and from when, how many were opened and whether more matched
+  than was listed; then attachments not read, documents opened and other lookups;
 - `searches`: one entry for each run through a search in one mailbox, with how
   many emails it returned and how many of them were opened, how far back it got,
   and `more_not_seen` with `next_page` when more match.
@@ -185,15 +207,38 @@ say in words what is uncertain; no report or reply carries a confidence number.
 A specialist reads Aadi's earlier replies marked `[Aadi's reply then]`: what was
 said at that time, not evidence.
 
+**What one agent hands to the next.** First what it looked at and found, each finding with its
+source, then its own words, marked as that agent's opinion. A plain answer or a fixed report has no
+findings beside it and is passed on as it is.
+
+**What Aadi gets back** (`src/agents/job_report.ts`). Each step's report in the order it is to be
+read: `coverage` first, as code recorded it; searches left unfinished and what the agent could not
+look at; the findings; and last the agent's own words, as its `view`. `clients` lists all findings by
+client and matter, whichever agent found them. Two names are one client when his accounts say so, or
+when an agent reports them as the same and his accounts don't keep them apart; no account is changed
+for it and no two matters are ever joined. `was_given` and `already_in` say what an agent had from
+another one or from Aadi's brief, so a borrowed conclusion isn't taken for an independent one. The
+rules for using the reports come with them (`guidance`), since few turns have any. Those about an
+unfinished, failed or waiting step come only when there is one. A job that goes on with his answer
+gives back the reports of all its steps in the same form, those that had waited for the paused one
+included.
+
+**Opening a job again.** `job_results` opens the reports of the last job, or of one before it, as
+they were. They stay as long as the job's records did before (14 days, `pruneFinishedWorkflows`), so
+an answer can be short without a finding being lost.
+
 **Long reports.** `report_result` with `more_to_come` keeps a part and the run
 goes on. A run that then fails, or can't finish, hands back what it had reported
 as an incomplete step, and one that pauses for his answer goes on from it.
 
 **Email research.** `search_emails` returns `next_page` when more emails match
 than it returned; it continues the same query from Gmail's own place in each
-mailbox. The place is kept in memory, so after a restart the search is made
-again. `read_email` opens one email, several, or whole threads in one call, and
-names the attachments, which it does not read.
+mailbox, with pages of the same size. The place is kept in memory, so after a
+restart the search is made again. When the call names no number, a page holds 10
+emails from each mailbox in the chat and 50 in an agent's task, where a larger
+page saves a step of its model; there is no upper limit. `read_email` opens one
+email, several, or whole threads in one call, and names the attachments, which it
+does not read.
 
 **One mailbox only.** An agent's definition can hold it to one mailbox
 (`mailbox`). The Sales Agent shares the Email Agent's two mail reading tools, for
@@ -203,7 +248,7 @@ emails, batches and threads all stay in it, and refuses a call that names the
 other one. References to the other mailbox are shown as not its to open.
 
 The limit is on what the agent can open and search, not on what it is told. Aadi's
-`background` and an earlier step's findings may hold something from his personal
+`facts` and an earlier step's findings may hold something from his personal
 mail when the job needs it, and code passes that on whole and doesn't filter it.
 What code does with it, for an agent held to one mailbox:
 
@@ -437,12 +482,29 @@ by its words, and a complex request is not a reason to involve the agents.
   change what its task needs, in its own domain. Aadi describes the outcome, not the steps.
 
 **What each agent is told.** Its goal, the limits he set and what a good answer contains; why Aadi
-hands it over (`reason`), what he wants out of it (`objective`), what Aadi already knows
-(`background`), and what the other steps do; his complete message, with the message he replied to;
-the conversation Aadi has, whole, the summary of what came before it and what ran in it; the memories that bear on his message; and what is open now (drafts,
-approvals, the meeting or email being worked on). The brief is stored with the task. The
+hands it over (`reason`), what he wants out of it (`objective`), facts it can't find itself
+(`facts`), and what the other steps do; his complete message, with the message he replied to; the
+recent conversation and what ran in it; the memories that bear on his message; and what is open now
+(drafts, approvals, the meeting or email being worked on). The brief is stored with the task. The
 conversation, memories and current state are read again for each run, so nothing he had forgotten
 in between comes back, and a goal that goes on after his answer also sees what was said since.
+
+The brief holds no conclusions. Each fact says where it comes from: his words, a memory, a record,
+an email Aadi opened for this message, his personal mail, or another agent's finding for this
+message. What Aadi concluded or answered before is left out, and so is what it expects the agent to
+find.
+
+**What Aadi answered before** (`earlier_replies`, decided by Aadi for each goal from what the task
+is, never from words in the message):
+
+- `shown`: the task goes on from what was said or made in the chat. The agent reads the whole
+  conversation, Aadi's replies included, and the summary of what came before it.
+- `listed`: the agent is to find out or judge something itself. It reads all his messages, what ran
+  in each turn, the memories and the current records. Each of Aadi's replies is one line in its
+  place, with its length and number, and for a draft he was shown, which draft. The summary and the
+  sources of earlier lookups are left out. `read_reply` opens any of these, with where that turn's
+  lookups can be opened. When Aadi leaves the choice out, the replies are listed, because nothing is
+  lost that way.
 
 **What still needs him.** The checks that apply to Aadi's own calls apply to an agent's:
 
@@ -475,6 +537,10 @@ over after his answer, gets the first result with a note. In memory, so for this
 
 **Files.** In a job `read_attachment` and `read_drive_file` return the text and keep nothing, unless
 the agent passes `keep` because the task needs the file saved. Under `no_changes` nothing is kept.
+An attachment's answer also names the mailbox its email was found in, since a call may leave that
+open. The record of sources goes by that answer and guesses no mailbox. A file that is kept comes
+back as a `summary` made by a model. One that is read once comes back as `text`: its own words, or
+for a picture without any, what a model sees in it.
 
 **Remote agents** get only the goal, constraints, input and expected output Aadi writes for them,
 and only when his message asks for that agent (`remote_request`, checked like `owner_request`). His
@@ -714,6 +780,10 @@ direct handoffs), corrections and provider health. It reports numbers only and
 makes no claim about whether the architecture helped.
 Counting starts at the first boot of this version (`metrics_started_at`).
 
+`npm run report:performance` reads the same records for a period or for one turn
+and adds what the providers reused: new, reused and written tokens, time and cost
+by model and agent. It is read-only and calls no model.
+
 ## Commands
 
 The menu has 16 commands. The old names still work and are hidden.
@@ -737,8 +807,8 @@ delegation, each agent's model and the A2A endpoint's state.
 
 **In this process**
 
-1. Create `src/agents/specialists/<id>.ts` exporting a `SpecialistDefinition`: `id`, `name`, `description`, `promptFile`, `tools` (each with `effect` and `retry`), and `capabilities` (coded workflows with an input schema and a handler).
-2. Add `prompts/agents/<id>.md` with what only this agent needs to know. Name only tools it has.
+1. Create `src/agents/specialists/<id>.ts` exporting a `SpecialistDefinition`: `id`, `name`, `description`, `promptFile`, `area`, `tools` (each with `effect` and `retry`), and `capabilities` (coded workflows with an input schema and a handler).
+2. Add `prompts/agents/<id>.md` with what only this agent needs to know. How to look things up and change them in its area goes into `prompts/areas/<area>.read.md` and `<area>.change.md`, which Aadi reads too; a new area is added to `AREAS` in `src/prompts.ts`. A rule about a tool stands in a block for that tool.
 3. Add the definition to `SPECIALISTS` in `src/agents/index.ts`.
 
 That is all. The orchestrator, engine and dispatcher have no per-agent code:

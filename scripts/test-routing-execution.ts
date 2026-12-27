@@ -28,6 +28,7 @@ import { definition as updateDraftDefinition } from "../src/tools/update_draft.t
 import { definition as draftNewEmailDefinition } from "../src/tools/draft_new_email.ts";
 import { FORWARDED_TOOLS, type ToolTurn } from "../src/tools/index.ts";
 import { toolSucceeded, type ToolStatus } from "../src/receipt.ts";
+import { aadiPromptText, agentPromptText } from "./prompt_text.ts";
 import { modelReply } from "./fakes.ts";
 
 assert.equal(process.env.AADI_DB_PATH, ":memory:");
@@ -219,13 +220,11 @@ log("- contract: body_edits / active-draft instructions");
 {
   const update = updateDraftDefinition.description;
   check(/smallest unique find passages/i.test(update), "update_draft asks for the smallest unique find");
-  check(/refused, withheld, cancelled or never written/i.test(update), "update_draft distinguishes refused/cancelled asks");
   const bodyEdits = String((updateDraftDefinition.inputSchema.properties as { body_edits?: { description?: string } }).body_edits?.description ?? "");
   check(/smallest find that uniquely identifies/i.test(bodyEdits), "body_edits field asks for the smallest unique find");
-  for (const file of ["prompts/system.md", "prompts/agents/email.md"]) {
-    const prompt = readFileSync(file, "utf8");
-    check(/smallest unique passages of the current Gmail body/.test(prompt), `${file}: revision fidelity instruction`);
-    check(/refused, withheld, cancelled or never written/.test(prompt), `${file}: refused asks are not open`);
+  for (const [reader, prompt] of [["Aadi", await aadiPromptText()], ["the Email Agent", await agentPromptText("email")]] as const) {
+    check(/smallest unique passages of the current Gmail body/.test(prompt), `${reader}: revision fidelity instruction`);
+    check(/refused, withheld, cancelled or never written/.test(prompt), `${reader}: refused asks are not open`);
   }
   check(Boolean((draftNewEmailDefinition.inputSchema.properties as { recreate_discarded_draft?: unknown }).recreate_discarded_draft),
     "recreate_discarded_draft remains on draft_new_email");

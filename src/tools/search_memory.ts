@@ -9,14 +9,14 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "search_memory",
   description:
-    "Search long-term memories by meaning, not by shared words. Each line starts with the memory's #id. Relevant memories are often already in context; use this for a broader search, a follow-up whose subject was set earlier in the conversation, or to find the ids before forget_memory. Saved memories can be out of date: current records (calendar, drafts, scheduled emails, settings) win over them.",
+    "Search long-term memories by meaning, not by shared words. Each line starts with the memory's #id. Relevant memories are often already in context; use this for a broader search, a follow-up whose subject was set earlier in the conversation, or to find the ids before forget_memory.",
   inputSchema: {
     type: "object",
     properties: {
       query: {
         type: "string",
         description:
-          'What to look for, as a standalone description with every reference resolved from the conversation: after talk about Pinnacle, "who coordinates alliances there" is searched as "who handles partnerships or alliances at Pinnacle". "#12" opens memory 12. Omit to list the most recent memories.',
+          'What to look for, as a standalone description with every reference resolved from the conversation: after talk about Acme, "who coordinates alliances there" is searched as "who handles partnerships or alliances at Acme". "#12" opens memory 12. Omit to list the most recent memories.',
       },
     },
     required: [],

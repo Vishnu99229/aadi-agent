@@ -14,7 +14,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "resume_item",
   description:
-    "Stop ignoring something Vishnu previously asked to ignore, and start tracking it again. Does not send a burst of old reminders or create duplicate tasks. Call it only when, reading his message and the conversation, he wants it resumed now: not when he says not to, or asks what is ignored (show_panel ignored_items for that). Give id when known, else query; set all only when he means every match, or with no query every ignored item.",
+    "Stop ignoring something Vishnu asked to ignore, and track it again, without a burst of old reminders or duplicate tasks. Give id when known, else query; set all only when he means every match, or with no query every ignored item.",
   inputSchema: {
     type: "object",
     properties: {

@@ -187,7 +187,7 @@ function constraintLines(constraints: unknown): string[] {
 
 /** What Aadi writes for its own agents or for its own checks: never part of what leaves. */
 const OWN_FIELDS: ReadonlySet<string> = new Set([
-  "refs", "complexity", "reason", "objective", "background", "owner_request", "remote_request",
+  "refs", "complexity", "reason", "objective", "facts", "background", "earlier_replies", "owner_request", "remote_request",
   "no_changes", "scheduled_changes", "depends_on",
 ]);
 

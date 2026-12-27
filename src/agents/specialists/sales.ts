@@ -12,6 +12,8 @@ export const salesAgent: SpecialistDefinition = {
     "Keeps the Epicode accounts: stage, next step, who is waiting on whom, account status and sales facts. Decides which accounts need a follow-up.",
   version: "1.0.0",
   promptFile: "sales.md",
+  area: "sales",
+  readsIn: ["email"],
   tools: [
     { name: "account_status", effect: "read", retry: "safe" },
     { name: "list_accounts", effect: "read", retry: "safe" },

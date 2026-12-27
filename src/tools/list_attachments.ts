@@ -7,7 +7,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "list_attachments",
   description:
-    "List attachments on a Gmail message (ids, names, types, sizes). Then use read_attachment.",
+    "List the attachments on a Gmail message (ids, names, types, sizes), to open with read_attachment.",
   inputSchema: {
     type: "object",
     properties: {

@@ -15,7 +15,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "list_bills",
   description:
-    "List tracked bills. effective_status is the one category each bill is in now: overdue (unpaid, due before today), upcoming (unpaid, due today or later), paid, or ignored. Paid wins over an ignore rule. stored_status is only what is on record: a bill hidden by an ignore rule keeps upcoming there, which is normal. counts always covers every tracked bill, whatever the filter. When he asks about more than one category, or for everything, one overview call returns every bill once.",
+    "List tracked bills. effective_status is the one category each bill is in now: overdue (unpaid, due before today), upcoming (unpaid, due today or later), paid, or ignored. Paid wins over an ignore rule. stored_status is only what is on record: a bill hidden by an ignore rule keeps upcoming there. counts always covers every tracked bill, whatever the filter. For more than one category, or everything, one overview call returns every bill once.",
   inputSchema: {
     type: "object",
     properties: {

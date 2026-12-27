@@ -127,6 +127,7 @@ export const emailAgent: SpecialistDefinition = {
     "Searches and reads Gmail, writes and updates drafts, sends email, and runs scheduled sends and follow-up sequences.",
   version: "1.0.0",
   promptFile: "email.md",
+  area: "email",
   tools: [
     { name: "search_emails", effect: "read", retry: "safe" },
     { name: "read_email", effect: "read", retry: "safe" },

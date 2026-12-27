@@ -24,7 +24,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "draft_new_email",
   description:
-    "Create a new standalone Gmail draft (not a reply). Default recipients: external people (not epicode.in) in To, epicode.in colleagues in Cc; with more than one external company, the prospect (matched account or the person he named) in To and other externals in Cc. Every call is a separate new draft with its own card: it never replaces, changes or closes another draft, even one to the same people. To change an existing draft (one made earlier this turn included), call update_draft on its draft_id instead. Replace an earlier draft only when he asks: create this one, then discard that one with discard_pending_draft. To recreate a draft he discarded, pass recreate_discarded_draft.",
+    "Create a new standalone Gmail draft (not a reply). Every call is a separate new draft with its own card: it never replaces, changes or closes another draft, even one to the same people. To change an existing draft, call update_draft; to recreate one he discarded, pass recreate_discarded_draft. By default external people go in To and epicode.in colleagues in Cc.",
   inputSchema: {
     type: "object",
     properties: {
@@ -34,7 +34,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       to: {
         type: "string",
         description:
-          "Recipient address(es), comma-separated: ones he gave or you found in his mail, never guessed. A name is not an address: find a named person's address first (resolve_contact or search_emails), and ask him if that finds none or several.",
+          "Recipient address(es), comma-separated: ones he gave or a lookup returned, never a name or a guess.",
       },
       cc: {
         description:
@@ -51,23 +51,23 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       body: {
         type: "string",
         description:
-          "The complete plain-text body after the greeting, written as Vishnu. No sign-off or name: Gmail adds his signature.",
+          "The complete plain-text body after the greeting, written as Vishnu. No sign-off or name.",
       },
       account: {
         type: "string",
         enum: ["work", "personal"],
         description:
-          "Mailbox: work (Epicode, the default) or personal for a personal email.",
+          "Mailbox: work (Epicode, the default) or personal.",
       },
       send_immediately: {
         type: "boolean",
         description:
-          "True only when he explicitly asked in this message to send it ('send an email to X', 'email X saying Y'): it then goes now, with no approval card. Omit when he asked to draft it, so he gets Send / Edit / Discard. A recreation always waits for his tap.",
+          "True only when his message asks to send it: it then goes now, with no approval card. Omit when he asked for a draft. A recreation always waits for his tap.",
       },
       recipient_names: recipientNamesField,
       greeting: {
         ...greetingField,
-        description: `${greetingField.description} Always pass it (or "") rather than writing a greeting into body. A recreation's draft is the card's text exactly, greeting included.`,
+        description: `${greetingField.description} Always pass it (or "") rather than writing a greeting into body.`,
       },
       requested_greeting: requestedGreetingField,
     },

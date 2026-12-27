@@ -6,7 +6,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "remove_sales_fact",
   description:
-    "Delete one sales fact Vishnu added by chat. Use it when he himself says \"remove sales fact <x>\". Only added facts can be removed; report the tool result as it is, and if it lists several matches, ask him which.",
+    "Delete one sales fact Vishnu added by chat, when he himself asks for that. Only added facts can be removed; if several match, ask him which.",
   inputSchema: {
     type: "object",
     properties: {

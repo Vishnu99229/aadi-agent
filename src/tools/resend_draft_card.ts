@@ -7,14 +7,14 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "resend_draft_card",
   description:
-    "Post a fresh Telegram approval card for a pending draft Vishnu already saw. Pass draft_id from the pending-draft list. Use when he asks to 'show me the card'. Does not send the email.",
+    "Post a fresh approval card for a pending draft, when he asks to see it. Does not send the email.",
   inputSchema: {
     type: "object",
     properties: {
       draft_id: {
         type: "string",
         description:
-          "Gmail draft ID from the pending-draft list in context. Required.",
+          "The draft's id from the pending-draft list in context.",
       },
     },
     required: ["draft_id"],

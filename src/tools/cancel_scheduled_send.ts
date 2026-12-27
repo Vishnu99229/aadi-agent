@@ -7,7 +7,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "cancel_scheduled_send",
   description:
-    "Cancel an email scheduled to send later, when he wants it not to go out. Its task closes too and nothing is sent. Pass the person, company or subject; set all only when he means every scheduled email. If it matches several, ask him which. Not when he only asks about it, or quotes or forwards someone else's words.",
+    "Cancel an email scheduled to send later, when he wants it not to go out. Its task closes too and nothing is sent. Pass the person, company or subject; set all only when he means every scheduled email. If it matches several, ask him which.",
   inputSchema: {
     type: "object",
     properties: {

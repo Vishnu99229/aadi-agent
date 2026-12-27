@@ -7,7 +7,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "create_event",
   description:
-    "Put an event on Vishnu's work calendar now, with no card, when he wants an event created or time blocked. Nobody is invited or emailed. If he names someone to meet with, use book_meeting. Call it only when, reading his message and the conversation, he wants this done now: not when he says not to, asks whether he should, describes his own plan, asks to be reminded, or asks to propose or park it.",
+    "Put an event on Vishnu's work calendar now, with no card: an event or blocked time. Nobody is invited or emailed; to meet with someone he names, use book_meeting.",
   inputSchema: {
     type: "object",
     properties: {

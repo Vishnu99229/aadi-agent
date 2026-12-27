@@ -53,6 +53,7 @@ import {
   setApprovalsTestHooks,
 } from "../src/approvals.ts";
 import { runAgent, setToolInterceptorForTests } from "../src/agent.ts";
+import { aadiPromptText } from "./prompt_text.ts";
 import { setCompleteForTests } from "../src/llm.ts";
 import {
   definition as confirmSendDefinition,
@@ -1115,7 +1116,7 @@ assert(
   ownerMeetingSrc.includes("guestsCanSeeOtherGuests: true"),
   "attendees can see each other",
 );
-const systemMd = await readFile(join(root, "prompts/system.md"), "utf8");
+const systemMd = await aadiPromptText();
 assert(
   systemMd.includes("Never claim you did something a tool did not confirm"),
   "system prompt forbids claiming undone work",

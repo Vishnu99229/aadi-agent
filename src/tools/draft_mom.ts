@@ -5,14 +5,14 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "draft_mom",
   description:
-    'Draft a new MoM email from work mail to meeting attendees (excluding Vishnu). Not a reply. Sending needs Telegram approval.',
+    "Draft a new minutes-of-meeting email from work mail to the meeting's attendees (excluding Vishnu). Not a reply. It waits for his approval.",
   inputSchema: {
     type: "object",
     properties: {
       query: {
         type: "string",
         description:
-          'Name, company, or meeting title, for example "Pinnacle" or "Eternal pricing".',
+          'Name, company, or meeting title, for example "Acme" or "Acme pricing".',
       },
       note_id: {
         type: "number",
@@ -39,6 +39,6 @@ export async function handler(input: unknown): Promise<string> {
     return draftMomForQuery(values.query.trim());
   }
   throw new Error(
-    'Pass query (who the call was with) or note_id, for example query "Pinnacle".',
+    'Pass query (who the call was with) or note_id, for example query "Acme".',
   );
 }

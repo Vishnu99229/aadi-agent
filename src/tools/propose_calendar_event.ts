@@ -14,28 +14,28 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "propose_calendar_event",
   description:
-    "Propose a calendar event for Vishnu to approve. Does NOT create the event; it queues a Telegram approval card with Create Event / Cancel buttons. Only Vishnu's tap creates the event.",
+    "Propose a calendar event for his approval: it posts a card with Create Event / Cancel, and only his tap creates the event.",
   inputSchema: {
     type: "object",
     properties: {
       title: {
         type: "string",
-        description: "Short event title. Required.",
+        description: "Short event title.",
       },
       start_time: {
         type: "string",
         description:
-          "Event start as ISO 8601 with offset, for example 2026-10-25T15:30:00+05:30. Required.",
+          "Event start as ISO 8601 with offset, for example 2026-10-25T15:30:00+05:30.",
       },
       end_time: {
         type: "string",
         description:
-          "Event end as ISO 8601 with offset, for example 2026-10-25T16:00:00+05:30. Required.",
+          "Event end as ISO 8601 with offset.",
       },
       attendees: {
         type: "array",
         description:
-          "Email addresses to invite. Omit or empty array for a solo block.",
+          "Email addresses to invite. Omit for a solo block.",
         items: { type: "string" },
       },
       description: {
@@ -46,7 +46,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       google_account: {
         type: "string",
         description:
-          'Which calendar to book on. Defaults to "work" (the only account with calendar.events scope).',
+          "Which calendar to book on. Defaults to work.",
         enum: ["personal", "work"],
       },
     },

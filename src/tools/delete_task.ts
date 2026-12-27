@@ -9,7 +9,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "delete_task",
   description:
-    "Delete or dismiss a task so it stops appearing in list_tasks. Pass either its numeric id or a text fragment; with an id, only that task is touched. Use this when Vishnu says to delete, drop or remove a task. Do not use this for ignore — call ignore_item instead so the task stays stored.",
+    "Delete a task so it stops appearing in list_tasks. Pass either its numeric id or a text fragment; with an id, only that task is touched. For one he wants ignored, use ignore_item: the task stays stored.",
   inputSchema: {
     type: "object",
     properties: {

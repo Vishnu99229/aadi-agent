@@ -10,7 +10,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "add_date",
   description:
-    'Add an important date (birthday, anniversary, or other). Use month_day as MM-DD in Asia/Kolkata, e.g. 03-14 for 14 March. Resolve natural language dates before calling.',
+    "Add an important date (birthday, anniversary, or other). Use month_day as MM-DD, e.g. 03-14 for 14 March.",
   inputSchema: {
     type: "object",
     properties: {

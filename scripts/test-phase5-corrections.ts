@@ -19,7 +19,6 @@
  * the choice the prompts ask for (recreate_discarded_draft, body_edits), passing shows that the
  * choice works and is enforced, not that a live model will make it.
  */
-import { readFileSync } from "node:fs";
 import { check, counts, finish, gmailDrafts, gmailLog, OWNER, say, sent, setAfterTools, setDecide, type Delivered, type ModelCall, type Step } from "./phase5_harness.ts";
 import { bot } from "../src/bot.ts";
 import { nextMessageId } from "./fakes.ts";
@@ -31,6 +30,7 @@ import { parseShownDraft, shownDraftText } from "../src/conversation_record.ts";
 import { definition as updateDraftDefinition } from "../src/tools/update_draft.ts";
 import { definition as draftNewEmailDefinition } from "../src/tools/draft_new_email.ts";
 import { parseAddressList } from "../src/address_list.ts";
+import { aadiPromptText, agentPromptText } from "./prompt_text.ts";
 
 type Tool = { name: string; input?: unknown };
 type Plan = (call: ModelCall) => Tool[] | string;
@@ -121,18 +121,16 @@ console.log("- contract: the evidence fields and the edit mode the model is offe
   check(/needs no new_email_intent/.test(recreation.description ?? ""), "the recreation contract says it needs no new_email_intent");
   check(/sent \(status sent, not discarded\)/.test(props.new_email_intent?.description ?? "") && /Not for recreating a discarded draft/.test(props.new_email_intent?.description ?? ""),
     "new_email_intent is reserved for a recipient on the most recent sent email");
-  for (const file of ["prompts/system.md", "prompts/agents/email.md"]) {
-    const prompt = readFileSync(file, "utf8");
+  for (const [reader, prompt] of [["Aadi", await aadiPromptText()], ["the Email Agent", await agentPromptText("email")]] as const) {
     check(prompt.includes("recreate_discarded_draft with its draft_id and his whole current message, copied unchanged") &&
       prompt.includes("do not put names he did not type now into new_email_intent") && prompt.includes("a recreation needs no new_email_intent") &&
-      /or you are unsure he wants it now, ask him(?: \(request_input\))? before writing anything/.test(prompt), `${file}: the shared recreation instruction names the right evidence and says to ask when unsure`);
+      /or you are unsure he wants it now, ask him(?: \(request_input\))? before writing anything/.test(prompt), `${reader}: the shared recreation instruction names the right evidence and says to ask when unsure`);
+    check(prompt.includes("keep them unless he reverses one now, and never restore wording from an earlier version") &&
+      /refused, withheld, cancelled or never written is not still open/.test(prompt), `${reader}: earlier edits of a draft stay in force, and a refused ask is not open`);
   }
   const update = updateDraftDefinition.inputSchema.properties as Record<string, { type?: string; description?: string }>;
   check(update.body_edits?.type === "array" && /Everything outside those passages stays exactly as it is/.test(update.body_edits.description ?? ""),
     "update_draft offers body_edits");
-  check(/keep them unless he reverses one in this message, and never restore wording from an earlier version/.test(updateDraftDefinition.description) &&
-    /refused, withheld, cancelled or never written is not carried forward/.test(updateDraftDefinition.description),
-    "update_draft says earlier instructions for the draft stay in force");
 }
 
 console.log("- unit: a recorded card reads back as it was written, and a cut one says so");

@@ -52,7 +52,7 @@ export const changeSetting = {
     type: "function",
     name: "change_setting",
     description:
-      "Turn one of Aadi's chat settings on or off: voice_replies (spoken answers after his voice notes) or quick_keyboard (the Menu / Brief / Sequences / Tasks keyboard). Only when he asks for that change now. Agent models are chosen with buttons: show_panel model_settings.",
+      "Turn one of Aadi's chat settings on or off: voice_replies (spoken answers after his voice notes) or quick_keyboard (the Menu / Brief / Sequences / Tasks keyboard). Agent models are chosen with buttons: show_panel model_settings.",
     inputSchema: {
       type: "object",
       properties: {
@@ -89,7 +89,7 @@ export const fileMeetingNotes = {
     type: "function",
     name: "file_meeting_notes",
     description:
-      "File Vishnu's notes after a meeting he had (a wrap-up): saves them against the meeting and offers the follow-ups. Use it when he is giving you notes from a meeting that happened, not when he asks about a meeting, quotes one or forwards someone else's notes.",
+      "File Vishnu's notes after a meeting he had (a wrap-up): saves them against the meeting and offers the follow-ups. Not when he asks about a meeting, quotes one or forwards someone else's notes.",
     inputSchema: {
       type: "object",
       properties: {
@@ -118,7 +118,7 @@ export const runMaintenance = {
     type: "function",
     name: "run_maintenance",
     description:
-      "send_backup: send an encrypted database backup to this chat now. clear_conversation_history: show a confirm card that, on his tap, clears the saved conversation history (memories, tasks and records stay). Only when he asks for one of these.",
+      "send_backup: send an encrypted database backup to this chat now. clear_conversation_history: show a confirm card that, on his tap, clears the saved conversation history (memories, tasks and records stay).",
     inputSchema: {
       type: "object",
       properties: {

@@ -210,6 +210,8 @@ export function readsOnce(turn: { delegated?: boolean; noChanges?: boolean } | u
 /** One read of a file's text that keeps nothing, as a job's step gets it. */
 export function readOnceResult(params: {
   fileName: string;
+  /** The mailbox of the email it is attached to, for a file that came with one. */
+  account?: string;
   text: string;
   /** What of the file is missing from the text, when something is. */
   note?: string;
@@ -218,6 +220,7 @@ export function readOnceResult(params: {
     throw new Error("No text found in that document.");
   }
   return JSON.stringify({
+    ...(params.account ? { account: params.account } : {}),
     file_name: params.fileName,
     saved: false,
     whole_text: !params.note,
@@ -233,6 +236,7 @@ export function readOnceResult(params: {
  */
 export async function readFileOnce(params: {
   fileName: string;
+  account?: string;
   mimeType?: string;
   bytes: Uint8Array;
 }): Promise<string> {
@@ -244,6 +248,7 @@ export async function readFileOnce(params: {
     const file = await extractFileText(kind, params.bytes);
     return readOnceResult({
       fileName: params.fileName,
+      account: params.account,
       text: file.text,
       note: file.truncated ? `Only the first ${MAX_PDF_PAGES} pages were read; the file is longer.` : undefined,
     });
@@ -251,11 +256,12 @@ export async function readFileOnce(params: {
   // An image's own words when it has them; otherwise what a look at it shows.
   const words = await extractTextFromImage(Buffer.from(params.bytes));
   if (words.trim().length > OCR_MIN_CHARS) {
-    return readOnceResult({ fileName: params.fileName, text: words });
+    return readOnceResult({ fileName: params.fileName, account: params.account, text: words });
   }
   const seen = await analyzeImage(params.bytes, imageMediaType(params.fileName, params.mimeType));
   return readOnceResult({
     fileName: params.fileName,
+    account: params.account,
     text: seen.extracted_text || extractedFallback(seen),
   });
 }

@@ -1,5 +1,5 @@
 /** The words of a text. Case, punctuation, spacing and quote marks don't count when a passage is compared. */
-function words(text: string): string[] {
+export function words(text: string): string[] {
   return text.normalize("NFKC").toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
 }
 

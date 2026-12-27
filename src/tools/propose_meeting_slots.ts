@@ -9,7 +9,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "propose_meeting_slots",
   description:
-    "Post a card offering free time slots to one person by email, for Vishnu to send with its buttons (nothing is emailed until he taps). Use it when he wants to offer someone times to meet rather than book a fixed time. The address must be one he typed in this message; for a name, use book_meeting.",
+    "Post a card offering free time slots to one person by email, for Vishnu to send with its buttons (nothing is emailed until he taps). For offering someone times to meet rather than booking a fixed time. The address must be one he typed in this message; for a name, use book_meeting.",
   inputSchema: {
     type: "object",
     properties: {

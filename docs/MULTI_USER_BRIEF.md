@@ -69,7 +69,7 @@ This section is the repo, not the plan. It is why item 1 is a rebuild.
 - Telegram: `bot.use(ownerOnly(OWNER_TELEGRAM_ID))` in `src/bot.ts`. Anyone else is dropped with no reply.
 - One process, one long-poll, one SQLite file (`aadi.db`). No `user_id` column on any table (see `docs/Aadi_Handoff.md`).
 - Two Google identities, both Vishnu’s: personal Gmail (`google-token.json`) and Epicode work (`google-token-work.json`). Hardcoded mailbox strings in `src/google/authorize.ts`. Pre-meeting code falls back to the work address (`SELF_FALLBACK` in `src/meetings.ts`).
-- System prompt `prompts/system.md` is written about Vishnu (Bangalore, Epicode GTM, GoSchedule.ai).
+- The prompts are written about Vishnu. Who he is stands in `prompts/core.md` (Bangalore, Epicode GTM, GoSchedule.ai).
 - GitHub `/build` owner/repo are constants in `src/config.ts`.
 - Hosting is one Android phone. Two Aadi processes break Telegram polling.
 - `isOwnerWhatsApp` in `src/security/owner_lock.ts` is unused. It is not a second channel.
@@ -98,7 +98,7 @@ Reading Gmail/Calendar is ungated beyond owner lock: the owner sees **all** of b
 
 1. Users table (Telegram id, timezone, tokens, prompt). Scope every query.
 2. Encrypted per-user token store — not `.env`. Self-service Google OAuth (item 2); calendar write scope only on that user’s work token.
-3. Per-user prompt; stop baking Vishnu’s biography into `prompts/system.md`.
+3. Per-user prompt; stop baking Vishnu’s biography into `prompts/core.md`.
 4. Host: one bot routing by Telegram id, or one bot per customer. Phone RAM already forbids a local LLM beside Aadi (`src/local_llm_guard.ts`).
 5. `/build`, deploy, `.env` names `CURSOR_API_KEY`, `GITHUB_TOKEN`, `BACKUP_PASSWORD`, and phone SSH stay Vishnu-admin-only.
 6. Per-user spend cap (today: global `web_search_count:*`, `llm_backend_flags`, `usage_log` with no user column).

@@ -201,7 +201,16 @@ const passed: string[] = [];
 const openai = await twoSteps("openai:test-model-a", { toolChoice: { name: "get_current_time" }, effort: "medium" });
 assert(requests.some((item) => item.path === "/openai/v1/responses"), "OpenAI goes to the Responses API, not Chat Completions");
 assert(openai.first.model === "gpt-test-strong" && openai.first.store === false, "the configured model id, stateless");
-assert(String(openai.first.instructions).includes("You are a test agent.") && String(openai.first.instructions).includes("Today is a test."), "system prompt as instructions");
+const openaiFirstInput = openai.first.input as Array<Record<string, unknown>>;
+assert(openaiFirstInput[0]?.role === "developer" && openaiFirstInput[0]?.content === "You are a test agent." && openai.first.instructions === undefined, "the instructions open the input, where they can be reused");
+assert(openaiFirstInput[1]?.role === "developer" && openaiFirstInput[1]?.content === "Today is a test.", "what changes from turn to turn comes after them, with the same authority");
+await completeWithModel(getModel("openai:test-model-a")!, params([
+  { role: "user", content: "Earlier question" },
+  { role: "assistant", textParts: ["Earlier answer"], toolCalls: [] },
+  { role: "user", content: "What time is it?", request: true },
+]));
+const openaiOrder = (requests.at(-1)!.body.input as Array<Record<string, unknown>>).map((item) => `${String(item.role)}: ${String(item.content)}`);
+assert(openaiOrder.join(" | ") === "developer: You are a test agent. | user: Earlier question | assistant: Earlier answer | developer: Today is a test. | user: What time is it?", `and after the earlier chat, directly before the request (${openaiOrder.join(" | ")})`);
 const openaiTools = openai.first.tools as Array<Record<string, unknown>>;
 assert(openaiTools[0]?.type === "function" && openaiTools[0]?.name === "get_current_time" && openaiTools[0]?.strict === false, "function tools, not strict");
 assert(JSON.stringify(openai.first.tool_choice) === JSON.stringify({ type: "function", name: "get_current_time" }), "a forced tool is sent as tool_choice");

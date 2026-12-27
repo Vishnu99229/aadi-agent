@@ -25,7 +25,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "list_documents",
   description:
-    "List recent stored uploads (id, filename, kind, uploaded_at), newest first. Use when an earlier document is not in the recent-upload context (rows live 7 days). Then call read_document with the id. Read-only.",
+    "List recent stored uploads (id, filename, kind, uploaded_at), newest first, for an earlier document that is not in the recent-upload context.",
   inputSchema: {
     type: "object",
     properties: {
