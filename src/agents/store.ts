@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { db } from "../db.js";
+import type { ToolStatus } from "../receipt.js";
 import type { JobBrief } from "./job_brief.js";
 import { NO_RULES, type TaskRules } from "./task_scope.js";
 import {
@@ -497,9 +498,31 @@ export function beginInlineTask(input: {
   return taskId;
 }
 
+/**
+ * How a call that can change something ended, as the dispatcher knew it then: the change was made,
+ * nothing was changed, it may have been, or it broke off part-way in Aadi's own records. The
+ * call's state and text can't tell: one that reports a failure in words still ends "completed".
+ */
+export interface InlineEnding {
+  status: ToolStatus;
+  change: "done" | "none" | "unknown" | "threw";
+}
+
+const CHANGES: ReadonlySet<unknown> = new Set<InlineEnding["change"]>(["done", "none", "unknown", "threw"]);
+
+/** That ending from a call's record, or undefined when it holds none: then nothing is known. */
+export function inlineEnding(row: Pick<TaskRecord, "result_json">): InlineEnding | undefined {
+  try {
+    const ended = (JSON.parse(row.result_json ?? "null") as { ended?: Partial<InlineEnding> } | null)?.ended;
+    return ended && typeof ended.status === "string" && CHANGES.has(ended.change) ? (ended as InlineEnding) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function endInlineTask(
   taskId: string,
-  outcome: { state: Extract<TaskState, "completed" | "failed" | "rejected">; preview: string; error?: TaskError },
+  outcome: { state: Extract<TaskState, "completed" | "failed" | "rejected">; preview: string; error?: TaskError; ended?: InlineEnding },
 ): void {
   const at = nowIso();
   db.prepare(
@@ -509,7 +532,7 @@ export function endInlineTask(
      WHERE task_id = ? AND state = 'working'`,
   ).run(
     outcome.state,
-    JSON.stringify({ text: outcome.preview }),
+    JSON.stringify({ text: outcome.preview, ...(outcome.ended ? { ended: outcome.ended } : {}) }),
     outcome.error ? JSON.stringify(outcome.error) : null,
     at,
     at,
@@ -987,11 +1010,13 @@ export function jobBrief(taskId: string): JobBrief | undefined {
 }
 
 /** The tool calls a task made, oldest first, as their own records hold them. */
-export function toolCallsOf(taskId: string): Array<{ tool: string; state: TaskState; preview: string }> {
+export function toolCallsOf(taskId: string): Array<{ tool: string; state: TaskState; preview: string; change?: InlineEnding["change"] }> {
   const rows = db
     .prepare(`SELECT * FROM agent_tasks WHERE parent_task_id = ? AND inline = 1 ORDER BY rowid`)
     .all(taskId) as TaskRecord[];
-  return rows.map((row) => ({ tool: row.capability, state: row.state, preview: parseTaskResult(row)?.text ?? "" }));
+  return rows.map((row) => ({
+    tool: row.capability, state: row.state, preview: parseTaskResult(row)?.text ?? "", change: inlineEnding(row)?.change,
+  }));
 }
 
 export function getCheckpoint<T = unknown>(taskId: string, name: string): T | undefined {

@@ -239,8 +239,10 @@ One message's jobs and Aadi's own turn share a record of the changes made for it
 - known not to have happened: nothing is held back.
 
 A run's own earlier calls keep the rules they had (`retry_of`, email recovery). For
-a job that goes on after a restart the record is read back from its calls' rows. A
-goal is also told what was already changed for the message outside its job.
+a job that goes on after a restart the record is read back from its calls' rows,
+which keep how each change ended as the dispatcher knew it. It is never worked out
+from a call's text or state, and a row without it counts as not known. A goal is
+also told what was already changed for the message outside its job.
 
 **References** (`src/agents/refs.ts`): `email:work:<id>`, `calendar:work:<id>@<date>`,
 `account:<name>`, `document:<id>`, `memory:<query>`, `draft:<id>`, `build:<id>`,

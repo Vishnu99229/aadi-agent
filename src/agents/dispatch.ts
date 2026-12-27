@@ -35,10 +35,11 @@ import {
   closeInlineWorkflow,
   endInlineTask,
   getTask,
+  inlineEnding,
   listWorkflowToolCalls,
   openInlineWorkflow,
-  parseTaskError,
   parseTaskResult,
+  type InlineEnding,
   type WorkflowOrigin,
 } from "./store.js";
 import { noteTaskChange } from "./task_changes.js";
@@ -234,14 +235,14 @@ function writesOnRecord(workflowId: string): JobWrites {
     } catch {
       // Kept cut short: which exact call it was isn't known, so it counts as unknown below.
     }
-    const content = parseTaskResult(row)?.text ?? "";
-    const status = legacyToolStatus(content);
+    // How it ended as it was recorded, never read from its text. With no such record, unknown.
+    const ended = inlineEnding(row);
+    if (ended?.change === "none") continue;
     const taskId = row.parent_task_id ?? undefined;
-    if (row.state === "completed" && !toolSucceeded(status) && status !== "uncertain") continue;
-    if (row.state === "completed" && toolSucceeded(status) && key !== undefined) {
-      writes.done.set(key, { tool, content, status, workflowId, taskId });
+    if (ended?.change === "done" && key !== undefined) {
+      writes.done.set(key, { tool, content: parseTaskResult(row)?.text ?? "", status: ended.status, workflowId, taskId });
     } else {
-      const threw = key !== undefined && row.state === "failed" && parseTaskError(row)?.uncertain !== true;
+      const threw = ended?.change === "threw" && key !== undefined;
       writes.unsettled.set(row.task_id, { tool, key: key ?? "", taskId, state: threw ? "threw" : "unknown" });
     }
   }
@@ -729,6 +730,7 @@ async function runCall(
         endInlineTask(taskId, {
           state: "failed",
           preview: STOPPED_BEFORE_START,
+          ended: { status: "refused", change: "none" },
           error: { code: "canceled", message: STOPPED_BEFORE_START, retryable: false },
         });
       } catch (failure) {
@@ -751,6 +753,8 @@ async function runCall(
   let crash: { error: unknown } | undefined;
   /** The handler of a tool that can change something was started. */
   let wrote = false;
+  /** How it ended, for its record. A handler that never started changed nothing. */
+  let change: InlineEnding["change"] = "none";
   const writes = (): JobWrites | undefined => (repeatable ? undefined : jobWritesFor(ctx));
   try {
     // The test seam stands in for the handler only: every check above still ran.
@@ -863,11 +867,16 @@ async function runCall(
     if (unknown) noteTaskChange(ctx.parentTaskId, false);
     const unsettled = writes()?.unsettled;
     const started = unsettled?.get(operationId);
-    if (started && (unknown || (outcome.isError && !outcome.emailRecovery))) {
+    const threw = outcome.isError === true && !outcome.emailRecovery;
+    if (started && (unknown || threw)) {
       started.state = unknown ? "unknown" : "threw";
     } else {
       unsettled?.delete(operationId);
     }
+    change = unknown ? "unknown" : ok ? "done" : threw ? "threw" : "none";
+  } else if (ok) {
+    // Only a test's stand-in answers without the handler: taken at its word.
+    change = "done";
   }
   // Which earlier calls this one resolved, from execution records only: never because the
   // same tool succeeded later. Email writes are resolved only by their own validated retry_of
@@ -927,6 +936,7 @@ async function runCall(
       endInlineTask(taskId, {
         state: outcome.isError ? "failed" : "completed",
         preview: readOnce ? "Read once, not kept." : outcome.content.slice(0, PREVIEW_CHARS),
+        ...(repeatable ? {} : { ended: { status: outcome.status, change } }),
         ...(outcome.isError
           ? {
               error: {
