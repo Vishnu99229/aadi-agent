@@ -529,7 +529,7 @@ async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
         forceTaskState(task.task_id, "failed", {
           error: {
             code: "dependency_failed",
-            message: `Not run: it depends on "${broken?.task_key ?? "a missing task"}", which ${broken?.state ?? "is missing"}.`,
+            message: `Not run: it needs the result of "${broken?.task_key ?? "a missing task"}", which ${broken ? `ended ${broken.state}` : "is missing"}.${broken && parseTaskError(broken) ? ` ${parseTaskError(broken)!.message}` : ""}`,
             retryable: false,
           },
         });

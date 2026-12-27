@@ -35,6 +35,7 @@ import {
   closeInlineWorkflow,
   endInlineTask,
   openInlineWorkflow,
+  toolCallsOf,
   type WorkflowOrigin,
 } from "./store.js";
 import { changesNothing, currentTaskRules, NO_CHANGES_MESSAGE, NO_RULES, withTaskRules } from "./task_scope.js";
@@ -177,8 +178,8 @@ export function takeWorkflowToolRuns(workflowId: string): WorkflowToolRun[] {
 
 /**
  * What a job's agents already did, or are doing right now, by the same key as the per-turn
- * guard: two agents of one job, or one that starts over after his answer, don't make the
- * identical change twice. In memory, for the jobs of this process.
+ * guard: two agents of one job, two jobs of one message, or one that starts over after his
+ * answer, don't make the identical change twice. In memory, for the jobs of this process.
  */
 interface JobWrites {
   done: Map<string, { content: string; status: ToolStatus }>;
@@ -188,15 +189,23 @@ const jobWrites = new Map<string, JobWrites>();
 
 function jobWritesFor(ctx: TurnContext): JobWrites | undefined {
   if (!ctx.workflowId || !ctx.parentTaskId) return undefined;
-  let writes = jobWrites.get(ctx.workflowId);
-  if (!writes) {
-    if (jobWrites.size >= MAX_TRACKED_WORKFLOWS) {
+  const from = ctx.grant?.source === "owner_chat" ? ctx.grant.confirmation : undefined;
+  // A second job Aadi starts for the same message, to recover a step, shares the first one's record.
+  const keys = [ctx.workflowId, ...(from ? [`message:${from.chatId}:${from.messageId}`] : [])];
+  const writes = keys.map((key) => jobWrites.get(key)).find(Boolean) ?? { done: new Map(), inflight: new Map() };
+  for (const key of keys) {
+    if (jobWrites.has(key)) continue;
+    if (jobWrites.size >= 2 * MAX_TRACKED_WORKFLOWS) {
       jobWrites.delete(jobWrites.keys().next().value!);
     }
-    writes = { done: new Map(), inflight: new Map() };
-    jobWrites.set(ctx.workflowId, writes);
+    jobWrites.set(key, writes);
   }
   return writes;
+}
+
+/** Whether every call a task made, by its own records, only read (a reaction doesn't count). */
+export function taskOnlyRead(taskId: string): boolean {
+  return toolCallsOf(taskId).every(({ tool }) => changesNothing(tool, toolOwnership(tool)?.effect ?? "external"));
 }
 
 const ALREADY_DONE_IN_JOB = "\n\nThis was already done in this job, so it was not done a second time.";

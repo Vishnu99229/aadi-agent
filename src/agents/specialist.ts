@@ -1,16 +1,16 @@
 import type { Api } from "grammy";
 import { readFile } from "node:fs/promises";
 import type { MetaTool } from "../agent.js";
-import type { LlmTool, ToolCall } from "../llm.js";
+import { LlmChainError, type LlmTool, type ToolCall } from "../llm.js";
 import { toolSucceeded } from "../receipt.js";
 import { tools as toolRegistry, type ToolTurn } from "../tools/index.js";
 import { authorize } from "./auth.js";
-import { dispatchTool, newTurnContext, recordDirectChange, type TurnContext } from "./dispatch.js";
+import { dispatchTool, newTurnContext, recordDirectChange, taskOnlyRead, type TurnContext } from "./dispatch.js";
 import type { AgentHandle, ExecutionEnv, ReconcileVerdict } from "./handle.js";
 import { validateSchema } from "./schema.js";
 import { goalLimits } from "./goal_policy.js";
 import { recordGoalRun, toolCallsOf } from "./store.js";
-import { getAgentModelSetting, isReasoningTier, resolveAgentModel } from "../models/agent_models.js";
+import { getAgentModelSetting, isReasoningTier, resolveAgentModel, type ResolvedAgentModel } from "../models/agent_models.js";
 import { getModel } from "../models/registry.js";
 import { recordAgentRun } from "../metrics.js";
 import { addMeasure, findingsInTask, formatTaskForAgent, measureTask } from "./context.js";
@@ -146,6 +146,22 @@ function changesBefore(taskId: string): string {
   return lines.length > 0 ? `Already done in this task before it paused. Go on from there and don't do it again:\n${lines.join("\n")}` : "";
 }
 
+/** Why an agent has no model to work with right now, or undefined when it has one. */
+function noModelReason(planned: ResolvedAgentModel): string | undefined {
+  if (planned.local || planned.models.length > 0) return undefined;
+  if (!planned.primarySet) return "no model is set for it";
+  return planned.skipped.map(({ key, reason }) => `${key}: ${reason}`).join("; ") || "none of its models can be used";
+}
+
+/** The agent could not work at all. Only its own step and those that need it end here (engine.ts). */
+function unavailable(agent: LocalSpecialist, reason: string): AgentTaskError {
+  return new AgentTaskError({
+    code: "agent_unavailable",
+    message: `The ${agent.definition.name} could not start, so nothing of this step was done. Reason: ${reason}.`,
+    retryable: false,
+  });
+}
+
 /**
  * The agent's own model loop on a goal Aadi wrote. It runs with the agent's prompt and all its
  * tools, and decides itself how to reach the goal. It works under the grant of the turn that
@@ -183,6 +199,11 @@ async function runGoal(
   // runAgent resolves again at call time so a paused provider is skipped.
   const planned = resolveAgentModel(agent.definition.id, { tier });
   const backend = planned.models[0]?.key ?? "none";
+  const noModel = noModelReason(planned);
+  if (noModel) {
+    console.log(`agent goal: task=${ctx.request.taskId} agent=${agent.definition.id} not started (${noModel})`);
+    throw unavailable(agent, noModel);
+  }
   const dialogue = ctx.checkpoint.get<GoalTurn[]>(DIALOGUE_CHECKPOINT) ?? [];
   const last = dialogue.at(-1);
   if (ctx.resume && last && last.answer === undefined) {
@@ -262,6 +283,14 @@ async function runGoal(
     slot.release();
   }
   report.context = contextMeasure;
+  if (failure instanceof LlmChainError && report.llmCalls === 0 && report.tools.length === 0) {
+    // Its models were refused on the very first call: the same as having none.
+    failure = unavailable(agent, failure.message.replace(/\.$/, ""));
+  } else if (failure instanceof Error && !(failure instanceof AgentTaskError) && !(failure instanceof TurnStopped) &&
+      taskOnlyRead(ctx.request.taskId)) {
+    // By its own records it only read, so there is nothing in doubt about what it changed.
+    failure = new AgentTaskError({ code: "failed", message: failure.message, retryable: false });
+  }
   ctx.onUsage({ llmCalls: report.llmCalls, costUsd: report.costUsd });
   const outcome: TaskState =
     failure === undefined

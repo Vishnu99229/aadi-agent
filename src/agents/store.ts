@@ -286,6 +286,8 @@ export interface NewTask {
   dependsOn?: string[];
   parentTaskId?: string;
   idempotencyKey?: string;
+  /** Whether an ended task under the same key may be run anew. Omitted: never. */
+  mayRunAgain?: (earlier: TaskRecord) => boolean;
   authRef?: string;
   durable?: boolean;
   depth?: number;
@@ -309,7 +311,8 @@ export interface CreatedWorkflow {
 /**
  * Writes a workflow, its tasks and their dependencies in one transaction, before
  * anything is dispatched. A task whose idempotency key was already used is not
- * created: the earlier task is returned in its place.
+ * created: the earlier task is returned in its place, unless the caller finds that one
+ * may be run again (mayRunAgain). The key then names the new task.
  */
 export function createWorkflow(input: {
   title: string;
@@ -352,7 +355,7 @@ export function createWorkflow(input: {
           .prepare(`SELECT task_id FROM agent_idempotency WHERE idem_key = ?`)
           .get(task.idempotencyKey) as { task_id: string } | undefined;
         const earlierTask = earlier ? getTask(earlier.task_id) : undefined;
-        if (earlierTask) {
+        if (earlierTask && !(isTerminal(earlierTask.state) && task.mayRunAgain?.(earlierTask))) {
           idByKey.set(task.key, earlierTask.task_id);
           reused.set(task.key, earlierTask);
           continue;
@@ -391,7 +394,8 @@ export function createWorkflow(input: {
       );
       if (task.idempotencyKey) {
         db.prepare(
-          `INSERT INTO agent_idempotency (idem_key, task_id, created_at) VALUES (?, ?, ?)`,
+          `INSERT INTO agent_idempotency (idem_key, task_id, created_at) VALUES (?, ?, ?)
+           ON CONFLICT(idem_key) DO UPDATE SET task_id = excluded.task_id, created_at = excluded.created_at`,
         ).run(task.idempotencyKey, taskId, at);
       }
       db.prepare(

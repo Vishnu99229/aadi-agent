@@ -136,6 +136,8 @@ export interface TaskError {
     | "incomplete"
     | "depth_exceeded"
     | "dependency_failed"
+    /** None of the agent's models could be used, so nothing of it ran. */
+    | "agent_unavailable"
     | "transient"
     | "uncertain_outcome"
     | "interrupted"
