@@ -39,6 +39,7 @@ import {
   listWorkflowToolCalls,
   openInlineWorkflow,
   parseTaskResult,
+  resolvedExecutions,
   type InlineEnding,
   type WorkflowOrigin,
 } from "./store.js";
@@ -225,7 +226,9 @@ function noWrites(): JobWrites {
 /** The writes of a job this process has no memory of, from the records of its calls. */
 function writesOnRecord(workflowId: string): JobWrites {
   const writes = noWrites();
-  for (const row of listWorkflowToolCalls(workflowId)) {
+  const rows = listWorkflowToolCalls(workflowId);
+  const resolved = resolvedExecutions(rows);
+  for (const row of rows) {
     const tool = row.capability;
     const effect = toolOwnership(tool)?.effect ?? "external";
     if (changesNothing(tool, effect)) continue;
@@ -237,13 +240,14 @@ function writesOnRecord(workflowId: string): JobWrites {
     }
     // How it ended as it was recorded, never read from its text. With no such record, unknown.
     const ended = inlineEnding(row);
-    if (ended?.change === "none") continue;
+    const executionId = ended?.execution ?? row.task_id;
+    if (ended?.change === "none" || resolved.has(executionId)) continue;
     const taskId = row.parent_task_id ?? undefined;
     if (ended?.change === "done" && key !== undefined) {
       writes.done.set(key, { tool, content: parseTaskResult(row)?.text ?? "", status: ended.status, workflowId, taskId });
     } else {
       const threw = ended?.change === "threw" && key !== undefined;
-      writes.unsettled.set(row.task_id, { tool, key: key ?? "", taskId, state: threw ? "threw" : "unknown" });
+      writes.unsettled.set(executionId, { tool, key: key ?? "", taskId, state: threw ? "threw" : "unknown" });
     }
   }
   return writes;
@@ -936,7 +940,7 @@ async function runCall(
       endInlineTask(taskId, {
         state: outcome.isError ? "failed" : "completed",
         preview: readOnce ? "Read once, not kept." : outcome.content.slice(0, PREVIEW_CHARS),
-        ...(repeatable ? {} : { ended: { status: outcome.status, change } }),
+        ...(repeatable ? {} : { ended: { status: outcome.status, change, execution: operationId, ...(resolves.length > 0 ? { resolves } : {}) } }),
         ...(outcome.isError
           ? {
               error: {

@@ -506,6 +506,10 @@ export function beginInlineTask(input: {
 export interface InlineEnding {
   status: ToolStatus;
   change: "done" | "none" | "unknown" | "threw";
+  /** The call's execution id, and those of the earlier calls it resolved: a validated retry of
+   *  them went through, so they leave nothing open. */
+  execution?: string;
+  resolves?: string[];
 }
 
 const CHANGES: ReadonlySet<unknown> = new Set<InlineEnding["change"]>(["done", "none", "unknown", "threw"]);
@@ -518,6 +522,14 @@ export function inlineEnding(row: Pick<TaskRecord, "result_json">): InlineEnding
   } catch {
     return undefined;
   }
+}
+
+/** The calls among these that a later one resolved, by execution id. */
+export function resolvedExecutions(rows: ReadonlyArray<Pick<TaskRecord, "result_json">>): Set<string> {
+  return new Set(rows.flatMap((row) => {
+    const resolves = inlineEnding(row)?.resolves;
+    return Array.isArray(resolves) ? resolves : [];
+  }));
 }
 
 export function endInlineTask(
@@ -1010,13 +1022,20 @@ export function jobBrief(taskId: string): JobBrief | undefined {
 }
 
 /** The tool calls a task made, oldest first, as their own records hold them. */
-export function toolCallsOf(taskId: string): Array<{ tool: string; state: TaskState; preview: string; change?: InlineEnding["change"] }> {
+export function toolCallsOf(taskId: string): Array<{
+  tool: string; state: TaskState; preview: string; change?: InlineEnding["change"]; resolved: boolean;
+}> {
   const rows = db
     .prepare(`SELECT * FROM agent_tasks WHERE parent_task_id = ? AND inline = 1 ORDER BY rowid`)
     .all(taskId) as TaskRecord[];
-  return rows.map((row) => ({
-    tool: row.capability, state: row.state, preview: parseTaskResult(row)?.text ?? "", change: inlineEnding(row)?.change,
-  }));
+  const resolved = resolvedExecutions(rows);
+  return rows.map((row) => {
+    const ended = inlineEnding(row);
+    return {
+      tool: row.capability, state: row.state, preview: parseTaskResult(row)?.text ?? "", change: ended?.change,
+      resolved: ended?.execution !== undefined && resolved.has(ended.execution),
+    };
+  });
 }
 
 export function getCheckpoint<T = unknown>(taskId: string, name: string): T | undefined {

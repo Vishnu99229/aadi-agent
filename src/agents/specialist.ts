@@ -147,7 +147,8 @@ function currentState(chatId: number): string {
 /** What this task already changed before it paused: it starts over with his answer, not with a
  *  blank record. The identical call is not repeated either way (dispatch.ts jobWrites). */
 function changesBefore(taskId: string): string {
-  const calls = toolCallsOf(taskId).filter((call) => !onlyReads(call.tool));
+  // One that a later call of it resolved is told by that call.
+  const calls = toolCallsOf(taskId).filter((call) => !onlyReads(call.tool) && !call.resolved);
   const list = (which: (change: (typeof calls)[number]["change"]) => boolean): string => calls
     .filter((call) => which(call.change))
     .map((call) => `- ${call.tool}: ${call.preview || "no result on record"}`)
