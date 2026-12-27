@@ -4,6 +4,7 @@ import type { DependencyResult } from "./handle.js";
 import type { JobBrief } from "./job_brief.js";
 import { type AgentMessage } from "./protocol.js";
 import { describeRef, extractRefs } from "./refs.js";
+import type { Mailbox } from "./registry.js";
 
 /**
  * What a specialist is given to work with: its goal, why Aadi hands it over and what Vishnu
@@ -51,13 +52,13 @@ function rawDependencyText(deps: Record<string, DependencyResult>): string {
 }
 
 /** What an earlier step found, as the next agent's task holds it. */
-function stepFindings(dep: NonNullable<AgentMessage["dependencyResults"]>[number], allowedTools: ReadonlySet<string>): string {
+function stepFindings(dep: NonNullable<AgentMessage["dependencyResults"]>[number], allowedTools: ReadonlySet<string>, mailbox?: Mailbox): string {
   return [
     dep.missing ? `Not finished: ${dep.missing}` : "",
     dep.summary ?? "",
     dep.data ? `data: ${JSON.stringify(dep.data)}` : "",
     dep.confidence !== undefined ? `confidence: ${dep.confidence}` : "",
-    dep.refs && dep.refs.length > 0 ? `refs: ${dep.refs.map((ref) => describeRef(ref, allowedTools)).join("; ")}` : "",
+    dep.refs && dep.refs.length > 0 ? `refs: ${dep.refs.map((ref) => describeRef(ref, allowedTools, mailbox)).join("; ")}` : "",
     dep.suggestedNextSteps && dep.suggestedNextSteps.length > 0 ? `suggested next: ${dep.suggestedNextSteps.join(", ")}` : "",
   ]
     .filter(Boolean)
@@ -66,9 +67,9 @@ function stepFindings(dep: NonNullable<AgentMessage["dependencyResults"]>[number
 
 /** The parts of that task that may be shown as pages when it is too long for the agent's model
  *  (context_window.ts), in the order they stand in it, each with the id it is read on by. */
-export function findingsInTask(message: AgentMessage, allowedTools: ReadonlySet<string>): Array<{ ref: string; text: string }> {
+export function findingsInTask(message: AgentMessage, allowedTools: ReadonlySet<string>, mailbox?: Mailbox): Array<{ ref: string; text: string }> {
   return (message.dependencyResults ?? [])
-    .map((dep, index) => ({ ref: `step${index + 1}`, text: stepFindings(dep, allowedTools) }))
+    .map((dep, index) => ({ ref: `step${index + 1}`, text: stepFindings(dep, allowedTools, mailbox) }))
     .filter(({ text }) => text !== "");
 }
 
@@ -86,6 +87,8 @@ export function formatTaskForAgent(
     asked?: string;
     /** What this task already did before it paused. */
     before?: string;
+    /** The only mailbox the agent may read. */
+    mailbox?: Mailbox;
   } = {},
 ): string {
   const { brief } = extras;
@@ -103,7 +106,7 @@ export function formatTaskForAgent(
     lines.push(`Constraints: ${JSON.stringify(message.constraints)}`);
   }
   if (message.refs && message.refs.length > 0) {
-    lines.push("References (pointers, not content):", ...message.refs.map((ref) => `- ${describeRef(ref, allowedTools)}`));
+    lines.push("References (pointers, not content):", ...message.refs.map((ref) => `- ${describeRef(ref, allowedTools, extras.mailbox)}`));
   }
   if (message.expectedOutput) {
     lines.push(`Expected output: ${message.expectedOutput}`);
@@ -122,7 +125,7 @@ export function formatTaskForAgent(
       );
     }
     for (const dep of message.dependencyResults) {
-      lines.push(`<step name="${dep.key}" agent="${dep.agentId}" status="${dep.status}">\n${stepFindings(dep, allowedTools)}\n</step>`);
+      lines.push(`<step name="${dep.key}" agent="${dep.agentId}" status="${dep.status}">\n${stepFindings(dep, allowedTools, extras.mailbox)}\n</step>`);
     }
   }
   if (extras.before) {

@@ -55,7 +55,8 @@ export const CACHE_POLICIES: Record<string, CachePolicy> = {
   read_drive_file: { ttlSeconds: 10 * 60, freshness: "drive" },
   // A stored document doesn't change under its id.
   read_document: { ttlSeconds: 24 * 60 * 60, freshness: "static" },
-  read_email: { ttlSeconds: 10 * 60, freshness: "static" },
+  // An email doesn't change under its id; its thread grows.
+  read_email: { ttlSeconds: 10 * 60, freshness: "static", cacheableInput: (input) => input.whole_thread !== true },
   search_emails: { ttlSeconds: 60, freshness: "gmail", cacheableInput: addressOnlyQuery },
   account_status: { ttlSeconds: 5 * 60, freshness: "account" },
   list_accounts: { ttlSeconds: 5 * 60, freshness: "account" },

@@ -54,6 +54,7 @@ import { specialistFor } from "./agents/index.js";
 import { onlyReads, toolOwnership } from "./agents/registry.js";
 import { conversationWindow, LOCAL_WINDOW_CHARS, MEMORY_SEARCH_FAILED, type SharedContext } from "./agents/job_brief.js";
 import { currentTaskRules, NO_CHANGES_MESSAGE } from "./agents/task_scope.js";
+import { inMailbox, parseRef } from "./agents/refs.js";
 import { AgentTaskError } from "./agents/types.js";
 import type { ReactionSession } from "./contextual_react.js";
 import { legacyToolStatus, toolSucceeded, type ToolReceipt, type ToolStatus } from "./receipt.js";
@@ -972,7 +973,11 @@ async function runAgentLoop(
       ? local ? shared.newest() : shared.history
       : conversationWindow(options.guardText ?? userText, undefined, local ? LOCAL_WINDOW_CHARS : undefined);
     history = { summary: compressed.summary, messages: compressed.messages, records: compressed.records };
-    historyRefs = compressed.refs;
+    // An agent held to one mailbox isn't pointed at mail in the other.
+    historyRefs = compressed.refs.filter((ref) => {
+      const parsed = parseRef(ref);
+      return !parsed || inMailbox(parsed, specialist.definition.mailbox);
+    });
     if (report) {
       report.context = compressed.measure;
     }

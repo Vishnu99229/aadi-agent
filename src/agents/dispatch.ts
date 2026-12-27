@@ -29,7 +29,7 @@ import { assertTestSeam } from "../test_seam.js";
 import { tools as toolRegistry, type ToolTurn } from "../tools/index.js";
 import { readsOnce } from "../documents.js";
 import { authorize, type AuthGrant } from "./auth.js";
-import { toolOwnership } from "./registry.js";
+import { mailboxLimit, toolOwnership, type Mailbox } from "./registry.js";
 import {
   beginInlineTask,
   closeInlineWorkflow,
@@ -382,6 +382,27 @@ export function closeTurnContext(ctx: TurnContext): void {
   }
 }
 
+/** Whether a tool can reach either of his mailboxes or calendars, by its own arguments. */
+function takesMailbox(tool: string): boolean {
+  const properties = toolRegistry[tool]?.definition.inputSchema.properties as Record<string, { enum?: unknown }> | undefined;
+  const accounts = properties?.account?.enum;
+  return Array.isArray(accounts) && accounts.includes("personal") && accounts.includes("work");
+}
+
+/**
+ * A call as an agent held to one mailbox may make it: that mailbox is set here, whatever the
+ * model gave, so a search, an email or thread opened by id, a batch and the next page of an
+ * earlier search all stay in it. One that names the other mailbox is refused.
+ */
+function withinMailbox(mailbox: Mailbox | undefined, tool: string, input: unknown): { input: unknown } | { refused: string } {
+  if (!mailbox || !takesMailbox(tool)) return { input };
+  const asked = isRecord(input) ? input.account : undefined;
+  if (typeof asked === "string" && asked.trim() && asked.trim().toLowerCase() !== mailbox) {
+    return { refused: `Not done: you may only read the ${mailbox} mailbox. Work from that, and name what would need the other one.` };
+  }
+  return { input: { ...(isRecord(input) ? input : {}), account: mailbox } };
+}
+
 /** The answer to a call made after he pressed Stop. */
 export const STOPPED_BEFORE_START = "Not run: Vishnu pressed Stop before this started, so nothing was done.";
 
@@ -398,9 +419,11 @@ export async function dispatchTool(
   // `fresh` / `retry_of` are dispatcher-only; the tool never sees them.
   const fresh = isRecord(call.input) && call.input.fresh === true;
   const retryOf = retryOfFromInput(call.input);
-  const input = isRecord(call.input) && ("fresh" in call.input || "retry_of" in call.input)
+  const given = isRecord(call.input) && ("fresh" in call.input || "retry_of" in call.input)
     ? withoutDispatchControls(call.input)
     : call.input;
+  const held = withinMailbox(mailboxLimit(ctx.actor), call.name, given);
+  const input = "input" in held ? held.input : given;
   const key = stableKey(call.name, input);
   const beginExecution = (): string => {
     // Provider ids (e.g. Gemini call-0) are not execution keys; allocate turn-wide.
@@ -433,6 +456,11 @@ export async function dispatchTool(
   const ownership = toolOwnership(call.name);
   if (!tool || !ownership) {
     return { content: `Unknown tool: ${call.name}`, status: "refused", isError: true };
+  }
+  if ("refused" in held) {
+    ctx.refused += 1;
+    console.log(`agent dispatch: refused agent=${ctx.actor} capability=${call.name} reason=mailbox`);
+    return deny(held.refused, "not_authorized");
   }
   // He asked for no changes: on this turn, or for the job this call is made in, wherever inside
   // it that is (its agent's loop, a fixed capability's step, or work one of its tools started).

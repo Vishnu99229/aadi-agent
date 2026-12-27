@@ -22,7 +22,7 @@ import { presentedItemsContext } from "../referents.js";
 import { leadCallsContext } from "../voice_calls.js";
 import { taskMessage } from "./protocol.js";
 import { parseRef } from "./refs.js";
-import { findCapability, onlyReads } from "./registry.js";
+import { findCapability, onlyReads, type Mailbox } from "./registry.js";
 import { currentTaskRules } from "./task_scope.js";
 import { acquire } from "../governor.js";
 import { TurnStopped } from "../turn_stop.js";
@@ -104,8 +104,10 @@ export interface SpecialistDefinition {
   promptFile: string;
   /** Tools this agent owns. No other agent may own them. */
   tools: readonly OwnedTool[];
-  /** Tools owned by Aadi that this agent may also call. */
+  /** Tools owned by Aadi or another agent that this agent may also call. */
   sharedTools?: readonly string[];
+  /** The only mailbox it may read. The dispatcher holds every call it makes to it. */
+  mailbox?: Mailbox;
   capabilities: readonly LocalCapability[];
   /** An agent with no model tools of its own has no goal loop. */
   noGoal?: boolean;
@@ -227,7 +229,9 @@ async function runGoal(
     : undefined;
   const usable = noChanges ? agent.toolNames().filter(onlyReads) : agent.toolNames();
   const allowed = new Set(usable);
+  const { mailbox } = agent.definition;
   const text = formatTaskForAgent(message, allowed, {
+    mailbox,
     brief: ctx.brief,
     asked,
     before: resumed ? changesBefore(ctx.request.taskId) : "",
@@ -273,7 +277,7 @@ async function runGoal(
         depth: ctx.request.depth,
         signal: ctx.signal,
         shared,
-        findings: findingsInTask(message, allowed),
+        findings: findingsInTask(message, allowed, mailbox),
       },
       metaTools: [requestInputTool, reportResultTool(reported)],
     });

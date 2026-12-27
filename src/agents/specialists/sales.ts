@@ -2,7 +2,8 @@ import type { SpecialistDefinition } from "../specialist.js";
 
 /**
  * The Sales Agent: the Epicode deal records. It decides which accounts need
- * attention. It never sends email: follow-ups go to the Email Agent.
+ * attention, and can read the work mail behind them. It never drafts or sends email:
+ * follow-ups go to the Email Agent.
  */
 export const salesAgent: SpecialistDefinition = {
   id: "sales",
@@ -26,7 +27,11 @@ export const salesAgent: SpecialistDefinition = {
     { name: "add_sales_fact", effect: "write", retry: "never" },
     { name: "remove_sales_fact", effect: "write", retry: "never" },
   ],
+  // Epicode's deals are in the work mailbox; his personal mail is not this agent's to read.
+  mailbox: "work",
   sharedTools: [
+    "search_emails",
+    "read_email",
     "get_current_time",
     "react_to_message",
     "resolve_contact",

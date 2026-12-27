@@ -1,7 +1,10 @@
 import type { gmail_v1 } from "googleapis";
 import type { LlmTool } from "../llm.js";
-import { parseGoogleAccountFilter } from "../google/auth.js";
-import { gmailClient, gmailDraftIds, resolveGmailMessage } from "../google/mail.js";
+import { parseGoogleAccountFilter, type LoadedGoogleAccount } from "../google/auth.js";
+import { gmailClient, gmailDraftIds, GmailMessageNotFoundError, resolveGmailMessage } from "../google/mail.js";
+import { collectAttachmentParts } from "../gmail_attachments.js";
+import { noteIncompleteRead } from "../receipt.js";
+import { checkStopped } from "../turn_stop.js";
 import { gmailDraftApproval } from "../approval_state.js";
 import type { ToolTurn } from "./index.js";
 import { headerPeople, noteShownPeople } from "../conversation_people.js";
@@ -11,13 +14,22 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "read_email",
   description:
-    "Read one Gmail message by id from search_emails. Returns headers and a cleaned body (quoted replies stripped). One-time and sign-in codes come back as [redacted]: he reads those in Gmail himself.",
+    "Open Gmail messages by id from search_emails: one, several at once, or whole threads. Returns headers, a cleaned body (quoted replies stripped) and the names of attachments, which are not read. When you already know which emails you need, open them in one call. For where a conversation or deal stands, open its whole thread: what decides it is often in an older message. One-time and sign-in codes come back as [redacted]: he reads those in Gmail himself.",
   inputSchema: {
     type: "object",
     properties: {
       id: {
         type: "string",
         description: "The Gmail message ID returned by search_emails.",
+      },
+      ids: {
+        type: "array",
+        items: { type: "string" },
+        description: "Several message IDs, to open together. Use it instead of id, for as many as you need.",
+      },
+      whole_thread: {
+        type: "boolean",
+        description: "True to open every message of each email's thread, oldest first, with older messages and his own replies.",
       },
       account: {
         type: "string",
@@ -26,7 +38,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
           "Optional mailbox. Omit to try connected accounts until the ID is found.",
       },
     },
-    required: ["id"],
+    required: [],
   },
 };
 
@@ -128,21 +140,34 @@ function removeQuotedReplies(text: string): string {
     .trim();
 }
 
-export async function handler(input: unknown, turn?: ToolTurn): Promise<string> {
-  const values = input as { id?: unknown; account?: unknown };
-  if (typeof values.id !== "string" || !values.id.trim()) {
-    throw new Error("id must be a non-empty Gmail message ID.");
-  }
+/** One email as both forms of the result hold it. */
+interface OpenedEmail {
+  account: LoadedGoogleAccount;
+  id: string;
+  threadId: string;
+  sent: boolean;
+  trashed: boolean;
+  /** Set for a Gmail draft: its draft id, when it could be matched, and its approval. */
+  draft?: { id?: string; approval: string };
+  from: string;
+  to: string;
+  cc: string;
+  subject: string;
+  date: string;
+  attachments: string[];
+  body: string;
+}
 
-  const { account, message } = await resolveGmailMessage(
-    values.id.trim(),
-    parseGoogleAccountFilter(values.account),
-  );
+/** Reads what a message holds, with its quoted replies and one-time codes taken out. */
+async function openMessage(
+  account: LoadedGoogleAccount,
+  message: gmail_v1.Schema$Message,
+  turn: ToolTurn | undefined,
+): Promise<OpenedEmail> {
   const payload = message.payload;
   if (!payload) {
     throw new Error("The email did not contain a readable MIME payload.");
   }
-
   const plainParts = collectParts(payload, "text/plain");
   const htmlParts = collectParts(payload, "text/html");
   const rawBody =
@@ -151,33 +176,140 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
       : htmlToText(htmlParts.join("\n"));
   const headers = payload.headers;
   const subject = header(headers, "Subject");
-  // One-time codes never leave this tool.
-  const body = redactEmailCodes(removeQuotedReplies(rawBody), subject);
   const cc = header(headers, "Cc");
-  const record = { account: account.id, id: message.id ?? values.id.trim(), sent: message.labelIds?.includes("SENT") === true };
+  const id = message.id ?? "";
   // The people on it (headers only, never the body) are who a name can mean next.
-  const source = message.labelIds?.includes("DRAFT") ? "draft" : "email";
-  noteShownPeople(turn, headerPeople(header(headers, "From"), header(headers, "To"), cc), source, record.id);
+  const isDraft = message.labelIds?.includes("DRAFT") === true;
+  noteShownPeople(turn, headerPeople(header(headers, "From"), header(headers, "To"), cc), isDraft ? "draft" : "email", id);
   // A Gmail draft is not an approval card: it carries its draft id and its approval from
   // Aadi's records, matched by that id in this mailbox (one draft-list call, drafts only).
-  const draftId = source === "draft"
-    ? (await gmailDraftIds(gmailClient(account), [record.id]))?.get(record.id)
-    : undefined;
+  const draftId = isDraft ? (await gmailDraftIds(gmailClient(account), [id]))?.get(id) : undefined;
+  return {
+    account,
+    id,
+    threadId: message.threadId ?? "",
+    sent: message.labelIds?.includes("SENT") === true,
+    trashed: message.labelIds?.includes("TRASH") === true,
+    ...(isDraft ? { draft: { ...(draftId ? { id: draftId } : {}), approval: gmailDraftApproval(draftId, account.id) } } : {}),
+    from: header(headers, "From"),
+    to: header(headers, "To"),
+    cc,
+    // One-time codes never leave this tool.
+    subject: redactEmailCodes(subject),
+    date: header(headers, "Date"),
+    attachments: collectAttachmentParts(payload).map((item) => item.filename),
+    body: redactEmailCodes(removeQuotedReplies(rawBody), subject) || "(No plain-text body found.)",
+  };
+}
 
+function asText(email: OpenedEmail): string {
   return [
-    `Account: ${account.label}`,
-    `Tag: ${account.tag}`,
-    `Message record: ${JSON.stringify(record)}`,
-    ...(message.threadId ? [`Thread ID: ${message.threadId}`] : []),
-    ...(source === "draft"
-      ? [...(draftId ? [`Gmail draft ID: ${draftId}`] : []), `Approval: ${gmailDraftApproval(draftId, account.id)}`]
+    `Account: ${email.account.label}`,
+    `Tag: ${email.account.tag}`,
+    `Message record: ${JSON.stringify({ account: email.account.id, id: email.id, sent: email.sent })}`,
+    ...(email.threadId ? [`Thread ID: ${email.threadId}`] : []),
+    ...(email.draft
+      ? [...(email.draft.id ? [`Gmail draft ID: ${email.draft.id}`] : []), `Approval: ${email.draft.approval}`]
       : []),
-    `From: ${header(headers, "From")}`,
-    `To: ${header(headers, "To")}`,
-    ...(cc ? [`Cc: ${cc}`] : []),
-    `Subject: ${redactEmailCodes(subject)}`,
-    `Date: ${header(headers, "Date")}`,
+    `From: ${email.from}`,
+    `To: ${email.to}`,
+    ...(email.cc ? [`Cc: ${email.cc}`] : []),
+    `Subject: ${email.subject}`,
+    `Date: ${email.date}`,
+    ...(email.attachments.length > 0 ? [`Attachments, not read: ${email.attachments.join(", ")}`] : []),
     "",
-    body || "(No plain-text body found.)",
+    email.body,
   ].join("\n");
+}
+
+/** The same email as a record: the mailbox before the id, as search_emails gives them (refs.ts). */
+function asRecord(email: OpenedEmail): Record<string, unknown> {
+  return {
+    account: email.account.id,
+    id: email.id,
+    thread_id: email.threadId,
+    ...(email.sent ? { sent: true } : {}),
+    ...(email.trashed ? { in_trash: true } : {}),
+    ...(email.draft ? { draft: true, ...(email.draft.id ? { draft_id: email.draft.id } : {}), approval: email.draft.approval } : {}),
+    from: email.from,
+    to: email.to,
+    ...(email.cc ? { cc: email.cc } : {}),
+    subject: email.subject,
+    date: email.date,
+    ...(email.attachments.length > 0 ? { attachments_not_read: email.attachments } : {}),
+    body: email.body,
+  };
+}
+
+/** Emails or threads fetched at once. */
+const OPENED_AT_ONCE = 8;
+
+/** Several emails, or whole threads, in one result. One that can't be opened is named with why. */
+async function openSeveral(
+  ids: readonly string[],
+  wholeThread: boolean,
+  filter: ReturnType<typeof parseGoogleAccountFilter>,
+  turn: ToolTurn | undefined,
+): Promise<string> {
+  const notRead: Array<{ id: string; reason: string }> = [];
+  const threads = new Map<string, Promise<gmail_v1.Schema$Message[]>>();
+  const open = async (id: string): Promise<Array<{ account: LoadedGoogleAccount; message: gmail_v1.Schema$Message }>> => {
+    const { account, message } = await resolveGmailMessage(id, filter, wholeThread ? "metadata" : "full", wholeThread ? ["Subject"] : undefined);
+    if (!wholeThread || !message.threadId) return [{ account, message }];
+    const key = `${account.id} ${message.threadId}`;
+    // Two ids of one thread open it once.
+    if (threads.has(key)) return [];
+    const reading = gmailClient(account).users.threads
+      .get({ userId: "me", id: message.threadId, format: "full" })
+      .then(({ data }) => data.messages ?? []);
+    threads.set(key, reading);
+    return (await reading).map((item) => ({ account, message: item }));
+  };
+  const emails: OpenedEmail[] = [];
+  const seen = new Set<string>();
+  for (let from = 0; from < ids.length; from += OPENED_AT_ONCE) {
+    checkStopped();
+    const opened = await Promise.all(ids.slice(from, from + OPENED_AT_ONCE).map(async (id) => {
+      try {
+        const found = await open(id);
+        return await Promise.all(found.map(({ account, message }) => openMessage(account, message, turn)));
+      } catch (error) {
+        const missing = error instanceof GmailMessageNotFoundError;
+        // Another call may reach it, so a result without it isn't kept.
+        if (!missing) noteIncompleteRead();
+        notRead.push({ id, reason: missing ? "no such message in the mailbox searched" : error instanceof Error ? error.message : "it could not be read" });
+        return [];
+      }
+    }));
+    for (const email of opened.flat()) {
+      const key = `${email.account.id} ${email.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      emails.push(email);
+    }
+  }
+  if (emails.length === 0) {
+    throw new Error(`None of these emails could be opened: ${notRead.map(({ id, reason }) => `${id} (${reason})`).join("; ")}.`);
+  }
+  return JSON.stringify({
+    ...(wholeThread ? { threads: "Whole threads, each oldest first." } : {}),
+    emails: emails.map(asRecord),
+    ...(notRead.length > 0 ? { not_read: notRead } : {}),
+  });
+}
+
+export async function handler(input: unknown, turn?: ToolTurn): Promise<string> {
+  const values = input as { id?: unknown; ids?: unknown; whole_thread?: unknown; account?: unknown };
+  const ids = [...new Set([values.id, ...(Array.isArray(values.ids) ? values.ids : [])]
+    .filter((id): id is string => typeof id === "string" && id.trim() !== "")
+    .map((id) => id.trim()))];
+  if (ids.length === 0) {
+    throw new Error("Give the Gmail message ID in id, or several in ids.");
+  }
+  const filter = parseGoogleAccountFilter(values.account);
+  if (ids.length > 1 || values.whole_thread === true) {
+    return openSeveral(ids, values.whole_thread === true, filter, turn);
+  }
+  const { account, message } = await resolveGmailMessage(ids[0]!, filter);
+  return asText(await openMessage(account, { ...message, id: message.id ?? ids[0]! }, turn));
 }
