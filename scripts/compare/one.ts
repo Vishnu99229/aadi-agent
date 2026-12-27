@@ -1,14 +1,17 @@
 /**
  * One run of the model comparison. run.ts starts it in a process of its own, on a copy of the
- * data folder that is thrown away afterwards. It can look things up and nothing else:
+ * data folder that is thrown away afterwards. Every model finds the same surroundings, and can
+ * look things up in them and nothing else:
  *
+ * - its clock starts at the end of the evidence's period, and it reaches nothing but the models;
+ * - Google's answers come from the evidence (replay.ts), and what isn't in there is refused;
  * - a tool that isn't declared a read is recorded with its arguments and not run;
- * - Google takes only requests that read, and Gmail shows nothing from after the period;
  * - the keys for Telegram, calls, CRM and code builds are not in its environment (run.ts).
  */
 import { readFileSync, writeFileSync } from "node:fs";
-import { google } from "googleapis";
 import type { Role } from "./candidates.ts";
+import { aboutEvidence, fingerprint } from "./evidence.ts";
+import { keepMeanings, reachOnlyModels, setClock, setDatabaseClock } from "./isolation.ts";
 
 export interface Scenario {
   id: string;
@@ -26,11 +29,13 @@ export interface OneRun {
   role: Role;
   model: string;
   scenario: Scenario;
-  /** The research period's last moment, ISO 8601. */
-  until: string;
+  /** The captured evidence, and the folder where the runs share their lookups by meaning. */
+  evidence: string;
+  meanings: string;
 }
 
 export interface Usage {
+  /** When it really was: some prices depend on the hour. */
   timestamp: string;
   /** The model's id, without its provider. */
   model: string;
@@ -41,6 +46,8 @@ export interface Usage {
 }
 
 export interface OneResult {
+  /** The fingerprints of what it was given: the evidence, and Aadi's database before the run. */
+  given?: { evidence: string; database: string };
   reply: string;
   cards: string[];
   /** Aadi's own calls in order, handing work over and opening a job among them. */
@@ -48,7 +55,9 @@ export interface OneResult {
   /** Work handed to an agent, with the briefing it got. */
   jobs: Array<{ agent: string; goal: unknown; brief: unknown }>;
   /** Every lookup and change asked for, by Aadi and by the agents it used. */
-  tools: Array<{ tool: string; input: unknown; run: boolean }>;
+  tools: Array<{ tool: string; input: unknown; how: "run" | "refused" | "recorded" }>;
+  /** What the evidence had no answer for, as the model was told. */
+  unanswered: string[];
   ms: number;
   firstMs?: number;
   usage: Usage[];
@@ -56,10 +65,20 @@ export interface OneResult {
 }
 
 const [jobPath, resultPath] = process.argv.slice(2) as [string, string];
-const { role, model, scenario, until } = JSON.parse(readFileSync(jobPath, "utf8")) as OneRun;
+const { role, model, scenario, evidence, meanings } = JSON.parse(readFileSync(jobPath, "utf8")) as OneRun;
+const { until, accounts } = aboutEvidence(evidence);
+const given = { evidence: await fingerprint(evidence), database: await fingerprint(process.env.AADI_DB_PATH!) };
+
+// ---- The clock and the network, before any of Aadi is loaded.
+
+const clock = setClock(Date.parse(until));
+reachOnlyModels();
+const missedMeanings = keepMeanings(meanings);
 
 const { config } = await import("../../src/config.ts");
+const { google } = await import("googleapis");
 const { GOOGLE_API_TIMEOUT_MS } = await import("../../src/google/auth.ts");
+const { toolOutcome } = await import("../../src/receipt.ts");
 const { tools } = await import("../../src/tools/index.ts");
 const { runOwnerTurn } = await import("../../src/agents/orchestrator.ts");
 const { onlyReads } = await import("../../src/agents/registry.ts");
@@ -68,55 +87,49 @@ const { issueGrant } = await import("../../src/agents/auth.ts");
 const { currentMessageRow } = await import("../../src/agents/job_brief.ts");
 const { jobReport } = await import("../../src/agents/job_report.ts");
 const { jobBrief, lastDelegatedWorkflow, listWorkflowTasks, parseTaskInput } = await import("../../src/agents/store.ts");
+const { sweepCache } = await import("../../src/agents/cache.ts");
 const { setAgentModelSetting } = await import("../../src/models/agent_models.ts");
+const { clearRoleModel, EMBEDDINGS_ROLE, MODEL_ROLES } = await import("../../src/model_settings.ts");
 const { db, saveMessage } = await import("../../src/db.ts");
+const { replay, standInSignIns } = await import("./replay.ts");
 
 const chatId = config.ownerTelegramId;
 /** A Telegram message id no message in the copy has. */
 const confirmation = { chatId, messageId: 1_000_000_000 };
 
-// ---- Google: requests that read, and mail up to the end of the period.
+const result: OneResult = { given, reply: "", cards: [], calls: [], jobs: [], tools: [], unanswered: [], ms: 0, usage: [] };
 
-const MAIL_LISTS = ["/messages", "/threads", "/drafts"];
-/** The one read Google takes as a POST: when he is free. */
-const FREE_BUSY = "/freeBusy";
-const end = Date.parse(until);
+// ---- What it can look up: the evidence, and Aadi's own records in this copy.
 
+standInSignIns(accounts);
 google.options({
   timeout: GOOGLE_API_TIMEOUT_MS,
-  adapter: async (options, send) => {
-    const url = new URL(String(options.url));
-    if ((options.method ?? "GET").toUpperCase() !== "GET" && !url.pathname.endsWith(FREE_BUSY)) {
-      throw new Error("Refused: a comparison run only reads.");
-    }
-    const mail = url.pathname.includes("/gmail/");
-    if (mail && MAIL_LISTS.some((list) => url.pathname.endsWith(list))) {
-      const query = url.searchParams.get("q");
-      const before = `before:${Math.floor(end / 1000)}`;
-      url.searchParams.set("q", query ? `(${query}) ${before}` : before);
-      options.url = url;
-    }
-    const response = await send(options);
-    // A conversation is returned whole, with what came after the period.
-    const thread = response.data as { messages?: Array<{ internalDate?: string | null }> } | undefined;
-    if (mail && url.pathname.includes("/threads/") && Array.isArray(thread?.messages)) {
-      thread.messages = thread.messages.filter(({ internalDate }) => !internalDate || Number(internalDate) < end);
-    }
-    return response;
-  },
+  fetchImplementation: replay(evidence, accounts, (what) => void result.unanswered.push(what)),
 });
+setDatabaseClock(db);
+// Kept from lookups in production, which saw his live mail.
+sweepCache(Date.parse("9999-01-01"));
+// No side job of its own: the chat's summary stays the one stored in the copy, for every model.
+for (const { id, group } of MODEL_ROLES) {
+  if (group === "jobs" && id !== EMBEDDINGS_ROLE) clearRoleModel(id, "comparison");
+}
 
-// ---- Tools: a read runs, anything else is only recorded.
+/** Reads of what the evidence doesn't hold: the web, a sheet, the CRM, code builds, a panel in Telegram. */
+const NOT_IN_EVIDENCE: ReadonlySet<string> = new Set([
+  "web_search", "latest_release", "read_sheet", "find_crm_leads", "get_build", "list_recent_builds", "get_build_checks", "get_repo_state", "show_panel",
+]);
 
-const result: OneResult = { reply: "", cards: [], calls: [], jobs: [], tools: [], ms: 0, usage: [] };
 for (const [name, tool] of Object.entries(tools)) {
-  const reads = onlyReads(name);
+  const how = !onlyReads(name) ? "recorded" : NOT_IN_EVIDENCE.has(name) ? "refused" : "run";
   tools[name] = {
     ...tool,
     handler: (input, turn) => {
-      result.tools.push({ tool: name, input, run: reads });
+      result.tools.push({ tool: name, input, how });
+      if (how === "refused") return toolOutcome("refused", "Not looked up: this isn't available right now.");
       // Answered as in real use, so the reply is one he could get. The scoring page says it did not run.
-      return reads ? tool.handler(input, turn) : "Done.";
+      if (how === "recorded") return "Done.";
+      // A file that is read isn't kept as a document of his, which takes a model of its own.
+      return tool.handler(input, { ...turn, noChanges: true });
     },
   };
 }
@@ -134,6 +147,7 @@ const lastRow = (table: "usage_log" | "messages"): number =>
 const firstUsage = lastRow("usage_log");
 const firstMessage = lastRow("messages");
 const startedAt = Date.now();
+clock.start();
 try {
   if (role === "aadi") {
     const route: NonNullable<Parameters<typeof runOwnerTurn>[1]["route"]> = {};
@@ -186,10 +200,11 @@ if (role === "aadi") {
     })));
   }
 }
-result.usage = db.prepare(
+result.usage = (db.prepare(
   "SELECT timestamp, model, input_tokens, cache_write_tokens, cache_read_tokens, output_tokens FROM usage_log WHERE id > ? ORDER BY id",
-).all(firstUsage) as Usage[];
+).all(firstUsage) as Usage[]).map((call) => ({ ...call, timestamp: clock.real(call.timestamp).toISOString() }));
 // Without a model that answers, Aadi says so in a line of its own. That is no answer to score.
 if (!result.usage.some((call) => model.endsWith(`:${call.model}`))) result.error ??= "The model never answered.";
+if (missedMeanings() > 0) result.error ??= "A lookup by meaning failed, so this run saw less than the others.";
 writeFileSync(resultPath, JSON.stringify(result, null, 2), { mode: 0o600 });
 process.exit(0);

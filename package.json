@@ -22,6 +22,7 @@
     "live:models": "AADI_DB_PATH=:memory: tsx --env-file=.env scripts/live-models.ts",
     "live:cache-order": "AADI_DB_PATH=:memory: tsx --env-file=.env scripts/live-cache-order.ts",
     "report:performance": "node scripts/performance-report.cjs",
+    "compare:capture": "tsx scripts/compare/capture.ts",
     "compare:models": "tsx scripts/compare/run.ts",
     "test:model-adapters": "AADI_DB_PATH=:memory: DOTENV_CONFIG_PATH=scripts/fixtures/test.env tsx scripts/test-model-adapters.ts",
     "test:a2a-v1": "AADI_DB_PATH=:memory: DOTENV_CONFIG_PATH=scripts/fixtures/test.env SEND_ON_COMMAND_ENABLED=true tsx scripts/test-a2a-v1.ts",

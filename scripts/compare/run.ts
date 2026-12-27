@@ -5,8 +5,9 @@
  *   npm run compare:models -- --check --data ~/aadi-copy
  *       Free. Asks each provider's own model list whether the candidates are on it.
  *
- *   npm run compare:models -- --role email --data ~/aadi-copy --scenarios local/compare/scenarios.json --until 2026-12-27T18:00:00+05:30
- *       Says what it would run and about what that would cost, and stops there.
+ *   npm run compare:models -- --role email --data ~/aadi-copy --scenarios local/compare/scenarios.json
+ *       Says what it would run, on which evidence and about what that would cost, and stops there.
+ *       --evidence <file> names another capture than local/compare/evidence.db (capture.ts).
  *
  *   COMPARE_APPROVED_USD=2 npm run compare:models -- --role email …
  *       Runs it: each candidate twice on every scenario, the second time in the opposite order.
@@ -15,31 +16,27 @@
  *   npm run compare:models -- --reveal local/compare/email-202612271800
  *       After scoring: joins scores.csv with the models, times, tokens and costs.
  *
- * Every run gets a fresh copy of the data and is its own process (one.ts), which can only read.
- * Settings, the copy it was given and production are never changed. The results hold his mail and
- * chat, so they go to a folder git ignores.
+ * Every run is its own process (one.ts) on a fresh copy of the data. All of them read the same
+ * captured evidence, at the same time by their clocks, and can only read. Settings, the copy it was
+ * given and production are never changed. The results hold his mail and chat, so they go to a
+ * folder git ignores.
  */
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomInt } from "node:crypto";
 import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import Database from "better-sqlite3";
 import { CANDIDATES, costUsd, EXPECTED, type Candidate, type Price, type Role, type Tokens } from "./candidates.ts";
+import { flag, keepOutOfGit, path, stop, TAKEN_AWAY } from "./cli.ts";
+import { aboutEvidence, type About } from "./evidence.ts";
 import type { OneResult, OneRun, Scenario, Usage } from "./one.ts";
 
 const ROUNDS = 2;
-const COPIED = ["aadi.db", ".env", "google-credentials.json", "google-token.json", "google-token-work.json"];
-/** What a run has no use for. A value here, an empty one too, wins over the copied .env. */
-const TAKEN_AWAY = {
-  TELEGRAM_BOT_TOKEN: "comparison",
-  VOICE_CALLS_ENABLED: "false", VOICE_CALL_URL: "",
-  CRM_LEADS_ENABLED: "false", ZOHO_MCP_URL: "",
-  CURSOR_API_KEY: "", GITHUB_TOKEN: "", AUTO_DEPLOY: "false",
-  A2A_SERVER_ENABLED: "false", A2A_REMOTE_AGENTS: "",
-  // The laptop model would answer in a candidate's place.
-  LOCAL_MODEL_ENABLED: "false", AGENT_GOAL_AGENT_BACKENDS: "",
-};
+/** His Google sign-in isn't among them: a run is answered from the evidence. */
+const COPIED = ["aadi.db", ".env"];
 const SCORED = ["facts", "reasoning", "tools", "missed", "natural"];
+/** How a page marks a call by what came of it. */
+const MARKS = { run: "", refused: " (not in the evidence, refused)", recorded: " (recorded, not run)" };
 
 interface Run {
   scenario: Scenario;
@@ -59,16 +56,13 @@ interface Measured extends Tokens {
   error?: string;
 }
 
-const args = process.argv.slice(2);
-const flag = (name: string): string | undefined => {
-  const at = args.indexOf(`--${name}`);
-  return at < 0 ? undefined : args[at + 1];
-};
-const path = (value: string | undefined): string | undefined => value && resolve(value.replace(/^~(?=\/)/, homedir()));
-const stop = (message: string): never => {
-  console.log(message);
-  process.exit(1);
-};
+/** What key.json holds, which stays closed until everything is scored. */
+interface Key {
+  /** What every answer was given: the evidence, and the fingerprints of it and of the copied database. */
+  given: About & OneResult["given"];
+  answers: Record<string, Measured>;
+}
+
 const idOf = (key: string): string => key.slice(key.indexOf(":") + 1);
 const total = <T>(items: readonly T[], value: (item: T) => number): number => items.reduce((sum, item) => sum + value(item), 0);
 const average = <T>(items: readonly T[], value: (item: T) => number): number => (items.length === 0 ? 0 : total(items, value) / items.length);
@@ -114,16 +108,29 @@ function plan(scenarios: readonly Scenario[], candidates: readonly Candidate[]):
       (round % 2 === 0 ? candidates : [...candidates].reverse()).map((candidate) => ({ scenario, candidate, round })))).flat();
 }
 
+/** When the copy's last message or model call was. */
+function lastRecord(data: string): number {
+  const db = new Database(join(data, "aadi.db"), { readonly: true });
+  try {
+    return 1000 * Number(db.prepare(
+      "SELECT MAX(at) FROM (SELECT unixepoch(MAX(created_at)) AS at FROM messages UNION ALL SELECT unixepoch(MAX(timestamp)) FROM usage_log)",
+    ).pluck().get() ?? 0);
+  } finally {
+    db.close();
+  }
+}
+
 /** One run in its own process and on its own copy, which is removed as soon as it ends. */
-async function runOne(run: Run, role: Role, data: string, until: string, work: string): Promise<OneResult> {
-  mkdirSync(work, { recursive: true, mode: 0o700 });
+async function runOne(run: Run, role: Role, data: string, evidence: string, out: string): Promise<OneResult> {
+  const [work, meanings] = [join(out, "work"), join(out, "meanings")];
+  for (const folder of [work, meanings]) mkdirSync(folder, { recursive: true, mode: 0o700 });
   try {
     for (const name of COPIED) {
       // A clone where the disk has them, so a large database costs no time.
       if (existsSync(join(data, name))) copyFileSync(join(data, name), join(work, name), constants.COPYFILE_FICLONE);
     }
     const [job, answer] = [join(work, "job.json"), join(work, "result.json")];
-    writeFileSync(job, JSON.stringify({ role, model: run.candidate.key, scenario: { ...run.scenario, expected: undefined }, until } satisfies OneRun), { mode: 0o600 });
+    writeFileSync(job, JSON.stringify({ role, model: run.candidate.key, scenario: { ...run.scenario, expected: undefined }, evidence, meanings } satisfies OneRun), { mode: 0o600 });
     const child = spawn(process.execPath, ["--import", "tsx", join(import.meta.dirname, "one.ts"), job, answer], {
       cwd: resolve(import.meta.dirname, "../.."),
       // Nothing of the caller's environment but what a process needs, and the copy's own paths.
@@ -133,7 +140,7 @@ async function runOne(run: Run, role: Role, data: string, until: string, work: s
     await new Promise((done) => child.on("close", done));
     return existsSync(answer)
       ? JSON.parse(readFileSync(answer, "utf8")) as OneResult
-      : { reply: "", cards: [], calls: [], jobs: [], tools: [], ms: 0, usage: [], error: "The run ended without a result." };
+      : { reply: "", cards: [], calls: [], jobs: [], tools: [], unanswered: [], ms: 0, usage: [], error: "The run ended without a result." };
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
@@ -158,14 +165,15 @@ function answerPage(result: OneResult): string[] {
     ...(result.calls.length > 0 ? [`Aadi's calls: ${result.calls.join(", ")}`] : []),
     ...result.jobs.map((job) => `Handed to ${job.agent}: ${JSON.stringify(job.goal)}\n\nIts briefing: ${JSON.stringify(job.brief)}`),
     ...(result.tools.length > 0
-      ? [`Lookups and changes:\n${result.tools.map((call) => `- ${call.tool}${call.run ? "" : " (recorded, not run)"} ${JSON.stringify(call.input)}`).join("\n")}`]
+      ? [`Lookups and changes:\n${result.tools.map((call) => `- ${call.tool}${MARKS[call.how]} ${JSON.stringify(call.input)}`).join("\n")}`]
       : []),
+    ...(result.unanswered.length > 0 ? [`Asked of Google, without an answer in the evidence:\n${result.unanswered.map((what) => `- ${what}`).join("\n")}`] : []),
   ];
 }
 
 /** One page per scenario, the answers in random order under numbers. Which model gave which is only in key.json. */
-function writeBlind(out: string, runs: readonly Run[]): void {
-  const key: Record<string, Measured> = {};
+function writeBlind(out: string, runs: readonly Run[], given: Key["given"]): void {
+  const key: Key = { given, answers: {} };
   const rows = [["scenario", "answer", ...SCORED, "note"].join(",")];
   for (const scenario of new Set(runs.map((run) => run.scenario))) {
     const answers = shuffled(runs.filter((run) => run.scenario === scenario && run.result));
@@ -175,11 +183,12 @@ function writeBlind(out: string, runs: readonly Run[]): void {
       ...(scenario.before ?? []).flatMap(({ his, aadi }) => [`> Before, he wrote: ${his}`, `> Before, Aadi wrote: ${aadi}`]),
       `**${scenario.message}**`,
       ...(scenario.expected?.length ? [`A full answer has:\n${scenario.expected.map((item) => `- ${item}`).join("\n")}`] : []),
+      `All answers were given the same copy of Aadi's data and the same mail, calendars and files, from ${given.from} to ${given.until}. That end was the time for each of them.`,
     ];
     for (const [index, run] of answers.entries()) {
       const result = run.result!;
       const own = ownCalls(run);
-      key[`${scenario.id}/${index + 1}`] = {
+      key.answers[`${scenario.id}/${index + 1}`] = {
         model: run.candidate.key, round: run.round + 1, ms: result.ms, firstMs: result.firstMs,
         calls: own.length, ...tokensOf(own), cost: costOf(own), error: result.error,
       };
@@ -193,10 +202,10 @@ function writeBlind(out: string, runs: readonly Run[]): void {
 }
 
 function reveal(out: string): void {
-  const key = JSON.parse(readFileSync(join(out, "key.json"), "utf8")) as Record<string, Measured>;
+  const key = JSON.parse(readFileSync(join(out, "key.json"), "utf8")) as Key;
   const [, ...lines] = readFileSync(join(out, "scores.csv"), "utf8").trim().split(/\r?\n/);
   const answers = lines.map((line) => line.split(",")).flatMap(([scenario, answer, ...scores]) => {
-    const measured = key[`${scenario}/${answer}`];
+    const measured = key.answers[`${scenario}/${answer}`];
     return measured ? [{ ...measured, scores }] : [];
   });
   const table = [["model", "answers", ...SCORED, "failed", "seconds", "first answer", "calls", "new tokens", "reused", "written out", "cost"]];
@@ -226,8 +235,12 @@ function reveal(out: string): void {
 
 async function compare(role: Role, data: string): Promise<void> {
   const file = path(flag("scenarios")) ?? stop("--scenarios: the file with his approved scenarios is needed.");
-  const until = flag("until") ?? stop("--until: the research period's last moment is needed, so every run sees the same mail.");
-  if (Number.isNaN(Date.parse(until))) stop(`--until ${until} is no date.`);
+  const evidence = path(flag("evidence")) ?? resolve("local/compare/evidence.db");
+  if (!existsSync(evidence)) stop(`--evidence: there is no ${evidence}. docs/MODEL_COMPARISON.md says how it is captured.`);
+  const about = aboutEvidence(evidence);
+  if (lastRecord(data) >= Date.parse(about.until)) {
+    stop(`${data} has records from after the evidence ends, ${about.until}. Make the copy first, and capture up to a moment after it.`);
+  }
   const candidates = CANDIDATES[role].filter(({ key }) => key !== flag("skip"));
   const all = (JSON.parse(readFileSync(file, "utf8")) as Partial<Record<Role, Scenario[]>>)[role] ?? [];
   const scenarios = all.filter(({ id }) => flag("only") === undefined || id === flag("only"));
@@ -237,6 +250,7 @@ async function compare(role: Role, data: string): Promise<void> {
   const runs = plan(scenarios, candidates);
   const estimate = total(runs, ({ candidate }) => expectedCost(candidate.price, role));
   console.log(`${role}: ${scenarios.length} scenario(s), ${candidates.map(({ key }) => key).join(", ")}, ${ROUNDS} times each: ${runs.length} runs, about $${estimate.toFixed(2)}.`);
+  console.log(`Evidence from ${about.from} to ${about.until}, captured ${about.capturedAt}:\n${about.notes.map((note) => `- ${note}`).join("\n")}`);
   const approved = Number(process.env.COMPARE_APPROVED_USD ?? 0);
   if (!(approved > 0)) return console.log("Nothing was run. To run it, set COMPARE_APPROVED_USD to the amount he has approved.");
   if (estimate > approved) return console.log(`Nothing was run: that is more than the approved $${approved.toFixed(2)}.`);
@@ -246,30 +260,34 @@ async function compare(role: Role, data: string): Promise<void> {
 
   const out = path(flag("out")) ?? resolve("local/compare", `${role}-${new Date().toISOString().slice(0, 16).replace(/\D/g, "")}`);
   mkdirSync(out, { recursive: true, mode: 0o700 });
-  // 1: inside a repository that would take the folder in. 0 is ignored, 128 is no repository.
-  if (spawnSync("git", ["-C", out, "check-ignore", "-q", join(out, "key.json")]).status === 1) {
-    stop(`Nothing was run. ${out} could be committed: choose a folder under local/ or outside the repository.`);
-  }
+  keepOutOfGit(join(out, "key.json"));
   let interrupted = false;
   process.on("SIGINT", () => { interrupted = true; });
   let spent = 0;
+  let given: OneResult["given"];
   for (const [index, run] of runs.entries()) {
     const seen = runs.filter((other) => other.candidate === run.candidate && other.result).map((other) => costOf(other.result!.usage));
     if (spent + Math.max(expectedCost(run.candidate.price, role), ...seen) > approved) {
       console.log(`Stopped before run ${index + 1}: $${spent.toFixed(2)} is spent, and the next one could pass the approved amount.`);
       break;
     }
-    const result = await runOne(run, role, data, until, join(out, "work"));
+    const result = await runOne(run, role, data, evidence, out);
     if (interrupted) {
       console.log("Stopped by hand. The run in progress is left out, and what it had spent is not in the sum.");
       break;
     }
-    run.result = result;
     spent += costOf(result.usage);
+    given ??= result.given;
+    if (result.given && JSON.stringify(result.given) !== JSON.stringify(given)) {
+      console.log(`Stopped: the evidence or the copy of the data was changed before run ${index + 1}. That run is left out. The ones before it were all given the same.`);
+      break;
+    }
+    run.result = result;
     // Never which model: whoever scores may be reading along.
     console.log(`${index + 1}/${runs.length} ${run.scenario.id} ${result.error ? "failed" : "done"}, $${spent.toFixed(2)} so far`);
   }
-  writeBlind(out, runs);
+  if (!given) stop("No run got as far as its evidence, so there is nothing to score.");
+  writeBlind(out, runs, { ...about, ...given });
   console.log(`\nThe answers are in ${out}, one page per scenario. Score them in scores.csv, then run --reveal ${out}. key.json names the models: leave it closed until then.`);
 }
 
@@ -281,7 +299,7 @@ if (scored) {
   const data = path(flag("data")) ?? stop("--data: a copy of Aadi's data folder is needed. See docs/MODEL_COMPARISON.md.");
   if (!existsSync(join(data, "aadi.db")) || !existsSync(join(data, ".env"))) stop(`${data} needs aadi.db and .env.`);
   if (existsSync(join(data, "aadi.db-journal"))) stop(`${data} is in use, or was copied while it was. Make the copy as docs/MODEL_COMPARISON.md says.`);
-  if (args.includes("--check")) {
+  if (process.argv.includes("--check")) {
     const all = [...new Map(Object.values(CANDIDATES).flat().map((candidate) => [candidate.key, candidate])).values()];
     for (const [key, problem] of await problems(data, all)) console.log(`${key}: ${problem ?? "available"}`);
   } else if (role && role in CANDIDATES) {
