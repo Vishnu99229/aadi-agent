@@ -27,7 +27,8 @@ export interface TurnTool {
    * dispatcher established that it completed the same operation on the same target (an
    * identical re-run, or a validated retry_of link, which for an email write may name one
    * refused on its arguments before it reached any target; see tool_executions). Never set
-   * by tool name alone, and never on an uncertain call: it may have happened outside.
+   * by tool name alone, nor on an uncertain call, which may have happened outside, unless what
+   * is there was looked at before it was made again.
    */
   resolvedBy?: string;
 }
@@ -73,18 +74,20 @@ export function stillUnfinished(tool: Pick<TurnTool, "status" | "resolvedBy">): 
  * (`resolves`: an identical re-run or a validated retry_of link, see tool_executions).
  * Marks exactly those earlier calls, of the same tool, that failed or were refused, and
  * returns them so their lines can be withdrawn. A call of the same tool that the
- * dispatcher did not link stays unfinished, and so does an uncertain one.
+ * dispatcher did not link stays unfinished, and so does an uncertain one that isn't in
+ * `reconciled`: made again only after a read had looked at what was there.
  */
 export function markRetried(
   tools: readonly TurnTool[],
-  completed: { name: string; executionId?: string; resolves?: readonly string[] },
+  completed: { name: string; executionId?: string; resolves?: readonly string[]; reconciled?: readonly string[] },
 ): TurnTool[] {
   const marked: TurnTool[] = [];
   if (!completed.executionId || !completed.resolves?.length) return marked;
   for (const tool of tools) {
     if (tool.executionId === undefined || !completed.resolves.includes(tool.executionId)) continue;
     if (tool.name !== completed.name || tool.resolvedBy !== undefined) continue;
-    if (tool.status !== "failed" && tool.status !== "refused") continue;
+    const reconciled = tool.status === "uncertain" && completed.reconciled?.includes(tool.executionId) === true;
+    if (tool.status !== "failed" && tool.status !== "refused" && !reconciled) continue;
     tool.resolvedBy = completed.executionId;
     marked.push(tool);
   }

@@ -154,6 +154,50 @@ function definitelyRejected(error: unknown): boolean {
   return false;
 }
 
+/** DNS and connect failures happen before a request can reach anyone. Any other broken
+ *  connection says nothing about what was done at the other end. */
+function neverReached(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const { code, syscall, erroredSysCall, cause } = error as { code?: unknown; syscall?: unknown; erroredSysCall?: unknown; cause?: unknown };
+  return code === "ENOTFOUND" || code === "EAI_AGAIN" || code === "ECONNREFUSED" ||
+    [syscall, erroredSysCall].some((call) => call === "getaddrinfo" || call === "connect") ||
+    neverReached(cause);
+}
+
+/** What a write needs first (its account, its client) failed, so it was never sent. */
+class WriteNotStartedError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = "WriteNotStartedError";
+  }
+}
+
+export async function beforeWriting<T>(prepare: () => Promise<T>): Promise<T> {
+  try {
+    return await prepare();
+  } catch (error) {
+    throw new WriteNotStartedError(error);
+  }
+}
+
+/**
+ * Whether an external write that failed is known to have done nothing: it was refused, never
+ * started, or never reached anyone. Every other failure (no answer, a server error, a conflict) may have
+ * gone through, and is looked at before it is made again.
+ */
+export function writeDidNotHappen(error: unknown): boolean {
+  return error instanceof WriteNotStartedError || definitelyRejected(error) || neverReached(error);
+}
+
+/** How the external writes made while one tool call ran ended, counted as each one does. */
+export type ExternalWrites = Record<WriteOutcome, number>;
+
+const observedWrites = new AsyncLocalStorage<ExternalWrites>();
+
+export function observeExternalWrites<T>(writes: ExternalWrites, fn: () => T): T {
+  return observedWrites.run(writes, fn);
+}
+
 export function inFlightExternalWrites(): number {
   return inFlight.size;
 }
@@ -294,9 +338,11 @@ export async function trackExternalWrite<T>(
     outcome = "resolved";
     return value;
   } catch (error) {
-    outcome = definitelyRejected(error) ? "rejected" : "unknown";
+    outcome = writeDidNotHappen(error) ? "rejected" : "unknown";
     throw error;
   } finally {
+    const observed = observedWrites.getStore();
+    if (observed) observed[outcome] += 1;
     inFlight.delete(entry.id);
     progress.writes = inFlight.size;
     trace("external." + outcome);

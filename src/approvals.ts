@@ -43,7 +43,7 @@ import {
 } from "./db.js";
 import { draftRecentSendWarningKey, recentSendsFor, sameRecentSendWarnings, toAddresses } from "./recent_sends.js";
 import { getGoogleClientFor } from "./google/auth.js";
-import { ExternalWritesClosedError } from "./lifecycle.js";
+import { ExternalWritesClosedError, writeDidNotHappen } from "./lifecycle.js";
 import {
   allowCreateEvent,
   allowOwnerChatSendDraft,
@@ -1785,7 +1785,9 @@ export async function sendPendingDraftByText(
 
 type DiscardOutcome =
   | { ok: true }
-  | { ok: false; reason: "no_draft" | "delete_failed" | "status_update_failed" | "in_progress" | "already_sent" };
+  | { ok: false; reason: "no_draft" | "delete_failed" | "delete_unconfirmed" | "status_update_failed" | "in_progress" | "already_sent" };
+
+const DISCARD_UNCONFIRMED = "Not confirmed: Gmail gave no clear answer, so the draft may or may not be gone. Its card is still open.";
 
 async function performDraftDiscard(action: PendingAction): Promise<DiscardOutcome> {
   const draftId = action.draft_id;
@@ -1811,15 +1813,15 @@ async function performDraftDiscard(action: PendingAction): Promise<DiscardOutcom
     await gmail.users.drafts.delete({
       userId: "me",
       id: draftId,
-    });
+    }, { retry: false });
   } catch (error) {
-    const unknown = requested && !definitelyRejectedWrite(error);
+    const unknown = requested && !writeDidNotHappen(error);
     checkpointDiscard({ gmail: unknown ? "uncertain" : requested ? "rejected" : "unattempted",
       status: unknown ? "uncertain" : cancelled ? "partial" : "failed" });
     console.log(
       `Approval action ${action.id}: discard failed; status -> pending`,
     );
-    return { ok: false, reason: "delete_failed" };
+    return { ok: false, reason: unknown ? "delete_unconfirmed" : "delete_failed" };
   }
   checkpointDiscard({ gmail: "confirmed", status: "partial" });
   if (!transitionPendingAction(action.id, "pending", "discarded")) {
@@ -1867,6 +1869,8 @@ function discardRefusal(reason: Extract<DiscardOutcome, { ok: false }>["reason"]
       return toolOutcome("refused", "Not discarded: that card has no Gmail draft.");
     case "delete_failed":
       return toolOutcome("failed", "Discarding failed. The draft is still pending; please try again.");
+    case "delete_unconfirmed":
+      return toolOutcome("uncertain", DISCARD_UNCONFIRMED);
     case "status_update_failed":
       // The Gmail draft is gone: the discard happened; only its card record lags.
       return toolOutcome("ok", "The draft was discarded, but its approval status could not be updated.");
@@ -1963,11 +1967,13 @@ async function discardDraft(
     const text =
       outcome.reason === "delete_failed"
         ? "Discarding failed. The draft is still pending; please try again."
-        : outcome.reason === "in_progress"
-          ? "That email is already being sent, so I didn't discard it."
-          : outcome.reason === "already_sent"
-            ? "That email was already delivered, so I didn't discard it."
-            : "The draft was discarded, but its approval status could not be updated.";
+        : outcome.reason === "delete_unconfirmed"
+          ? DISCARD_UNCONFIRMED
+          : outcome.reason === "in_progress"
+            ? "That email is already being sent, so I didn't discard it."
+            : outcome.reason === "already_sent"
+              ? "That email was already delivered, so I didn't discard it."
+              : "The draft was discarded, but its approval status could not be updated.";
     await ctx.answerCallbackQuery({
       text,
       show_alert: true,

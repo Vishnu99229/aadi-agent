@@ -238,7 +238,20 @@ One message's jobs and Aadi's own turn share a record of the changes made for it
   Aadi's own records that failed part-way, only the identical call is held back;
 - known not to have happened: nothing is held back.
 
-A run's own earlier calls keep the rules they had (`retry_of`, email recovery). For
+Within one run, a change that may have gone through is looked at before anything more
+is changed there. Whether it may have is read from the write itself
+(`trackExternalWrite`), whatever the tool's text says: a refusal by the provider, or a
+request that never reached it (no DNS, no connection), did nothing and may simply be
+tried again; no answer, a server error or a conflict leaves the call `uncertain`. The
+run's next change with a tool of the same agent, under other words or with another tool
+too, is then turned away until a read of that agent's data that began afterwards has
+come back whole. That read never comes from the cache. What it shows is the agent's to
+judge: code doesn't check that it covered the right day. An identical call made after it
+resolves the earlier one. Email writes keep their own, stricter rule: after an
+unconfirmed one the turn only reads. An event creation with no clear answer is never made
+again in exactly the same form for the same message, looked at or not (`command_sends`).
+
+Other earlier calls of a run keep the rules they had (`retry_of`, email recovery). For
 a job that goes on after a restart the record is read back from its calls' rows,
 which keep how each change ended as the dispatcher knew it, and which earlier calls
 it resolved. It is never worked out from a call's text or state, and a row without

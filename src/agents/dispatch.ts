@@ -1,6 +1,7 @@
 import { beginDiscard, checkpointDiscard, discardTurnOrigin, noteDiscardException } from "../discard_evidence.js";
 import { repliedToSentEmail } from "../sent_email_reference.js";
 import { checkExecution, executionBudget } from "../execution_budget.js";
+import { observeExternalWrites, type ExternalWrites } from "../lifecycle.js";
 import { asOneChange, checkStopped, TurnStopped, turnStopped, untilStopped } from "../turn_stop.js";
 import { currentCorrelation, trace } from "../execution_trace.js";
 import { withExecutionScope, type ExecutionRef } from "../provenance.js";
@@ -97,6 +98,8 @@ export interface ToolOutcome {
    * name alone, and never without retry_of naming the earlier call.
    */
   resolves?: string[];
+  /** Those of them that were uncertain, and made again only after a read had looked. */
+  reconciled?: string[];
   emailRecovery?: EmailRecovery;
   emailRecoveryUpdate?: EmailRecoveryUpdate;
   emailOutcomes?: readonly EmailOutcome[];
@@ -295,8 +298,8 @@ function fromAnotherRun(write: Pick<DoneWrite, "taskId">, ctx: TurnContext): boo
 
 /**
  * Whether another run for the same message started this write, or another of the same tool, and it
- * isn't known what came of it. Doing it now could do it twice. A run's own earlier call is left to
- * retry_of and the recovery rules it already has.
+ * isn't known what came of it. Doing it now could do it twice. A run's own earlier call has its own
+ * rule (openDoubts).
  */
 function mayRepeatAnother(writes: JobWrites, ctx: TurnContext, tool: string, key: string): boolean {
   return [...writes.unsettled].some(([executionId, write]) => {
@@ -305,6 +308,18 @@ function mayRepeatAnother(writes: JobWrites, ctx: TurnContext, tool: string, key
     if (write.state === "running") return write.taskId !== undefined && getTask(write.taskId)?.state !== "working";
     return write.state === "unknown" || write.key === key;
   });
+}
+
+/**
+ * The changes this run made with an agent's tools that may have gone through, and that nothing has
+ * looked at since. Until a read of the same agent's data that began after them comes back, the run
+ * changes nothing more there: the same change under other words or with another tool counts as a
+ * repeat too, and code can't tell those apart. An email write has its own, stricter rule.
+ */
+function openDoubts(ctx: TurnContext, owner: string): ToolExecution[] {
+  return [...(ctx.executions?.values() ?? [])].filter((execution) =>
+    execution.status === "uncertain" && !execution.looked && execution.resolvedBy === undefined &&
+    !hasEmailRecovery(execution.tool) && toolOwnership(execution.tool)?.owner === owner);
 }
 
 /** What was changed for the same message outside this job, for an agent that starts work on it. */
@@ -324,6 +339,12 @@ export function changesElsewhere(grant: AuthGrant | undefined, workflowId: strin
 const ALREADY_DONE_IN_JOB = "\n\nThis was already done in this job, so it was not done a second time.";
 const MAY_BE_DONE_ALREADY =
   "Not done: this was already started for this same message, and it isn't known whether it went through. Check with read-only tools what is there now, and tell Vishnu. It isn't done again unless he asks for it after that.";
+
+/** Added to a result whose change may have gone through. */
+const LOOK_BEFORE_REPEATING =
+  "\n\nIt isn't known whether this went through. Before you change anything more there, look with a read-only tool at what is there now. If the change is there, it is done; don't make it again unless you have seen that it isn't.";
+const LOOK_FIRST =
+  "Not done: an earlier change of yours there may have gone through, and you haven't looked since. Look with a read-only tool at what is there now, then decide whether this is still needed.";
 
 export interface TurnContext {
   /** Whose loop is asking: Aadi, or a specialist by id. */
@@ -605,12 +626,15 @@ export async function dispatchTool(
   }
 
   const repeatable = ownership.effect === "read";
+  const doubts = openDoubts(ctx, ownership.owner);
+  // A look at what came of an unclear change is never answered from before that change.
+  const reuseRead = ctx.suppressRepeat && doubts.length === 0;
   const failed = ctx.emailFailures.get(key);
   if (failed) return failed;
   // A write is never run twice in a turn. A read is, unless this answer is a
   // fallback for a provider that already ran the same call.
   const prior = ctx.doneCalls.get(key);
-  if (prior !== undefined && (!repeatable || ctx.suppressRepeat)) {
+  if (prior !== undefined && (!repeatable || reuseRead)) {
     ctx.trace.push({ tool: call.name, owner: ownership.owner, ok: true, reused: true, ms: 0 });
     console.log(
       `agent dispatch: duplicate skipped agent=${ownership.owner} capability=${call.name} fallback=${ctx.suppressRepeat}`,
@@ -628,7 +652,7 @@ export async function dispatchTool(
   // The same write started twice in one step (parallel calls): the second waits
   // for the first and gets its result instead of doing it again.
   const running = ctx.inflight.get(key) ?? job?.inflight.get(key);
-  if (running && (!repeatable || ctx.suppressRepeat)) {
+  if (running && (!repeatable || reuseRead)) {
     const first = await running;
     ctx.trace.push({ tool: call.name, owner: ownership.owner, ok: toolSucceeded(first.status), reused: true, ms: 0 });
     console.log(`agent dispatch: duplicate joined agent=${ownership.owner} capability=${call.name}`);
@@ -639,8 +663,14 @@ export async function dispatchTool(
     console.log(`agent dispatch: refused agent=${ownership.owner} capability=${call.name} reason=may_be_done`);
     return deny(MAY_BE_DONE_ALREADY, "write_unconfirmed", "An earlier attempt at this change isn't confirmed, so I didn't make it again.");
   }
+  if (doubts.length > 0 && !changesNothing(call.name, ownership.effect) && !hasEmailRecovery(call.name)) {
+    ctx.refused += 1;
+    console.log(`agent dispatch: refused agent=${ownership.owner} capability=${call.name} reason=look_first`);
+    return deny(LOOK_FIRST, "write_unconfirmed");
+  }
   const operationId = beginExecution();
-  const execution = captureDiscard(operationId, () => runCall(call, input, key, repeatable, fresh, retryOf, operationId, ownership, turn, ctx));
+  const looksAt = repeatable ? doubts : [];
+  const execution = captureDiscard(operationId, () => runCall(call, input, key, repeatable, fresh, retryOf, looksAt, operationId, ownership, turn, ctx));
   ctx.inflight.set(key, execution);
   job?.inflight.set(key, execution);
   try {
@@ -658,6 +688,8 @@ async function runCall(
   repeatable: boolean,
   fresh: boolean,
   retryOf: string | undefined,
+  /** The run's unclear changes this read is the first look at, if it is one. */
+  looksAt: readonly ToolExecution[],
   operationId: string,
   ownership: NonNullable<ReturnType<typeof toolOwnership>>,
   turn: ToolTurn,
@@ -676,7 +708,7 @@ async function runCall(
   // under its own grant ever sees a cached result for it. Whether he wants the current
   // state rather than a cached copy is the model's reading, passed as `fresh`.
   const cacheable = repeatable && !readOnce && isCacheable(call.name, input);
-  const wantsFresh = fresh;
+  const wantsFresh = fresh || looksAt.length > 0;
   if (cacheable && wantsFresh) {
     cacheBypassed(call.name, ctx.actor);
   } else if (cacheable) {
@@ -759,6 +791,8 @@ async function runCall(
   let wrote = false;
   /** How it ended, for its record. A handler that never started changed nothing. */
   let change: InlineEnding["change"] = "none";
+  /** How what it wrote outside ended, from the writes themselves. */
+  const external: ExternalWrites = { resolved: 0, rejected: 0, unknown: 0 };
   const writes = (): JobWrites | undefined => (repeatable ? undefined : jobWritesFor(ctx));
   try {
     // The test seam stands in for the handler only: every check above still ran.
@@ -801,7 +835,7 @@ async function runCall(
             ? withTaskRules(() => ({ ...NO_RULES, noChanges: true }), () => tool.handler(input, handlerTurn))
             : tool.handler(input, handlerTurn);
           // At Stop a read is let go. A change that has begun finishes, so its outcome is known.
-          return repeatable ? untilStopped(Promise.resolve(run())) : asOneChange(run);
+          return repeatable ? untilStopped(Promise.resolve(run())) : observeExternalWrites(external, () => asOneChange(run));
         }),
       )),
     );
@@ -863,12 +897,27 @@ async function runCall(
       }
     }
   }
+  // A write outside that got no clear answer leaves the call in doubt, however its tool put it. So
+  // does one that went through before the call broke off. A refusal, or a request that reached
+  // nobody, leaves nothing in doubt: that call may simply be made again.
+  if (wrote && !ok && !tracksRecovery) {
+    if (external.unknown > 0 || (outcome.isError && ownership.effect === "external" && external.resolved > 0)) {
+      outcome.status = "uncertain";
+    }
+    if (outcome.status === "uncertain" && !ctx.emailTurn.uncertain) outcome.content += LOOK_BEFORE_REPEATING;
+  }
+  // The look an unclear change waits for: it began after that change, and reached all its sources.
+  if (ok && !partial) for (const doubt of looksAt) doubt.looked = true;
   if (wrote) {
     // On the turn's record as soon as this call ends, not once the calls beside it do.
     recordChange(ctx.emailTurn, { tool: call.name, ...outcome });
     ctx.emailTurn.openWrites -= 1;
     const unknown = outcome.emailRecovery?.read_only === true || (!ok && mayHaveChanged({ tool: call.name, ...outcome }));
-    if (unknown) noteTaskChange(ctx.parentTaskId, false);
+    if (unknown) {
+      noteTaskChange(ctx.parentTaskId, false);
+      // What was read before it may no longer be true, for whoever looks next.
+      invalidateOwner(ownership.owner);
+    }
     const unsettled = writes()?.unsettled;
     const started = unsettled?.get(operationId);
     const threw = outcome.isError === true && !outcome.emailRecovery;
@@ -904,6 +953,7 @@ async function runCall(
     outcome.executionId = operationId;
     const linked = resolveEarlierExecutions(executions, execution, retryOf);
     resolves = linked.resolves;
+    if (linked.reconciled) outcome.reconciled = linked.reconciled;
     if (linked.rejected) console.log(`agent dispatch: retry_of not linked capability=${call.name} reason=${linked.rejected}`);
   }
   executions.set(operationId, execution);

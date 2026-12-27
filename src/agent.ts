@@ -306,6 +306,8 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   executionId?: string;
   /** Earlier executions this completed call resolved, as the dispatcher established them. */
   resolves?: string[];
+  /** Those of them that were uncertain, and made again only after a look. */
+  reconciled?: string[];
   /** A failed or refused call a later call may link to with retry_of: the record-id argument it must keep. */
   retryLink?: string;
   /** Ids of the outcomes the tool's write recorded (deliveries, cards). */
@@ -328,7 +330,7 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
  * they leave out. Built from the outcome records, never from the reply's words.
  */
 function toolResultForModel(result: AgentToolResult): LlmMessage {
-  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ...raw } = result;
+  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, reconciled: _reconciled, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ...raw } = result;
   const content = emailRecovery
     ? raw.content.replace(/\bTry again\./gi, "").trim() + emailRecoveryForModel(emailRecovery, executionId)
     : raw.content + (retryLink && executionId ? retryLinkForModel(executionId, retryLink) : "");
@@ -403,6 +405,7 @@ async function runTool(
     status: outcome.status,
     ...(outcome.executionId ? { executionId: outcome.executionId } : {}),
     ...(outcome.resolves?.length ? { resolves: outcome.resolves } : {}),
+    ...(outcome.reconciled?.length ? { reconciled: outcome.reconciled } : {}),
     ...(retryLink ? { retryLink } : {}),
     ...(outcome.emailRecovery ? { emailRecovery: outcome.emailRecovery } : {}),
     ...(outcome.emailOutcomes?.length ? { recordIds: outcome.emailOutcomes.map((item) => item.id) } : {}),
@@ -1131,6 +1134,7 @@ async function runAgentLoop(
         noteToolReceipt({ name: run.tool, success: toolSucceeded(run.status), status: run.status, content: run.content }, {
           executionId: run.executionId,
           resolves: run.resolves,
+          reconciled: run.reconciled,
           confirmation: run.confirmation,
           confirmationResources: run.confirmationResources,
           withdrawn: run.withdrawn,
@@ -1160,6 +1164,8 @@ async function runAgentLoop(
       executionId?: string;
       /** Earlier executions this completed call resolved, as the dispatcher established them. */
       resolves?: readonly string[];
+      /** Those of them that were uncertain, and made again only after a look. */
+      reconciled?: readonly string[];
       /** The tool's own confirmation of a completed change (confirmAction). */
       confirmation?: string;
       /** The records that confirmation is about, when the tool named them. */
@@ -1186,11 +1192,11 @@ async function runAgentLoop(
     // resolved: the same operation on the same target (an identical re-run, or a validated
     // retry_of link, which for an email write may name one refused on its arguments before
     // it reached any target). Another call of the same tool that it did not link keeps its
-    // line, and so does an uncertain one. A line still stands while another unfinished call
-    // shares it.
+    // line, and so does an uncertain one that was not looked at before it was made again. A
+    // line still stands while another unfinished call shares it.
     // Email writes' lines are recoveries, which the dispatcher already cleared.
     if (status === "ok") {
-      for (const earlier of markRetried(turnTools, { name: receipt.name, executionId: extra.executionId, resolves: extra.resolves })) {
+      for (const earlier of markRetried(turnTools, { name: receipt.name, executionId: extra.executionId, resolves: extra.resolves, reconciled: extra.reconciled })) {
         const line = failureLine(earlier);
         if (line && !hasEmailRecovery(earlier.name) && !turnTools.some((other) => other !== earlier && stillUnfinished(other) && failureLine(other) === line)) {
           turnContext.emailTurn.notices.delete(line);
@@ -1533,6 +1539,7 @@ async function runAgentLoop(
         noteToolReceipt({ name: call.name, success, status, content: result.content }, {
           executionId: result.executionId,
           resolves: result.resolves,
+          reconciled: result.reconciled,
           confirmation: result.confirmation,
           confirmationResources: result.confirmationResources,
           withdrawn: result.withdrawn,
