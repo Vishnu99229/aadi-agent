@@ -68,6 +68,19 @@ are not tried out either.
 | 7 | A simulated change was recorded as done | It is recorded as having changed nothing, and marked as simulated wherever it is shown |
 | 8 | What a run costs can go to the wrong model | **Deferred.** Paid comparisons are switched off until it is resolved. `MODEL_COMPARISON.md` says what that takes |
 
+## The review of `42ef7e5`: two findings
+
+Both from Codex, in Aadi's own code and new in this PR. Both are resolved, checked in the same way.
+
+| What was wrong | Now |
+|---|---|
+| "5%" passed for "-5%", and two findings that differed only in the minus were taken for one | A minus counts when it stands right in front of a number or its currency |
+| An attachment opened without naming the mailbox was recorded as work mail, even when its email was in the personal one | The tool says which mailbox it found the email in, and the record goes by that alone |
+
+Two ways of writing stay unclear to code. A negative in brackets, (500), reads as 500. A list mark typed
+right against a number, as in "-5 licences", reads as a minus, which can make a right quote look
+unconfirmed.
+
 ## What is better already, and what only a live run can show
 
 Measured on the texts, before and after:
