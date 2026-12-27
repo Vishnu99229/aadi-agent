@@ -13,8 +13,7 @@
  *     nothing: without the same record id the link does not hold.
  * Anything else leaves the failure standing: a call identified only by a description (a
  * reminder's text, an event's title, a person or account name) is never linked. An
- * uncertain call may have happened outside, so it is resolved only once a read has looked
- * at what is there (`looked`), and then by the same rules. Email writes keep their
+ * uncertain call is never resolved: it may have happened outside. Email writes keep their
  * own retry_of validation (email_recovery): the same tool and resolved target or, for a
  * write refused on its arguments before it reached any target (wrote nothing, left nothing
  * in doubt), a later-step call of the same tool that names it with retry_of and completes a
@@ -39,8 +38,6 @@ export interface ToolExecution {
   status: ToolStatus;
   /** The execution id of the later call that resolved this one. */
   resolvedBy?: string;
-  /** Uncertain, and what is there now was read after it ended: it may be made again. */
-  looked?: true;
   /** Set when an email write was refused on its arguments before reaching any target. */
   untargeted?: UntargetedRefusal;
 }
@@ -78,10 +75,6 @@ const RETRY_LINKS: Readonly<Record<string, RetryLink>> = {
 
 /** Statuses a later call can resolve: it did not happen (TurnTool failed or refused). */
 const RESOLVABLE: ReadonlySet<ToolStatus> = new Set<ToolStatus>(["failed", "refused", "expired", "cancelled"]);
-
-function resolvable(prior: ToolExecution): boolean {
-  return RESOLVABLE.has(prior.status) || (prior.status === "uncertain" && prior.looked === true);
-}
 
 export function allocateExecutionId(): string {
   return `exec:${randomUUID()}`;
@@ -147,7 +140,7 @@ function linkProblem(prior: ToolExecution | undefined, current: ToolExecution): 
   if (prior.tool !== current.tool) return "different tool";
   if (!acceptsRetryLink(current.tool)) return "tool takes no linked retries";
   if (prior.resolvedBy !== undefined) return "already resolved";
-  if (!resolvable(prior)) return `prior status ${prior.status}`;
+  if (!RESOLVABLE.has(prior.status)) return `prior status ${prior.status}`;
   if (prior.recordId === undefined || current.recordId === undefined) return "record id not named";
   if (prior.recordId !== current.recordId) return "different record";
   if (RETRY_LINKS[current.tool]?.sameArguments && prior.argumentNames !== current.argumentNames) return "different change";
@@ -156,22 +149,21 @@ function linkProblem(prior: ToolExecution | undefined, current: ToolExecution): 
 
 /**
  * The earlier executions `current` resolves, marked resolved by it. Only a completed call
- * (status ok, not a card awaiting his tap) resolves anything. `reconciled` are those of them
- * that were uncertain and had been looked at. `rejected` says why a `retry_of` named by the
- * call did not link, for the log.
+ * (status ok, not a card awaiting his tap) resolves anything. `rejected` says why a
+ * `retry_of` named by the call did not link, for the log.
  */
 export function resolveEarlierExecutions(
   executions: ReadonlyMap<string, ToolExecution>,
   current: ToolExecution,
   retryOf: string | undefined,
-): { resolves: string[]; reconciled?: string[]; rejected?: string } {
+): { resolves: string[]; rejected?: string } {
   if (current.status !== "ok") {
     return { resolves: [], ...(retryOf ? { rejected: `status ${current.status}` } : {}) };
   }
   const resolves: string[] = [];
   for (const prior of executions.values()) {
     if (prior.id === current.id || prior.tool !== current.tool || prior.resolvedBy !== undefined) continue;
-    if (!resolvable(prior)) continue;
+    if (!RESOLVABLE.has(prior.status)) continue;
     if (prior.operationKey === current.operationKey) resolves.push(prior.id);
   }
   let rejected: string | undefined;
@@ -183,8 +175,7 @@ export function resolveEarlierExecutions(
     const prior = executions.get(id);
     if (prior) prior.resolvedBy = current.id;
   }
-  const reconciled = resolves.filter((id) => executions.get(id)?.status === "uncertain");
-  return { resolves, ...(reconciled.length > 0 ? { reconciled } : {}), ...(rejected ? { rejected } : {}) };
+  return { resolves, ...(rejected ? { rejected } : {}) };
 }
 
 /** Records an email write's execution resolved by email_recovery's own retry_of validation. */

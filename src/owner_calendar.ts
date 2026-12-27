@@ -1128,9 +1128,10 @@ async function patchAttendeesWithRetry(
     console.log(`add_calendar_attendee: retrying patch eventId=${event.eventId}`);
     await wait(INDEX_RETRY_DELAY_MS);
     if (guestMayBeAdded(error)) {
-      // Looked at before it is made again. If that can't be done, the first failure stands.
+      // It may still go through, so it is only looked at, never made a second time.
       const now = await loadWorkEvent(event).catch(() => { throw error; });
       if (hasAttendeeEmail(now.attendees, email)) return;
+      throw error;
     }
     await applyAttendeePatch(event, attendees, email);
   }

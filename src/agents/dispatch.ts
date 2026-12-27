@@ -98,8 +98,8 @@ export interface ToolOutcome {
    * name alone, and never without retry_of naming the earlier call.
    */
   resolves?: string[];
-  /** Those of them that were uncertain, and made again only after a read had looked. */
-  reconciled?: string[];
+  /** Refused only because an earlier change for the same request may have gone through (heldBack). */
+  held?: true;
   emailRecovery?: EmailRecovery;
   emailRecoveryUpdate?: EmailRecoveryUpdate;
   emailOutcomes?: readonly EmailOutcome[];
@@ -214,10 +214,13 @@ interface DoneWrite {
 interface UnsettledWrite {
   tool: string;
   key: string;
-  /** The step it ran in. Aadi's own has none. */
+  /** The step it ran in, and that step's job. Aadi's own has none. */
   taskId?: string;
-  /** running: not back yet. unknown: it may have gone through. threw: a change to Aadi's own
-   *  records that failed part-way, where only the identical call would repeat it. */
+  workflowId?: string;
+  /** The message of his it was made for (messageKey), when this process knows it. */
+  request?: string;
+  /** running: not back yet. unknown: it may have gone through. threw: it broke off with nothing
+   *  sent outside, maybe part-way in Aadi's own records, where only the identical call would repeat it. */
   state: "running" | "unknown" | "threw";
 }
 const jobWrites = new Map<string, JobWrites>();
@@ -250,7 +253,7 @@ function writesOnRecord(workflowId: string): JobWrites {
       writes.done.set(key, { tool, content: parseTaskResult(row)?.text ?? "", status: ended.status, workflowId, taskId });
     } else {
       const threw = ended?.change === "threw" && key !== undefined;
-      writes.unsettled.set(executionId, { tool, key: key ?? "", taskId, state: threw ? "threw" : "unknown" });
+      writes.unsettled.set(executionId, { tool, key: key ?? "", taskId, workflowId, state: threw ? "threw" : "unknown" });
     }
   }
   return writes;
@@ -262,10 +265,11 @@ function messageKey(grant: AuthGrant | undefined): string | undefined {
   return from ? `message:${from.chatId}:${from.messageId}` : undefined;
 }
 
-/** Looked up at each use, never held across a wait: two records can become one meanwhile. */
-function jobWritesFor(ctx: TurnContext): JobWrites | undefined {
+/** Looked up at each use, never held across a wait: two records can become one meanwhile. A run
+ *  that is neither in a job nor on his own message keeps a record of its own. */
+function jobWritesFor(ctx: TurnContext): JobWrites {
   const job = ctx.parentTaskId ? ctx.workflowId : undefined;
-  if (!job && !isOwnChatTurn(ctx, ctx.grant?.confirmation)) return undefined;
+  if (!job && !isOwnChatTurn(ctx, ctx.grant?.confirmation)) return ctx.ownWrites ??= noWrites();
   // A second job Aadi starts for the same message, to recover a step, shares the first one's
   // record, and so does Aadi's own turn on that message.
   const message = messageKey(ctx.grant);
@@ -297,29 +301,44 @@ function fromAnotherRun(write: Pick<DoneWrite, "taskId">, ctx: TurnContext): boo
 }
 
 /**
- * Whether another run for the same message started this write, or another of the same tool, and it
- * isn't known what came of it. Doing it now could do it twice. A run's own earlier call has its own
- * rule (openDoubts).
+ * Whether a write was made for the request this run works on: the same message of his, or the same
+ * job. His next message is a request of its own, so what Aadi or a new job does for that one isn't
+ * held back by an older one. A job that goes on with his answer still is: its goal was given before
+ * the doubt, and an answer to its question doesn't say that he wants the change made again.
  */
-function mayRepeatAnother(writes: JobWrites, ctx: TurnContext, tool: string, key: string): boolean {
-  return [...writes.unsettled].some(([executionId, write]) => {
-    if (write.tool !== tool || ctx.executions?.has(executionId) || !fromAnotherRun(write, ctx)) return false;
-    // Still running is no doubt while its own step waits for it. Once that step is over, nobody does.
-    if (write.state === "running") return write.taskId !== undefined && getTask(write.taskId)?.state !== "working";
-    return write.state === "unknown" || write.key === key;
-  });
+function sameRequest(executionId: string, write: UnsettledWrite, ctx: TurnContext): boolean {
+  if (ctx.executions?.has(executionId)) return true;
+  const message = messageKey(ctx.grant);
+  return (message !== undefined && write.request === message) ||
+    (ctx.parentTaskId !== undefined && write.workflowId !== undefined && write.workflowId === ctx.workflowId);
+}
+
+/** One still running is no doubt while its own step waits for it. Once that step is over, nobody does. */
+function mayHaveGoneThrough(write: UnsettledWrite): boolean {
+  return write.state === "unknown" ||
+    (write.state === "running" && write.taskId !== undefined && getTask(write.taskId)?.state !== "working");
+}
+
+/** The changes made for this request with one agent's tools, by any of its runs, that may have gone through. */
+function openDoubts(ctx: TurnContext, owner: string): UnsettledWrite[] {
+  return [...jobWritesFor(ctx).unsettled]
+    .filter(([id, write]) => mayHaveGoneThrough(write) && sameRequest(id, write, ctx) && toolOwnership(write.tool)?.owner === owner)
+    .map(([, write]) => write);
 }
 
 /**
- * The changes this run made with an agent's tools that may have gone through, and that nothing has
- * looked at since. Until a read of the same agent's data that began after them comes back, the run
- * changes nothing more there: the same change under other words or with another tool counts as a
- * repeat too, and code can't tell those apart. An email write has its own, stricter rule.
+ * Whether this change could repeat or cut across one that may have gone through. For the rest of
+ * the request it is then not made, whatever a look shows: only he can say that it should be tried
+ * again. The same change under other words or with another tool can't be told apart by code, so it
+ * covers all that the same agent changes outside Aadi or prepares for that. Aadi's own records are
+ * held back only from the tool in doubt. A change to them that broke off part-way in another run
+ * holds back only the identical call. A definite failure leaves nothing here (runCall).
  */
-function openDoubts(ctx: TurnContext, owner: string): ToolExecution[] {
-  return [...(ctx.executions?.values() ?? [])].filter((execution) =>
-    execution.status === "uncertain" && !execution.looked && execution.resolvedBy === undefined &&
-    !hasEmailRecovery(execution.tool) && toolOwnership(execution.tool)?.owner === owner);
+function heldBack(ctx: TurnContext, tool: string, ownership: NonNullable<ReturnType<typeof toolOwnership>>, key: string): boolean {
+  if (changesNothing(tool, ownership.effect)) return false;
+  return openDoubts(ctx, ownership.owner).some((doubt) => doubt.tool === tool || ownership.effect !== "write") ||
+    [...jobWritesFor(ctx).unsettled].some(([id, write]) => write.state === "threw" && write.key === key &&
+      fromAnotherRun(write, ctx) && !ctx.executions?.has(id) && sameRequest(id, write, ctx));
 }
 
 /** What was changed for the same message outside this job, for an agent that starts work on it. */
@@ -331,20 +350,28 @@ export function changesElsewhere(grant: AuthGrant | undefined, workflowId: strin
   return [
     ...[...writes.done.values()].filter((write) => write.workflowId !== workflowId)
       .map((write) => `- ${write.tool}: ${write.content.slice(0, PREVIEW_CHARS)}`),
-    ...[...writes.unsettled.values()].filter((write) => !own(write.taskId))
+    ...[...writes.unsettled.values()].filter((write) => write.request === key && !own(write.taskId))
       .map((write) => `- ${write.tool}: started, but not known to have gone through`),
   ];
 }
 
 const ALREADY_DONE_IN_JOB = "\n\nThis was already done in this job, so it was not done a second time.";
-const MAY_BE_DONE_ALREADY =
-  "Not done: this was already started for this same message, and it isn't known whether it went through. Check with read-only tools what is there now, and tell Vishnu. It isn't done again unless he asks for it after that.";
+
+/** What is left to do about a change that may have gone through, for the model to act on and put in its own words. */
+function lookAndReport(ctx: TurnContext): string {
+  return `Look with a read-only tool at what is there now, and say what you found. Whether to try again is Vishnu's to decide: ${ctx.parentTaskId
+    ? "this job can't, but Aadi can once he asks for it after hearing that."
+    : "ask him if it is still needed, and do it once he says so in a new message."}`;
+}
 
 /** Added to a result whose change may have gone through. */
-const LOOK_BEFORE_REPEATING =
-  "\n\nIt isn't known whether this went through. Before you change anything more there, look with a read-only tool at what is there now. If the change is there, it is done; don't make it again unless you have seen that it isn't.";
-const LOOK_FIRST =
-  "Not done: an earlier change of yours there may have gone through, and you haven't looked since. Look with a read-only tool at what is there now, then decide whether this is still needed.";
+function unconfirmedNote(ctx: TurnContext): string {
+  return `\n\nIt isn't known whether this went through, so nothing more is changed there for this request. ${lookAndReport(ctx)}`;
+}
+
+function heldBackMessage(ctx: TurnContext): string {
+  return `Not done: an earlier change there for this same request may have gone through, so nothing more is changed there for it. ${lookAndReport(ctx)}`;
+}
 
 export interface TurnContext {
   /** Whose loop is asking: Aadi, or a specialist by id. */
@@ -366,6 +393,8 @@ export interface TurnContext {
   skipRecord?: boolean;
   /** He asked for no changes in this message: from here on the turn only reads. */
   noChanges?: boolean;
+  /** What was changed and isn't settled, for a run outside any job or message of his (jobWritesFor). */
+  ownWrites?: JobWrites;
   /** Results of writes already done this turn, so a repeated call can't do it twice. */
   doneWrites: Map<string, { content: string; status: ToolStatus }>;
   /** Every successful call this turn, so a provider fallback can be handed the same result. */
@@ -571,7 +600,7 @@ export async function dispatchTool(
   const captureDiscard = <T>(id: string, work: () => T): T => call.name === "discard_pending_draft"
     ? beginDiscard("tool", id, discardTurnOrigin(ctx.emailTurn, turn.confirmation ?? ctx.grant?.confirmation, ctx.correlationId), work, ctx.emailTurn)
     : work();
-  const deny = (content: string, reason: "not_authorized" | "write_unconfirmed", ownerText?: string): ToolOutcome => {
+  const deny = (content: string, reason: "not_authorized" | "write_unconfirmed", ownerText?: string, held = false): ToolOutcome => {
     const operationId = beginExecution();
     if (call.name === "discard_pending_draft") captureDiscard(operationId, () => checkpointDiscard({ status: "refused" }));
     const recovery = emailRecoveryFor(call.name, input, turn, content, new EmailOperationError(content, reason, {}, ownerText));
@@ -579,7 +608,7 @@ export async function dispatchTool(
     if (emailRecoveryUpdate) {
       recordEmailRecovery(ctx.emailTurn, emailRecoveryUpdate);
     }
-    const outcome: ToolOutcome = { content, status: "refused", isError: true, emailRecovery: recovery, executionId: operationId, emailRecoveryUpdate };
+    const outcome: ToolOutcome = { content, status: "refused", isError: true, emailRecovery: recovery, executionId: operationId, emailRecoveryUpdate, ...(held ? { held } : {}) };
     // On record, so the same operation allowed later (by Aadi, after a step was refused it) resolves it.
     recordExecution(ctx, toolExecution(operationId, call.name, key, input, outcome.status));
     noteWorkflowToolRun(ctx, { tool: call.name, ok: false, ...outcome });
@@ -626,9 +655,9 @@ export async function dispatchTool(
   }
 
   const repeatable = ownership.effect === "read";
-  const doubts = openDoubts(ctx, ownership.owner);
   // A look at what came of an unclear change is never answered from before that change.
-  const reuseRead = ctx.suppressRepeat && doubts.length === 0;
+  const looksAtDoubt = repeatable && openDoubts(ctx, ownership.owner).length > 0;
+  const reuseRead = ctx.suppressRepeat && !looksAtDoubt;
   const failed = ctx.emailFailures.get(key);
   if (failed) return failed;
   // A write is never run twice in a turn. A read is, unless this answer is a
@@ -658,26 +687,20 @@ export async function dispatchTool(
     console.log(`agent dispatch: duplicate joined agent=${ownership.owner} capability=${call.name}`);
     return { ...first, emailOutcomes: undefined };
   }
-  if (job && mayRepeatAnother(job, ctx, call.name, key)) {
+  if (heldBack(ctx, call.name, ownership, key)) {
     ctx.refused += 1;
     console.log(`agent dispatch: refused agent=${ownership.owner} capability=${call.name} reason=may_be_done`);
-    return deny(MAY_BE_DONE_ALREADY, "write_unconfirmed", "An earlier attempt at this change isn't confirmed, so I didn't make it again.");
-  }
-  if (doubts.length > 0 && !changesNothing(call.name, ownership.effect) && !hasEmailRecovery(call.name)) {
-    ctx.refused += 1;
-    console.log(`agent dispatch: refused agent=${ownership.owner} capability=${call.name} reason=look_first`);
-    return deny(LOOK_FIRST, "write_unconfirmed");
+    return deny(heldBackMessage(ctx), "write_unconfirmed", "An earlier email change isn't confirmed, so I didn't make another one.", true);
   }
   const operationId = beginExecution();
-  const looksAt = repeatable ? doubts : [];
-  const execution = captureDiscard(operationId, () => runCall(call, input, key, repeatable, fresh, retryOf, looksAt, operationId, ownership, turn, ctx));
+  const execution = captureDiscard(operationId, () => runCall(call, input, key, repeatable, fresh || looksAtDoubt, retryOf, operationId, ownership, turn, ctx));
   ctx.inflight.set(key, execution);
   job?.inflight.set(key, execution);
   try {
     return await execution;
   } finally {
     ctx.inflight.delete(key);
-    if (!repeatable) jobWritesFor(ctx)?.inflight.delete(key);
+    if (!repeatable) jobWritesFor(ctx).inflight.delete(key);
   }
 }
 
@@ -688,8 +711,6 @@ async function runCall(
   repeatable: boolean,
   fresh: boolean,
   retryOf: string | undefined,
-  /** The run's unclear changes this read is the first look at, if it is one. */
-  looksAt: readonly ToolExecution[],
   operationId: string,
   ownership: NonNullable<ReturnType<typeof toolOwnership>>,
   turn: ToolTurn,
@@ -708,8 +729,7 @@ async function runCall(
   // under its own grant ever sees a cached result for it. Whether he wants the current
   // state rather than a cached copy is the model's reading, passed as `fresh`.
   const cacheable = repeatable && !readOnce && isCacheable(call.name, input);
-  const wantsFresh = fresh || looksAt.length > 0;
-  if (cacheable && wantsFresh) {
+  if (cacheable && fresh) {
     cacheBypassed(call.name, ctx.actor);
   } else if (cacheable) {
     const hit = cacheGet(call.name, input, ctx.actor);
@@ -752,29 +772,40 @@ async function runCall(
   // A slot in the global scheduler; queued, not refused, when tools are busy.
   trace("tool.queue");
   let slot: Slot | undefined;
+  /** Why it isn't started after all. */
+  let notStarted: string | undefined;
   try {
     slot = await acquire("tools");
     checkStopped();
+    // A change beside it may have ended without a clear answer while this waited its turn.
+    if (heldBack(ctx, call.name, ownership, key)) notStarted = heldBackMessage(ctx);
   } catch (error) {
-    slot?.release();
-    if (!(error instanceof TurnStopped)) throw error;
+    if (!(error instanceof TurnStopped)) {
+      slot?.release();
+      throw error;
+    }
     // He pressed Stop while this waited its turn. That is this call's answer, not an error of the
     // whole batch: a change running beside it is still waited for and recorded.
+    notStarted = STOPPED_BEFORE_START;
+  }
+  if (!slot || notStarted !== undefined) {
+    slot?.release();
+    const reason = notStarted ?? STOPPED_BEFORE_START;
     if (call.name === "discard_pending_draft") checkpointDiscard({ status: "refused" });
     if (taskId) {
       try {
         endInlineTask(taskId, {
           state: "failed",
-          preview: STOPPED_BEFORE_START,
+          preview: reason.slice(0, PREVIEW_CHARS),
           ended: { status: "refused", change: "none" },
-          error: { code: "canceled", message: STOPPED_BEFORE_START, retryable: false },
+          error: { code: "canceled", message: reason.slice(0, PREVIEW_CHARS), retryable: false },
         });
       } catch (failure) {
         const errorType = failure instanceof Error ? failure.name : "UnknownError";
         console.error(`agent dispatch: record failed (${errorType}).`);
       }
     }
-    return { content: STOPPED_BEFORE_START, status: "refused", isError: true };
+    return { content: reason, status: "refused", isError: true, ...(reason === STOPPED_BEFORE_START ? {} : { held: true as const }) };
   }
   trace("tool.start");
   const startedAt = Date.now();
@@ -827,7 +858,10 @@ async function runCall(
             if (!changesNothing(call.name, ownership.effect)) {
               // Said before it runs, so nothing that goes wrong from here on can leave it unsaid.
               noteTaskChange(ctx.parentTaskId, taskId !== undefined || ctx.skipRecord === true);
-              writes()?.unsettled.set(operationId, { tool: call.name, key, taskId: ctx.parentTaskId, state: "running" });
+              writes()?.unsettled.set(operationId, {
+                tool: call.name, key, taskId: ctx.parentTaskId, workflowId: ctx.parentTaskId ? ctx.workflowId : undefined,
+                request: messageKey(ctx.grant), state: "running",
+              });
             }
           }
           // On a turn he limited to reading, work the tool starts is held to it as well.
@@ -904,15 +938,16 @@ async function runCall(
     if (external.unknown > 0 || (outcome.isError && ownership.effect === "external" && external.resolved > 0)) {
       outcome.status = "uncertain";
     }
-    if (outcome.status === "uncertain" && !ctx.emailTurn.uncertain) outcome.content += LOOK_BEFORE_REPEATING;
+    if (outcome.status === "uncertain") outcome.content += unconfirmedNote(ctx);
   }
-  // The look an unclear change waits for: it began after that change, and reached all its sources.
-  if (ok && !partial) for (const doubt of looksAt) doubt.looked = true;
   if (wrote) {
     // On the turn's record as soon as this call ends, not once the calls beside it do.
     recordChange(ctx.emailTurn, { tool: call.name, ...outcome });
     ctx.emailTurn.openWrites -= 1;
-    const unknown = outcome.emailRecovery?.read_only === true || (!ok && mayHaveChanged({ tool: call.name, ...outcome }));
+    // Broken off, but its own writes show that nothing went out: no doubt about anything outside.
+    const nothingSent = outcome.status === "failed" && external.unknown === 0 && external.resolved === 0;
+    const unknown = outcome.emailRecovery?.read_only === true ||
+      (!ok && !nothingSent && mayHaveChanged({ tool: call.name, ...outcome }));
     if (unknown) {
       noteTaskChange(ctx.parentTaskId, false);
       // What was read before it may no longer be true, for whoever looks next.
@@ -953,7 +988,6 @@ async function runCall(
     outcome.executionId = operationId;
     const linked = resolveEarlierExecutions(executions, execution, retryOf);
     resolves = linked.resolves;
-    if (linked.reconciled) outcome.reconciled = linked.reconciled;
     if (linked.rejected) console.log(`agent dispatch: retry_of not linked capability=${call.name} reason=${linked.rejected}`);
   }
   executions.set(operationId, execution);

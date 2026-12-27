@@ -233,23 +233,35 @@ One message's jobs and Aadi's own turn share a record of the changes made for it
 (`jobWrites` in the dispatcher). A change goes on it before it starts:
 
 - done: the identical call is answered with the first result;
-- not known to have gone through: another run may not make that call, or another
-  with the same tool, and is told to check with read-only tools. For a change to
-  Aadi's own records that failed part-way, only the identical call is held back;
-- known not to have happened: nothing is held back.
+- not known to have gone through: nothing that could repeat or cut across it is
+  changed for the rest of the request, by any run. A look doesn't lift that. The runs
+  read what is there now and say what they found, Aadi asks him, and only a new
+  message of his allows another attempt;
+- known not to have happened: nothing is held back, and the change may be tried again
+  at once.
 
-Within one run, a change that may have gone through is looked at before anything more
-is changed there. Whether it may have is read from the write itself
-(`trackExternalWrite`), whatever the tool's text says: a refusal by the provider, or a
-request that never reached it (no DNS, no connection), did nothing and may simply be
-tried again; no answer, a server error or a conflict leaves the call `uncertain`. The
-run's next change with a tool of the same agent, under other words or with another tool
-too, is then turned away until a read of that agent's data that began afterwards has
-come back whole. That read never comes from the cache. What it shows is the agent's to
-judge: code doesn't check that it covered the right day. An identical call made after it
-resolves the earlier one. Email writes keep their own, stricter rule: after an
-unconfirmed one the turn only reads. An event creation with no clear answer is never made
-again in exactly the same form for the same message, looked at or not (`command_sends`).
+Which of these it is comes from the write itself (`trackExternalWrite`), whatever the
+tool's text says. A refusal by the provider, or a request that never reached it (no DNS,
+no connection), did nothing. No answer, a server error, a conflict, or a request still
+under way when the call ended is not known. A tool doesn't repeat such a write by itself
+either. A call that broke off before it sent anything can be made again at once by the
+same run. Another run may not make the identical call, as it may have stopped part-way
+in Aadi's own records.
+
+What could repeat or cut across a change is everything the same agent changes outside
+Aadi or prepares for that (`heldBack`): code can't tell the same change under other
+words, or made with another tool, from a different one. So an unrelated calendar change
+in the same message waits for him too. Aadi's own records are held back only from the
+tool in doubt. Changes that had already started side by side aren't stopped. Reads of
+that agent's data are never answered from the cache or from an earlier call while the
+doubt stands. Email writes keep their own, stricter rule within a run: after an
+unconfirmed one it only reads.
+
+His next message is a new request: Aadi, or a job it gives for that message, may make
+the change once he asks for it. A job that goes on with his answer may not, since its
+goal was given before the doubt and an answer to its question doesn't ask for the
+change again. Aadi then makes it itself. A job's result lists the tools in doubt
+(`unconfirmed_changes`) from its calls' records, however its report puts it.
 
 Other earlier calls of a run keep the rules they had (`retry_of`, email recovery). For
 a job that goes on after a restart the record is read back from its calls' rows,

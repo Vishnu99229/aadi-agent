@@ -588,7 +588,7 @@ export async function createCommandEvent(input: {
     console.error("Command event: provider=calendar status=unconfirmed");
     return {
       ok: false,
-      text: toolOutcome("uncertain", "Google Calendar didn't answer, so it may or may not exist. I won't try again. Check your calendar."),
+      text: toolOutcome("uncertain", "Google Calendar gave no clear answer, so the event may or may not exist."),
     };
   }
   recordCommandSendSent(input.key, created.id ?? "unknown");

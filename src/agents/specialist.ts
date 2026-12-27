@@ -159,7 +159,7 @@ function changesBefore(taskId: string): string {
   return [
     done ? `Already done in this task before it paused. Go on from there and don't do it again:\n${done}` : "",
     not ? `Tried in this task before it paused, and nothing was changed by it:\n${not}` : "",
-    open ? `Started in this task before it paused, and not on record as done. Look at what is there now before you do any of it again:\n${open}` : "",
+    open ? `Started in this task before it paused, and not on record as done. This job doesn't try any of it again. Look at what is there now and report it; Aadi can do it if Vishnu asks for it:\n${open}` : "",
     // Its calls' records may be missing one.
     taskChanges(taskId) === "unsure" ? "Not everything this task did before it paused is certain. Before you change anything, look whether it is already done." : "",
   ].filter(Boolean).join("\n\n");

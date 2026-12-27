@@ -189,7 +189,7 @@ export function writeDidNotHappen(error: unknown): boolean {
   return error instanceof WriteNotStartedError || definitelyRejected(error) || neverReached(error);
 }
 
-/** How the external writes made while one tool call ran ended, counted as each one does. */
+/** How the external writes made while one tool call ran ended. One still under way counts as unknown. */
 export type ExternalWrites = Record<WriteOutcome, number>;
 
 const observedWrites = new AsyncLocalStorage<ExternalWrites>();
@@ -332,6 +332,8 @@ export async function trackExternalWrite<T>(
   // Synchronous, before any await: see admitExternalWrite.
   const entry = admitExternalWrite(info);
   trace("external.admitted");
+  const observed = observedWrites.getStore();
+  if (observed) observed.unknown += 1;
   let outcome: WriteOutcome = "unknown";
   try {
     const value = await operation();
@@ -341,8 +343,10 @@ export async function trackExternalWrite<T>(
     outcome = writeDidNotHappen(error) ? "rejected" : "unknown";
     throw error;
   } finally {
-    const observed = observedWrites.getStore();
-    if (observed) observed[outcome] += 1;
+    if (observed) {
+      observed.unknown -= 1;
+      observed[outcome] += 1;
+    }
     inFlight.delete(entry.id);
     progress.writes = inFlight.size;
     trace("external." + outcome);

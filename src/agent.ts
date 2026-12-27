@@ -306,8 +306,8 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   executionId?: string;
   /** Earlier executions this completed call resolved, as the dispatcher established them. */
   resolves?: string[];
-  /** Those of them that were uncertain, and made again only after a look. */
-  reconciled?: string[];
+  /** Refused only because an earlier change for this request may have gone through. */
+  held?: true;
   /** A failed or refused call a later call may link to with retry_of: the record-id argument it must keep. */
   retryLink?: string;
   /** Ids of the outcomes the tool's write recorded (deliveries, cards). */
@@ -330,7 +330,7 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
  * they leave out. Built from the outcome records, never from the reply's words.
  */
 function toolResultForModel(result: AgentToolResult): LlmMessage {
-  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, reconciled: _reconciled, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ...raw } = result;
+  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, held: _held, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ...raw } = result;
   const content = emailRecovery
     ? raw.content.replace(/\bTry again\./gi, "").trim() + emailRecoveryForModel(emailRecovery, executionId)
     : raw.content + (retryLink && executionId ? retryLinkForModel(executionId, retryLink) : "");
@@ -395,7 +395,7 @@ async function runTool(
   const outcome = await dispatchTool(call, turn, state.turnContext);
   // His confirmation is code's to show: the model is told it is already on screen.
   const shown = [...ownerVisibleOutcomes(outcome.emailOutcomes ?? []), ...(outcome.confirmation ? [outcome.confirmation] : [])];
-  const retryLink = outcome.executionId && !outcome.emailRecovery && LINKABLE_FAILURE.has(outcome.status) && acceptsRetryLink(call.name)
+  const retryLink = outcome.executionId && !outcome.held && !outcome.emailRecovery && LINKABLE_FAILURE.has(outcome.status) && acceptsRetryLink(call.name)
     ? retryRecordArgument(call.name)
     : undefined;
   return {
@@ -405,7 +405,7 @@ async function runTool(
     status: outcome.status,
     ...(outcome.executionId ? { executionId: outcome.executionId } : {}),
     ...(outcome.resolves?.length ? { resolves: outcome.resolves } : {}),
-    ...(outcome.reconciled?.length ? { reconciled: outcome.reconciled } : {}),
+    ...(outcome.held ? { held: outcome.held } : {}),
     ...(retryLink ? { retryLink } : {}),
     ...(outcome.emailRecovery ? { emailRecovery: outcome.emailRecovery } : {}),
     ...(outcome.emailOutcomes?.length ? { recordIds: outcome.emailOutcomes.map((item) => item.id) } : {}),
@@ -1134,7 +1134,7 @@ async function runAgentLoop(
         noteToolReceipt({ name: run.tool, success: toolSucceeded(run.status), status: run.status, content: run.content }, {
           executionId: run.executionId,
           resolves: run.resolves,
-          reconciled: run.reconciled,
+          held: run.held,
           confirmation: run.confirmation,
           confirmationResources: run.confirmationResources,
           withdrawn: run.withdrawn,
@@ -1164,8 +1164,8 @@ async function runAgentLoop(
       executionId?: string;
       /** Earlier executions this completed call resolved, as the dispatcher established them. */
       resolves?: readonly string[];
-      /** Those of them that were uncertain, and made again only after a look. */
-      reconciled?: readonly string[];
+      /** Refused only because an earlier change for this request may have gone through. */
+      held?: true;
       /** The tool's own confirmation of a completed change (confirmAction). */
       confirmation?: string;
       /** The records that confirmation is about, when the tool named them. */
@@ -1192,11 +1192,11 @@ async function runAgentLoop(
     // resolved: the same operation on the same target (an identical re-run, or a validated
     // retry_of link, which for an email write may name one refused on its arguments before
     // it reached any target). Another call of the same tool that it did not link keeps its
-    // line, and so does an uncertain one that was not looked at before it was made again. A
-    // line still stands while another unfinished call shares it.
+    // line, and so does an uncertain one. A line still stands while another unfinished call
+    // shares it.
     // Email writes' lines are recoveries, which the dispatcher already cleared.
     if (status === "ok") {
-      for (const earlier of markRetried(turnTools, { name: receipt.name, executionId: extra.executionId, resolves: extra.resolves, reconciled: extra.reconciled })) {
+      for (const earlier of markRetried(turnTools, { name: receipt.name, executionId: extra.executionId, resolves: extra.resolves })) {
         const line = failureLine(earlier);
         if (line && !hasEmailRecovery(earlier.name) && !turnTools.some((other) => other !== earlier && stillUnfinished(other) && failureLine(other) === line)) {
           turnContext.emailTurn.notices.delete(line);
@@ -1214,7 +1214,11 @@ async function runAgentLoop(
       // A lead call's text can name the lead, which is kept out of the log.
       const detail = isModelExplained(receipt.name) ? "" : `: ${(receipt.content ?? "").replace(/\s+/g, " ").slice(0, 200)}`;
       console.log(`agent loop: ${receipt.name} did not finish status=${status}${detail}`);
-      if (line) {
+      // One held back because an earlier change isn't confirmed gets no line beside that one's:
+      // the two would read as if they said different things about the same change.
+      if (extra.held && turnTools.some((other) => other.status === "uncertain" && toolOwnership(other.name)?.owner === toolOwnership(receipt.name)?.owner)) {
+        shownByCode = true;
+      } else if (line) {
         turnContext.emailTurn.notices.add(line);
         noteNoticeKind(turnContext.emailTurn, line, status === "uncertain" ? "uncertain" : "failed");
         shownByCode = true;
@@ -1539,7 +1543,7 @@ async function runAgentLoop(
         noteToolReceipt({ name: call.name, success, status, content: result.content }, {
           executionId: result.executionId,
           resolves: result.resolves,
-          reconciled: result.reconciled,
+          held: result.held,
           confirmation: result.confirmation,
           confirmationResources: result.confirmationResources,
           withdrawn: result.withdrawn,
