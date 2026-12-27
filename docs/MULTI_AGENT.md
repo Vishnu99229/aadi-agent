@@ -124,8 +124,8 @@ it lasts, Aadi's turn holds which provider refuses and which agents that
 affects, as data, for Aadi to mention once in its own words. If a provider fails after a tool already ran, the fallback model
 is handed the same history, and an identical tool call is answered from the
 first result, never run again (`suppressRepeat` in the dispatcher). A message
-with an image or PDF skips models that can't read it. When nothing the agent
-asked for can run, the system chat model stands in and the log says so.
+with an image or PDF skips models that can't read it. When neither of an agent's
+models can run, no other model stands in for it.
 
 **Auto** picks from available models that can do the run, by tier (light: a
 fast class, deep: the strongest), then by cost. Auto's fallback prefers another
@@ -148,6 +148,8 @@ and overridden by Telegram):
 fallback and tier; each has Primary model, Fallback model, Auto and Reasoning
 tier. Primary and Fallback pick a provider, then show only that provider's
 available models. Choices are saved in SQLite and survive a restart.
+Comparing models for a role on a copy of the data, read-only and blind:
+`docs/MODEL_COMPARISON.md`.
 
 ## Efficiency
 
