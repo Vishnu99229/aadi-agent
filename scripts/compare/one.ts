@@ -11,6 +11,7 @@
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import type { Role } from "./candidates.ts";
+import { PAID_RUNS_OFF, stop } from "./cli.ts";
 import { aboutEvidence, fingerprint } from "./evidence.ts";
 import { keepMeanings, reachOnlyModels, setClock, setDatabaseClock } from "./isolation.ts";
 
@@ -66,6 +67,9 @@ export interface OneResult {
   usage: Usage[];
   error?: string;
 }
+
+// The only place where a comparison calls a model, so the switch holds here too.
+if (PAID_RUNS_OFF) stop(PAID_RUNS_OFF);
 
 const [jobPath, resultPath] = process.argv.slice(2) as [string, string];
 const { role, model, scenario, evidence, meanings } = JSON.parse(readFileSync(jobPath, "utf8")) as OneRun;

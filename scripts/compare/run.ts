@@ -2,6 +2,9 @@
  * Compares models for one of Aadi's roles on a copy of his data. docs/MODEL_COMPARISON.md says
  * how, with what, and what it costs. It is a PAID run and only starts with an approved amount.
  *
+ * SWITCHED OFF for now: with --role it stops at once (PAID_RUNS_OFF in cli.ts), because what a run
+ * costs can go to the wrong model. That is finding 8 in docs/MODEL_COMPARISON.md.
+ *
  *   npm run compare:models -- --check --data ~/aadi-copy
  *       Free. Asks each provider's own model list whether the candidates are on it.
  *
@@ -27,7 +30,7 @@ import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, w
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { CANDIDATES, costUsd, EXPECTED, type Candidate, type Price, type Role, type Tokens } from "./candidates.ts";
-import { flag, keepOutOfGit, path, stop, TAKEN_AWAY } from "./cli.ts";
+import { flag, keepOutOfGit, PAID_RUNS_OFF, path, stop, TAKEN_AWAY } from "./cli.ts";
 import { aboutEvidence, type About } from "./evidence.ts";
 import type { OneResult, OneRun, Scenario, Usage } from "./one.ts";
 
@@ -85,6 +88,7 @@ const tokensOf = (calls: readonly Usage[]): Tokens => ({
 });
 const costOf = (calls: readonly Usage[]): number =>
   total(calls, (call) => costUsd(PRICES.get(call.model) ?? DEAREST, tokensOf([call]), new Date(call.timestamp)));
+/** Told by the model's name, so an agent that Aadi hands work to counts as the candidate when it runs on the same model (finding 8). */
 const ownCalls = (run: Run): Usage[] => (run.result?.usage ?? []).filter((call) => call.model === idOf(run.candidate.key));
 const expectedCost = (price: Price, role: Role): number => costUsd(price, EXPECTED[role], new Date());
 
@@ -303,6 +307,8 @@ async function compare(role: Role, data: string): Promise<void> {
 
 const role = flag("role");
 const scored = path(flag("reveal"));
+// Before a copy of his data or his mail is asked for, which would be of no use yet.
+if (role && PAID_RUNS_OFF) stop(PAID_RUNS_OFF);
 if (scored) {
   reveal(scored);
 } else {

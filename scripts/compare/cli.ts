@@ -1,7 +1,15 @@
-/** What run.ts and capture.ts share: reading their arguments, and keeping what they write out of git. */
+/** What the comparison's scripts share: the switch for paid runs, reading arguments, and keeping what they write out of git. */
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
+
+/**
+ * Why no paid run starts, whatever amount is approved. It goes back to undefined when what a run cost
+ * comes from the candidate's own record (finding 8 in docs/MODEL_COMPARISON.md, deferred on
+ * 27 December 2026).
+ */
+export const PAID_RUNS_OFF: string | undefined =
+  "Nothing was run. Paid comparisons are switched off, whatever amount is approved: what a run costs can go to the wrong model. See finding 8 in docs/MODEL_COMPARISON.md.";
 
 /** What a comparison has no use for. A value here, an empty one too, wins over the copied .env. */
 export const TAKEN_AWAY = {
