@@ -216,7 +216,7 @@ function asText(email: OpenedEmail): string {
     ...(email.cc ? [`Cc: ${email.cc}`] : []),
     `Subject: ${email.subject}`,
     `Date: ${email.date}`,
-    ...(email.attachments.length > 0 ? [`Attachments, not read: ${email.attachments.join(", ")}`] : []),
+    ...(email.attachments.length > 0 ? [`Attachments, not read: ${email.attachments.join("; ")}`] : []),
     "",
     email.body,
   ].join("\n");

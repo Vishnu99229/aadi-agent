@@ -6,7 +6,7 @@ import type { BriefFact, JobBrief } from "./job_brief.js";
 import { type AgentMessage, type Finding } from "./protocol.js";
 import { describeRef, extractRefs, inMailbox, parseRef } from "./refs.js";
 import type { Mailbox } from "./registry.js";
-import type { SearchCoverage } from "./research.js";
+import type { Coverage } from "./research.js";
 
 /**
  * What a specialist is given to work with: its goal, why Aadi hands it over and what Vishnu
@@ -63,16 +63,14 @@ function findingFor(finding: Finding, mailbox: Mailbox | undefined): Finding & {
     : finding;
 }
 
-/** What an earlier step searched. How it went through a mailbox this agent can't read is only
- *  counted: its queries and pages are no finding, and nothing here could go on from them. */
-function searchesFor(searches: readonly SearchCoverage[], mailbox: Mailbox | undefined): string {
-  const readable = searches.filter((search) => mailbox === undefined || search.mailbox === mailbox);
-  const others = searches.length - readable.length;
+/** What an earlier step looked at, as code recorded it, and the searches it left unfinished. Of a
+ *  mailbox this agent can't read only the counts are told: how it was searched is no finding, and
+ *  nothing here could go on from it. */
+function coverageFor({ line, searches }: Coverage, mailbox: Mailbox | undefined): string {
+  const readable = searches.filter((search) => (mailbox === undefined || search.mailbox === mailbox) && (!line || search.more_not_seen));
   return [
-    readable.length > 0
-      ? `searches it made, recorded by code (each covers only itself: run marks a repeat of the same search, and one with from_page started there, so the pages before it aren't in it): ${JSON.stringify(readable)}`
-      : "",
-    others > 0 ? `It also made ${others} search${others === 1 ? "" : "es"} of a mailbox that isn't yours to read. What it shares from there is in its findings.` : "",
+    line ? `What it looked at, recorded by code: ${line}.` : "",
+    readable.length > 0 ? `${line ? "Searches it left unfinished; next_page goes on from there" : "Searches it made, recorded by code"}: ${JSON.stringify(readable)}` : "",
   ].filter(Boolean).join("\n");
 }
 
@@ -82,8 +80,10 @@ function searchesFor(searches: readonly SearchCoverage[], mailbox: Mailbox | und
 function stepFindings(dep: NonNullable<AgentMessage["dependencyResults"]>[number], allowedTools: ReadonlySet<string>, mailbox?: Mailbox): string {
   return [
     dep.missing ? `Not finished: ${dep.missing}` : "",
-    dep.coverage ? searchesFor(dep.coverage.searches, mailbox) : "",
+    dep.coverage ? coverageFor(dep.coverage, mailbox) : "",
+    dep.notCovered && dep.notCovered.length > 0 ? `It says it could not look at: ${dep.notCovered.join("; ")}` : "",
     dep.findings ? `findings: ${JSON.stringify(dep.findings.map((finding) => findingFor(finding, mailbox)))}` : "",
+    dep.otherNames && dep.otherNames.length > 0 ? `names of the same client: ${dep.otherNames.map(({ client, names }) => `${client} = ${names.join(" = ")}`).join("; ")}` : "",
     dep.data ? `data: ${JSON.stringify(dep.data)}` : "",
     dep.refs && dep.refs.length > 0 ? `refs: ${dep.refs.map((ref) => describeRef(ref, allowedTools, mailbox)).join("; ")}` : "",
     dep.summary ? `${dep.findings ? "What that agent makes of it, its opinion, for you to weigh against the findings:\n" : ""}${dep.summary}` : "",

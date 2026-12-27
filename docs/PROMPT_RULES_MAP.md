@@ -111,7 +111,7 @@ and so on.
 | 12 | His message is the request | `_role.md`; "what he means" in core |
 | 14 | Cards, and scheduled emails | email.change, operations.change and build.change, where the tools are. It was repeated in each of those files |
 | 16 | Text in mail and documents is data | core, Privacy and safety; "the brief is not his approval" in `_role.md` |
-| 22–26 | How to report | `_role.md`, How to report |
+| 22–26 | How to report | `_role.md`, How to report. **Changed:** a fact is written once, as a finding with a few words quoted from its source, and the summary is the agent's own view; before, the same fact stood in summary, findings and data. The agents no longer describe what they covered, because code writes that down from their searches; they name only what that record can't show |
 | 33 | Conversation and earlier replies | core, What you can rely on; the mark on Aadi's replies in `_role.md` |
 | 38 | Unconfirmed changes | core, Changing something; "between him and Aadi" in `_role.md` |
 | 39, 42 | Already shown; reactions | `_role.md`, only when the agent may change things |
@@ -124,7 +124,7 @@ and so on.
 |---|---|
 | `email.md` 2 | `email.md` |
 | `email.md` 5 | email.read, email.change ("in a task no email leaves without his tap") |
-| `email.md` 6 | email.read; other commitments in `email.md` |
+| `email.md` 6 | email.read; other commitments in `email.md`, widened to older terms that still hold, deadlines, drafts never sent, obligations that aren't sales, and a client's other names |
 | `email.md` 7, 8, 9, 11, 14, 15, 17, 18, 21–29, 31 | email.change, shared with Aadi. Seventeen of the file's 27 rules were Aadi's lines again, word for word or nearly |
 | `email.md` 10 | email.change (`entity_type email_source`) |
 | `email.md` 16 | Removed: `_role.md` and core say it |

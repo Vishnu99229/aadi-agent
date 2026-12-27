@@ -19,19 +19,44 @@ export type MessagePriority = "urgent" | "high" | "normal" | "background";
 /** What a finding rests on, as the agent that made it says. */
 export const FINDING_BASES = ["read", "preview", "record", "earlier_step", "earlier_chat", "inferred"] as const;
 
+/** What a finding is, so what isn't a deal is found and told apart as well. */
+export const FINDING_KINDS = ["deal", "term", "deadline", "commitment", "draft", "obligation", "other"] as const;
+
 /** One thing an agent found, with where it comes from. */
 export interface Finding {
+  /** Added by code: the agent that found it and its place in that agent's report, like "email-3". */
+  id?: string;
+  kind?: (typeof FINDING_KINDS)[number];
   statement: string;
+  /** The source's own words, short. */
+  quote?: string;
   basis?: (typeof FINDING_BASES)[number];
   ref?: ResourceRef;
-  /** The date of the source, or of what the finding is about. */
+  /** The date of the source. */
   date?: string;
   said_by?: string;
+  /** When what it is about is due or happens. */
+  due?: string;
   client?: string;
+  /** Added by code: his account of that name, when it is saved under another one (findings.ts). */
+  account?: string;
   /** The one deal, promise, test or draft it is about. */
   matter?: string;
+  /** What isn't certain about it, in words. */
+  uncertain?: string;
   /** Added by code: how the source it names was looked at in this job (research.ts). */
   source_check?: string;
+  /** Added by code: whether the quoted words are in that source. It says nothing about what they mean. */
+  quote_check?: string;
+  /** Added by code: findings of an earlier step on the same source, which this agent was given. */
+  already_in?: string[];
+}
+
+/** Other names one client goes by in what an agent read. */
+export interface OtherNames {
+  client: string;
+  names: string[];
+  ref?: ResourceRef;
 }
 
 export interface AgentResultRef {
@@ -45,8 +70,11 @@ export interface AgentResultRef {
   summary?: string;
   data?: Record<string, unknown>;
   findings?: Finding[];
-  /** What its searches covered, recorded by code (research.ts). */
+  otherNames?: OtherNames[];
+  /** What it looked at, recorded by code (research.ts). */
   coverage?: Coverage;
+  /** What it could not look at, where code can't tell. */
+  notCovered?: string[];
   refs?: ResourceRef[];
   suggestedNextSteps?: AgentAction[];
 }
@@ -79,7 +107,9 @@ export interface AgentResult {
   summary?: string;
   data?: Record<string, unknown>;
   findings?: Finding[];
+  otherNames?: OtherNames[];
   coverage?: Coverage;
+  notCovered?: string[];
   artifacts?: ResourceRef[];
   suggestedNextSteps?: AgentAction[];
   cacheRefs?: string[];
@@ -88,7 +118,7 @@ export interface AgentResult {
 /** Keys that are bookkeeping, not findings: never forwarded to another agent. */
 const INTERNAL_KEYS = new Set(["tools", "run", "buttons", "asked", "sources"]);
 /** Keys of a report that have a field of their own in the protocol. */
-const REPORT_KEYS = new Set(["summary", "findings", "coverage", "refs", "suggested_next_steps", "cache_refs"]);
+const REPORT_KEYS = new Set(["summary", "findings", "other_names", "not_covered", "coverage", "refs", "suggested_next_steps", "cache_refs"]);
 
 /** A result's text as another model gets it: whole. A request too large for that model is fitted
  *  to it when it is sent (context_window.ts). */
@@ -141,6 +171,8 @@ export function toAgentResult(result: Pick<AgentTaskResult, "state" | "text" | "
             ? "auth-required"
             : "failed";
   const findings = Array.isArray(output.findings) ? (output.findings as Finding[]) : [];
+  const otherNames = Array.isArray(output.other_names) ? (output.other_names as OtherNames[]) : [];
+  const notCovered = stringList(output.not_covered);
   const coverage = output.coverage as Coverage | undefined;
   const named = stringList(output.refs).filter((ref) => parseRef(ref) !== undefined);
   const refs = new Set<ResourceRef>([
@@ -156,7 +188,9 @@ export function toAgentResult(result: Pick<AgentTaskResult, "state" | "text" | "
       ? (output.data as Record<string, unknown>)
       : Object.fromEntries(Object.entries(output).filter(([key]) => !REPORT_KEYS.has(key)))),
     ...(findings.length > 0 ? { findings } : {}),
+    ...(otherNames.length > 0 ? { otherNames } : {}),
     ...(coverage ? { coverage } : {}),
+    ...(notCovered.length > 0 ? { notCovered } : {}),
     ...(refs.size > 0 ? { artifacts: [...refs] } : {}),
     ...(nextSteps.length > 0 ? { suggestedNextSteps: nextSteps } : {}),
     ...(cacheRefs.length > 0 ? { cacheRefs } : {}),
@@ -175,7 +209,9 @@ export function toResultRef(dep: DependencyResult): AgentResultRef {
     ...(result.summary ? { summary: result.summary } : {}),
     ...(result.data ? { data: result.data } : {}),
     ...(result.findings ? { findings: result.findings } : {}),
+    ...(result.otherNames ? { otherNames: result.otherNames } : {}),
     ...(result.coverage ? { coverage: result.coverage } : {}),
+    ...(result.notCovered ? { notCovered: result.notCovered } : {}),
     ...(result.artifacts ? { refs: result.artifacts } : {}),
     ...(result.suggestedNextSteps ? { suggestedNextSteps: result.suggestedNextSteps } : {}),
   };

@@ -149,7 +149,10 @@ function reportFields(result: AgentResult): Record<string, unknown> {
   return {
     ...(result.findings ? { findings: result.findings } : {}),
     ...(result.data ? { data: result.data } : {}),
+    ...(result.coverage?.line ? { coverage: result.coverage.line } : {}),
     ...(result.coverage ? { searches: result.coverage.searches } : {}),
+    ...(result.notCovered ? { not_covered: result.notCovered } : {}),
+    ...(result.otherNames ? { other_names: result.otherNames } : {}),
     ...(result.artifacts ? { refs: result.artifacts } : {}),
     ...(result.suggestedNextSteps ? { suggested_next_steps: result.suggestedNextSteps } : {}),
   };

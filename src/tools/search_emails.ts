@@ -18,11 +18,16 @@ import { fromClause, senderCheck, withoutPlainName, withSender, type SenderFilte
 import { redactEmailCodes } from "../otp_redaction.js";
 import { checkStopped } from "../turn_stop.js";
 
+/** How many emails a search returns from each mailbox when the call doesn't say. An agent's task goes
+ *  through more of his mail than a question in the chat, and each page costs it another step. */
+const PAGE_IN_CHAT = 10;
+const PAGE_IN_TASK = 50;
+
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "search_emails",
   description:
-    "Search personal and work Gmail. Returns metadata and snippets, not full bodies. One-time and sign-in codes come back as [redacted]. Who an email is from goes in sender. What it says or is about, its dates, labels and recipients go in query, in Gmail query syntax, e.g. \"is:unread newer_than:1d\": a name there matches every email that mentions it, whoever sent it. A person in sender, or a name in from: or to: (to:hardik, to:\"hardik singh\"), is resolved to that one person's address, and if several people share it Vishnu is asked which one. The result starts with what was really searched, and names any argument that had no effect. When more emails match than were returned, more_matching names the mailboxes and next_page continues exactly this search from where it stopped. An empty result says only that nothing matched that search. candidate_senders, when given, are a sample of senders who share only part of the name. They are not matches: judge from each name and address whether one is who he means. A sample never shows that a company sent nothing. If a name was narrowed to a contact he did not mean, search again with it as an organization. If a closest_contact is given and he plainly meant that person, search again with their address.",
+    "Search personal and work Gmail. Returns metadata and snippets, not full bodies. One-time and sign-in codes come back as [redacted]. Who an email is from goes in sender. What it says or is about, its dates, labels and recipients go in query, in Gmail query syntax, e.g. \"is:unread newer_than:1d\": a name there matches every email that mentions it, whoever sent it. A person in sender, or a name in from: or to: (to:hardik, to:\"hardik singh\"), is resolved to that one person's address, and if several people share it Vishnu is asked which one. The result starts with what was really searched, and names any argument that had no effect. If a name was narrowed to a contact he did not mean, search again with it as an organization. When more emails match than were returned, more_matching names the mailboxes and next_page continues exactly this search from where it stopped. An empty result says only that nothing matched that search.",
   inputSchema: {
     type: "object",
     properties: {
@@ -49,12 +54,12 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       max_results: {
         type: "number",
         description:
-          "How many messages to return per account, newest first. Defaults to 10; ask for as many as the question needs.",
+          `How many emails to return from each mailbox, newest first. ${PAGE_IN_CHAT} when left out; ask for as many as the question needs.`,
       },
       next_page: {
         type: "string",
         description:
-          "Go on with an earlier search: the next_page its result gave, copied exactly. It keeps that search's query, sender and names, so leave those out. max_results still sets how many, and account can limit it to one mailbox.",
+          "Go on with an earlier search: the next_page its result gave, copied exactly. It keeps that search's query, sender, names and number of emails, so leave those out. account can limit it to one mailbox.",
       },
       account: {
         type: "string",
@@ -67,6 +72,22 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
         items: { type: "string" },
         description:
           "Only for names in query's own to:, cc: or from: that mean a company, brand or service rather than a person, spelled as there. They are searched as written. It filters nothing by itself. Never list a person here.",
+      },
+    },
+  },
+};
+
+/** In a job's step: larger pages, because a task often goes through a whole period or client. */
+export const taskDefinition: Extract<LlmTool, { type: "function" }> = {
+  ...definition,
+  inputSchema: {
+    ...definition.inputSchema,
+    properties: {
+      ...definition.inputSchema.properties,
+      max_results: {
+        type: "number",
+        description:
+          `How many emails to return from each mailbox, newest first. ${PAGE_IN_TASK} when left out. For a whole period or client ask for 100 or more at once: one large page is quicker than several small ones, and there is no limit.`,
       },
     },
   },
@@ -191,6 +212,8 @@ interface SearchPlace {
   page: number;
   /** Emails returned so far, over all its pages. */
   returned: number;
+  /** How many it asked for from each mailbox, which its next page asks for too. */
+  perPage: number;
   tokens: Partial<Record<LoadedGoogleAccount["id"], string>>;
 }
 
@@ -391,8 +414,8 @@ async function candidateSenders(accounts: LoadedGoogleAccount[], name: string, c
   };
 }
 
-function maxResultsOf(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? Math.max(1, Math.floor(value)) : 10;
+function maxResultsOf(value: unknown, otherwise: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(1, Math.floor(value)) : otherwise;
 }
 
 /** Who these emails are from and to (headers only) is what a name can mean next. */
@@ -440,14 +463,14 @@ async function nextPage(
   if (accounts.length === 0) {
     throw new Error(`Nothing was searched: that search holds no more emails in ${typeof values.account === "string" ? `the ${values.account} mailbox` : "a connected mailbox"}.`);
   }
-  const maxResults = maxResultsOf(values.max_results);
+  const maxResults = maxResultsOf(values.max_results, place.perPage);
   const searched = await Promise.all(accounts.map((account) => searchAccount(account, place.query, maxResults, place.tokens[account.id])));
   const emails = searched.flatMap((found) => found.emails);
   noteShown(emails, turn);
   const unused = ["query", "sender", "organizations"]
     .filter((argument) => (values[argument] ?? undefined) !== undefined)
     .map((argument): UnusedArgument => ({ argument, reason: "next_page goes on with the earlier search as it was. For another search, leave next_page out." }));
-  const search = { query: place.query, names: place.names, page: place.page + 1, returned: place.returned + emails.length };
+  const search = { query: place.query, names: place.names, page: place.page + 1, returned: place.returned + emails.length, perPage: maxResults };
   return {
     scope: {
       gmail_query: place.query,
@@ -485,7 +508,7 @@ export async function findEmails(
     throw new Error("query must be a non-empty Gmail search query, or left out when sender is given.");
   }
 
-  const maxResults = maxResultsOf(values.max_results);
+  const maxResults = maxResultsOf(values.max_results, turn?.delegated ? PAGE_IN_TASK : PAGE_IN_CHAT);
   const accounts = await accountsForFilter(
     parseGoogleAccountFilter(values.account),
   );
@@ -528,7 +551,7 @@ export async function findEmails(
       asWritten(
         named.name,
         resolution.closest
-          ? "no contact by this name; the closest one is spelled differently"
+          ? "no contact by this name; the closest one is spelled differently. If he plainly meant that person, search again with their address"
           : "not clearly one person, so mail from every sender with this name was searched",
         resolution.closest,
       );
@@ -578,7 +601,7 @@ export async function findEmails(
     gmail_query: query,
     mailboxes: accounts.map((account) => account.id),
     max_per_mailbox: maxResults,
-    ...pageScope(accounts, searched, { query, names, page: 1, returned: emails.length }),
+    ...pageScope(accounts, searched, { query, names, page: 1, returned: emails.length, perPage: maxResults }),
     ...senderCheck(query),
     ...(names.length > 0 ? { names } : {}),
     ...(unused.length > 0 ? { unused_arguments: unused } : {}),

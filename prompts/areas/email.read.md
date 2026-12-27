@@ -1,7 +1,7 @@
 READING EMAIL
 - His mail is in two mailboxes: Epicode (work) and Gmail (personal).
 - For mail from someone, give the name as he said it in sender; for mail to someone, put it in to: in query. Either is resolved to that one person's address.
-- For a period, a client or everything of a kind, go on with next_page until nothing more matches. If something keeps you from that, say what was left unread.
+- For a period, a client or everything of a kind, ask for a large page and go on with next_page until nothing more matches. If something keeps you from that, say what was left unread.
 - Open the emails you need together in one read_email call. For where a deal or an open question stands, open its whole thread, even where it began before the period: what was agreed there often still decides it.
 - What you only saw in a search result is a preview, not something you read. An attachment or shared sheet you didn't open is unread too.
 - When a lookup shows that an email was delivered earlier, answer about that message and its date.

@@ -161,15 +161,35 @@ search coverage, references, suggested next steps. A goal loop can end with
 `report_result` to return exactly that. Agents exchange conclusions,
 evidence references and next actions, never reasoning transcripts.
 
-**Evidence** (`src/agents/research.ts`). Each finding in a report names what it
-rests on (read, only previewed, a record, an earlier step, the earlier chat, or
-the agent's own conclusion), its source, date, who said it, the client and the
-matter. Code keeps its own log of the run beside it, from the tools' results:
+**Evidence** (`src/agents/research.ts`, `src/agents/findings.ts`). A report holds
+each thing an agent found once, as a finding: its kind (deal, term, deadline,
+commitment, draft, obligation), what it says, a few words quoted from the source,
+the source and its date, who said it, when it is due, the client and the matter,
+what it rests on (read, only previewed, a record, an earlier step, the earlier
+chat, or the agent's own conclusion) and, in words, what isn't certain. What the
+agent makes of them comes after, in its summary. The same finding given again
+from the same source completes the first one instead of standing beside it. Code
+adds, from the tools' own results:
 
-- `source_check` on a finding: whether the email or document it names was opened
+- `id` on a finding: the agent and its number in the report, such as `email-3`, so
+  another agent and Aadi can refer to it and credit it;
+- `source_check`: whether the email or document it names was opened
   in this step, opened by an earlier one, only seen in a list, or not looked at.
   An email is matched by its mailbox and its id together: the same id under the
   other mailbox is not the same email, and counts as not looked at;
+- `quote_check`: where the quoted words stand: in the source it names, only in its
+  search preview, in a file attached to it, in something else this step read, or
+  nowhere in that. Case, spacing and punctuation don't count, and "…" stands for
+  words left out. It is a text match: it shows that the words are there, not that
+  the finding reads them right. The texts it looks in are held in memory while the
+  step runs and are never saved, so nothing is kept longer than before. When a step
+  pauses for his answer, what it reported so far is checked then;
+- `already_in`: findings of an earlier step on the same source, which this agent
+  had been given;
+- `account`: his account for the client, when it is saved under another name;
+- `coverage`: a line with what was looked at: for each mailbox the searches, how many
+  emails they listed and from when, how many were opened and whether more matched
+  than was listed; then attachments not read, documents opened and other lookups;
 - `searches`: one entry for each run through a search in one mailbox, with how
   many emails it returned and how many of them were opened, how far back it got,
   and `more_not_seen` with `next_page` when more match.
@@ -195,8 +215,10 @@ as an incomplete step, and one that pauses for his answer goes on from it.
 
 **Email research.** `search_emails` returns `next_page` when more emails match
 than it returned; it continues the same query from Gmail's own place in each
-mailbox. The place is kept in memory, so after a restart the search is made
-again. `read_email` opens one email, several, or whole threads in one call, and
+mailbox, with pages of the same size. The place is kept in memory, so after a
+restart the search is made again. When the call names no number, a page holds 10
+emails from each mailbox in the chat and 50 in an agent's task, where a larger
+page saves a step of its model; there is no upper limit. `read_email` opens one email, several, or whole threads in one call, and
 names the attachments, which it does not read.
 
 **One mailbox only.** An agent's definition can hold it to one mailbox

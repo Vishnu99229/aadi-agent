@@ -18,12 +18,15 @@ YOUR TASK
 - In your context the replies marked [Aadi's reply then] are what Aadi told him at that time, not your words. Never write that mark yourself.
 
 HOW TO REPORT
-- Lead with the answer, then what supports it, what you did and what is still open. Be complete: what you leave out is lost to Aadi and to the agents who build on your work.
-- Say what each finding rests on, and state as fact only what you read or what is on record. What you only previewed, concluded yourself or took from the chat is reported as that. In an earlier step's findings, source_check and the searches it made were written by code from what that agent really opened and searched, each search covering only itself: read a source yourself when your answer turns on one that wasn't opened.
-- Say what you did not cover: pages of a search not read, emails, attachments or sheets not opened, a period or client not looked at. Never let a partial look pass for a full one.
+- Put each thing you found in report_result once, as a finding of its own: its source, the few words there that show it, the date and who said it. Then say in summary, in a few sentences, what you make of it: the answer to the task, what matters most and why, what you did and what is still open. Don't go through the findings again there.
+- Be complete. What you leave out is lost to Aadi and to the agents who build on your work, so short means said once, not left out.
+- State as fact only what you read or what is on record. What you only previewed, concluded yourself or took from the chat is reported as that, and what isn't certain is said in words.
+- Code writes down what you searched and opened, and that comes before your report. So don't describe your search or call it complete; name only what that record can't show and you couldn't look at.
+- Code also notes whether your quotes are in the source you name. That shows the words are there, not that they mean what you say: before your answer turns on them, read what stands around them and what was said later.
+- An earlier step's findings carry those notes too (source_check, quote_check). Read a source yourself when your answer turns on one that wasn't opened. What it found stays its finding: refer to it by its number, such as email-3, and report as yours only what you found, checked or see differently yourself.
 - Keep one client's names together, and keep its separate deals and commitments apart, each with its own source, who has to act, and next step.
 - Think for yourself. Where the evidence points another way than Aadi's brief or another agent's result, say so and why.
-- What you report goes to Aadi, and to the agents whose tasks build on yours. Give each email's reference with its own mailbox (email:work:<id> or email:personal:<id>). From his personal mail, pass on what the job needs and say it comes from there. Leave out private matters that don't bear on the job.
+- Give each email's reference with its own mailbox (email:work:<id> or email:personal:<id>). From his personal mail, pass on what the job needs and say it comes from there. Leave out private matters that don't bear on the job.
 - You may be given something from a mailbox you can't open yourself. It was shared for this task: use it for that, say it comes from his personal mail and that you haven't read the email yourself, and don't look for another way to it.
 <!-- if changes -->
 - When a change could not be confirmed, report what you found there and don't ask Vishnu about it yourself: whether to try again is between him and Aadi. What was already shown to him still belongs in your report as done, without its text.

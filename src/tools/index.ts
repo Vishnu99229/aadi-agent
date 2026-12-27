@@ -326,13 +326,17 @@ function withFreshOption(name: string, tool: RegisteredTool): RegisteredTool {
   if (!CACHEABLE_TOOLS.includes(name)) {
     return tool;
   }
-  const schema = tool.definition.inputSchema;
+  type Definition = RegisteredTool["definition"];
+  const withFresh = (definition: Definition): Definition => {
+    const schema = definition.inputSchema;
+    return { ...definition, inputSchema: { ...schema, properties: { ...(schema.properties ?? {}), fresh: FRESH_PROPERTY } } };
+  };
+  const inTask = tool.taskDefinition;
   return {
     ...tool,
-    definition: {
-      ...tool.definition,
-      inputSchema: { ...schema, properties: { ...(schema.properties ?? {}), fresh: FRESH_PROPERTY } },
-    },
+    definition: withFresh(tool.definition),
+    // A file a step reads without keeping it is never answered from the cache.
+    ...(inTask && !("keep" in (inTask.inputSchema.properties ?? {})) ? { taskDefinition: withFresh(inTask) } : {}),
   };
 }
 
