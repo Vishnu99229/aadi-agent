@@ -1,3 +1,4 @@
+import { messageTime } from "../chat_history.js";
 import {
   CONVERSATION_SUMMARY_KEY,
   CONVERSATION_SUMMARY_UNTIL_KEY,
@@ -9,13 +10,29 @@ import {
 } from "../db.js";
 import { memoryContextBlock } from "../memory.js";
 import { withoutStoredCodes } from "../reply_context.js";
-import { historyForSpecialist, type SpecialistHistory } from "./context.js";
+import { EARLIER_SUMMARY, historyForSpecialist, type EarlierReplies, type SpecialistHistory } from "./context.js";
+import { extractRefs, inMailbox, parseRef } from "./refs.js";
+import type { Mailbox } from "./registry.js";
+
+/** Where something Aadi tells its agents comes from. */
+export const FACT_SOURCES = ["his_words", "memory", "record", "read_now", "personal_mail", "agent_result"] as const;
+
+/** One thing the agents can't find themselves, with where it comes from. */
+export interface BriefFact {
+  fact: string;
+  from?: (typeof FACT_SOURCES)[number];
+  ref?: string;
+  said_by?: string;
+  date?: string;
+}
 
 /**
- * What the agents of a job he asked for are told besides each one's own goal. It is kept with
- * each goal, apart from the step's input, so nothing of it can travel to an agent outside Aadi.
- * The conversation and the memories are not copied here: they are read again for every run
- * (sharedContext), so a memory he had forgotten in between stays forgotten.
+ * What the agents of a job he asked for are told besides each one's own goal: his request, what
+ * it is for, and facts with their sources. Never what Aadi concluded or answered before, so an
+ * agent that is to find out or judge does that itself. It is kept with each goal, apart from the
+ * step's input, so nothing of it can travel to an agent outside Aadi. The conversation and the
+ * memories are not copied here: they are read again for every run (sharedContext), so a memory
+ * he had forgotten in between stays forgotten.
  */
 export interface JobBrief {
   /** His message, complete, with the message he replied to. */
@@ -24,7 +41,10 @@ export interface JobBrief {
   reason?: string;
   /** What he wants to come out of it. */
   objective?: string;
-  /** What Aadi already knows, found or concluded about it. */
+  facts?: BriefFact[];
+  /** How this goal sees what Aadi answered before. None on record: whole, as before this field. */
+  replies?: EarlierReplies;
+  /** From a task that was waiting when briefs still had it. Nothing writes it any more. */
   background?: string;
   /** What the other steps of the job are doing. */
   others: Array<{ key: string; agent: string; does: string }>;
@@ -60,12 +80,44 @@ function conversationRows(before = Infinity): StoredMessage[] {
 }
 
 /** The conversation as a specialist reads it (historyForSpecialist), as it is now. */
-export function conversationWindow(request: string, before?: number, maxChars?: number): SpecialistHistory {
+export function conversationWindow(request: string, before?: number, maxChars?: number, replies?: EarlierReplies): SpecialistHistory {
   const startedAt = Date.now();
   // The stored rows: references come from them before any stub (historyForSpecialist).
   const recent = conversationRows(before);
   return historyForSpecialist(request, recent, getSetting(CONVERSATION_SUMMARY_KEY) ?? "", startedAt,
-    executionEvidenceFor(recent.map((message) => message.id)), maxChars);
+    executionEvidenceFor(recent.map((message) => message.id)), maxChars, replies);
+}
+
+/** The messages a goal's conversation ends before: his message of this job, or none for a goal
+ *  that goes on after his answer. */
+function windowEnd(brief: JobBrief, resumed: boolean): number | undefined {
+  return resumed ? undefined : brief.messageId;
+}
+
+/**
+ * One of Aadi's earlier replies that a goal sees only as a line, opened: the reply whole, when it
+ * was given, and where what its turn had looked up can be opened. Only replies of the conversation
+ * this goal has; the summary of what came before it opens the same way. Undefined when there is none.
+ */
+export function openEarlierReply(brief: JobBrief, resumed: boolean, which: string, mailbox?: Mailbox): string | undefined {
+  const summary = (getSetting(CONVERSATION_SUMMARY_KEY) ?? "").trim();
+  if (which === EARLIER_SUMMARY) {
+    return summary ? `What was said before the messages you see, as summed up then. It reports speech, by Vishnu and by Aadi, and proves nothing by itself:\n${summary}` : undefined;
+  }
+  const rows = conversationRows(windowEnd(brief, resumed));
+  const at = rows.findIndex((message) => message.role === "assistant" && String(message.id) === which);
+  if (at < 0) return undefined;
+  const asked = rows.slice(0, at).map((message) => message.role).lastIndexOf("user");
+  const refs = new Set(rows.slice(asked + 1, at).filter((message) => message.role === "tool").flatMap((message) => extractRefs(message.content)));
+  const open = [...refs].filter((ref) => {
+    const parsed = parseRef(ref);
+    return !parsed || inMailbox(parsed, mailbox);
+  });
+  return [
+    `What Aadi told Vishnu then (${messageTime(rows[at]!.created_at) || "time not recorded"}). It is what was said, not evidence:`,
+    rows[at]!.content,
+    ...(open.length > 0 ? [`Its turn had looked at: ${open.join(", ")}`] : []),
+  ].join("\n");
 }
 
 export const MEMORY_SEARCH_FAILED =
@@ -105,10 +157,10 @@ export async function sharedContext(
   options: { turn?: { chatId: number; messageId: number }; resumed: boolean },
 ): Promise<SharedContext> {
   const memories = await memoriesFor(workflowId, brief, options.turn);
-  const before = options.resumed ? undefined : brief.messageId;
+  const before = windowEnd(brief, options.resumed);
   return {
     memories,
-    history: conversationWindow(brief.request, before),
-    newest: () => conversationWindow(brief.request, before, LOCAL_WINDOW_CHARS),
+    history: conversationWindow(brief.request, before, undefined, brief.replies),
+    newest: () => conversationWindow(brief.request, before, LOCAL_WINDOW_CHARS, brief.replies),
   };
 }

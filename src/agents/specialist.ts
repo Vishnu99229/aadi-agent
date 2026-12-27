@@ -15,8 +15,8 @@ import { getAgentModelSetting, isReasoningTier, resolveAgentModel, type Resolved
 import { getModel } from "../models/registry.js";
 import { recordAgentRun } from "../metrics.js";
 import { costLabel } from "../usage.js";
-import { addMeasure, findingsInTask, formatTaskForAgent, measureTask } from "./context.js";
-import { sharedContext } from "./job_brief.js";
+import { addMeasure, EARLIER_SUMMARY, findingsInTask, formatTaskForAgent, measureTask, READ_REPLY } from "./context.js";
+import { openEarlierReply, sharedContext, type JobBrief } from "./job_brief.js";
 import { approvalStateNote } from "../approval_state.js";
 import { formatPendingAction, getPendingAction } from "../action_context.js";
 import { activeMeetingNote } from "../owner_calendar.js";
@@ -317,7 +317,12 @@ async function runGoal(
         findings: findingsInTask(message, allowed, mailbox),
         onResult: (tool, given, content) => research.note(tool, given, content),
       },
-      metaTools: [requestInputTool, reportResultTool(reported)],
+      metaTools: [
+        requestInputTool,
+        // Only where there is a reply or a summary that the goal's conversation leaves out.
+        ...(ctx.brief && shared?.history.note ? [readReplyTool(ctx.brief, resumed, mailbox)] : []),
+        reportResultTool(reported),
+      ],
     });
   } catch (error) {
     failure = error;
@@ -464,6 +469,31 @@ const requestInputTool: MetaTool = {
       : { content: "A question is required.", isError: true };
   },
 };
+
+/**
+ * Opens one of Aadi's earlier replies for a goal that sees them only listed (context.ts). It reads
+ * the stored conversation this goal has and nothing else, and is part of the task's plumbing, not
+ * of the agent's own tools.
+ */
+function readReplyTool(brief: JobBrief, resumed: boolean, mailbox: Mailbox | undefined): MetaTool {
+  return {
+    definition: {
+      type: "function",
+      name: READ_REPLY,
+      description: "Open one of Aadi's earlier replies that the conversation only lists. It is what was said then, to understand what is referred to, and no evidence for a finding.",
+      inputSchema: {
+        type: "object",
+        properties: { reply: { type: "string", description: `The number given with the reply, or "${EARLIER_SUMMARY}" for what was said before the messages you see.` } },
+        required: ["reply"],
+      },
+    },
+    handler: (raw) => {
+      const which = String((raw as { reply?: unknown }).reply ?? "").trim();
+      const opened = openEarlierReply(brief, resumed, which, mailbox);
+      return opened === undefined ? { content: `Nothing in this conversation has the number "${which}".`, isError: true } : { content: opened };
+    },
+  };
+}
 
 /** A report as it is written, in one call of report_result or several. */
 interface ReportDraft {

@@ -1,7 +1,8 @@
 import { stubLongToolOutputs, turnRecordsContext } from "../chat_history.js";
 import type { ExecutionEvidence, StoredMessage } from "../db.js";
+import { SHOWN_DRAFT_MARK } from "../reply_context.js";
 import type { DependencyResult } from "./handle.js";
-import type { JobBrief } from "./job_brief.js";
+import type { BriefFact, JobBrief } from "./job_brief.js";
 import { type AgentMessage, type Finding } from "./protocol.js";
 import { describeRef, extractRefs, inMailbox, parseRef } from "./refs.js";
 import type { Mailbox } from "./registry.js";
@@ -9,9 +10,10 @@ import type { SearchCoverage } from "./research.js";
 
 /**
  * What a specialist is given to work with: its goal, why Aadi hands it over and what Vishnu
- * wants from it, his complete message, the conversation Aadi has, his memories
- * (job_brief.ts), and what the earlier steps of the job found, in full. An agent outside Aadi
- * gets none of this, only the input written for it (a2a/remote.ts).
+ * wants from it, facts with their sources, his complete message, the conversation, his memories
+ * (job_brief.ts), and what the earlier steps of the job found, in full: first what they looked at
+ * and found, then what they made of it. An agent outside Aadi gets none of this, only the input
+ * written for it (a2a/remote.ts).
  *
  * Everything here is plain code. No model call is made to compress context.
  */
@@ -74,19 +76,41 @@ function searchesFor(searches: readonly SearchCoverage[], mailbox: Mailbox | und
   ].filter(Boolean).join("\n");
 }
 
-/** What an earlier step found, as the next agent's task holds it. */
+/** What an earlier step found, as the next agent's task holds it: what it looked at and found,
+ *  each with its source, before what that agent made of it. Its words are marked as its view only
+ *  where its findings stand on their own; a plain answer or a fixed report is the result itself. */
 function stepFindings(dep: NonNullable<AgentMessage["dependencyResults"]>[number], allowedTools: ReadonlySet<string>, mailbox?: Mailbox): string {
   return [
     dep.missing ? `Not finished: ${dep.missing}` : "",
-    dep.summary ?? "",
-    dep.data ? `data: ${JSON.stringify(dep.data)}` : "",
-    dep.findings ? `findings: ${JSON.stringify(dep.findings.map((finding) => findingFor(finding, mailbox)))}` : "",
     dep.coverage ? searchesFor(dep.coverage.searches, mailbox) : "",
+    dep.findings ? `findings: ${JSON.stringify(dep.findings.map((finding) => findingFor(finding, mailbox)))}` : "",
+    dep.data ? `data: ${JSON.stringify(dep.data)}` : "",
     dep.refs && dep.refs.length > 0 ? `refs: ${dep.refs.map((ref) => describeRef(ref, allowedTools, mailbox)).join("; ")}` : "",
+    dep.summary ? `${dep.findings ? "What that agent makes of it, its opinion, for you to weigh against the findings:\n" : ""}${dep.summary}` : "",
     dep.suggestedNextSteps && dep.suggestedNextSteps.length > 0 ? `suggested next: ${dep.suggestedNextSteps.join(", ")}` : "",
   ]
     .filter(Boolean)
     .join("\n");
+}
+
+const FACT_FROM: Readonly<Record<NonNullable<BriefFact["from"]>, string>> = {
+  his_words: "Vishnu said it",
+  memory: "a saved memory",
+  record: "Aadi's records",
+  read_now: "Aadi read it for this message",
+  personal_mail: "his personal mail, for this task only",
+  agent_result: "another agent found it for this message",
+};
+
+/** A fact Aadi passes on, with where it comes from. */
+function factLine(given: BriefFact, allowedTools: ReadonlySet<string>, mailbox?: Mailbox): string {
+  const source = [
+    given.from ? FACT_FROM[given.from] : "",
+    given.said_by ? `said by ${given.said_by}` : "",
+    given.date ?? "",
+    given.ref ? describeRef(given.ref, allowedTools, mailbox) : "",
+  ].filter(Boolean).join("; ");
+  return `- ${given.fact} (${source || "where it comes from isn't given"})`;
 }
 
 /** The parts of that task that may be shown as pages when it is too long for the agent's model
@@ -125,6 +149,9 @@ export function formatTaskForAgent(
   }
   if (brief?.background) {
     lines.push(`What Aadi already knows about it: ${brief.background}`);
+  }
+  if (brief?.facts && brief.facts.length > 0) {
+    lines.push("Facts Aadi passes on, each with where it comes from:", ...brief.facts.map((given) => factLine(given, allowedTools, extras.mailbox)));
   }
   if (message.constraints && Object.keys(message.constraints).length > 0) {
     lines.push(`Constraints: ${JSON.stringify(message.constraints)}`);
@@ -173,10 +200,28 @@ export function measureTask(message: AgentMessage, deps: Record<string, Dependen
 
 // ---------------------------------------------------------------- a specialist's own turn
 
+/** How a goal sees Aadi's earlier replies, as Aadi decided for that task: whole, or each as a line
+ *  it can open (openEarlierReply), so that what was answered before doesn't lead what it finds. */
+export const EARLIER_REPLIES = ["shown", "listed"] as const;
+export type EarlierReplies = (typeof EARLIER_REPLIES)[number];
+
+/** What opens the listed replies, and the word for the summary of what came before the window. */
+export const READ_REPLY = "read_reply";
+export const EARLIER_SUMMARY = "summary";
+
+/** A reply of Aadi's where it is only listed: its number and length, and for a draft that was
+ *  shown, which one, from the code-written line above it. The same on every run. */
+function listedReply(message: StoredMessage): StoredMessage {
+  const shown = message.content.startsWith(SHOWN_DRAFT_MARK) ? `${message.content.split("\n", 1)[0]}\n` : "";
+  return { ...message, content: `${shown}Not shown here (${message.content.length} characters). ${READ_REPLY} ${message.id} opens it.` };
+}
+
 export interface SpecialistHistory {
   messages: StoredMessage[];
   /** Relevant facts from the running summary, if any. */
   summary: string;
+  /** How the replies stand in it, when they are only listed. */
+  note: string;
   /** Pointers found in the earlier tool results that were left out. */
   refs: string[];
   /** What ran in each turn of the window, written by code (turnRecordsContext). */
@@ -189,6 +234,11 @@ export interface SpecialistHistory {
  * pronoun or keyword gate): everything Aadi itself has word for word, his messages and the replies
  * he saw, whole, with the running summary of what came before. A request too large for the
  * specialist's own model is fitted to it when it is sent (context_window.ts).
+ *
+ * With `replies` "listed", which Aadi chooses for a task that is to find out or judge something
+ * afresh, his messages and what ran are the same, and each reply of Aadi's is a line in its place.
+ * The summary, which holds Aadi's words too, and the references of earlier lookups are left out.
+ * All of it opens with read_reply.
  *
  * `stored` is the window's rows as stored. Tool rows are never shown; their references are read
  * from the stored result, before any stub, since a stub has no ids. What is measured is the window
@@ -203,17 +253,19 @@ export function historyForSpecialist(
   startedAt = Date.now(),
   evidence?: ExecutionEvidence,
   maxChars = Infinity,
+  replies: EarlierReplies = "shown",
 ): SpecialistHistory {
+  const listed = replies === "listed";
   const recent = stubLongToolOutputs(stored);
   const fullText = `${runningSummary}\n${recent.map((message) => message.content).join("\n")}`;
   const refs = new Set<string>();
   const kept: StoredMessage[] = [];
   for (const message of stored) {
     if (message.role !== "tool") {
-      kept.push(message);
+      kept.push(listed && message.role === "assistant" ? listedReply(message) : message);
       continue;
     }
-    for (const ref of extractRefs(message.content)) {
+    for (const ref of listed ? [] : extractRefs(message.content)) {
       refs.add(ref);
     }
   }
@@ -225,11 +277,16 @@ export function historyForSpecialist(
     total -= kept.shift()!.content.length;
     records = recordsFrom(kept[0]);
   }
-  const summary = runningSummary.trim();
-  const keptText = `${summary}\n${kept.map((message) => message.content).join("\n")}\n${[...refs].join(" ")}\n${records}`;
+  const older = runningSummary.trim();
+  const summary = listed ? "" : older;
+  const note = listed && (older || kept.some((message) => message.role === "assistant"))
+    ? `This task is for you to work out from the sources, so what Aadi answered earlier is only listed in the conversation. ${READ_REPLY} opens a reply by its number${older ? `, and with "${EARLIER_SUMMARY}" what was said before these messages` : ""}. Do that when the task or his message refers to what was said there, not to see what was found before.`
+    : "";
+  const keptText = `${summary}\n${note}\n${kept.map((message) => message.content).join("\n")}\n${[...refs].join(" ")}\n${records}`;
   return {
     messages: kept,
     summary,
+    note,
     refs: [...refs],
     records,
     measure: {

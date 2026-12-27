@@ -95,7 +95,8 @@ and so on.
 | 101 | Pass names as he said them; a meeting waiting for a time | email.change and calendar.change |
 | 104–112, 114 | Writing and changing emails | email.change |
 | 113 | Showing a draft | email.read |
-| 117–121 | When and how to use the agents | aadi, Specialist agents |
+| 117, 119–121 | When and how to use the agents | aadi, Specialist agents |
+| 118 | What to tell them | aadi, Specialist agents. **Changed:** "what you already know or concluded (background)" is gone, because it handed the agents Aadi's earlier answer. They now get facts with their sources (`facts`), an open question, and Aadi's earlier replies either whole or listed (`earlier_replies`) |
 | 122, 123 | Bringing their reports together; nothing runs afterwards | aadi, Bringing their work together |
 | 126 | Privacy | core, Privacy and safety |
 | 129, 130, 131, 133, 134 | Saving, changing and forgetting memories | knowledge.change. "A correction in passing is not a request" is in aadi, Conversation. 129–131 said three times that the background step never stands in for his request; once now |
@@ -105,7 +106,7 @@ and so on.
 
 | Old line | Rule | Now |
 |---|---|---|
-| 1, 10, 11, 13, 15, 17, 18, 19 | What a task is and how to work on it | `_role.md`, Your task. In a job that changes nothing, 13 says only that |
+| 1, 10, 11, 13, 15, 17, 18, 19 | What a task is and how to work on it | `_role.md`, Your task. In a job that changes nothing, 13 says only that. What Aadi's brief takes for granted is not proven by it, and an earlier agent's view is an opinion |
 | 4–7, 27–29, 32, 34, 35, 36, 37, 40, 41, 49, 50, 53 | Same rules as Aadi's, in slightly different words | core, one wording for everybody |
 | 12 | His message is the request | `_role.md`; "what he means" in core |
 | 14 | Cards, and scheduled emails | email.change, operations.change and build.change, where the tools are. It was repeated in each of those files |
@@ -180,3 +181,7 @@ No tool was added, removed or renamed, and no argument changed. What was cut:
   reactions are automatic. It now says what `system.md` says.
 - **`web_search`** said "always cite those sources", while the instructions said not to write a
   source list because code adds one. The instruction stays.
+
+`delegate_tasks` is the one tool whose arguments changed: `background` became `facts`, and each goal
+says with `earlier_replies` how the agent sees what Aadi answered before. When the agents are to be
+used is said once, in `system.md`.

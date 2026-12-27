@@ -968,7 +968,10 @@ async function runAgentLoop(
     const compressed = shared
       ? local ? shared.newest() : shared.history
       : conversationWindow(options.guardText ?? userText, undefined, local ? LOCAL_WINDOW_CHARS : undefined);
-    history = { summary: compressed.summary, messages: compressed.messages, records: compressed.records };
+    history = {
+      summary: compressed.summary, messages: compressed.messages,
+      records: [compressed.note, compressed.records].filter(Boolean).join("\n"),
+    };
     // An agent held to one mailbox isn't pointed at mail in the other.
     historyRefs = compressed.refs.filter((ref) => {
       const parsed = parseRef(ref);

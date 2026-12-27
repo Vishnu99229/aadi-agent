@@ -185,6 +185,10 @@ say in words what is uncertain; no report or reply carries a confidence number.
 A specialist reads Aadi's earlier replies marked `[Aadi's reply then]`: what was
 said at that time, not evidence.
 
+**What one agent hands to the next.** First what it looked at and found, each finding with its
+source, then its own words, marked as that agent's opinion. A plain answer or a fixed report has no
+findings beside it and is passed on as it is.
+
 **Long reports.** `report_result` with `more_to_come` keeps a part and the run
 goes on. A run that then fails, or can't finish, hands back what it had reported
 as an incomplete step, and one that pauses for his answer goes on from it.
@@ -203,7 +207,7 @@ emails, batches and threads all stay in it, and refuses a call that names the
 other one. References to the other mailbox are shown as not its to open.
 
 The limit is on what the agent can open and search, not on what it is told. Aadi's
-`background` and an earlier step's findings may hold something from his personal
+`facts` and an earlier step's findings may hold something from his personal
 mail when the job needs it, and code passes that on whole and doesn't filter it.
 What code does with it, for an agent held to one mailbox:
 
@@ -437,12 +441,29 @@ by its words, and a complex request is not a reason to involve the agents.
   change what its task needs, in its own domain. Aadi describes the outcome, not the steps.
 
 **What each agent is told.** Its goal, the limits he set and what a good answer contains; why Aadi
-hands it over (`reason`), what he wants out of it (`objective`), what Aadi already knows
-(`background`), and what the other steps do; his complete message, with the message he replied to;
-the conversation Aadi has, whole, the summary of what came before it and what ran in it; the memories that bear on his message; and what is open now (drafts,
-approvals, the meeting or email being worked on). The brief is stored with the task. The
+hands it over (`reason`), what he wants out of it (`objective`), facts it can't find itself
+(`facts`), and what the other steps do; his complete message, with the message he replied to; the
+recent conversation and what ran in it; the memories that bear on his message; and what is open now
+(drafts, approvals, the meeting or email being worked on). The brief is stored with the task. The
 conversation, memories and current state are read again for each run, so nothing he had forgotten
 in between comes back, and a goal that goes on after his answer also sees what was said since.
+
+The brief holds no conclusions. Each fact says where it comes from: his words, a memory, a record,
+an email Aadi opened for this message, his personal mail, or another agent's finding for this
+message. What Aadi concluded or answered before is left out, and so is what it expects the agent to
+find.
+
+**What Aadi answered before** (`earlier_replies`, decided by Aadi for each goal from what the task
+is, never from words in the message):
+
+- `shown`: the task goes on from what was said or made in the chat. The agent reads the whole
+  conversation, Aadi's replies included, and the summary of what came before it.
+- `listed`: the agent is to find out or judge something itself. It reads all his messages, what ran
+  in each turn, the memories and the current records. Each of Aadi's replies is one line in its
+  place, with its length and number, and for a draft he was shown, which draft. The summary and the
+  sources of earlier lookups are left out. `read_reply` opens any of these, with where that turn's
+  lookups can be opened. When Aadi leaves the choice out, the replies are listed, because nothing is
+  lost that way.
 
 **What still needs him.** The checks that apply to Aadi's own calls apply to an agent's:
 

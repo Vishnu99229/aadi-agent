@@ -453,7 +453,7 @@ async function tryJob(text: string, input: unknown, goalSteps: Step[] = [], besi
   const update = { name: "update_account", input: { name: "Acme", next_step: "Send the deck" } };
   const acting = await tryJob(
     said,
-    plan({ ...request, reason: "He is preparing for Friday's call.", objective: "A next step he can act on before the renewal.", background: "Acme asked for a deck last week." }, { expected_output: "The new next step." }),
+    plan({ ...request, reason: "He is preparing for Friday's call.", objective: "A next step he can act on before the renewal.", facts: [{ fact: "Acme asked for a deck last week.", from: "memory" }] }, { expected_output: "The new next step." }),
     [{ tools: [update] }, { text: "Updated." }],
   );
   assert(["account_status", "update_account", "add_account", "add_sales_fact", "ignore_item"].every((name) => acting.goalTools[0]!.includes(name)) && !acting.goalTools[0]!.includes("send_email"),
@@ -463,7 +463,7 @@ async function tryJob(text: string, input: unknown, goalSteps: Step[] = [], besi
   for (const part of [said, "preparing for Friday's call", "act on before the renewal", "asked for a deck last week", "The new next step."]) {
     assert(told.includes(part), `the agent is told: ${part}`);
   }
-  passed.push("delegation needs his own words; the agent then works with all its own tools and knows his message, the reason, the aim and what Aadi knows");
+  passed.push("delegation needs his own words; the agent then works with all its own tools and knows his message, the reason, the aim and the facts Aadi passes on");
 
   // ---- what an agent does on his message, and what stays with him ----
   const remember = "Have the Knowledge agent remember that Acme renews in March.";

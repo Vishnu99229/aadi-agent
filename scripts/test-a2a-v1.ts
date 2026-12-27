@@ -314,7 +314,7 @@ try {
       goal: "Book a table for +91 98765 43210, my password is hunter2",
       constraints: { budget: "4,000", date: "Friday" },
       note: "The OTP is 482913",
-      background: "Aadi's own notes", reason: "why", objective: "aim", refs: ["email:work:18c92abcdef01234"], remote_request: "ask x", scheduled_changes: [1],
+      facts: [{ fact: "Aadi's own note", from: "memory" }], earlier_replies: "listed", reason: "why", objective: "aim", refs: ["email:work:18c92abcdef01234"], remote_request: "ask x", scheduled_changes: [1],
     },
     contextRefs: [],
     contextId: "c",
