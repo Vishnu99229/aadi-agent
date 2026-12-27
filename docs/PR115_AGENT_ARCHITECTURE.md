@@ -26,7 +26,7 @@ One commit for each part, to be read one at a time. Later ones build on earlier 
 |---|---|---|
 | Instructions | One shared core for Aadi and all agents, rules for reading and for changing in each area, Aadi's own part and the agents' own part. An agent in a job that changes nothing is told only how to read. No tool is gone. | `PROMPT_RULES_MAP.md`: where each old rule went, and why any is gone |
 | Briefings | An agent gets his whole message, the aim, his limits, facts with their sources, the memories and what is open now, and none of Aadi's conclusions. Aadi decides for each goal whether its earlier replies are shown whole, or listed and opened when needed. The next agent gets what the one before it found first, and that agent's opinion last. | `MULTI_AGENT.md` |
-| Evidence | Each finding stands once, with its source, date, speaker, a short quote and what is uncertain. Code checks whether the quoted words are in the very email or document it names, and writes down what was searched and opened. An agent can say that a finding takes the place of an earlier one or disagrees with it, and both are kept. A task's searches return 50 emails at a time instead of 10, and there is no upper limit. | `MULTI_AGENT.md`, "Evidence" |
+| Evidence | An agent reports each thing it found once, with its source, date, speaker and what is uncertain. Code writes down what was searched and opened, with the mailbox. What a source means and which of two is right, the agents and Aadi judge themselves. A task's searches return 50 emails at a time instead of 10, and there is no upper limit. | `MULTI_AGENT.md`, "Evidence" |
 | Reports and answer | Aadi gets what was looked at first, then the findings, also by client and matter, then each agent's opinion. The record shows what an agent had from another one. An earlier job can be opened again for two weeks. | `MULTI_AGENT.md`, "What Aadi gets back" |
 | Request order | OpenAI models get the instructions first, and what changes from turn to turn after the earlier chat. The other providers keep their order. Time, new and reused tokens, calls and cost can be read for a period or one turn. | `PROMPT_CACHING.md` |
 | Model comparison | Prepared, read-only and blind, on one fixed copy of the evidence. Never run. Paid runs are switched off until finding 8 is resolved. | `MODEL_COMPARISON.md` |
@@ -39,24 +39,32 @@ found. Aadi now gets the reports of the whole job.
 agent's mailbox, protection against doing something twice, no second try at an unclear change without
 his word, the Stop button, saving and forgetting memories, one-time codes taken out of mail, and how
 long records are kept. There is no additional model, forced tool call, limit, keyword rule or scripted
-reply. The quote check is a text match and blocks nothing. The database is unchanged too, so the
+reply. The database is unchanged too, so the
 release before this one can be restored at any time. A task that was waiting before the update goes on
 as it was.
 
-## The review of `b0e29ee`: nine findings
+## Taken out again: code that checked quotes and compared findings
 
-Codex found 1 and 2, a second reading of the code the others. Eight are resolved, which was checked by
-reading the code and by the typecheck only.
+Earlier commits of this PR had code look up each quote in its source, count how many it found, merge
+findings with the same words, and mark findings that supersede or contradict each other. Three reviews
+in a row found a way of quoting or of writing a number that it got wrong. Vishnu decided to remove all
+of it and to leave the evidence to the models. Nothing takes its place.
 
-**In Aadi's own code.** The quote check is new in this PR, so the live release has none of these.
+| Gone | What is left |
+|---|---|
+| Looking up quotes in the source, with the rules for numbers, currencies and signs, and the count of quotes found | A finding names its source. It can hold a few words of it, as the agent copied them |
+| Merging findings | All findings stay as reported. The agents are asked to report each thing once |
+| Marks for superseded and contradicting findings | Agents and Aadi weigh dates, speakers and sources themselves, and say what isn't settled |
 
-| | What was wrong | Now |
-|---|---|---|
-| 1 | The parts of a quote could stand in the source in any order | They have to stand in the order the quote gives them |
-| 3 | A later finding that changed an earlier one wasn't linked to it | The agent that sees it names the earlier one. A superseded finding is kept, marked, and given to Aadi as history. Two that contradict each other are both marked disputed |
-| 4 | Another email of the same thread could confirm a quote | Only the email it names can. The mark says which one has the words |
-| 5 | An earlier check overrode what the agent reads now | What it reads now decides |
-| 9 | "$5,000" passed for "₹5,000", and correct quotes from his calendar, his memories or the web were marked as wrong | Currency counts, and only a real mismatch is marked |
+Still recorded by code: the source and its mailbox, what was searched and opened, which agent found
+what, and which results it had been given.
+
+## What the reviews found
+
+The findings on the quote check and on comparing findings went away with that code. One other finding
+in Aadi's own code is fixed: an attachment opened without naming the mailbox was recorded as work mail,
+even when its email was in the personal one. Now the tool says where it found the email, and the record
+goes by that alone.
 
 **In the scripts of the model comparison**, which Aadi never loads. They have never been run, so these
 are not tried out either.
@@ -68,19 +76,6 @@ are not tried out either.
 | 7 | A simulated change was recorded as done | It is recorded as having changed nothing, and marked as simulated wherever it is shown |
 | 8 | What a run costs can go to the wrong model | **Deferred.** Paid comparisons are switched off until it is resolved. `MODEL_COMPARISON.md` says what that takes |
 
-## The review of `42ef7e5`: two findings
-
-Both from Codex, in Aadi's own code and new in this PR. Both are resolved, checked in the same way.
-
-| What was wrong | Now |
-|---|---|
-| "5%" passed for "-5%", and two findings that differed only in the minus were taken for one | A minus counts when it stands right in front of a number or its currency |
-| An attachment opened without naming the mailbox was recorded as work mail, even when its email was in the personal one | The tool says which mailbox it found the email in, and the record goes by that alone |
-
-Two ways of writing stay unclear to code. A negative in brackets, (500), reads as 500. A list mark typed
-right against a number, as in "-5 licences", reads as a minus, which can make a right quote look
-unconfirmed.
-
 ## What is better already, and what only a live run can show
 
 Measured on the texts, before and after:
@@ -89,15 +84,15 @@ Measured on the texts, before and after:
 |---|---|---|---|
 | Aadi's 88 tools, as described to the model | 99,400 characters | 81,000 | −19% |
 | Aadi's instructions | 47,300 | 42,600 | −10% |
-| Email Agent, in a job that only reads | 21,700 | 13,200 | −39% |
-| Email Agent, when it may change things | 21,700 | 23,600 | +9% |
+| Email Agent, in a job that only reads | 21,700 | 12,850 | −41% |
+| Email Agent, when it may change things | 21,700 | 23,300 | +7% |
 
 - Aadi's fixed text is 16% shorter in all. The review had aimed for about 25%. What is left is mostly
   one rule per line, and cutting on would have dropped rules only to reach a number.
-- In a job that only reads, the other agents' instructions are 6% to 24% shorter, except for Sales
-  (+4%), which now also has the rules for reading mail.
-- An agent that may change things reads between 2% less and 23% more than before, because every agent
-  now has all the shared rules. The corrections above added 500 characters for each agent.
+- In a job that only reads, the other agents' instructions are about 8% to 26% shorter, except for
+  Sales (about +2%), which now also has the rules for reading mail.
+- An agent that may change things reads between about 4% less and 21% more than before, because every
+  agent now has all the shared rules.
 
 **Not measured yet:** whether answers are better, how long a research job takes and what it costs, and
 how much more of a request OpenAI reuses. About two minutes and $0.35 for a job like Test #240, on the
@@ -107,10 +102,8 @@ same models, are targets. Nothing enforces them.
 
 - An agent that takes a fresh look doesn't see what Aadi answered before. It sees that there is a
   reply, how long it is and what opens it, which costs one more step when it is needed.
-- A quote and a source make each finding longer. Saying each thing once is meant to outweigh that.
-- Code links a later finding to an earlier one only when an agent reports it. It compares no meanings,
-  so a contradiction that every agent overlooks stays unmarked. Finding it by code would take another
-  model or fixed rules, and the plan rules out both.
+- No code notices a wrong quote, a finding reported twice or two findings that contradict each other.
+  That rests on the agents and on Aadi. In return there are no wrong alarms and no wrong "verified".
 - 50 emails at a time means fewer rounds, and a longer result to carry through the rest of the task.
 - Two names are taken for one client only when his accounts say so or an agent saw it. Otherwise they
   stay apart: code never guesses.
@@ -126,13 +119,13 @@ same models, are targets. Nothing enforces them.
 | Aadi still puts a conclusion into a briefing, or shows its replies where a fresh look was wanted. Both are its own judgment | It is told not to, and each fact has to say where it comes from. The briefing is kept with the task, and the log says how the replies were given | Check 2 |
 | The new request layout for OpenAI has not been sent to OpenAI yet | It follows their documentation. A mistake would show in the first task of the Sales or Build Agent, which run on OpenAI today | One Sales task right after a deploy |
 | An OpenAI model in Aadi's place brings up open items more often, because they now stand right before his message | They are marked as records | Checks 7 and 8, if Aadi ever runs on one |
-| A right finding is marked as not found, because the agent changed a word, the order or the currency in its quote | The mark blocks nothing. Aadi keeps it as a caveat | Check 1 |
+| An agent misreads or misquotes a source, and nobody notices | Every finding names its source, so Aadi can open it again. A finding whose source its step didn't open says so | Check 1 |
 | An old price or date is told as current, because no agent saw that a later email changed it | The agents are told to read what was said later, and Aadi to go by the dates of the findings | Check 3 |
 
 ## Manual checks
 
-1. Repeat Test #240. Every deal has a source that supports it, each quote is in the email it names,
-   and what Aadi says about coverage matches the record.
+1. Repeat Test #240. Every deal has a source that supports it, and what Aadi says about coverage
+   matches the record. Open a few of the sources and compare amounts and dates by eye.
 2. The briefing on record holds no earlier findings or conclusions. The log line "delegated on his
    request" says how many facts went along and how the earlier replies were given.
 3. Email and Sales can disagree, and Aadi says so. It credits whoever found something. Where a later
