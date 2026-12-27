@@ -56,6 +56,7 @@ export function canOnlyRead(capability: Pick<CapabilityDescriptor, "name" | "eff
   return capability.effect === "read" || isOwnGoal(capability);
 }
 
-/** What the model is told when it reaches for a change he ruled out. */
+/** What the model is told when it reaches for a change in read-only mode. Aadi chose that mode
+ *  (no_changes), so it isn't put to Vishnu's words. */
 export const NO_CHANGES_MESSAGE =
-  "Not done: Vishnu asked for nothing to be changed, so only reading is possible here. Say what you found, and name anything that should be changed.";
+  "Not done: Aadi set this to read only (no_changes), so nothing can be changed here. Say what you found, and name anything that should be changed.";

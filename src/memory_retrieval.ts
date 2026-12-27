@@ -36,7 +36,7 @@ const RECENCY_HALF_LIFE_DAYS = 60;
 /** Vectors compared per query, newest first: about 3 KB each, so about 15 MB at the cap. */
 export const MEMORY_SCAN_LIMIT = 5000;
 /** A turn waits at most this long for its query vectors; the request is aborted then. */
-export const MEMORY_QUERY_TIMEOUT_MS = 1500;
+export const MEMORY_QUERY_TIMEOUT_MS = 7_000;
 const UNINDEXED_SHOWN = 5;
 
 export interface MemoryHit {

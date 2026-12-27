@@ -75,8 +75,8 @@ function coverageFor({ line, searches }: Coverage, mailbox: Mailbox | undefined)
 }
 
 /** What an earlier step found, as the next agent's task holds it: what it looked at and found,
- *  each with its source, before what that agent made of it. Its words are marked as its view only
- *  where its findings stand on their own; a plain answer or a fixed report is the result itself. */
+ *  each with its source, before what that agent made of it. Its data and its words are marked as its
+ *  view only where its findings stand on their own; a plain answer or a fixed report is the result itself. */
 function stepFindings(dep: AgentResultRef, allowedTools: ReadonlySet<string>, mailbox?: Mailbox): string {
   // A source stands on its finding, so only what no finding names is listed beside them.
   const refs = (dep.refs ?? []).filter((ref) => !dep.findings?.some((finding) => finding.ref && sameSource(finding.ref, ref)));
@@ -87,8 +87,8 @@ function stepFindings(dep: AgentResultRef, allowedTools: ReadonlySet<string>, ma
     dep.notCovered && dep.notCovered.length > 0 ? `It says it could not look at: ${dep.notCovered.join("; ")}` : "",
     dep.findings ? `findings${opens}: ${JSON.stringify(dep.findings.map((finding) => findingFor(finding, mailbox)))}` : "",
     dep.otherNames && dep.otherNames.length > 0 ? `names of the same client: ${dep.otherNames.map(({ client, names }) => `${client} = ${names.join(" = ")}`).join("; ")}` : "",
-    dep.data ? `data: ${JSON.stringify(dep.data)}` : "",
     refs.length > 0 ? `refs: ${refs.map((ref) => describeRef(ref, allowedTools, mailbox)).join("; ")}` : "",
+    dep.data ? `${dep.findings ? "data, that agent's own judgment and no source" : "data"}: ${JSON.stringify(dep.data)}` : "",
     dep.summary ? `${dep.findings ? "What that agent makes of it, its opinion, for you to weigh against the findings:\n" : ""}${dep.summary}` : "",
     dep.suggestedNextSteps && dep.suggestedNextSteps.length > 0 ? `suggested next: ${dep.suggestedNextSteps.join(", ")}` : "",
   ]
