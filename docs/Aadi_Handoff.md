@@ -90,6 +90,8 @@ Anthropic prompt cache, **three** breakpoints per request (`src/llm.ts`): tools,
 - **1h** TTL for chat-like usage tasks.
 - **5m** TTL for brief, classification, document, contract review, memory extraction, `other`.
 
+The order of a request on each provider, what it reuses and how to measure it: `docs/PROMPT_CACHING.md`.
+
 DeepSeek reports cache-read tokens; Gemini cache rates are zero in config. Tool list order is frozen so the cached tools prefix stays stable. Conversation history is a separate mechanism (next section), not Anthropic prompt cache.
 
 ### Conversation history (`src/chat_history.ts`, `historyForAgent` in `src/agent.ts`)

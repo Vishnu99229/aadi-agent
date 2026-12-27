@@ -107,11 +107,14 @@ SQLite. `npm run live:models` checks every id against the providers' own lists.
 
 | Provider | Adapter |
 | --- | --- |
-| OpenAI | Responses API, stateless; encrypted reasoning items go back within a turn |
+| OpenAI | Responses API, stateless; instructions as a developer message, encrypted reasoning items go back within a turn |
 | Claude | Messages API (the existing adapter, with prompt caching) |
 | Gemini | OpenAI-compatible endpoint (thought signatures carried) |
 | DeepSeek | OpenAI-compatible; thinking only on the `deepseek:reasoner` slot |
 | Kimi | OpenAI-compatible through the same loop as Gemini and DeepSeek; no forced tool_choice |
+
+How each request is ordered so that its provider can reuse most of it, and what
+that is measured to be: `docs/PROMPT_CACHING.md`.
 
 **Fallback.** Models are tried in the agent's order. A missing key skips one
 without a call; a credit or auth failure pauses that provider for every agent.
@@ -773,6 +776,10 @@ directly, estimated model calls avoided (fast path + cached web searches +
 direct handoffs), corrections and provider health. It reports numbers only and
 makes no claim about whether the architecture helped.
 Counting starts at the first boot of this version (`metrics_started_at`).
+
+`npm run report:performance` reads the same records for a period or for one turn
+and adds what the providers reused: new, reused and written tokens, time and cost
+by model and agent. It is read-only and calls no model.
 
 ## Commands
 

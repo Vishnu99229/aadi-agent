@@ -939,15 +939,12 @@ export async function runOwnerTurn(modelText: string, options: OwnerTurnOptions)
       ...agentOptions,
       modelAgent: "aadi",
       extraContext: extra,
+      // Those a turn doesn't always have come last: a provider reuses the tool list up to the
+      // first one that differs from the turn before.
       metaTools: [
+        ...(full ? [delegateTool(modelText, chatId, postCard, meter), jobResultsTool(chatId)] : []),
+        ...(waiting ? [continueTool(chatId, postCard), cancelTool(chatId)] : []),
         ...extraMetaTools,
-        ...(full
-          ? [
-              delegateTool(modelText, chatId, postCard, meter),
-              jobResultsTool(chatId),
-              ...(waiting ? [continueTool(chatId, postCard), cancelTool(chatId)] : []),
-            ]
-          : []),
       ],
       report,
     });
@@ -978,7 +975,7 @@ export async function runOwnerTurn(modelText: string, options: OwnerTurnOptions)
     throw failure;
   }
   console.log(
-    `agent routing: route=aadi (${route.reason}) llm_calls=${report.llmCalls} first_input_tokens=${report.inputTokens} cost_usd=${costLabel(report.costUsd, report.costUnknown)} tools=[${report.tools.map((entry) => `${entry.owner}.${entry.tool}`).join(", ")}] ms=${Date.now() - startedAt}`,
+    `agent routing: route=aadi (${route.reason}) llm_calls=${report.llmCalls} first_input_tokens=${report.inputTokens} first_cached_tokens=${report.firstCachedTokens} input_tokens=${report.totalInputTokens} cached_tokens=${report.cachedInputTokens} output_tokens=${report.outputTokens} cost_usd=${costLabel(report.costUsd, report.costUnknown)} tools=[${report.tools.map((entry) => `${entry.owner}.${entry.tool}`).join(", ")}] ms=${Date.now() - startedAt}`,
   );
   return reply;
 }

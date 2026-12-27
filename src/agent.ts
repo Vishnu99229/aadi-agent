@@ -190,6 +190,9 @@ export interface RunReport {
   inputTokens: number;
   /** Every call's input, cache included, and output. */
   totalInputTokens: number;
+  /** The part of totalInputTokens the providers reused from an earlier request, and of inputTokens. */
+  cachedInputTokens: number;
+  firstCachedTokens: number;
   outputTokens: number;
   backend?: string;
   /** The agent whose model setting this run used ("aadi" or a specialist id). */
@@ -229,6 +232,8 @@ export function newRunReport(): RunReport {
     costUsd: 0,
     inputTokens: 0,
     totalInputTokens: 0,
+    cachedInputTokens: 0,
+    firstCachedTokens: 0,
     outputTokens: 0,
     servedModels: [],
     fallbacks: 0,
@@ -1400,6 +1405,7 @@ async function runAgentLoop(
     }
     // The laptop's own model costs nothing.
     const unpriced = !local && response.servedModel !== undefined && !modelHasPrice(response.servedModel);
+    const cacheReadTokens = response.usage.cacheReadInputTokens ?? 0;
     if (report && response.queueMs) {
       report.queueMs = (report.queueMs ?? 0) + response.queueMs;
     }
@@ -1419,13 +1425,14 @@ async function runAgentLoop(
       // Counted the provider's way: some providers include cache tokens in input, others don't.
       const prompt = promptTokens(response.usage);
       report.totalInputTokens += prompt;
+      report.cachedInputTokens += cacheReadTokens;
       report.outputTokens += response.usage.outputTokens;
       if (report.llmCalls === 1) {
         report.inputTokens = prompt;
+        report.firstCachedTokens = cacheReadTokens;
       }
     }
     const cacheCreationTokens = response.usage.cacheCreationInputTokens ?? 0;
-    const cacheReadTokens = response.usage.cacheReadInputTokens ?? 0;
 
     console.log(
       `Agent iteration ${iteration}: agent=${turnContext.actor}, backend=${response.servedBy ?? primaryKey}, tools_offered=${iterationTools.length}, tools=[${calledTools.join(", ")}], input_tokens=${response.usage.inputTokens}, output_tokens=${response.usage.outputTokens}, cache_creation_input_tokens=${cacheCreationTokens}, cache_read_input_tokens=${cacheReadTokens}, estimated_cost_usd=${costLabel(response.usage.estimatedCostUsd, unpriced)}`,

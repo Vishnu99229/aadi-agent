@@ -371,6 +371,7 @@ async function runGoal(
     model: getModel(served)?.modelId ?? served,
     llm_calls: report.llmCalls,
     input_tokens: report.totalInputTokens,
+    cached_tokens: report.cachedInputTokens,
     output_tokens: report.outputTokens,
     cost_usd: Number(report.costUsd.toFixed(6)),
     ms: Date.now() - startedAt,
@@ -412,7 +413,7 @@ async function runGoal(
     console.error(`agent goal: record failed (${errorType}).`);
   }
   console.log(
-    `agent goal: task=${ctx.request.taskId} workflow=${ctx.request.workflowId} agent=${run.agent} tier=${tier} backend=${run.backend}${served !== backend ? ` requested=${backend}` : ""} model=${run.model} llm_calls=${run.llm_calls} input_tokens=${run.input_tokens} output_tokens=${run.output_tokens} cost_usd=${costLabel(run.cost_usd, report.costUnknown)} ms=${run.ms} outcome=${outcome}${errorCode ? ` error=${errorCode}` : ""} tools=[${tools.map((entry) => entry.tool).join(", ")}]`,
+    `agent goal: task=${ctx.request.taskId} workflow=${ctx.request.workflowId} agent=${run.agent} tier=${tier} backend=${run.backend}${served !== backend ? ` requested=${backend}` : ""} model=${run.model} llm_calls=${run.llm_calls} input_tokens=${run.input_tokens} cached_tokens=${run.cached_tokens} output_tokens=${run.output_tokens} cost_usd=${costLabel(run.cost_usd, report.costUnknown)} ms=${run.ms} outcome=${outcome}${errorCode ? ` error=${errorCode}` : ""} tools=[${tools.map((entry) => entry.tool).join(", ")}]`,
   );
   if (failure !== undefined) {
     throw failure;

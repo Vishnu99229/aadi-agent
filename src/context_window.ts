@@ -166,6 +166,12 @@ export function historyRoom(contextTokens: number | undefined, reads: number, wr
   return Math.max(0, Math.min(reads, contextTokens === undefined ? Infinity : contextTokens - reads - writes));
 }
 
+/** The chat before this run's request, and the request with all that follows it. With no request marked, all of it is the second part. */
+export function splitAtRequest(messages: LlmMessage[]): [earlier: LlmMessage[], current: LlmMessage[]] {
+  const at = Math.max(0, messages.findIndex((message) => message.role === "user" && message.request === true));
+  return [messages.slice(0, at), messages.slice(at)];
+}
+
 /** These messages in at most about `room` tokens, as far as that can be done without losing his request. */
 export function fitMessages(messages: LlmMessage[], room: number): FittedMessages {
   let total = messagesTokens(messages);

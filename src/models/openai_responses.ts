@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { splitAtRequest } from "../context_window.js";
 import type {
   CompleteParams,
   LlmContentPart,
@@ -17,6 +19,12 @@ import type { ModelSpec } from "./registry.js";
  * next step of the same turn, as OpenAI asks for manual tool loops. Function
  * calls are sent back without OpenAI's own item id, so a turn that started on
  * another provider can continue here.
+ *
+ * What OpenAI can reuse of an earlier request is its unchanged start. So the
+ * instructions open the input as a developer message (newer models put the
+ * separate `instructions` field after the input, where it is paid in full every
+ * time), and what changes from turn to turn stands directly before the request,
+ * after the earlier chat. Developer messages both, with the same authority.
  */
 export interface ResponsesUsage {
   inputTokens: number;
@@ -114,7 +122,8 @@ function functionTools(tools: LlmTool[]): InputItem[] {
 export function buildResponsesRequest(params: CompleteParams, spec: ModelSpec): Record<string, unknown> {
   const tools = functionTools(params.tools);
   const effort = params.effort ?? "low";
-  const instructions = [params.system.cacheable, params.system.dynamic].filter(Boolean).join("\n\n");
+  const developer = (content: string | undefined): InputItem[] => (content ? [{ role: "developer", content }] : []);
+  const [earlier, current] = splitAtRequest(params.messages);
   const toolChoice =
     tools.length === 0 || !params.toolChoice
       ? undefined
@@ -123,8 +132,14 @@ export function buildResponsesRequest(params: CompleteParams, spec: ModelSpec): 
         : { type: "function", name: params.toolChoice.name };
   return {
     model: spec.modelId,
-    instructions,
-    input: toResponsesInput(params.messages),
+    input: [
+      ...developer(params.system.cacheable),
+      ...toResponsesInput(earlier),
+      ...developer(params.system.dynamic),
+      ...toResponsesInput(current),
+    ],
+    // Requests with the same instructions go where the last one's are kept. It holds nothing of the request.
+    prompt_cache_key: createHash("sha256").update(params.system.cacheable).digest("hex").slice(0, 32),
     ...(tools.length > 0 ? { tools, parallel_tool_calls: true } : {}),
     ...(toolChoice ? { tool_choice: toolChoice } : {}),
     max_output_tokens: responsesOutputBudget(params, spec),
