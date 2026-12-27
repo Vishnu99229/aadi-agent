@@ -48,7 +48,7 @@ export interface Finding {
   source_check?: string;
   /** Added by code: whether the quoted words are in that source. It says nothing about what they mean. */
   quote_check?: string;
-  /** Added by code: findings of an earlier step on the same source, which this agent was given. */
+  /** Added by code: where this agent had been given this source, an earlier step's finding or Aadi's brief. */
   already_in?: string[];
 }
 

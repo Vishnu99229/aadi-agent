@@ -917,11 +917,11 @@ export function listOrphanedInlineTasks(now = new Date(), liveOwner = ""): TaskR
     .all(now.toISOString(), liveOwner, liveOwner) as TaskRecord[];
 }
 
-/** The job this chat's agents were last given. */
-export function lastDelegatedWorkflow(chatId: number): WorkflowRecord | undefined {
+/** The job this chat's agents were last given, or one further back: 1 for the job before it. */
+export function lastDelegatedWorkflow(chatId: number, back = 0): WorkflowRecord | undefined {
   return db
-    .prepare(`SELECT * FROM agent_workflows WHERE origin = 'delegate' AND chat_id = ? ORDER BY created_at DESC LIMIT 1`)
-    .get(chatId) as WorkflowRecord | undefined;
+    .prepare(`SELECT * FROM agent_workflows WHERE origin = 'delegate' AND chat_id = ? ORDER BY created_at DESC LIMIT 1 OFFSET ?`)
+    .get(chatId, back) as WorkflowRecord | undefined;
 }
 
 export function listPausedTasks(chatId?: number): TaskRecord[] {

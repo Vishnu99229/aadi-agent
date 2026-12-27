@@ -334,9 +334,10 @@ export class ResearchLog {
       const to = newest ? day(newest) : undefined;
       const dates = from && to && from !== to ? `, dated ${from} to ${to}` : from ?? to ? `, dated ${from ?? to}` : "";
       const unfinished = runs.filter(({ complete }) => !complete).length;
+      const opened = emails.filter((ref) => (ref!.account ?? "work") === mailbox).length;
       return [
         `${mailbox} mail: ${runs.length === 0 ? "no search of its own" : `${counted(runs.length, "search", "searches")} listed ${counted(listed, "email")}${listed > 0 ? dates : ""}`}`,
-        `${counted(emails.filter((ref) => (ref!.account ?? "work") === mailbox).length, "email")} opened`,
+        `${opened === 0 ? "none" : counted(opened, "email")} opened`,
         ...(unfinished > 0 ? [`${unfinished === runs.length && runs.length === 1 ? "more emails match that search" : `more emails match ${unfinished} of these searches`} and were not listed`] : []),
       ].join(", ");
     });

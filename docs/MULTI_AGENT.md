@@ -209,6 +209,23 @@ said at that time, not evidence.
 source, then its own words, marked as that agent's opinion. A plain answer or a fixed report has no
 findings beside it and is passed on as it is.
 
+**What Aadi gets back** (`src/agents/job_report.ts`). Each step's report in the order it is to be
+read: `coverage` first, as code recorded it, with how many of the quotes stand in the sources they
+name; searches left unfinished and what the agent could not look at; the findings; and last the
+agent's own words, as its `view`. A check on a finding is told only where it found something wrong.
+`clients` lists all findings by client and matter, whichever agent found them. Two names are one
+client when his accounts say so, or when an agent reports them as the same and his accounts don't
+keep them apart; no account is changed for it and no two matters are ever joined. `was_given` and
+`already_in` say what an agent had from another one or from Aadi's brief, so a borrowed conclusion
+isn't taken for an independent one. The rules for using the reports come with them (`guidance`),
+since few turns have any, and those about an unfinished, failed or waiting step only when there is
+one. A job that goes on with his answer gives back the reports of all its steps in the same form,
+those that had waited for the paused one included.
+
+**Opening a job again.** `job_results` opens the reports of the last job, or of one before it, as
+they were. They stay as long as the job's records did before (14 days, `pruneFinishedWorkflows`), so
+an answer can be short without a finding being lost.
+
 **Long reports.** `report_result` with `more_to_come` keeps a part and the run
 goes on. A run that then fails, or can't finish, hands back what it had reported
 as an incomplete step, and one that pauses for his answer goes on from it.

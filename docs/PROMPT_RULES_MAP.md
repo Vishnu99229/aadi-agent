@@ -8,7 +8,7 @@ they were in release `46670de`, to its place now, and gives the reason for each 
 
 | File | Who reads it | What it holds |
 |---|---|---|
-| `prompts/system.md` | Aadi | Conversation, what he can do, the record of the chat, what runs by itself, working with the agents and bringing their reports together |
+| `prompts/system.md` | Aadi | Conversation, what it can do, the record of the chat, what runs by itself, working with the agents and bringing their reports together |
 | `prompts/agents/_role.md` | every agent | What a task is, how to work on it and how to report |
 | `prompts/core.md` | Aadi and every agent, word for word the same | About Vishnu, reading what he means, evidence, time, people and tags, changing something, privacy and safety, how to write |
 | `prompts/areas/<area>.read.md` | Aadi; the agent that owns the area; an agent that only looks things up there | How to look things up in that area |
@@ -97,7 +97,7 @@ and so on.
 | 113 | Showing a draft | email.read |
 | 117, 119–121 | When and how to use the agents | aadi, Specialist agents |
 | 118 | What to tell them | aadi, Specialist agents. **Changed:** "what you already know or concluded (background)" is gone, because it handed the agents Aadi's earlier answer. They now get facts with their sources (`facts`), an open question, and Aadi's earlier replies either whole or listed (`earlier_replies`) |
-| 122, 123 | Bringing their reports together; nothing runs afterwards | aadi, Bringing their work together |
+| 122, 123 | Bringing their reports together; nothing runs afterwards | aadi, Bringing their work together. **Changed:** how to use the reports (what counts as fact, whose find it is, disagreements, gaps, a step that failed or didn't finish) comes with the reports (`src/agents/job_report.ts`), each note only when it applies. Before, one block of about 3,000 characters came with every job and repeated these two lines |
 | 126 | Privacy | core, Privacy and safety |
 | 129, 130, 131, 133, 134 | Saving, changing and forgetting memories | knowledge.change. "A correction in passing is not a request" is in aadi, Conversation. 129–131 said three times that the background step never stands in for his request; once now |
 | 132, 135, 136 | What he asked to remember | knowledge.read |

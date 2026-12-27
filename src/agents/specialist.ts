@@ -535,7 +535,7 @@ function reportOutput(report: ReportDraft, log: ResearchLog, ctx: CapabilityCont
   const accounts = report.findings.some(({ client }) => client) ? decodedAccounts() : [];
   const findings = checkFindings(report.findings, log, ctx.dependencies).map((finding, index): Finding => {
     const account = accountNamed(finding.client, accounts)?.name;
-    const before = alreadyIn(finding.ref, ctx.dependencies);
+    const before = alreadyIn(finding.ref, ctx.dependencies, ctx.brief?.facts);
     return {
       id: `${prefix}-${index + 1}`,
       ...finding,
