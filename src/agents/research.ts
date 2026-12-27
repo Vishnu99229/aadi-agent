@@ -39,12 +39,17 @@ export interface Coverage {
 interface Held {
   /** What was opened itself, a search's preview of an email, a file attached to it, or another tool's answer. */
   kind: "opened" | "preview" | "attachment" | "answer";
-  /** The sources it belongs to: an email under its own id and its thread's. */
-  sources: string[];
+  /** The one source it is: an email under its own id, never its thread's. */
+  source?: string;
+  /** The thread an opened email is in. */
+  thread?: string;
   /** The source or the tool, to say where a quote was found instead. */
   from: string;
   text: string;
 }
+
+/** Where a quote's words are said to be when they stand in several places: the first of these. */
+const PLACES: ReadonlyArray<Held["kind"]> = ["opened", "attachment", "answer", "preview"];
 
 /** The references a goal opened or only saw, for the steps after it. Never shown to a model. */
 export interface LookedAt {
@@ -76,6 +81,9 @@ interface EmailRecord {
   id?: unknown;
   account?: unknown;
   thread_id?: unknown;
+  from?: unknown;
+  to?: unknown;
+  cc?: unknown;
   date?: unknown;
   subject?: unknown;
   snippet?: unknown;
@@ -128,6 +136,18 @@ function plainText(content: string): string {
   } catch {
     return content;
   }
+}
+
+/** An email's record written as read_email writes an email it opens alone, so that a quote is looked up
+ *  in the same text however the email was read. */
+function recordText({ from, to, cc, subject, date, attachments_not_read: files }: EmailRecord, body: unknown): string {
+  const line = (name: string, value: unknown): string[] => (text(value) ? [`${name}: ${text(value)}`] : []);
+  return [
+    ...line("From", from), ...line("To", to), ...line("Cc", cc), ...line("Subject", subject), ...line("Date", date),
+    ...line("Attachments, not read", Array.isArray(files) ? files.join("; ") : undefined),
+    "",
+    text(body) ?? "",
+  ].join("\n");
 }
 
 /** What a quote's check says when its words are in the source the finding names. */
@@ -214,8 +234,8 @@ export class ResearchLog {
     };
   }
 
-  private hold(kind: Held["kind"], from: string, sources: ReadonlyArray<ResourceRef | undefined>, content: string): void {
-    this.held.push({ kind, from, sources: [...identities(sources.filter((ref) => ref !== undefined))], text: quotable(content) });
+  private hold(kind: Held["kind"], from: string, content: string, ref?: ResourceRef, thread?: ResourceRef): void {
+    this.held.push({ kind, from, source: ref && identityOf(ref), thread: thread && identityOf(thread), text: quotable(content) });
   }
 
   /** One call that finished, as its tool answered it. */
@@ -226,11 +246,12 @@ export class ResearchLog {
     }
     if (tool === "search_emails") {
       const value = json(content);
-      for (const { id, account, date, subject, snippet } of emailRecords(value)) {
+      for (const email of emailRecords(value)) {
+        const { id, account, date, snippet } = email;
         if (typeof id !== "string" || typeof account !== "string") continue;
         const ref = makeRef("email", id, { account });
         this.seen.add(ref);
-        this.hold("preview", ref, [ref], [text(subject), text(snippet)].filter(Boolean).join("\n"));
+        this.hold("preview", ref, recordText(email, snippet), ref);
         const at = Date.parse(text(date) ?? "");
         if (at > Date.parse(this.newest.get(account) ?? "1970-01-01") && at < Date.now() + DAY_MS) this.newest.set(account, new Date(at).toISOString());
       }
@@ -243,13 +264,15 @@ export class ResearchLog {
         ...json(READ_RECORD.exec(header)?.[1] ?? ""), thread_id: READ_THREAD.exec(header)?.[1]?.trim(), body: whole,
         attachments_not_read: UNREAD_ATTACHMENTS.exec(whole.split("\n\n", 1)[0] ?? "")?.[1]?.split("; "),
       }];
-      for (const { id, account, thread_id: thread, subject, body, attachments_not_read: files } of records) {
+      for (const email of records) {
+        const { id, account, thread_id: thread, body, attachments_not_read: files } = email;
         if (typeof id !== "string" || typeof account !== "string") continue;
         const ref = makeRef("email", id, { account });
         const threadRef = typeof thread === "string" && thread ? makeRef("email", thread, { account }) : undefined;
         this.opened.add(ref);
         if (threadRef) this.threads.add(threadRef);
-        this.hold("opened", ref, [ref, threadRef], [text(subject), text(body)].filter(Boolean).join("\n"));
+        // One opened alone has its headers in its text already.
+        this.hold("opened", ref, value ? recordText(email, body) : whole, ref, threadRef);
         if (Array.isArray(files) && files.length > 0) this.attachments.set(identityOf(ref)!, new Set(files.map(String)));
       }
     } else if (tool === "read_document") {
@@ -257,17 +280,17 @@ export class ResearchLog {
       if (id === undefined) return;
       const ref = makeRef("document", String(id));
       this.opened.add(ref);
-      this.hold("opened", ref, [ref], plainText(content));
+      this.hold("opened", ref, plainText(content), ref);
     } else if (tool === "read_attachment") {
       const { email_id: id, account, attachment } = (input ?? {}) as { email_id?: unknown; account?: unknown; attachment?: unknown };
       const mailbox = text(account) ?? [...this.opened].map(parseRef).find((ref) => ref?.kind === "email" && ref.id === String(id))?.account ?? "work";
       const ref = makeRef("email", String(id), { account: mailbox });
-      this.hold("attachment", ref, [ref], plainText(content));
+      this.hold("attachment", ref, plainText(content), ref);
       // By its file name, so one opened by its id and again by its name counts once.
       const read = this.attachmentsRead.get(identityOf(ref)!) ?? new Set();
       this.attachmentsRead.set(identityOf(ref)!, read.add(text(json(content)?.file_name) ?? String(attachment)));
     } else {
-      this.hold("answer", tool, [], plainText(content));
+      this.hold("answer", tool, plainText(content));
       if (onlyReads(tool) && !isCoreTool(tool)) this.lookups.set(tool, (this.lookups.get(tool) ?? 0) + 1);
     }
   }
@@ -401,9 +424,25 @@ export class ResearchLog {
     return seenBy ? `only seen by the earlier step "${seenBy}", not opened` : "not looked at in this job";
   }
 
+  /** Where the words stand when that isn't where the finding says: an email of the same thread first. */
+  private place(found: readonly Held[], source: string | undefined): string | undefined {
+    // A finding may name the thread itself, whose id is no email that was opened.
+    const thread = this.held.find((item) => item.thread !== undefined && item.source === source)?.thread ?? source;
+    const near = (item: Held): boolean => item.thread !== undefined && item.thread === thread;
+    const [item] = [...found].sort((a, b) => Number(near(b)) - Number(near(a)) || PLACES.indexOf(a.kind) - PLACES.indexOf(b.kind));
+    if (!item) return undefined;
+    return {
+      opened: near(item) ? `another email of its thread, ${item.from}` : item.from,
+      attachment: `a file attached to ${item.from}`,
+      answer: `what ${item.from} returned`,
+      preview: `the search preview of ${item.from}`,
+    }[item.kind];
+  }
+
   /**
    * Where the words a finding quotes stand in what this goal's tools returned (quotes.ts): in the
-   * source it names, or else where they were found instead. It shows that the words are there, not
+   * source it names, or else where they were found instead. Of an email that is the one it names and
+   * no other: another email of its thread is another source. It shows that the words are there, not
    * that the finding reads them right. Undefined without a quote.
    */
   quoteCheck({ quote, ref }: Pick<Finding, "quote" | "ref">, earlier: Record<string, DependencyResult>): string | undefined {
@@ -414,7 +453,7 @@ export class ResearchLog {
     // Of another kind of source code can't tell which call read it, so where the words are is all it says.
     const source = kind && CHECKED_KINDS.has(kind) ? identityOf(ref!) : undefined;
     if (source !== undefined) {
-      const inIt = new Set(found.filter(({ sources }) => sources.includes(source)).map((item) => item.kind));
+      const inIt = new Set(found.filter((item) => item.source === source).map((item) => item.kind));
       if (inIt.has("opened")) return QUOTE_FOUND;
       if (inIt.has("attachment")) return "in a file attached to the source";
       if (inIt.has("preview")) return "only in the search preview of the source";
@@ -423,13 +462,10 @@ export class ResearchLog {
         .find((finding) => finding.quote_check === QUOTE_FOUND && finding.ref !== undefined && identityOf(finding.ref) === source && standsIn(parts, quotedText(finding.quote)));
       if (before) return `in the source, as ${before.id ?? "an earlier step"} quotes it`;
     }
-    const other = found.find((item) => item.kind !== "preview") ?? found[0];
-    if (other) {
-      const where = { opened: other.from, preview: `the search preview of ${other.from}`, attachment: `a file attached to ${other.from}`, answer: `what ${other.from} returned` }[other.kind];
-      return source === undefined ? `in ${where}` : `not in the source it names, but in ${where}`;
-    }
+    const where = this.place(found, source);
+    if (where) return source === undefined ? `in ${where}` : `not in the source it names, but in ${where}`;
     if (source === undefined) return "not found in what this task read";
-    if (this.held.some((item) => item.kind === "opened" && item.sources.includes(source))) return "not found in the source";
+    if (this.held.some((item) => item.kind === "opened" && item.source === source)) return "not found in the source";
     // What was opened before the task paused for his answer isn't held any more.
     return this.openedBefore.has(source) ? "not checked again after the task paused" : "not found: this task did not open the source it names";
   }
