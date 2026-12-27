@@ -152,6 +152,7 @@ function recordText({ from, to, cc, subject, date, attachments_not_read: files }
 
 /** What a quote's check says when its words are in the source the finding names. */
 export const QUOTE_FOUND = "in the source";
+const QUOTE_IN_FILE = "in a file attached to the source";
 /** What a source's check says when this task opened it. */
 export const SOURCE_OPENED = "opened";
 /** A date further ahead than this is a wrong clock on the sender's side, not a newer email. */
@@ -424,6 +425,12 @@ export class ResearchLog {
     return seenBy ? `only seen by the earlier step "${seenBy}", not opened` : "not looked at in this job";
   }
 
+  /** Whether this run holds what the source itself says. */
+  reads(ref: ResourceRef | undefined): boolean {
+    const source = ref && identityOf(ref);
+    return source !== undefined && this.held.some((item) => item.kind === "opened" && item.source === source);
+  }
+
   /** Where the words stand when that isn't where the finding says: an email of the same thread first. */
   private place(found: readonly Held[], source: string | undefined): string | undefined {
     // A finding may name the thread itself, whose id is no email that was opened.
@@ -442,8 +449,9 @@ export class ResearchLog {
   /**
    * Where the words a finding quotes stand in what this goal's tools returned (quotes.ts): in the
    * source it names, or else where they were found instead. Of an email that is the one it names and
-   * no other: another email of its thread is another source. It shows that the words are there, not
-   * that the finding reads them right. Undefined without a quote.
+   * no other: another email of its thread is another source. What this run read there itself decides,
+   * whatever was found before; what an earlier step found there counts when this one didn't open it.
+   * It shows that the words are there, not that the finding reads them right. Undefined without a quote.
    */
   quoteCheck({ quote, ref }: Pick<Finding, "quote" | "ref">, earlier: Record<string, DependencyResult>): string | undefined {
     const parts = quoteParts(quote);
@@ -452,20 +460,23 @@ export class ResearchLog {
     const kind = ref ? parseRef(ref)?.kind : undefined;
     // Of another kind of source code can't tell which call read it, so where the words are is all it says.
     const source = kind && CHECKED_KINDS.has(kind) ? identityOf(ref!) : undefined;
+    const read = this.reads(ref);
     if (source !== undefined) {
       const inIt = new Set(found.filter((item) => item.source === source).map((item) => item.kind));
       if (inIt.has("opened")) return QUOTE_FOUND;
-      if (inIt.has("attachment")) return "in a file attached to the source";
-      if (inIt.has("preview")) return "only in the search preview of the source";
+      if (inIt.has("attachment")) return QUOTE_IN_FILE;
+      // A file's text isn't read with the email it is attached to.
       const before = Object.values(earlier)
         .flatMap((step) => (Array.isArray(step.output?.findings) ? (step.output.findings as Finding[]) : []))
-        .find((finding) => finding.quote_check === QUOTE_FOUND && finding.ref !== undefined && identityOf(finding.ref) === source && standsIn(parts, quotedText(finding.quote)));
-      if (before) return `in the source, as ${before.id ?? "an earlier step"} quotes it`;
+        .find((finding) => (finding.quote_check === QUOTE_IN_FILE || (finding.quote_check === QUOTE_FOUND && !read)) &&
+          finding.ref !== undefined && identityOf(finding.ref) === source && standsIn(parts, quotedText(finding.quote)));
+      if (before) return `${before.quote_check}, as ${before.id ?? "an earlier step"} quotes it`;
+      if (inIt.has("preview")) return "only in the search preview of the source";
     }
     const where = this.place(found, source);
     if (where) return source === undefined ? `in ${where}` : `not in the source it names, but in ${where}`;
     if (source === undefined) return "not found in what this task read";
-    if (this.held.some((item) => item.kind === "opened" && item.source === source)) return "not found in the source";
+    if (read) return "not found in the source";
     // What was opened before the task paused for his answer isn't held any more.
     return this.openedBefore.has(source) ? "not checked again after the task paused" : "not found: this task did not open the source it names";
   }
@@ -475,9 +486,11 @@ export class ResearchLog {
 export function checkFindings(findings: readonly Finding[], log: ResearchLog, earlier: Record<string, DependencyResult>): Finding[] {
   return findings.map((finding) => {
     const source = finding.ref ? log.standing(finding.ref, earlier) : undefined;
-    // One checked before the task paused keeps that, unless the words are found in the source now.
-    const quote = log.quoteCheck(finding, earlier);
-    const quoteCheck = quote === QUOTE_FOUND ? quote : finding.quote_check ?? quote;
-    return { ...finding, ...(source ? { source_check: source } : {}), ...(quoteCheck ? { quote_check: quoteCheck } : {}) };
+    const now = log.quoteCheck(finding, earlier);
+    // One made before the task paused stands for what wasn't read again since.
+    const before = finding.quote_check;
+    const keeps = before !== undefined && now !== QUOTE_FOUND && (before === QUOTE_IN_FILE || !log.reads(finding.ref));
+    const quote = keeps ? before : now;
+    return { ...finding, ...(source ? { source_check: source } : {}), ...(quote ? { quote_check: quote } : {}) };
   });
 }

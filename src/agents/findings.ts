@@ -24,9 +24,10 @@ export function addFinding(into: Finding[], finding: Finding): void {
     return;
   }
   const { quote_check: checked, ...before } = into[at]!;
-  // A quote checked before the task paused stays checked only while it is the same quote.
-  const same = finding.quote === undefined || finding.quote === before.quote;
-  into[at] = { ...before, ...finding, ...(checked && same ? { quote_check: checked } : {}) };
+  const completed = { ...before, ...finding };
+  // A quote checked before the task paused stays checked only while it is the same quote from the same source.
+  const same = completed.quote === before.quote && completed.ref === before.ref;
+  into[at] = { ...completed, ...(checked && same ? { quote_check: checked } : {}) };
 }
 
 /** Where this agent had been given this source: an earlier step's findings, by their numbers, or
