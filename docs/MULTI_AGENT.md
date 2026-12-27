@@ -208,15 +208,15 @@ A specialist reads Aadi's earlier replies marked `[Aadi's reply then]`: what was
 said at that time, not evidence.
 
 **What one agent hands to the next.** First what it looked at and found, each finding with its
-source, then its own words, marked as that agent's opinion. A plain answer or a fixed report has no
-findings beside it and is passed on as it is.
+source, then its `data` and its own words, both marked as that agent's judgment. A plain answer or a
+fixed report has no findings beside it and is passed on as it is.
 
 **What Aadi gets back** (`src/agents/job_report.ts`). Each step's report in the order it is to be
 read: `coverage` first, as code recorded it; searches left unfinished and what the agent could not
-look at; the findings; and last the agent's own words, as its `view`. `clients` lists all findings by
-client and matter, whichever agent found them. Two names are one client when his accounts say so, or
-when an agent reports them as the same and his accounts don't keep them apart; no account is changed
-for it and no two matters are ever joined. `was_given` and `already_in` say what an agent had from
+look at; the findings; and last what the agent makes of them: its `data` and its own words, as its
+`view`. `clients` lists all findings by client and matter, whichever agent found them. Two names are
+one client when his accounts say so, or when an agent reports them as the same and his accounts don't
+keep them apart; no account is changed for it and no two matters are ever joined. `was_given` and `already_in` say what an agent had from
 another one or from Aadi's brief, so a borrowed conclusion isn't taken for an independent one. The
 rules for using the reports come with them (`guidance`), since few turns have any. Those about an
 unfinished, failed or waiting step come only when there is one. A job that goes on with his answer
@@ -520,7 +520,10 @@ is, never from words in the message):
   `discard_pending_draft` on the draft it was scheduled from, and closing its task. Without it the
   call is refused before anything is touched, and the agent can ask him.
 
-**When he asks for no changes** (`no_changes`, `src/agents/task_scope.ts`), the whole job only reads:
+**When he wants nothing changed** (`no_changes`, `src/agents/task_scope.ts`), the whole job only reads.
+Aadi judges that from what he wants to have at the end. An email to be drafted but not sent is not
+that: the job can draft, and the send waits for his tap as always. The mode is Aadi's setting, and
+the notes to the agents and to Aadi call it that. In such a job:
 
 - The rule is stored with every step, in the same transaction, and read from there on each check:
   the first run, a retry, the run after his answer, and recovery after a restart. An agent can't

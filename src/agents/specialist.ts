@@ -303,7 +303,7 @@ async function runGoal(
       ctx: ctx.grant?.ctx,
       extraContext: [
         noChanges
-          ? "Vishnu asked for nothing to be changed in this job. Your tools here only read, and nothing may be created, changed, saved or sent. Say what you found, and name anything that should be changed."
+          ? "Aadi set this job to read only. Your tools here only read, and nothing may be created, changed, saved or sent. Say what you found, and name anything that should be changed."
           : "",
         rules && rules.scheduledChanges.length > 0
           ? `Scheduled emails he authorized this task to change: ${rules.scheduledChanges.map((id) => `#${id}`).join(", ")}. No other one.`
@@ -650,7 +650,7 @@ function reportResultTool(into: ReportDraft): MetaTool {
             description: "What bears on the task and you could not look at, such as a call or a file you have no access to. Searches, emails and attachments are recorded by code.",
           },
           summary: { type: "string", description: "The answer to the task and your own view, in a few sentences. Needed by the last call." },
-          data: { type: "object", description: "Only fields the task asked for by name that aren't in findings." },
+          data: { type: "object", description: "Only fields the task asked for by name that aren't in findings. It is passed on as your own judgment, like summary, so what a source says or someone said, asked or did belongs in findings." },
           refs: { type: "array", items: { type: "string" }, description: "Other references that matter, not already on a finding." },
           suggested_next_steps: { type: "array", items: { type: "string" }, description: 'What another agent could do next, for Aadi to decide on, for example "calendar.goal".' },
           more_to_come: { type: "boolean", description: "True when the rest of the report follows in another call. Leave it out of the last one." },

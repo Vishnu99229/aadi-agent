@@ -260,7 +260,7 @@ const NO_CHANGES_FIELD = {
   type: "string",
   enum: ["everything", "agents"],
   description:
-    'Whenever he asks for nothing to be changed, however he puts it. "everything": it goes for his whole request, so the job and you yourself only read from here on. "agents": the job must change nothing, but he also asked you yourself for a change. It holds for every step until the job ends. Leave it out when he said nothing of the kind.',
+    'Only when he wants nothing changed at all: the job then can\'t make anything either, not even a draft, a note or a task. Judge it from what he wants to have at the end, however he puts it. When he asks for something to be made or changed and holds back only a later step, like an email to be drafted but not sent, leave it out: nothing a job prepares goes out without his tap anyway. "everything": it goes for his whole request, so the job and you yourself only read from here on. "agents": the job must change nothing, but he also asked you yourself for a change. It holds for every step until the job ends.',
 } as const;
 
 const SCHEDULED_CHANGES_FIELD = {
@@ -498,9 +498,9 @@ function delegateTool(
         const isGoal = found !== undefined && isOwnGoal(found);
         const remote = agent?.manifest.location === "remote";
         if (remote && noChanges) {
-          problems.push(`${agentId} runs outside Aadi, where nothing can hold it to reading, and Vishnu asked for no changes. Leave its step out and tell him why.`);
+          problems.push(`${agentId} runs outside Aadi, where nothing can hold it to reading, and you set no_changes. Leave its step out and tell him why.`);
         } else if (found && noChanges && !canOnlyRead(found)) {
-          problems.push(`${agentId}.${capability} can change something, and Vishnu asked for no changes. Leave it out.`);
+          problems.push(`${agentId}.${capability} can change something, and you set no_changes. Leave it out.`);
         }
         // Which agent gets something of his outside Aadi is his choice, in his own words.
         if (remote && !isFromOwnerMessage(task.remote_request, turn.userText)) {
@@ -681,7 +681,7 @@ function continueTool(chatId: number | undefined, postCard: CardPoster | undefin
       type: "function",
       name: "continue_task",
       description:
-        "Give a waiting task Vishnu's answer so it carries on. It is the same task, not a new one, and a job he asked not to change anything still can't: if he now wants a change there, make it yourself. Nor can a job try again a change of its own that isn't confirmed: if he now asks for that, do it yourself too. Pass his answer in his words, and fill in any field the task asked for (a time as ISO 8601 with +05:30).",
+        "Give a waiting task Vishnu's answer so it carries on. It is the same task, not a new one, and a job set to read only stays that way: if he now wants a change there, make it yourself. Nor can a job try again a change of its own that isn't confirmed: if he now asks for that, do it yourself too. Pass his answer in his words, and fill in any field the task asked for (a time as ISO 8601 with +05:30).",
       inputSchema: {
         type: "object",
         properties: {
@@ -851,7 +851,7 @@ function pausedContext(chatId: number | undefined): string {
   const lines = paused.map((task) => {
     const question = parseTaskResult(task)?.inputRequired?.question ?? task.status_message ?? "";
     const fields = parseTaskResult(task)?.inputRequired?.fields?.join(", ");
-    return `- task_id ${task.task_id} (${task.agent_id}.${task.capability}) asked: "${question}"${fields ? ` Fields it needs: ${fields}.` : ""}${taskRules(task.task_id).noChanges ? " He asked for no changes in that job, so it only reads." : ""}`;
+    return `- task_id ${task.task_id} (${task.agent_id}.${task.capability}) asked: "${question}"${fields ? ` Fields it needs: ${fields}.` : ""}${taskRules(task.task_id).noChanges ? " You set that job to read only." : ""}`;
   });
   return `Tasks waiting on Vishnu:\n${lines.join("\n")}\nIf his message answers one, call continue_task with its task_id. If he says to drop it, call cancel_task. If his message is about something else, leave the task alone and answer the message.`;
 }

@@ -145,7 +145,7 @@ and so on.
 | `operations.md` 5, 7, 11–13 | operations.change |
 | `operations.md` 6, 8 | operations.read |
 | `operations.md` 14, 15 | operations.change, once and by meaning. They listed trigger words, which 53 of `system.md` rules out |
-| `sales.md` 2, 10, 11, 13, 16, 17 | `sales.md`. 6 asked for every live deal's whole thread and 11 said not to redo the Email Agent's search; now it starts from that agent's evidence and opens the threads its ranking turns on |
+| `sales.md` 2, 10, 11, 13, 16, 17 | `sales.md`. 6 asked for every live deal's whole thread and 11 said not to redo the Email Agent's search; now it starts from that agent's evidence, and what it opens or searches itself is its own judgment |
 | `sales.md` 5 | sales.change |
 | `sales.md` 6 | `sales.md` (work mail only); sales.read (a saved stage can be behind) |
 | `sales.md` 7, 12, 21 | sales.read; checking for an existing account in sales.change |

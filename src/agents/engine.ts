@@ -312,7 +312,7 @@ async function executeClaimed(task: TaskRecord): Promise<void> {
   if (taskRules(task.task_id).noChanges && !canOnlyRead(capability)) {
     reject(task, "rejected", {
       code: "tool_not_allowed",
-      message: `Not done: Vishnu asked for nothing to be changed, and ${task.capability} can change something.`,
+      message: `Not done: Aadi set this job to read only (no_changes), and ${task.capability} can change something.`,
       retryable: false,
     });
     return;
