@@ -1,22 +1,29 @@
 /**
  * Whether the words an agent quotes stand in a text, told from the text alone. Case, spacing and
  * ordinary punctuation don't count, since mail is cleaned before a model reads it. What changes
- * what a number says does: its currency or percent sign and the marks inside it, so $5,000 is
- * neither ₹5,000 nor 5,000, and 4.5 is not 4-5.
+ * what a number says does: its minus, its currency or percent sign and the marks inside it, so
+ * $5,000 is neither ₹5,000 nor 5,000, -5% is not 5%, and 4.5 is not 4-5.
  */
 
+/** The other dashes a minus is written with. */
+const DASHES = /[\u2010-\u2013\u2212]/gu;
+/** A minus: a dash right in front of a number or of its currency, as a sign or as one of the usual codes,
+ *  unless it joins two things, as in 4-5, 5%-10%, GPT-5 or a date. It is written \u2212 below, always next
+ *  to the number, so that -$5 and $-5 are the same, and -INR 5 and INR -5 are too. */
+const MINUS = /(?<![-\p{L}\p{M}\p{N}%]|\p{N}\p{L}*\p{Sc})-(?:(\p{Sc}|(?:rs|inr|usd|eur|gbp)\.?)\s*)?(?=\.?\p{N})/gu;
 /** The space some writers leave between an amount and its sign. A sign between two numbers belongs to
  *  the second. */
-const SPACE_AFTER_SIGN = /(\p{Sc})\s+(?=\p{N})/gu;
-const SPACE_BEFORE_SIGN = /(\p{N}\p{L}*)\s+(?=%|\p{Sc}(?!\p{N}))/gu;
-/** A word, or a number with the marks inside it and its sign; or a sign that stands on its own. */
-const TOKEN = /\p{Sc}?[\p{L}\p{M}\p{N}]+(?:[.,'’](?<=\p{N}.)(?=\p{N})[\p{L}\p{M}\p{N}]+)*(?:%|\p{Sc}(?!\p{N}))?|\p{Sc}|%/gu;
+const SPACE_AFTER_SIGN = /(\p{Sc})\s+(?=\u2212?\p{N})/gu;
+const SPACE_BEFORE_SIGN = /(\p{N}\p{L}*)\s+(?=%|\p{Sc}(?!\u2212?\p{N}))/gu;
+/** A word, or a number with its minus, the marks inside it and its sign; or a sign that stands on its own. */
+const TOKEN = /\p{Sc}?(?:\u2212\.?)?[\p{L}\p{M}\p{N}]+(?:[.,'’](?<=\p{N}.)(?=\p{N})[\p{L}\p{M}\p{N}]+)*(?:%|\p{Sc}(?!\u2212?\p{N}))?|\p{Sc}|%/gu;
 
 /** Between the parts of a quote that leaves words out. No text has it as a word. */
 const LEFT_OUT = " … ";
 
 function tokens(text: string): string {
-  const joined = text.normalize("NFKC").toLowerCase().replace(SPACE_AFTER_SIGN, "$1").replace(SPACE_BEFORE_SIGN, "$1");
+  const joined = text.normalize("NFKC").toLowerCase().replace(DASHES, "-").replace(MINUS, "$1\u2212")
+    .replace(SPACE_AFTER_SIGN, "$1").replace(SPACE_BEFORE_SIGN, "$1");
   return (joined.match(TOKEN) ?? []).join(" ");
 }
 

@@ -182,20 +182,23 @@ adds, from the tools' own results and from what agents say of each other's findi
   in this step, opened by an earlier one, only seen in a list, or not looked at.
   An email is matched by its mailbox and its id together: the same id under the
   other mailbox is not the same email, and counts as not looked at;
-- `quote_check`: whether the quoted words stand in the very email or document it names,
-  or in a file attached to it, in the order it gives them. Another email of the same
-  thread is another source. Case, spacing and ordinary punctuation don't count. Currency
-  and percent signs do, and so do the marks inside a number: $5,000 is not ₹5,000. "…"
-  stands for words left out. What this step read there itself decides, and what an
-  earlier step found counts only where this one didn't open the source. For any other
-  kind of source, such as his calendar, an account or the web, code can't tell which call
-  read it. So those words may stand in whatever a lookup returned or in his saved
-  memories and records, and words taken only from the chat, in the conversation. A model
-  is told only when something is wrong, and where the words do stand. It is a text match:
-  it shows that the words are there, not that the finding reads them right or that they
-  still hold. The texts it looks in are held in memory while the step runs and are never
-  saved, so nothing is kept longer than before. When a step pauses for his answer, what
-  it reported so far is checked then, and that stands for what it doesn't read again;
+- `quote_check`: whether the quoted words stand in the very email or document it names, or
+  in a file attached to it, in the order it gives them. Another email of the same thread
+  is another source. Case, spacing and ordinary punctuation don't count. A minus does, and
+  so do currency and percent signs and the marks inside a number: -5% is not 5%, and
+  $5,000 is not ₹5,000. A dash is a minus when it stands right in front of a number or its
+  currency and doesn't join two things, as it does in 4-5. A negative written in brackets,
+  (500), reads as 500. "…" stands for words left out. What this step read there itself
+  decides, and what an earlier step found counts only where this one didn't open the
+  source. For any other kind of source, such as his calendar, an account or the web, code
+  can't tell which call read it. So those words may stand in whatever a lookup returned or
+  in his saved memories and records, and words taken only from the chat, in the
+  conversation. A model is told only when something is wrong, and where the words do
+  stand. It is a text match: it shows that the words are there, not that the finding reads
+  them right or that they still hold. The texts it looks in are held in memory while the
+  step runs and are never saved, so nothing is kept longer than before. When a step pauses
+  for his answer, what it reported so far is checked then, and that stands for what it
+  doesn't read again;
 - `superseded_by`, `contradicted_by`: the numbers of the findings that take this one's
   place, or that disagree with it when nobody can tell which is right. An agent says so in
   its own finding (`supersedes`, `contradicts`), of an earlier step's finding or one of its
