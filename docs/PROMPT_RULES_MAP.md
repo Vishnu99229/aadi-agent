@@ -166,7 +166,8 @@ and so on.
 
 ## Tool descriptions
 
-No tool was added, removed or renamed, and no argument changed. What was cut:
+No tool of Aadi's or an agent's was added, removed or renamed, and no argument changed. What was cut
+or put differently:
 
 - **"Call it only when, reading his message and the conversation, he wants it done now…"**, repeated
   in nine tools. It is one rule in core, Changing something.
@@ -181,7 +182,13 @@ No tool was added, removed or renamed, and no argument changed. What was cut:
   reactions are automatic. It now says what `system.md` says.
 - **`web_search`** said "always cite those sources", while the instructions said not to write a
   source list because code adds one. The instruction stays.
+- **Examples with real names** in nine tools are neutral now, so that no tool's text suggests a client.
 
-`delegate_tasks` is the one tool whose arguments changed: `background` became `facts`, and each goal
-says with `earlier_replies` how the agent sees what Aadi answered before. When the agents are to be
-used is said once, in `system.md`.
+What did change is how Aadi and the agents hand each other work:
+
+- `delegate_tasks`: `background` became `facts`, and each goal says with `earlier_replies` how the
+  agent sees what Aadi answered before. When the agents are to be used is said once, in `system.md`.
+- `report_result`: one list of findings, each with its source and quote, and a short view, instead of
+  the same facts in three places.
+- `job_results` is always there and can open an earlier job (`jobs_back`).
+- `read_reply` is new: an agent opens one of Aadi's earlier replies that it only sees listed.

@@ -15,7 +15,7 @@ Aadi is Vishnu’s personal Telegram agent. One process, one owner, one SQLite f
 - **Tools:** one file per tool under `src/tools/`, registered in `src/tools/index.ts` as `TOOL_ORDER` (fixed order so Anthropic’s cached tool prefix does not churn).
 - **Store:** SQLite via `better-sqlite3` (`src/db.ts`). Path `AADI_DB_PATH` or `./aadi.db`. The release layout uses `~/aadi/shared/aadi.db`. Deploy never copies `*.db` or Google token files.
 - **Stack:** TypeScript, Node 20+, ESM, `tsx` in dev (`npm start` / `npm run dev`).
-- **Prompt:** `prompts/system.md` (cacheable) plus a dynamic block (Kolkata clock, send-intent context, recent upload, memories, folded history summary).
+- **Prompt:** `prompts/system.md`, `prompts/core.md` and `prompts/areas/`, put together by `src/prompts.ts` (cacheable), plus a dynamic block (Kolkata clock, send-intent context, recent upload, memories, folded history summary).
 
 ### Telegram execution and recovery, B07–B09 candidate
 

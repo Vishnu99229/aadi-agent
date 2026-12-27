@@ -12,7 +12,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       query: {
         type: "string",
         description:
-          'Name, company, or meeting title, for example "Pinnacle" or "Eternal pricing".',
+          'Name, company, or meeting title, for example "Acme" or "Acme pricing".',
       },
       note_id: {
         type: "number",
@@ -39,6 +39,6 @@ export async function handler(input: unknown): Promise<string> {
     return draftMomForQuery(values.query.trim());
   }
   throw new Error(
-    'Pass query (who the call was with) or note_id, for example query "Pinnacle".',
+    'Pass query (who the call was with) or note_id, for example query "Acme".',
   );
 }

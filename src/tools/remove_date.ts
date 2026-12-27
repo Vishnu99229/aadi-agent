@@ -12,7 +12,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "remove_date",
   description:
-    'Remove a saved important date by query (e.g. "Amma birthday") or id. If several match, nothing is deleted.',
+    'Remove a saved important date by query (e.g. "Mum birthday") or id. If several match, nothing is deleted.',
   inputSchema: {
     type: "object",
     properties: {
@@ -20,7 +20,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       query: {
         type: "string",
         description:
-          'Person or description, e.g. "Amma birthday" or "14 March".',
+          'Person or description, e.g. "Mum birthday" or "2 June".',
       },
     },
     required: [],
@@ -63,7 +63,7 @@ export function handler(input: unknown): string {
 
   const query = typeof values.query === "string" ? values.query.trim() : "";
   if (!query) {
-    throw new Error('Provide query (e.g. "Amma birthday") or a numeric id.');
+    throw new Error('Provide query (e.g. "Mum birthday") or a numeric id.');
   }
 
   const matches = all.filter((record) => matchesDateQuery(record, query));

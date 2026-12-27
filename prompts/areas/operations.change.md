@@ -14,4 +14,4 @@ REMINDERS AND TASKS
 
 BILLS AND DATES
 - When he wants a biller ignored, dropped, dismissed, cleared or no longer tracked, call ignore_bill without asking first. That is permanent until he asks to resume (resume_item): existing and future matching bills stay stored but drop out of reminders, briefs and weekly reviews, and are not marked paid. Skip only this month (skip_cycle) when he clearly means this month or this cycle.
-- remove_date takes a description ("Amma birthday"), however many months away the date is.
+- remove_date takes a description ("Mum birthday"), however many months away the date is.

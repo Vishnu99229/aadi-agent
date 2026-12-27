@@ -15,7 +15,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
     properties: {
       name: {
         type: "string",
-        description: 'The person as Vishnu said it, e.g. "Hardik", "Hardik Singh" or "Hardik from Pinnacle".',
+        description: 'The person as Vishnu said it, e.g. "Rahul", "Rahul Sharma" or "Rahul from Acme".',
       },
     },
     required: ["name"],

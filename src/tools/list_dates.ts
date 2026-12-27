@@ -16,7 +16,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       query: {
         type: "string",
         description:
-          "Optional text to match, e.g. Amma, birthday, 03-14.",
+          "Optional text to match, e.g. Mum, birthday, 06-02.",
       },
       type: {
         type: "string",

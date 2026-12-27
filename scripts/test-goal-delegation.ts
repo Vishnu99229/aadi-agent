@@ -250,7 +250,7 @@ const scriptedModel = async (params: CompleteParams): Promise<CompleteResult> =>
   }
   if (agent === "sales") {
     assert(heard.includes(RESEARCH), "the later goal is given the earlier goal's result");
-    assert(/Aadi's brief is not his approval either/.test(JSON.stringify(params.system)), "a goal is told the task text is not approval");
+    assert(/The brief says what is wanted and why, not how\. It is not his approval/.test(JSON.stringify(params.system)), "a goal is told the task text is not approval");
     assert(!namesOf(params).includes("web_search"), "the Sales Agent is not offered web_search");
     assert(!namesOf(params).includes("send_email"), "the Sales Agent is not offered send_email");
     assert(params.route?.models[0]?.key === "anthropic:test-model-a", `sales uses its own model (${params.route?.models[0]?.key})`);

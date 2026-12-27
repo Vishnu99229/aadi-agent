@@ -16,7 +16,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       query: {
         type: "string",
         description:
-          'What to look for, as a standalone description with every reference resolved from the conversation: after talk about Pinnacle, "who coordinates alliances there" is searched as "who handles partnerships or alliances at Pinnacle". "#12" opens memory 12. Omit to list the most recent memories.',
+          'What to look for, as a standalone description with every reference resolved from the conversation: after talk about Acme, "who coordinates alliances there" is searched as "who handles partnerships or alliances at Acme". "#12" opens memory 12. Omit to list the most recent memories.',
       },
     },
     required: [],

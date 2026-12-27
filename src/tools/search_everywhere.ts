@@ -26,11 +26,11 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
     properties: {
       query: {
         type: "string",
-        description: 'What to look for, in a few words, without the person\'s name: "pricing", "Shriram BRD".',
+        description: 'What to look for, in a few words, without the person\'s name: "pricing", "Acme BRD".',
       },
       person: {
         type: "string",
-        description: 'Optional: who it is from or about, as Vishnu named them: "Munil".',
+        description: 'Optional: who it is from or about, as Vishnu named them: "Rahul".',
       },
     },
     required: ["query"],

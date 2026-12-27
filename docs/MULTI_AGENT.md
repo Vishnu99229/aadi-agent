@@ -53,7 +53,7 @@ Each agent publishes three kinds of capability:
 
 - **tool**: one of its tools, run by code. No model call.
 - **workflow**: coded steps over its tools (for example `check_reply`). At most one small extraction call.
-- **goal**: its own model loop with only its tools and its own prompt (`prompts/agents/<id>.md` on top of `_core.md`), on its own model. All six specialists have one.
+- **goal**: its own model loop with only its tools and its own prompt, on its own model. All six specialists have one. `src/prompts.ts` puts the prompt together from what everybody reads (`core.md`), what every agent reads (`agents/_role.md`), its area (`areas/`) and its own file (`docs/PROMPT_RULES_MAP.md`).
 
 Sales decides who to follow up and why; the Email Agent does every send, draft
 and sequence. Operations owns reminders. There is no second follow-up engine.
@@ -240,8 +240,9 @@ than it returned; it continues the same query from Gmail's own place in each
 mailbox, with pages of the same size. The place is kept in memory, so after a
 restart the search is made again. When the call names no number, a page holds 10
 emails from each mailbox in the chat and 50 in an agent's task, where a larger
-page saves a step of its model; there is no upper limit. `read_email` opens one email, several, or whole threads in one call, and
-names the attachments, which it does not read.
+page saves a step of its model; there is no upper limit. `read_email` opens one
+email, several, or whole threads in one call, and names the attachments, which it
+does not read.
 
 **One mailbox only.** An agent's definition can hold it to one mailbox
 (`mailbox`). The Sales Agent shares the Email Agent's two mail reading tools, for
@@ -806,8 +807,8 @@ delegation, each agent's model and the A2A endpoint's state.
 
 **In this process**
 
-1. Create `src/agents/specialists/<id>.ts` exporting a `SpecialistDefinition`: `id`, `name`, `description`, `promptFile`, `tools` (each with `effect` and `retry`), and `capabilities` (coded workflows with an input schema and a handler).
-2. Add `prompts/agents/<id>.md` with what only this agent needs to know. Name only tools it has.
+1. Create `src/agents/specialists/<id>.ts` exporting a `SpecialistDefinition`: `id`, `name`, `description`, `promptFile`, `area`, `tools` (each with `effect` and `retry`), and `capabilities` (coded workflows with an input schema and a handler).
+2. Add `prompts/agents/<id>.md` with what only this agent needs to know. How to look things up and change them in its area goes into `prompts/areas/<area>.read.md` and `<area>.change.md`, which Aadi reads too; a new area is added to `AREAS` in `src/prompts.ts`. A rule about a tool stands in a block for that tool.
 3. Add the definition to `SPECIALISTS` in `src/agents/index.ts`.
 
 That is all. The orchestrator, engine and dispatcher have no per-agent code:
