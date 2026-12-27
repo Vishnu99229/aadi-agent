@@ -285,6 +285,12 @@ async function runGoal(
   const slot = await acquire("goal_loops");
   report.queueMs = slot.waitedMs;
   try {
+    // For a task from his own chat, the same records Aadi had, so both report one current state.
+    // Nothing of it goes to any other caller.
+    const openNow = confirmation ? currentState(confirmation.chatId) : "";
+    const { history, memories } = shared ?? {};
+    for (const said of [ctx.brief?.request, asked, history?.summary, ...(history?.messages ?? []).map(({ content }) => content)]) research.given("chat", said);
+    for (const kept of [memories, history?.records, openNow]) research.given("record", kept);
     reply = await runAgent(text, {
       agentId: agent.definition.id,
       modelAgent: agent.definition.id,
@@ -303,9 +309,7 @@ async function runGoal(
         rules && rules.scheduledChanges.length > 0
           ? `Scheduled emails he authorized this task to change: ${rules.scheduledChanges.map((id) => `#${id}`).join(", ")}. No other one.`
           : "",
-        // For a task from his own chat, the same records Aadi had, so both report one current
-        // state. Nothing of it goes to any other caller.
-        confirmation ? currentState(confirmation.chatId) : "",
+        openNow,
       ].filter(Boolean).join("\n\n"),
       report,
       delegation: {
@@ -322,7 +326,7 @@ async function runGoal(
       metaTools: [
         requestInputTool,
         // Only where there is a reply or a summary that the goal's conversation leaves out.
-        ...(ctx.brief && shared?.history.note ? [readReplyTool(ctx.brief, resumed, mailbox)] : []),
+        ...(ctx.brief && shared?.history.note ? [readReplyTool(ctx.brief, resumed, mailbox, (said) => research.given("chat", said))] : []),
         reportResultTool(reported),
       ],
     });
@@ -481,7 +485,7 @@ const requestInputTool: MetaTool = {
  * the stored conversation this goal has and nothing else, and is part of the task's plumbing, not
  * of the agent's own tools.
  */
-function readReplyTool(brief: JobBrief, resumed: boolean, mailbox: Mailbox | undefined): MetaTool {
+function readReplyTool(brief: JobBrief, resumed: boolean, mailbox: Mailbox | undefined, onOpened: (said: string) => void): MetaTool {
   return {
     definition: {
       type: "function",
@@ -496,7 +500,9 @@ function readReplyTool(brief: JobBrief, resumed: boolean, mailbox: Mailbox | und
     handler: (raw) => {
       const which = String((raw as { reply?: unknown }).reply ?? "").trim();
       const opened = openEarlierReply(brief, resumed, which, mailbox);
-      return opened === undefined ? { content: `Nothing in this conversation has the number "${which}".`, isError: true } : { content: opened };
+      if (opened === undefined) return { content: `Nothing in this conversation has the number "${which}".`, isError: true };
+      onOpened(opened);
+      return { content: opened };
     },
   };
 }

@@ -46,7 +46,8 @@ export interface Finding {
   uncertain?: string;
   /** Added by code: how the source it names was looked at in this job (research.ts). */
   source_check?: string;
-  /** Added by code: whether the quoted words are in that source. It says nothing about what they mean. */
+  /** Added by code: whether the quoted words are in that source, as quoted. It says nothing about what
+   *  they mean, or whether what they say still holds. */
   quote_check?: string;
   /** Added by code: where this agent had been given this source, an earlier step's finding or Aadi's brief. */
   already_in?: string[];

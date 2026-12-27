@@ -5,7 +5,7 @@ import { words } from "./owner_request.js";
 import type { Finding, OtherNames } from "./protocol.js";
 import { sameWords } from "./quotes.js";
 import { parseRef, sameSource, type ResourceRef } from "./refs.js";
-import { QUOTE_FOUND, SOURCE_OPENED } from "./research.js";
+import { quoteStands, SOURCE_OPENED } from "./research.js";
 
 /**
  * What code does with the findings agents report: each is kept once, tied to an earlier step's
@@ -47,15 +47,15 @@ export function findingView({ source_check: source, quote_check: quote, ...findi
   return {
     ...finding,
     ...(source && source !== SOURCE_OPENED ? { source_check: source } : {}),
-    ...(quote && quote !== QUOTE_FOUND ? { quote_check: quote } : {}),
+    ...(quote && !quoteStands(quote) ? { quote_check: quote } : {}),
   };
 }
 
-/** What was looked at, with how many of the report's quotes stand in the sources they name. */
+/** What was looked at, with how many of the report's quotes stand where they are taken from. */
 export function coverageText(line: string, findings: readonly Finding[] = []): string {
   const quoted = findings.filter(({ quote }) => quote);
-  const found = quoted.filter(({ quote_check: check }) => check === QUOTE_FOUND).length;
-  return quoted.length > 0 ? `${line}; quotes that stand in the source they name: ${found} of ${quoted.length}` : line;
+  const found = quoted.filter(({ quote_check: check }) => quoteStands(check)).length;
+  return quoted.length > 0 ? `${line}; quotes that stand in their source: ${found} of ${quoted.length}` : line;
 }
 
 /** A client name as it may stand in his accounts: whole, or as either part of "Name (Other name)" and "Name / Other". */

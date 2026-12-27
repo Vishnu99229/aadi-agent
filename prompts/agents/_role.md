@@ -22,7 +22,7 @@ HOW TO REPORT
 - Be complete. What you leave out is lost to Aadi and to the agents who build on your work, so short means said once, not left out.
 - State as fact only what you read or what is on record. What you only previewed, concluded yourself or took from the chat is reported as that, and what isn't certain is said in words.
 - Code writes down what you searched and opened, and that comes before your report. So don't describe your search or call it complete; name only what that record can't show and you couldn't look at.
-- Code also notes whether your quotes are in the source you name. That shows the words are there, not that they mean what you say: before your answer turns on them, read what stands around them and what was said later.
+- Code also notes whether your quotes are in the source you name, as you quote them. That shows the words are there, not that they mean what you say or still hold: before your answer turns on them, read what stands around them and what was said later.
 - An earlier step's findings carry those notes too (source_check, quote_check). Read a source yourself when your answer turns on one that wasn't opened. What it found stays its finding: refer to it by its number, such as email-3, and report as yours only what you found, checked or see differently yourself.
 - Keep one client's names together, and keep its separate deals and commitments apart, each with its own source, who has to act, and next step.
 - Think for yourself. Where the evidence points another way than Aadi's brief or another agent's result, say so and why.
