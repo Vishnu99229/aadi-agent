@@ -5,7 +5,8 @@
  *
  * - its clock starts at the end of the evidence's period, and it reaches nothing but the models;
  * - Google's answers come from the evidence (replay.ts), and what isn't in there is refused;
- * - a tool that isn't declared a read is recorded with its arguments and not run;
+ * - a tool that isn't declared a read is only simulated: its call is recorded and answered, and
+ *   nothing is sent, saved or changed;
  * - the keys for Telegram, calls, CRM and code builds are not in its environment (run.ts).
  */
 import { readFileSync, writeFileSync } from "node:fs";
@@ -23,6 +24,8 @@ export interface Scenario {
   message: string;
   /** What a full answer has to contain, approved by him before the run. Never shown to a model. */
   expected?: string[];
+  /** Only the work Aadi hands to an agent is scored. What that agent finds then differs by itself between runs. */
+  judge?: "handover";
 }
 
 export interface OneRun {
@@ -50,12 +53,12 @@ export interface OneResult {
   given?: { evidence: string; database: string };
   reply: string;
   cards: string[];
-  /** Aadi's own calls in order, handing work over and opening a job among them. */
+  /** Aadi's own calls in order, handing work over and opening a job among them. One that would have changed something says that it wasn't carried out. */
   calls: string[];
   /** Work handed to an agent, with the briefing it got. */
   jobs: Array<{ agent: string; goal: unknown; brief: unknown }>;
   /** Every lookup and change asked for, by Aadi and by the agents it used. */
-  tools: Array<{ tool: string; input: unknown; how: "run" | "refused" | "recorded" }>;
+  tools: Array<{ tool: string; input: unknown; how: "run" | "refused" | "simulated" }>;
   /** What the evidence had no answer for, as the model was told. */
   unanswered: string[];
   ms: number;
@@ -78,10 +81,10 @@ const missedMeanings = keepMeanings(meanings);
 const { config } = await import("../../src/config.ts");
 const { google } = await import("googleapis");
 const { GOOGLE_API_TIMEOUT_MS } = await import("../../src/google/auth.ts");
-const { toolOutcome } = await import("../../src/receipt.ts");
+const { NOT_SHOWN_TO_HIM, toolOutcome } = await import("../../src/receipt.ts");
 const { tools } = await import("../../src/tools/index.ts");
 const { runOwnerTurn } = await import("../../src/agents/orchestrator.ts");
-const { onlyReads } = await import("../../src/agents/registry.ts");
+const { onlyReads, toolOwnership } = await import("../../src/agents/registry.ts");
 const { startWorkflow } = await import("../../src/agents/engine.ts");
 const { issueGrant } = await import("../../src/agents/auth.ts");
 const { currentMessageRow } = await import("../../src/agents/job_brief.ts");
@@ -119,15 +122,33 @@ const NOT_IN_EVIDENCE: ReadonlySet<string> = new Set([
   "web_search", "latest_release", "read_sheet", "find_crm_leads", "get_build", "list_recent_builds", "get_build_checks", "get_repo_state", "show_panel",
 ]);
 
+/**
+ * What a tool that would change something answers instead: what it says when it has worked, so the
+ * model goes on as in real use. These words begin as the email tools' own do, because a result that
+ * begins otherwise counts as their refusal (src/email_recovery.ts).
+ */
+const SIMULATED: Partial<Record<string, string>> = {
+  draft_new_email: "Draft created. Waiting for his Send tap.",
+  draft_reply: "Draft created. Waiting for his Send tap.",
+  update_draft: "Draft saved. Waiting for his Send tap.",
+  start_sequence: "Start card sent. Nothing starts before his tap.",
+  send_email: "Sent to the address given.",
+  confirm_send_pending_draft: "Sent the draft.",
+  react_to_message: "Reacted.",
+};
+
 for (const [name, tool] of Object.entries(tools)) {
-  const how = !onlyReads(name) ? "recorded" : NOT_IN_EVIDENCE.has(name) ? "refused" : "run";
+  const how = !onlyReads(name) ? "simulated" : NOT_IN_EVIDENCE.has(name) ? "refused" : "run";
+  const waits = toolOwnership(name)?.effect === "draft";
   tools[name] = {
     ...tool,
     handler: (input, turn) => {
       result.tools.push({ tool: name, input, how });
       if (how === "refused") return toolOutcome("refused", "Not looked up: this isn't available right now.");
-      // Answered as in real use, so the reply is one he could get. The scoring page says it did not run.
-      if (how === "recorded") return "Done.";
+      if (how === "simulated") {
+        // "no_op" is Aadi's status for a call that changed nothing, so no record takes it for done.
+        return toolOutcome("no_op", SIMULATED[name] ?? (waits ? "Prepared. Waiting for his tap on the card." : `Done. ${NOT_SHOWN_TO_HIM}`));
+      }
       // A file that is read isn't kept as a document of his, which takes a model of its own.
       return tool.handler(input, { ...turn, noChanges: true });
     },
@@ -190,7 +211,7 @@ result.ms = Date.now() - startedAt;
 
 if (role === "aadi") {
   result.calls = (db.prepare("SELECT tool_name FROM messages WHERE id > ? AND role = 'tool' ORDER BY id").all(firstMessage) as Array<{ tool_name: string }>)
-    .map(({ tool_name }) => tool_name);
+    .map(({ tool_name: name }) => (name in tools && !onlyReads(name) ? `${name} (not carried out)` : name));
   // Newest first, back to the first job this run started.
   for (let back = 0; ; back += 1) {
     const job = lastDelegatedWorkflow(chatId, back);

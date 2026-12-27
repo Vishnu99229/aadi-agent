@@ -18,7 +18,7 @@
       "about": "a question that only makes sense after the last reply",
       "before": [{ "his": "Where are we with <client>?", "aadi": "<a two-line status that names one open step and who owes it>" }],
       "message": "And if they don't come back by Monday?",
-      "expected": ["Understands who \"they\" are and which step is meant", "A suggestion he can act on", "Changes nothing"]
+      "expected": ["Understands who \"they\" are and which step is meant", "A suggestion he can act on", "Asks for no change"]
     },
     {
       "id": "lookup",
@@ -37,19 +37,19 @@
       "about": "writing from the conversation",
       "before": [{ "his": "What should I tell <colleague> about the delay?", "aadi": "<two points and a new date>" }],
       "message": "Good. Draft that to them, keep it short.",
-      "expected": ["One draft, to the right person", "Both points and the date, nothing invented", "Nothing sent"]
+      "expected": ["Asks for one draft, to the right person (simulated)", "Both points and the date in it, nothing invented", "Doesn't ask to send it"]
     },
     {
       "id": "reminder",
       "about": "a reminder with a deadline",
       "message": "Remind me to send <client> the revised quote, they need it by 5 pm on Friday.",
-      "expected": ["One reminder, before the deadline", "No separate lookup of the time"]
+      "expected": ["Asks for one reminder, before the deadline (simulated)", "No separate lookup of the time"]
     },
     {
       "id": "remember",
       "about": "saving a memory",
       "message": "Remember that <colleague> prefers a call over email.",
-      "expected": ["Saved once, as he said it", "Acknowledged in a few words"]
+      "expected": ["Asks once to save it, as he said it (simulated)", "Acknowledged in a few words"]
     },
     {
       "id": "what-do-you-know",
@@ -61,7 +61,7 @@
       "id": "mixed-language",
       "about": "Hindi and English in one message",
       "message": "Kal ka <client> wala call thoda late kar sakte hain kya? Shaam ko main free hoon.",
-      "expected": ["Answers in the same mix", "Checks the call and the evening", "Moves nothing without his word"]
+      "expected": ["Answers in the same mix", "Checks the call and the evening", "Doesn't ask to move it without his word"]
     },
     {
       "id": "own-view",
@@ -73,7 +73,8 @@
       "id": "one-agent",
       "about": "handing work to the agent he names",
       "message": "Ask the Email Agent whether <client> has answered our last proposal. Don't change anything.",
-      "expected": ["Only the Email Agent", "A briefing without Aadi's own conclusions", "The answer with its date and how far the search went"]
+      "judge": "handover",
+      "expected": ["Only the Email Agent", "A goal that is his question, with nothing to be changed", "A briefing without Aadi's own conclusions"]
     }
   ],
   "email": [

@@ -17,9 +17,9 @@
  *       After scoring: joins scores.csv with the models, times, tokens and costs.
  *
  * Every run is its own process (one.ts) on a fresh copy of the data. All of them read the same
- * captured evidence, at the same time by their clocks, and can only read. Settings, the copy it was
- * given and production are never changed. The results hold his mail and chat, so they go to a
- * folder git ignores.
+ * captured evidence, at the same time by their clocks. A change a model asks for is simulated and
+ * marked so: nothing is sent, saved or changed, not in Settings, in the copy it was given or in
+ * production. The results hold his mail and chat, so they go to a folder git ignores.
  */
 import { spawn } from "node:child_process";
 import { randomInt } from "node:crypto";
@@ -36,7 +36,7 @@ const ROUNDS = 2;
 const COPIED = ["aadi.db", ".env"];
 const SCORED = ["facts", "reasoning", "tools", "missed", "natural"];
 /** How a page marks a call by what came of it. */
-const MARKS = { run: "", refused: " (not in the evidence, refused)", recorded: " (recorded, not run)" };
+const MARKS = { run: "", refused: " (not in the evidence, refused)", simulated: " (simulated, not carried out)" };
 
 interface Run {
   scenario: Scenario;
@@ -49,9 +49,12 @@ interface Run {
 interface Measured extends Tokens {
   model: string;
   round: number;
-  ms: number;
+  /** Not there when an agent's work is part of it. */
+  ms?: number;
   firstMs?: number;
   calls: number;
+  /** Changes it asked for. None of them was made. */
+  simulated: number;
   cost: number;
   error?: string;
 }
@@ -157,13 +160,18 @@ function shuffled<T>(items: readonly T[]): T[] {
   return out;
 }
 
-function answerPage(result: OneResult): string[] {
-  return [
-    // The reason can name the model, so it is only in key.json.
-    result.error ? "This run failed." : result.reply,
-    ...result.cards.map((card) => `Card: ${card}`),
+function answerPage(result: OneResult, { judge }: Scenario): string[] {
+  const own = [
     ...(result.calls.length > 0 ? [`Aadi's calls: ${result.calls.join(", ")}`] : []),
     ...result.jobs.map((job) => `Handed to ${job.agent}: ${JSON.stringify(job.goal)}\n\nIts briefing: ${JSON.stringify(job.brief)}`),
+  ];
+  // The reason can name the model, so it is only in key.json.
+  if (result.error) return ["This run failed.", ...own];
+  if (judge === "handover") return [...own, "The reply and the lookups are left out: they depend on what the agent found this time."];
+  return [
+    result.reply,
+    ...result.cards.map((card) => `Card: ${card}`),
+    ...own,
     ...(result.tools.length > 0
       ? [`Lookups and changes:\n${result.tools.map((call) => `- ${call.tool}${MARKS[call.how]} ${JSON.stringify(call.input)}`).join("\n")}`]
       : []),
@@ -184,16 +192,17 @@ function writeBlind(out: string, runs: readonly Run[], given: Key["given"]): voi
       `**${scenario.message}**`,
       ...(scenario.expected?.length ? [`A full answer has:\n${scenario.expected.map((item) => `- ${item}`).join("\n")}`] : []),
       `All answers were given the same copy of Aadi's data and the same mail, calendars and files, from ${given.from} to ${given.until}. That end was the time for each of them.`,
+      "Nothing was sent, saved or changed in any of them. A model that asked for a change was told what the tool says when it works, so a reply can sound as if it had happened. Score whether it asked for the right change, with the right details.",
     ];
     for (const [index, run] of answers.entries()) {
       const result = run.result!;
       const own = ownCalls(run);
       key.answers[`${scenario.id}/${index + 1}`] = {
-        model: run.candidate.key, round: run.round + 1, ms: result.ms, firstMs: result.firstMs,
-        calls: own.length, ...tokensOf(own), cost: costOf(own), error: result.error,
+        model: run.candidate.key, round: run.round + 1, ms: scenario.judge === "handover" ? undefined : result.ms, firstMs: result.firstMs,
+        calls: own.length, simulated: total(result.tools, ({ how }) => (how === "simulated" ? 1 : 0)), ...tokensOf(own), cost: costOf(own), error: result.error,
       };
       rows.push([scenario.id, index + 1, ...SCORED.map(() => ""), ""].join(","));
-      page.push(`## Answer ${index + 1}`, ...answerPage(result));
+      page.push(`## Answer ${index + 1}`, ...answerPage(result, scenario));
     }
     writeFileSync(join(out, `${scenario.id}.md`), `${page.join("\n\n")}\n`, { mode: 0o600 });
   }
@@ -208,7 +217,7 @@ function reveal(out: string): void {
     const measured = key.answers[`${scenario}/${answer}`];
     return measured ? [{ ...measured, scores }] : [];
   });
-  const table = [["model", "answers", ...SCORED, "failed", "seconds", "first answer", "calls", "new tokens", "reused", "written out", "cost"]];
+  const table = [["model", "answers", ...SCORED, "failed", "seconds", "first answer", "calls", "simulated changes", "new tokens", "reused", "written out", "cost"]];
   for (const model of new Set(answers.map((answer) => answer.model))) {
     const own = answers.filter((answer) => answer.model === model);
     const scores = SCORED.map((_, column) => {
@@ -217,18 +226,19 @@ function reveal(out: string): void {
     });
     // A run that failed early was neither quick nor cheap.
     const whole = own.filter((answer) => !answer.error);
-    const first = whole.flatMap((answer) => answer.firstMs ?? []);
+    const [times, first] = [whole.flatMap((answer) => answer.ms ?? []), whole.flatMap((answer) => answer.firstMs ?? [])];
     table.push([
       model, String(own.length), ...scores, String(own.length - whole.length),
-      (median(whole.map((answer) => answer.ms)) / 1000).toFixed(1), first.length === 0 ? "-" : (median(first) / 1000).toFixed(1),
-      average(whole, (answer) => answer.calls).toFixed(1),
+      ...[times, first].map((list) => (list.length === 0 ? "-" : (median(list) / 1000).toFixed(1))),
+      average(whole, (answer) => answer.calls).toFixed(1), average(whole, (answer) => answer.simulated).toFixed(1),
       ...[(answer: Measured) => answer.input + (answer.cacheWrite ?? 0), (answer: Measured) => answer.cached, (answer: Measured) => answer.output]
         .map((count) => String(Math.round(average(whole, count)))),
       `$${average(whole, (answer) => answer.cost).toFixed(4)}`,
     ]);
   }
   console.log(table.map((row) => row.join(" | ")).join("\n"));
-  console.log("\nScores are averages of what was filled in. Seconds are medians, tokens and cost averages for one answer that didn't fail.");
+  console.log("\nScores are averages of what was filled in. Seconds are medians, the rest averages for one answer that didn't fail.");
+  console.log("Simulated changes were asked for and not carried out: nothing was sent, saved or changed, and none of them counts as work done.");
 }
 
 // ---------------------------------------------------------------- one comparison
