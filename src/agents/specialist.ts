@@ -314,7 +314,10 @@ async function runGoal(
   const canceled = failure instanceof TurnStopped || (failure instanceof AgentTaskError && failure.detail.code === "canceled");
   if (failure !== undefined && !canceled && hasContent(reported)) {
     // What it had already reported is kept: the step ends unfinished, not empty.
-    report.incomplete ??= failure instanceof Error ? failure.message.replace(/\.$/, "") : "it failed";
+    const why = failure instanceof Error ? failure.message.replace(/\.$/, "") : "it failed";
+    report.incomplete ??= taskOnlyRead(ctx.request.taskId)
+      ? why
+      : `${why}. It also changed something, or may have: check before anything of it is done again`;
     failure = undefined;
   }
   const outcome: TaskState =

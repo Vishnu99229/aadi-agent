@@ -114,8 +114,11 @@ SQLite. `npm run live:models` checks every id against the providers' own lists.
 | Kimi | OpenAI-compatible through the same loop as Gemini and DeepSeek; no forced tool_choice |
 
 **Fallback.** Models are tried in the agent's order. A missing key skips one
-without a call; a credit or auth failure pauses that provider for six hours for
-every agent. If a provider fails after a tool already ran, the fallback model
+without a call; a credit or auth failure pauses that provider for every agent.
+After 15 minutes, or a restart, one real request tries it again; an answer ends
+the pause at once, another refusal starts it anew (`src/llm_fallback.ts`). While
+it lasts, Aadi's turn holds which provider refuses and which agents that
+affects, as data, for Aadi to mention once in its own words. If a provider fails after a tool already ran, the fallback model
 is handed the same history, and an identical tool call is answered from the
 first result, never run again (`suppressRepeat` in the dispatcher). A message
 with an image or PDF skips models that can't read it. When nothing the agent
@@ -153,10 +156,51 @@ do the job reliably.
 `AgentMessage` object: goal, references, constraints, the results of earlier
 steps, expected output, priority, deadline and an authorization *reference*.
 Inside the process it is never serialized to travel; its JSON size is only
-measured. Results come back as `AgentResult`: status, summary, data,
-confidence, references, suggested next steps. A goal loop can end with
+measured. Results come back as `AgentResult`: status, summary, findings, data,
+search coverage, references, suggested next steps. A goal loop can end with
 `report_result` to return exactly that. Agents exchange conclusions,
 evidence references and next actions, never reasoning transcripts.
+
+**Evidence** (`src/agents/research.ts`). Each finding in a report names what it
+rests on (read, only previewed, a record, an earlier step, the earlier chat, or
+the agent's own conclusion), its source, date, who said it, the client and the
+matter. Code keeps its own log of the run beside it, from the tools' results:
+
+- `source_check` on a finding: whether the email or document it names was opened
+  in this step, opened by an earlier one, only seen in a list, or not looked at;
+- `searches`: each Gmail search by mailbox, how many emails it returned and how
+  many of them were opened, how far back it got, and `next_page` when more match.
+
+Nothing is rejected or rewritten for it, and no model is called. Agents and Aadi
+say in words what is uncertain; no report or reply carries a confidence number.
+A specialist reads Aadi's earlier replies marked `[Aadi's reply then]`: what was
+said at that time, not evidence.
+
+**Long reports.** `report_result` with `more_to_come` keeps a part and the run
+goes on. A run that then fails, or can't finish, hands back what it had reported
+as an incomplete step, and one that pauses for his answer goes on from it.
+
+**Email research.** `search_emails` returns `next_page` when more emails match
+than it returned; it continues the same query from Gmail's own place in each
+mailbox. The place is kept in memory, so after a restart the search is made
+again. `read_email` opens one email, several, or whole threads in one call, and
+names the attachments, which it does not read.
+
+**One mailbox only.** An agent's definition can hold it to one mailbox
+(`mailbox`). The Sales Agent shares the Email Agent's two mail reading tools, for
+the work mailbox. The dispatcher sets that mailbox on every such call of the
+agent before any check, cache or handler, so searches, next pages, single
+emails, batches and threads all stay in it, and refuses a call that names the
+other one. References to the other mailbox are shown as not its to open.
+
+**When an agent can't work.** A goal whose agent has no usable model ends at once
+with `agent_unavailable` and the reason. Steps that don't depend on it run as
+planned, and only those that do end with `dependency_failed`. Every step states
+its `depends_on`, `[]` included. Aadi may then recover what was to be read, with
+its own tools or by giving the goal again: a goal that ended unfinished may run
+again under the same message only when its own records show that it only read.
+Jobs of one message share the record of changes already made, so a second job
+never repeats one.
 
 **References** (`src/agents/refs.ts`): `email:work:<id>`, `calendar:work:<id>@<date>`,
 `account:<name>`, `document:<id>`, `memory:<query>`, `draft:<id>`, `build:<id>`,
@@ -193,7 +237,10 @@ in is it shown as pages. Whatever was put out of view stays whole for the
 turn, and the model opens it again with `read_result`. The size comes from the provider's own
 model list (Claude, Gemini, Kimi), from `MODEL_CONTEXT_TOKENS`, or from the refusal when a
 request was too long, which is then made smaller and sent again. A reply cut off at the output
-limit goes on from where it stopped, and a tool call cut off in the middle never runs.
+limit goes on from where it stopped, and a tool call cut off in the middle never runs: the
+model is asked again with twice the room, up to the longest answer it can write, and told to do
+it in parts. An agent's goal starts with room for 8,192 tokens in one answer. A provider that
+refuses the length asked for names what it takes; that is remembered and the request sent again.
 
 **The chat history** is kept word for word while the model has room for it and while it is the
 smaller part of what the turn reads. Past that, the oldest finished exchanges fold into the
@@ -205,7 +252,7 @@ recorded for every run.
 **Shared result cache** (`src/agents/cache.ts`, policies in
 `cache_policy.ts`). Expensive reads only: latest releases (30 min), web
 research (30 min), Drive search and file reads (10 min), stored documents and
-emails by id (24 h / 10 min), account lookups (5 min), contact resolution
+emails by id (24 h / 10 min; never whole threads, which grow), account lookups (5 min), contact resolution
 (2 min), calendar snapshots (1 min), build checks (1 min), and Gmail searches
 on exact addresses (1 min; a search that names a person depends on remembered
 "which one?" choices, so it is never cached). Entries keep key, tool,
@@ -234,7 +281,7 @@ provider formatted badly, latency and failures in a row. CLOSED, then OPEN
 after too many failures or severe latency (new work goes to the agent's
 fallback), then HALF_OPEN after the cooldown with one small health probe:
 success closes it, failure reopens it for longer. Credit and auth failures
-keep their own six-hour pause. Switching provider never repeats a tool that
+keep their own pause (see Fallback). Switching provider never repeats a tool that
 already ran in the turn. Health is in `/health` and `/agents`.
 
 **Evaluation and recommendations** (`src/models/evaluation.ts`). Every agent
