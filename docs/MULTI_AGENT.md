@@ -559,6 +559,8 @@ over after his answer, gets the first result with a note. In memory, so for this
 
 **Files.** In a job `read_attachment` and `read_drive_file` return the text and keep nothing, unless
 the agent passes `keep` because the task needs the file saved. Under `no_changes` nothing is kept.
+An attachment's answer also names the mailbox its email was found in, since a call may leave that
+open. The record of sources goes by that answer and guesses no mailbox.
 
 **Remote agents** get only the goal, constraints, input and expected output Aadi writes for them,
 and only when his message asks for that agent (`remote_request`, checked like `owner_request`). His

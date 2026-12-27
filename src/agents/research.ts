@@ -317,13 +317,19 @@ export class ResearchLog {
       this.opened.add(ref);
       this.hold("opened", ref, plainText(content), ref);
     } else if (tool === "read_attachment") {
-      const { email_id: id, account, attachment } = (input ?? {}) as { email_id?: unknown; account?: unknown; attachment?: unknown };
-      const mailbox = text(account) ?? [...this.opened].map(parseRef).find((ref) => ref?.kind === "email" && ref.id === String(id))?.account ?? "work";
-      const ref = makeRef("email", String(id), { account: mailbox });
+      const { email_id: id, attachment } = (input ?? {}) as { email_id?: unknown; attachment?: unknown };
+      const file = json(content);
+      // The mailbox the tool found the email in. A call may leave it open, and it is never guessed here.
+      const account = text(file?.account);
+      if (!account) {
+        this.hold("answer", tool, plainText(content));
+        return;
+      }
+      const ref = makeRef("email", String(id), { account });
       this.hold("attachment", ref, plainText(content), ref);
       // By its file name, so one opened by its id and again by its name counts once.
       const read = this.attachmentsRead.get(identityOf(ref)!) ?? new Set();
-      this.attachmentsRead.set(identityOf(ref)!, read.add(text(json(content)?.file_name) ?? String(attachment)));
+      this.attachmentsRead.set(identityOf(ref)!, read.add(text(file?.file_name) ?? String(attachment)));
     } else {
       this.hold("answer", tool, plainText(content));
       if (onlyReads(tool) && !isCoreTool(tool)) this.lookups.set(tool, (this.lookups.get(tool) ?? 0) + 1);

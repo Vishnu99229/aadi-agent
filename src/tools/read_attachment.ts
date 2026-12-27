@@ -108,6 +108,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     // The file's own words, whatever they start with, so the status is given here.
     return toolOutcome("ok", await readFileOnce({
       fileName: chosen.filename,
+      account: resolved.account.id,
       mimeType: chosen.mimeType,
       bytes,
     }));
@@ -121,5 +122,14 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     tag: resolved.account.tag,
     hint: subject,
   });
-  return result.reply;
+  // A job's step names its sources, so it is told here too which mailbox the email is in.
+  return turn?.delegated
+    ? JSON.stringify({
+        account: resolved.account.id,
+        file_name: chosen.filename,
+        saved: true,
+        document_id: result.documentId,
+        summary: result.reply,
+      })
+    : result.reply;
 }
