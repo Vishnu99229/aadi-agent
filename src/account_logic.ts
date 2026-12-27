@@ -293,6 +293,13 @@ export function findAccountsInText(
   return accounts.filter((account) => accountMatchesText(account, haystack));
 }
 
+/** The accounts whose name or one of whose other names is exactly this one, ignoring case and spacing. */
+export function accountsNamed(accounts: AccountRecord[], name: string): AccountRecord[] {
+  const plain = (value: string): string => value.trim().toLowerCase().replace(/\s+/g, " ");
+  const wanted = plain(name);
+  return wanted ? accounts.filter((account) => [account.name, ...account.aliases].some((known) => plain(known) === wanted)) : [];
+}
+
 export function findAccountByName(
   accounts: AccountRecord[],
   query: string,
@@ -301,11 +308,7 @@ export function findAccountByName(
   if (!needle) {
     return [];
   }
-  const exact = accounts.filter(
-    (account) =>
-      account.name.toLowerCase() === needle ||
-      account.aliases.some((alias) => alias.toLowerCase() === needle),
-  );
+  const exact = accountsNamed(accounts, query);
   if (exact.length > 0) {
     return exact;
   }
@@ -438,6 +441,7 @@ export function formatAccountListLine(
       : "partner";
   return [
     `#${account.id} ${account.name}`,
+    ...(account.aliases.length > 0 ? [`also matched as: ${account.aliases.join(", ")}`] : []),
     rel,
     stage,
     ...(activity
