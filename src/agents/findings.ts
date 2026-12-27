@@ -3,6 +3,7 @@ import type { DependencyResult } from "./handle.js";
 import type { BriefFact } from "./job_brief.js";
 import { words } from "./owner_request.js";
 import type { Finding, OtherNames } from "./protocol.js";
+import { sameWords } from "./quotes.js";
 import { parseRef, sameSource, type ResourceRef } from "./refs.js";
 import { QUOTE_FOUND, SOURCE_OPENED } from "./research.js";
 
@@ -13,14 +14,10 @@ import { QUOTE_FOUND, SOURCE_OPENED } from "./research.js";
  * it is right, is the agents' and Aadi's to judge.
  */
 
-function sameText(a: string, b: string): boolean {
-  return words(a).join(" ") === words(b).join(" ");
-}
-
 /** Adds a finding to a report. One that already says this from the same source is completed instead,
  *  with what the later one gives, so nothing stands in a report twice. */
 export function addFinding(into: Finding[], finding: Finding): void {
-  const at = into.findIndex((other) => sameText(other.statement, finding.statement) &&
+  const at = into.findIndex((other) => sameWords(other.statement, finding.statement) &&
     (!other.ref || !finding.ref || sameSource(other.ref, finding.ref)));
   if (at < 0) {
     into.push(finding);

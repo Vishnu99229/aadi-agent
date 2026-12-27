@@ -1,6 +1,6 @@
 import type { DependencyResult } from "./handle.js";
-import { words } from "./owner_request.js";
 import type { Finding } from "./protocol.js";
+import { quotable, quoteParts, quotedText, standsIn } from "./quotes.js";
 import { extractRefs, identityOf, makeRef, parseRef, type ResourceRef } from "./refs.js";
 import { isCoreTool, onlyReads } from "./registry.js";
 
@@ -35,7 +35,7 @@ export interface Coverage {
   searches: SearchCoverage[];
 }
 
-/** Text a tool returned, as words, to look a quote up in. */
+/** Text a tool returned, to look a quote up in (quotes.ts). */
 interface Held {
   /** What was opened itself, a search's preview of an email, a file attached to it, or another tool's answer. */
   kind: "opened" | "preview" | "attachment" | "answer";
@@ -215,7 +215,7 @@ export class ResearchLog {
   }
 
   private hold(kind: Held["kind"], from: string, sources: ReadonlyArray<ResourceRef | undefined>, content: string): void {
-    this.held.push({ kind, from, sources: [...identities(sources.filter((ref) => ref !== undefined))], text: ` ${words(content).join(" ")} ` });
+    this.held.push({ kind, from, sources: [...identities(sources.filter((ref) => ref !== undefined))], text: quotable(content) });
   }
 
   /** One call that finished, as its tool answered it. */
@@ -402,16 +402,14 @@ export class ResearchLog {
   }
 
   /**
-   * Where the words a finding quotes stand in what this goal's tools returned: in the source it
-   * names, or else where they were found instead. Case, spacing and punctuation don't count, and
-   * "…" stands for words left out. It shows that the words are there, not that the finding reads
-   * them right. Undefined without a quote.
+   * Where the words a finding quotes stand in what this goal's tools returned (quotes.ts): in the
+   * source it names, or else where they were found instead. It shows that the words are there, not
+   * that the finding reads them right. Undefined without a quote.
    */
   quoteCheck({ quote, ref }: Pick<Finding, "quote" | "ref">, earlier: Record<string, DependencyResult>): string | undefined {
-    const parts = (quote ?? "").split(/\[?(?:\.{3,}|…)\]?/).map((part) => words(part).join(" ")).filter(Boolean);
+    const parts = quoteParts(quote);
     if (parts.length === 0) return undefined;
-    const has = (content: string): boolean => parts.every((part) => content.includes(` ${part} `));
-    const found = this.held.filter((item) => has(item.text));
+    const found = this.held.filter((item) => standsIn(parts, item.text));
     const kind = ref ? parseRef(ref)?.kind : undefined;
     // Of another kind of source code can't tell which call read it, so where the words are is all it says.
     const source = kind && CHECKED_KINDS.has(kind) ? identityOf(ref!) : undefined;
@@ -422,7 +420,7 @@ export class ResearchLog {
       if (inIt.has("preview")) return "only in the search preview of the source";
       const before = Object.values(earlier)
         .flatMap((step) => (Array.isArray(step.output?.findings) ? (step.output.findings as Finding[]) : []))
-        .find((finding) => finding.quote_check === QUOTE_FOUND && finding.ref !== undefined && identityOf(finding.ref) === source && has(` ${words(finding.quote ?? "").join(" ")} `));
+        .find((finding) => finding.quote_check === QUOTE_FOUND && finding.ref !== undefined && identityOf(finding.ref) === source && standsIn(parts, quotedText(finding.quote)));
       if (before) return `in the source, as ${before.id ?? "an earlier step"} quotes it`;
     }
     const other = found.find((item) => item.kind !== "preview") ?? found[0];
