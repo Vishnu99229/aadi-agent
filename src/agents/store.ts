@@ -940,8 +940,10 @@ export function setCheckpoint(taskId: string, name: string, value: unknown): voi
 
 const TASK_RULES = "task_rules";
 const JOB_BRIEF = "job_brief";
-/** Written by code, with the task or on his later word. An agent can't write them (engine.ts buildEnv). */
-export const RESERVED_CHECKPOINTS: ReadonlySet<string> = new Set([TASK_RULES, JOB_BRIEF]);
+/** Whether the task's run may have changed something (task_changes.ts). */
+export const TASK_CHANGES = "task_changes";
+/** Written by code, with the task, as it runs or on his later word. An agent can't write them (engine.ts buildEnv). */
+export const RESERVED_CHECKPOINTS: ReadonlySet<string> = new Set([TASK_RULES, JOB_BRIEF, TASK_CHANGES]);
 
 function saveTaskRules(taskId: string, rules: TaskRules): void {
   setCheckpoint(taskId, TASK_RULES, { no_changes: rules.noChanges, scheduled_changes: rules.scheduledChanges });

@@ -76,7 +76,7 @@ export function parseRef(ref: string): ParsedRef | undefined {
     if (colon <= 0) {
       return undefined;
     }
-    account = rest.slice(0, colon);
+    account = rest.slice(0, colon).toLowerCase();
     rest = rest.slice(colon + 1);
   }
   const id = decodeURIComponent(rest);

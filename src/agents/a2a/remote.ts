@@ -432,7 +432,7 @@ export class RemoteA2AAgent implements AgentHandle {
       metadata: { correlationId: request.correlationId, turn },
     });
     // The same id for the same turn of the same task, so the server can spot a repeat.
-    message.messageId = `${request.idempotencyKey ?? request.taskId}:${turn}`;
+    message.messageId = `${request.taskId}:${turn}`;
     const choice = this.transportFor(request);
     const push = choice.transport === "http+json+push" ? expectPush(config.a2aPushCallbackUrl!) : undefined;
     const params = {

@@ -39,6 +39,7 @@ import {
   type WorkflowOrigin,
   type WorkflowRecord,
 } from "./store.js";
+import { changedNothing, closeTaskChanges, openTaskChanges } from "./task_changes.js";
 import { canOnlyRead, currentTaskRules, isOwnGoal, NO_RULES, rulesWithin, withTaskRules, type TaskRules } from "./task_scope.js";
 import { goalLimits } from "./goal_policy.js";
 import { costLabel } from "../usage.js";
@@ -214,7 +215,7 @@ function buildEnv(task: TaskRecord, controller: AbortController, usage: { llmCal
     checkpoint: {
       get: (name) => getCheckpoint(task.task_id, name),
       set: (name, value) => {
-        if (RESERVED_CHECKPOINTS.has(name)) throw new Error("A task can't change its own rules or brief.");
+        if (RESERVED_CHECKPOINTS.has(name)) throw new Error("A task can't change its own rules, brief or record of changes.");
         setCheckpoint(task.task_id, name, value);
       },
     },
@@ -230,7 +231,10 @@ function buildEnv(task: TaskRecord, controller: AbortController, usage: { llmCal
   };
 }
 
+/** Turned away before its agent was given it, so this attempt changed nothing. */
 function reject(task: TaskRecord, state: "rejected" | "failed", error: TaskError): void {
+  openTaskChanges(task.task_id, task.attempts);
+  closeTaskChanges(task.task_id);
   settleTask(task.task_id, WORKER_ID, { state, error, statusMessage: error.message });
 }
 
@@ -601,11 +605,14 @@ async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
   return { ...summary, tasks: summary.tasks.map((task) => withChangeRecord(task, toolsRun)), toolsRun };
 }
 
-/** A step that failed after one of its own calls changed something may be partly done, and says so. */
-function withChangeRecord(task: TaskSummary, toolsRun: readonly WorkflowToolRun[]): TaskSummary {
-  return task.error && !task.error.uncertain && toolsRun.some((run) => run.taskId === task.taskId && mayHaveChanged(run))
-    ? { ...task, error: { ...task.error, uncertain: true } }
-    : task;
+/** A step that failed after one of its own calls changed something may be partly done, and says
+ *  so. So does a goal that isn't proven to have changed nothing. */
+function withChangeRecord(task: TaskSummary, toolsRun: readonly WorkflowToolRun[] = []): TaskSummary {
+  if (!task.error || task.error.uncertain) return task;
+  const capability = findCapability(task.agentId, task.capability);
+  const changed = toolsRun.some((run) => run.taskId === task.taskId && mayHaveChanged(run)) ||
+    (capability !== undefined && isOwnGoal(capability) && !changedNothing({ task_id: task.taskId, attempts: task.attempts }));
+  return changed ? { ...task, error: { ...task.error, uncertain: true } } : task;
 }
 
 /**
@@ -656,7 +663,7 @@ export async function startWorkflow(plan: WorkflowPlan): Promise<WorkflowSummary
   }
   // A task that already existed under its idempotency key is reported, not re-run.
   const reused = [...created.reused.entries()].map(([key, task]) => ({
-    ...summarizeTask(getTask(task.task_id) ?? task, true),
+    ...withChangeRecord(summarizeTask(getTask(task.task_id) ?? task, true)),
     key,
   }));
   return { ...summary, tasks: [...summary.tasks, ...reused] };

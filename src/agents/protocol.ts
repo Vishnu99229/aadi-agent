@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DependencyResult } from "./handle.js";
 import { extractRefs, fromContextRef, parseRef, type ResourceRef } from "./refs.js";
-import type { Coverage } from "./research.js";
+import type { Coverage, LookedAt } from "./research.js";
 import type { AgentId, AgentTaskResult, DelegationRequest } from "./types.js";
 
 /**
@@ -112,6 +112,21 @@ function stringList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
 
+/** An email id in a report's text stands there without its mailbox. It takes the one the report's
+ *  own references or what the agent looked at give for that id, before the one guessed from text. */
+function withRecordedMailbox(ref: ResourceRef, named: readonly ResourceRef[], sources: unknown): ResourceRef[] {
+  const guess = parseRef(ref);
+  if (guess?.kind !== "email") return [ref];
+  const looked = (sources ?? {}) as Partial<LookedAt>;
+  const recorded = [named, looked.opened ?? [], looked.threads ?? [], looked.seen ?? []]
+    .map((refs) => refs.filter((other) => {
+      const parsed = parseRef(other);
+      return parsed?.kind === "email" && parsed.id === guess.id;
+    }))
+    .find((refs) => refs.length > 0);
+  return recorded ?? [ref];
+}
+
 /** A task result in the protocol's shape. */
 export function toAgentResult(result: Pick<AgentTaskResult, "state" | "text" | "output" | "artifacts" | "error">): AgentResult {
   const output = result.output ?? {};
@@ -127,9 +142,10 @@ export function toAgentResult(result: Pick<AgentTaskResult, "state" | "text" | "
             : "failed";
   const findings = Array.isArray(output.findings) ? (output.findings as Finding[]) : [];
   const coverage = output.coverage as Coverage | undefined;
+  const named = stringList(output.refs).filter((ref) => parseRef(ref) !== undefined);
   const refs = new Set<ResourceRef>([
-    ...stringList(output.refs).filter((ref) => parseRef(ref) !== undefined),
-    ...extractRefs(result.text ?? ""),
+    ...named,
+    ...extractRefs(result.text ?? "").flatMap((ref) => withRecordedMailbox(ref, named, output.sources)),
   ]);
   const nextSteps = stringList(output.suggested_next_steps);
   const cacheRefs = stringList(output.cache_refs);

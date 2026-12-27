@@ -5,11 +5,12 @@ import { LlmChainError, type LlmTool, type ToolCall } from "../llm.js";
 import { toolSucceeded } from "../receipt.js";
 import { tools as toolRegistry, type ToolTurn } from "../tools/index.js";
 import { authorize } from "./auth.js";
-import { dispatchTool, newTurnContext, recordDirectChange, taskOnlyRead, type TurnContext } from "./dispatch.js";
+import { changesElsewhere, dispatchTool, newTurnContext, recordDirectChange, type TurnContext } from "./dispatch.js";
 import type { AgentHandle, ExecutionEnv, ReconcileVerdict } from "./handle.js";
 import { validateSchema } from "./schema.js";
 import { goalLimits } from "./goal_policy.js";
 import { recordGoalRun, toolCallsOf } from "./store.js";
+import { closeTaskChanges, openTaskChanges, taskChanges } from "./task_changes.js";
 import { getAgentModelSetting, isReasoningTier, resolveAgentModel, type ResolvedAgentModel } from "../models/agent_models.js";
 import { getModel } from "../models/registry.js";
 import { recordAgentRun } from "../metrics.js";
@@ -146,10 +147,25 @@ function currentState(chatId: number): string {
 /** What this task already changed before it paused: it starts over with his answer, not with a
  *  blank record. The identical call is not repeated either way (dispatch.ts jobWrites). */
 function changesBefore(taskId: string): string {
-  const lines = toolCallsOf(taskId)
-    .filter((call) => call.state === "completed" && !onlyReads(call.tool))
-    .map((call) => `- ${call.tool}: ${call.preview}`);
-  return lines.length > 0 ? `Already done in this task before it paused. Go on from there and don't do it again:\n${lines.join("\n")}` : "";
+  const calls = toolCallsOf(taskId).filter((call) => !onlyReads(call.tool));
+  const list = (finished: boolean): string => calls
+    .filter((call) => (call.state === "completed") === finished)
+    .map((call) => `- ${call.tool}: ${call.preview || "no result on record"}`)
+    .join("\n");
+  const done = list(true);
+  const open = list(false);
+  return [
+    done ? `Already done in this task before it paused. Go on from there and don't do it again:\n${done}` : "",
+    open ? `Started in this task before it paused, and not on record as done. Look at what is there now before you do any of it again:\n${open}` : "",
+    // Its calls' records may be missing one.
+    taskChanges(taskId) === "unsure" ? "Not everything this task did before it paused is certain. Before you change anything, look whether it is already done." : "",
+  ].filter(Boolean).join("\n\n");
+}
+
+/** What was changed for his message before this job, by Aadi or an earlier job. */
+function changesBeforeJob(ctx: CapabilityContext): string {
+  const lines = changesElsewhere(ctx.grant, ctx.request.workflowId);
+  return lines.length > 0 ? `Already done or started for this same message, outside this job. Don't do any of it again:\n${lines.join("\n")}` : "";
 }
 
 /** What it reported in parts before it paused, so the rest is added and nothing is said twice. */
@@ -246,7 +262,7 @@ async function runGoal(
     mailbox,
     brief: ctx.brief,
     asked,
-    before: resumed ? [changesBefore(ctx.request.taskId), reportedBefore(ctx)].filter(Boolean).join("\n\n") : "",
+    before: [changesBeforeJob(ctx), ...(resumed ? [changesBefore(ctx.request.taskId), reportedBefore(ctx)] : [])].filter(Boolean).join("\n\n"),
   });
   const contextMeasure = measureTask(message, ctx.dependencies, text, compressStarted);
   addMeasure(contextMeasure, shared?.history.measure);
@@ -306,8 +322,8 @@ async function runGoal(
     // Its models were refused on the very first call: the same as having none.
     failure = unavailable(agent, failure.message.replace(/\.$/, ""));
   } else if (failure instanceof Error && !(failure instanceof AgentTaskError) && !(failure instanceof TurnStopped) &&
-      taskOnlyRead(ctx.request.taskId)) {
-    // By its own records it only read, so there is nothing in doubt about what it changed.
+      taskChanges(ctx.request.taskId) === "none") {
+    // It started no change, so there is nothing in doubt about what it changed.
     failure = new AgentTaskError({ code: "failed", message: failure.message, retryable: false });
   }
   ctx.onUsage({ llmCalls: report.llmCalls, costUsd: report.costUsd, costUnknown: report.costUnknown });
@@ -315,7 +331,7 @@ async function runGoal(
   if (failure !== undefined && !canceled && hasContent(reported)) {
     // What it had already reported is kept: the step ends unfinished, not empty.
     const why = failure instanceof Error ? failure.message.replace(/\.$/, "") : "it failed";
-    report.incomplete ??= taskOnlyRead(ctx.request.taskId)
+    report.incomplete ??= taskChanges(ctx.request.taskId) === "none"
       ? why
       : `${why}. It also changed something, or may have: check before anything of it is done again`;
     failure = undefined;
@@ -525,7 +541,7 @@ function reportResultTool(into: ReportDraft): MetaTool {
                   description:
                     "What it rests on. read: you opened the source in this task. preview: you only saw it in a list or search result. record: Aadi's saved records or current state. earlier_step: another agent's result in this job. earlier_chat: only something said earlier in the chat. inferred: your own conclusion.",
                 },
-                ref: { type: "string", description: "The source, like email:work:<id>, account:<name> or document:<id>." },
+                ref: { type: "string", description: "The source, like email:work:<id>, email:personal:<id>, account:<name> or document:<id>. An email's id counts only with the mailbox it is in." },
                 date: { type: "string", description: "The source's date, or the date it is about." },
                 said_by: { type: "string", description: "Who said or wrote it." },
                 client: { type: "string", description: "The client it belongs to, by one name for all its other names." },
@@ -977,11 +993,25 @@ export class LocalSpecialist implements AgentHandle {
   }
 
   executeTask(request: DelegationRequest, env: ExecutionEnv): Promise<AgentTaskResult> {
-    return this.run(request, env);
+    return this.runOnRecord(request, env);
   }
 
   continueTask(request: DelegationRequest, env: ExecutionEnv): Promise<AgentTaskResult> {
-    return this.run(request, env);
+    return this.runOnRecord(request, env);
+  }
+
+  /** A step whose every change is a tool call says at its end whether it started one
+   *  (task_changes.ts). A capability of the agent's own that changes something never can. */
+  private async runOnRecord(request: DelegationRequest, env: ExecutionEnv): Promise<AgentTaskResult> {
+    const changes = this.effectOf(request.capability) !== "read" &&
+      (this.toolEffects.has(request.capability) || request.capability === GOAL_CAPABILITY);
+    if (!changes) return this.run(request, env);
+    openTaskChanges(request.taskId, env.attempt);
+    try {
+      return await this.run(request, env);
+    } finally {
+      closeTaskChanges(request.taskId);
+    }
   }
 
   async getTaskStatus(taskId: string): Promise<AgentTaskStatus | undefined> {

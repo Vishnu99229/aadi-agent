@@ -167,9 +167,18 @@ the agent's own conclusion), its source, date, who said it, the client and the
 matter. Code keeps its own log of the run beside it, from the tools' results:
 
 - `source_check` on a finding: whether the email or document it names was opened
-  in this step, opened by an earlier one, only seen in a list, or not looked at;
-- `searches`: each Gmail search by mailbox, how many emails it returned and how
-  many of them were opened, how far back it got, and `next_page` when more match.
+  in this step, opened by an earlier one, only seen in a list, or not looked at.
+  An email is matched by its mailbox and its id together: the same id under the
+  other mailbox is not the same email, and counts as not looked at;
+- `searches`: one entry for each run through a search in one mailbox, with how
+  many emails it returned and how many of them were opened, how far back it got,
+  and `more_not_seen` with `next_page` when more match.
+
+An entry covers only itself. The same search made again starts a new run, so an
+earlier one that reached the end never hides that a later one didn't; both are
+listed, numbered by `run`, unless the later one holds all the earlier returned. A
+page asked for again changes nothing. A search taken over from an earlier step's
+`next_page` says `from_page`, because the pages before it aren't in it.
 
 Nothing is rejected or rewritten for it, and no model is called. Agents and Aadi
 say in words what is uncertain; no report or reply carries a confidence number.
@@ -193,14 +202,45 @@ agent before any check, cache or handler, so searches, next pages, single
 emails, batches and threads all stay in it, and refuses a call that names the
 other one. References to the other mailbox are shown as not its to open.
 
+The limit is on what the agent can open and search, not on what it is told. Aadi's
+`background` and an earlier step's findings may hold something from his personal
+mail when the job needs it, and code passes that on whole and doesn't filter it.
+What code does with it, for an agent held to one mailbox:
+
+- a finding whose source is in the other mailbox is marked `shared_with_you`: shared
+  for this task, not to be opened;
+- searches of the other mailbox are only counted, without their queries or `next_page`.
+
+The rest is the agents' judgment, from their prompts: the one that reads personal
+mail passes on what the job needs, names the mailbox and leaves private matters
+out, and the one that gets it uses it for that task and says where it is from.
+
 **When an agent can't work.** A goal whose agent has no usable model ends at once
 with `agent_unavailable` and the reason. Steps that don't depend on it run as
 planned, and only those that do end with `dependency_failed`. Every step states
 its `depends_on`, `[]` included. Aadi may then recover what was to be read, with
-its own tools or by giving the goal again: a goal that ended unfinished may run
-again under the same message only when its own records show that it only read.
-Jobs of one message share the record of changes already made, so a second job
-never repeats one.
+its own tools or by giving the goal again.
+
+**What may run again** (`src/agents/task_changes.ts`). A step that can change
+something runs once for a message. Given again, it runs only when it is proven to
+have changed nothing: it never started, or it wrote at its own end that it started
+no change and its calls' records agree. Before a step starts, "unsure" is written,
+so a crash, a run given up on at a deadline, a record that is missing or one that
+couldn't be written all leave it unproven, and the earlier result is returned with
+why. A capability of an agent's own that changes something can't prove it.
+
+One message's jobs and Aadi's own turn share a record of the changes made for it
+(`jobWrites` in the dispatcher). A change goes on it before it starts:
+
+- done: the identical call is answered with the first result;
+- not known to have gone through: another run may not make that call, or another
+  with the same tool, and is told to check with read-only tools. For a change to
+  Aadi's own records that failed part-way, only the identical call is held back;
+- known not to have happened: nothing is held back.
+
+A run's own earlier calls keep the rules they had (`retry_of`, email recovery). For
+a job that goes on after a restart the record is read back from its calls' rows. A
+goal is also told what was already changed for the message outside its job.
 
 **References** (`src/agents/refs.ts`): `email:work:<id>`, `calendar:work:<id>@<date>`,
 `account:<name>`, `document:<id>`, `memory:<query>`, `draft:<id>`, `build:<id>`,
@@ -558,7 +598,7 @@ never started        -> rejected          (not authorized, unknown capability, b
 Retries and repeats:
 
 - **Reads** retry on network errors and timeouts with capped exponential backoff.
-- **Writes to Aadi's own records** are not repeated within a turn (same tool, same input, runs once).
+- **Writes to Aadi's own records** are not repeated within a turn (same tool, same input, runs once), nor by another job of the same message.
 - **Anything that sends, books or deletes** is never retried on its own. If the outcome is unknown the agent's `reconcile` is asked whether it happened. If it can't tell, the task ends as `failed` with `uncertain_outcome` and Vishnu is told to check. A lost acknowledgment does not cause a second email.
 - An `idempotency_key` returns the first result for a repeated request.
 
