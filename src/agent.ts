@@ -80,13 +80,14 @@ import {
   SUMMARISE_SYSTEM,
   buildSummarizerInput,
   historyAttribution,
-  messageTimeTag,
+  hisMessage,
   planHistoryWindow,
   redactAllSecrets,
   stubLongToolOutputs,
   summarizerTurns,
   toolRecordsContext,
   toolRowRecord,
+  turnRecords,
   turnRecordsContext,
 } from "./chat_history.js";
 import { draftOnRecord } from "./approval_state.js";
@@ -582,12 +583,13 @@ async function summariseOlderMessages(
 const EARLIER_REPLY_TAG = "[Aadi's reply then]";
 
 /** Earlier conversation for the model: his messages and the replies he was shown, nothing
- *  else. His messages carry the time he sent them (messageTimeTag), so how old a question
- *  or detail is can be read; this turn's own message is added by the caller without one.
+ *  else. His messages carry the time he sent them, so how old a question or detail is can be
+ *  read, and with `ran` what ran for each (hisMessage). This turn's own message is added by the
+ *  caller without either.
  *  `earlier`: the calls of the turns whose records are whole, when they are kept (tool_history.ts).
  *  `forSpecialist`: the replies are marked as Aadi's, which that agent neither wrote nor checked. */
 function storedToLlmMessages(
-  stored: StoredMessage[], earlier: EarlierCalls = NO_EARLIER_CALLS, forSpecialist = false,
+  stored: StoredMessage[], earlier: EarlierCalls = NO_EARLIER_CALLS, forSpecialist = false, ran?: ReadonlyMap<number, string>,
 ): LlmMessage[] {
   const out: LlmMessage[] = [];
   for (const message of stored) {
@@ -597,8 +599,7 @@ function storedToLlmMessages(
       continue;
     }
     if (message.role === "user") {
-      const tag = messageTimeTag(message.created_at);
-      out.push({ role: "user", content: tag ? `${tag} ${message.content}` : message.content });
+      out.push({ role: "user", content: hisMessage(message, ran) });
       out.push(...(earlier.byMessage.get(message.id) ?? []));
       continue;
     }
@@ -645,6 +646,8 @@ async function historyForAgent(skipHistory: boolean, keepCalls = false, request?
   records: string;
   /** With keepCalls: the calls themselves, for the turns whose records are whole. */
   earlier?: EarlierCalls;
+  /** What ran for each of his messages, shown beside it (turnRecords). */
+  ran?: ReadonlyMap<number, string>;
 }> {
   if (skipHistory) {
     return { summary: "", messages: [], records: "" };
@@ -717,6 +720,7 @@ async function historyForAgent(skipHistory: boolean, keepCalls = false, request?
   return {
     summary,
     ...(earlier ? { earlier } : {}),
+    ran: turnRecords(kept, evidence),
     messages: withoutStoredCodes(stubLongToolOutputs(kept)),
     // From the stored rows: their ids are what the log points to, and a stub has none.
     // Calls on one email draft are grouped under it, with its state on record now.
@@ -963,7 +967,7 @@ async function runAgentLoop(
   });
   // A specialist's own turn gets the same bounded recent window whatever the request
   // says, with earlier tool output as references. Aadi keeps its full folded window.
-  let history: { summary: string; messages: StoredMessage[]; records?: string; earlier?: EarlierCalls };
+  let history: { summary: string; messages: StoredMessage[]; records?: string; earlier?: EarlierCalls; ran?: ReadonlyMap<number, string> };
   let historyRefs: string[] = [];
   const historyLoaded = !options.delegation && options.skipHistory !== true;
   const deletionsAtStart = memoryDeletionCount();
@@ -1033,7 +1037,7 @@ async function runAgentLoop(
     dynamic: dynamicContext(history.summary, historyRefs, history.records ?? ""),
   };
 
-  const messages: LlmMessage[] = storedToLlmMessages(history.messages, history.earlier, specialist !== undefined);
+  const messages: LlmMessage[] = storedToLlmMessages(history.messages, history.earlier, specialist !== undefined, history.ran);
   const findings = options.delegation?.findings ?? [];
   messages.push({ role: "user", content: userText, request: true, ...(findings.length > 0 ? { findings } : {}) });
 
