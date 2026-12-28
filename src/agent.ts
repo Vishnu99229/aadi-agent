@@ -1471,7 +1471,8 @@ async function runAgentLoop(
       continue;
     }
     unfinished = "";
-    outputRoom = startingRoom;
+    // A goal that needed more room keeps it until it ends: its report may still be to come.
+    if (!options.delegation) outputRoom = startingRoom;
     cutAnswers = 0;
     cutOffTold = false;
 

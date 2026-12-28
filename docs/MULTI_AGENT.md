@@ -352,7 +352,7 @@ model list (Claude, Gemini, Kimi), from `MODEL_CONTEXT_TOKENS`, or from the refu
 request was too long, which is then made smaller and sent again. A reply cut off at the output
 limit goes on from where it stopped, and a tool call cut off in the middle never runs: the
 model is asked again with twice the room, up to the longest answer it can write, and told to do
-it in parts. An agent's goal starts with room for 8,192 tokens in one answer. A provider that
+it in parts. An agent's goal starts with room for 8,192 tokens in one answer, and keeps any extra room it was given until it ends. A provider that
 refuses the length asked for names what it takes; that is remembered and the request sent again.
 
 **The chat history** is kept word for word while the model has room for it and while it is the
