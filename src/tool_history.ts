@@ -6,11 +6,11 @@ import type { LlmMessage, ToolCall } from "./llm.js";
  * Compact historical tool records (COMPACT_TOOL_HISTORY_ENABLED, off by default). An experiment,
  * limited to the memory tools.
  *
- * Earlier turns reach the model as his message and the reply, so a request a tool carried out
- * and one a reply only claimed to have carried out read the same. With this on, a finished turn
- * that used only memory tools, with every call on record, keeps them: the tool names and the arguments exactly as the
- * model gave them, and how each call ended. Never a tool's output, and never an argument that
- * was not stored when the call ran. A turn with anything missing stays as it was: plain text.
+ * Earlier turns reach the model as his message, with what ran for it in brackets (hisMessage),
+ * and the reply. The calls themselves are not there. With this on, a finished turn that used
+ * only memory tools, with every call on record, keeps them: the tool names and the arguments
+ * exactly as the model gave them, and how each call ended. Never a tool's output, and never an
+ * argument that was not stored when the call ran. A turn with anything missing stays as it was: plain text.
  *
  * These are history, not evidence for this turn and not his approval. The execution log in the
  * system context (turnRecordsContext) is unchanged and is still the record of what happened.

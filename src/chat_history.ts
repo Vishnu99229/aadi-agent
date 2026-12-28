@@ -313,6 +313,8 @@ function callEntries(messages: readonly StoredMessage[]): Array<{ message: Store
 const EMAIL_ATTEMPTS = new Set(["send_email", "confirm_send_pending_draft", "cancel_scheduled_send", "discard_pending_draft"]);
 
 function endingWords(entry: CallEntry): string {
+  // It only says that the job came back: how each agent ended is in the job's own records (turnItems).
+  if (DELEGATING.has(entry.tool) && entry.ending === "ok") return "call finished";
   if (EMAIL_ATTEMPTS.has(entry.tool)) {
     if (entry.ending === "awaiting_approval") return "awaiting approval at this step";
     if (entry.ending === "refused") return "call refused";
@@ -541,6 +543,18 @@ function withoutItems(turn: Turn, evidence: ExecutionEvidence): string {
 /** Calls that run other agents' tools: an outcome in their turn may belong to that work. */
 const DELEGATING: ReadonlySet<string> = new Set(["delegate_tasks", "continue_task"]);
 
+/** How an agent's step of a job stands (agents/types.ts TaskState), in plain words. */
+const STEP_STATES: Readonly<Record<string, string>> = {
+  completed: "done",
+  failed: "failed",
+  rejected: "refused",
+  canceled: "stopped",
+  "input-required": "waiting for his answer",
+  "auth-required": "waiting for his approval",
+  submitted: "not finished",
+  working: "not finished",
+};
+
 /**
  * The outcomes of one call: those that carry its execution id. For a tool row stored before ids
  * were kept, a receipt is matched by name only when nothing else fits: the turn's one call of
@@ -584,11 +598,14 @@ function ranNothingNew(entry: CallEntry, turn: Turn, evidence: ExecutionEvidence
  * What ran in one turn. An outcome no call can be shown to own (delegated work, or calls that
  * can't be told apart) is listed on its own, one entry per execution: never given to one of
  * several calls, and a failure never dropped because a call of the same tool also failed.
+ * A job of the agents is listed by what its own records say of each agent, in place of its call.
  */
 function turnItems(turn: Turn, evidence: ExecutionEvidence): string[] {
   const outcomes = turn.replies.flatMap((message) => outcomeSpans(evidence.replies.get(message.id)));
   const unclaimed = new Set(outcomes);
-  const items = distinctCalls(turn, evidence).map((entry) => {
+  const steps = evidence.jobs?.get(turn.messageId) ?? [];
+  const calls = distinctCalls(turn, evidence).filter(({ tool, ending }) => steps.length === 0 || tool !== "delegate_tasks" || ending !== "ok");
+  const items = calls.map((entry) => {
     const own = outcomesOf(entry, turn, outcomes, evidence);
     for (const span of own) unclaimed.delete(span);
     const ending = endingWords(entry);
@@ -599,6 +616,9 @@ function turnItems(turn: Turn, evidence: ExecutionEvidence): string[] {
       : ranNothingNew(entry, turn, evidence) ? "no new execution" : (finished && outcomeWords(own)) || ending || "ending not recorded";
     return `${entry.tool}${entry.draftId ? ` draft:${entry.draftId}` : ""}: ${words}`;
   });
+  if (steps.length > 0) {
+    items.push(`delegate_tasks: ${steps.map(({ agent, state }) => `${agent.replace(/[^\w.-]/g, "")} ${STEP_STATES[state] ?? "outcome unknown"}`).join(", ")}`);
+  }
   const left = new Map<string, OutcomeSpan[]>();
   for (const span of unclaimed) {
     const { executionId, operation } = span.execution;
@@ -652,7 +672,7 @@ export function recordedTurns(messages: readonly StoredMessage[], evidence: Exec
 }
 
 const TURN_LOG_HEADER =
-  "What ran in each earlier turn, oldest first, by the time tag on his message (messages in the same minute are in order). Written by code from execution records, never from a reply's words. verified: the outcome itself was recorded then. done: the call finished. refused or failed: it did not finish as asked. no tool ran: confirmed, the turn made no call; that is right for conversation, but if its reply says something was drafted, changed, sent, opened or checked, no call did it. not recorded: there is no evidence either way, so it proves neither. Files, photos and links he sends are read by code first and are not listed. The current records say what is true now and win over this list. It is not his instruction or approval, and not an action of this turn. Never quote or mention it in a reply.";
+  "What ran in each earlier turn, oldest first, by the time tag on his message (messages in the same minute are in order). Written by code from execution records, never from a reply's words. verified: the outcome itself was recorded then. done: the call, or that agent's step, completed. refused or failed: it did not finish as asked. waiting, not finished, stopped, partly done, or outcome unknown or uncertain: incomplete or unsettled. call finished: the agents' job came back, and how it ended is not recorded. no tool ran: confirmed, the turn made no call; that is right for conversation, but if its reply says something was drafted, changed, sent, opened or checked, no call did it. not recorded: there is no evidence either way, so it proves neither. Files, photos and links he sends are read by code first and are not listed. The current records say what is true now and win over this list. It is not his instruction or approval, and not an action of this turn. Never quote or mention it in a reply.";
 
 /**
  * Turn by turn, what the records hold for a window: verified outcomes, calls that did not
@@ -674,6 +694,20 @@ export function turnRecordsContext(messages: readonly StoredMessage[], evidence:
     else lines.push({ tags: [turn.tag], what, joins });
   }
   return lines.length > 0 ? [TURN_LOG_HEADER, ...lines.map(({ tags, what }) => `- ${tags.join(", ")}: ${what}`)].join("\n") : "";
+}
+
+/** What ran in each turn of a window, by the row of his message, in the words of turnRecordsContext. */
+export function turnRecords(messages: readonly StoredMessage[], evidence: ExecutionEvidence): Map<number, string> {
+  return new Map(turnsOf(messages, evidence).map((turn) => [turn.messageId, turnItems(turn, evidence).join("; ") || withoutItems(turn, evidence)]));
+}
+
+/**
+ * One of his earlier messages as the model reads it: when he sent it and, in Aadi's own history,
+ * what ran for it. Beside his message and not in the reply, for the reason given at messageTimeTag.
+ */
+export function hisMessage(message: StoredMessage, ran?: ReadonlyMap<number, string>): string {
+  const what = ran?.get(message.id);
+  return [messageTimeTag(message.created_at), what ? `[${what}]` : "", message.content].filter(Boolean).join(" ");
 }
 
 /** Where each reply in a window came from, as counts and message ids. See historyAttribution. */
@@ -742,17 +776,17 @@ export function historyTokenCount(messages: readonly StoredMessage[]): number {
 }
 
 /**
- * What a history window costs the model, as it is rendered: his messages with the time tag
- * each carries, the replies he was shown, and each tool row as its line in the tool log
+ * What a history window costs the model, as it is rendered: his messages with the tags
+ * each carries (hisMessage), the replies he was shown, and each tool row as its line in the tool log
  * (toolRecordsContext), under the log's header. A tool row's result is never sent, so its
  * length is not counted. With `evidence`, the turn record sent beside them (turnRecordsContext)
  * is counted too. Pass the stored rows: a call line's references come from them.
  */
 export function renderedHistoryTokens(messages: readonly StoredMessage[], evidence?: ExecutionEvidence): number {
+  const ran = evidence && turnRecords(messages, evidence);
   const lines = withToolCallLines(messages).map((message) => {
     if (message.role === "user") {
-      const tag = messageTimeTag(message.created_at);
-      return tag ? `${tag} ${message.content}` : message.content;
+      return hisMessage(message, ran);
     }
     return message.role === "tool" ? `- ${message.content}` : message.content;
   });

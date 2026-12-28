@@ -1968,6 +1968,8 @@ export interface ExecutionEvidence {
   /** By tool row: the execution id of its call, or null when the call had none of its own (a
    *  repeated or cached call, an orchestration tool). */
   calls: ReadonlyMap<number, string | null>;
+  /** By his message's row: each agent of the jobs started for it, with its step's state on record now. */
+  jobs?: ReadonlyMap<number, ReadonlyArray<{ agent: string; state: string }>>;
 }
 
 /** Spans that do not cover the content exactly are never stored as if they did. */
@@ -2008,6 +2010,25 @@ export function saveToolMessage(content: string, toolName: string, executionId?:
   }
 }
 
+/** The steps of the agents' jobs, by the row of the message each job was started for (JobBrief.messageId).
+ *  A job from before that was kept, or since cleared away, is not there. */
+function jobStepsFor(ids: string): NonNullable<ExecutionEvidence["jobs"]> {
+  const jobs = new Map<number, Array<{ agent: string; state: string }>>();
+  try {
+    const steps = db.prepare(
+      `SELECT json_extract(b.value_json, '$.messageId') AS message_id, step.agent_id AS agent, step.state
+       FROM agent_checkpoints b JOIN agent_tasks goal ON goal.task_id = b.task_id
+       JOIN agent_tasks step ON step.workflow_id = goal.workflow_id AND step.inline = 0
+       WHERE b.name = 'job_brief' AND json_extract(b.value_json, '$.messageId') IN (SELECT value FROM json_each(?))
+       GROUP BY step.task_id ORDER BY step.created_at, step.rowid`,
+    ).all(ids) as Array<{ message_id: number; agent: string; state: string }>;
+    for (const { message_id: id, agent, state } of steps) jobs.set(id, [...(jobs.get(id) ?? []), { agent, state }]);
+  } catch {
+    console.error("Job outcomes could not be read.");
+  }
+  return jobs;
+}
+
 /**
  * What was recorded about these rows. A reply whose spans no longer cover its text (its
  * content was rewritten) is left out, so it reads as unknown. A read failure leaves everything
@@ -2031,7 +2052,7 @@ export function executionEvidenceFor(ids: readonly number[]): ExecutionEvidence 
     const calls = db.prepare(
       "SELECT message_id, execution_id FROM tool_call_provenance WHERE message_id IN (SELECT value FROM json_each(?))",
     ).all(wanted) as Array<{ message_id: number; execution_id: string | null }>;
-    return { replies, calls: new Map(calls.map((row) => [row.message_id, row.execution_id])) };
+    return { replies, calls: new Map(calls.map((row) => [row.message_id, row.execution_id])), jobs: jobStepsFor(wanted) };
   } catch {
     console.error("Execution evidence could not be read.");
     return { replies: new Map(), calls: new Map() };
