@@ -1,3 +1,4 @@
+import { normalizeArgs } from "./cache.js";
 import type { DependencyResult } from "./handle.js";
 import { extractRefs, identityOf, makeRef, parseRef, type ResourceRef } from "./refs.js";
 import { isCoreTool, onlyReads } from "./registry.js";
@@ -116,10 +117,9 @@ function identities(refs: Iterable<ResourceRef>): Set<string> {
   return new Set([...refs].flatMap((ref) => identityOf(ref) ?? []));
 }
 
-/** The same search again, whether or not it asks for a fresh copy. */
+/** The same search again has the same key, however its arguments are ordered or spaced. */
 function searchKey(input: unknown): string {
-  const { fresh: _, ...search } = (input ?? {}) as Record<string, unknown>;
-  return JSON.stringify(search);
+  return JSON.stringify(normalizeArgs(input));
 }
 
 function sameSearch(a: Pick<Traversal, "query" | "mailbox">, b: Pick<Traversal, "query" | "mailbox">): boolean {
