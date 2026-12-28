@@ -4,7 +4,9 @@ import { google, type Auth } from "googleapis";
 import { writeDurableFile } from "../heartbeat.js";
 import { trackExternalWrite } from "../lifecycle.js";
 import { dataPath } from "../paths.js";
+import { noteIncompleteRead } from "../receipt.js";
 import { assertTestSeam } from "../test_seam.js";
+import { currentTurnControl, noteMailRefused, type GmailQuota } from "../turn_stop.js";
 
 export const GOOGLE_API_TIMEOUT_MS = 30_000;
 google.options({ timeout: GOOGLE_API_TIMEOUT_MS });
@@ -167,8 +169,8 @@ function attachTokenSaver(
   return client;
 }
 
-/** The API path a request writes to, without its query or body (never message content). */
-function writeTarget(url: unknown): string {
+/** The API path of a request, without its query or body (never message content). */
+function requestTarget(url: unknown): string {
   try {
     const parsed = new URL(String(url));
     return `${parsed.host}${parsed.pathname}`;
@@ -206,11 +208,77 @@ export function googleRequestWrites(method: string, url: unknown): boolean {
   }
 }
 
+/** What the Google library repeats by itself for a Gmail read: its own list without 429, so a quota refusal isn't tried again. */
+const REPEATED_READS = [[100, 199], [408, 408], [500, 599]];
+const QUOTA_REASONS: ReadonlySet<string> = new Set([
+  "rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded", "quotaExceeded", "RATE_LIMIT_EXCEEDED",
+]);
+
+/** Gmail refused a read over its quota. Code neither waits for it nor tries it again. */
+export class GmailQuotaError extends Error {
+  constructor() {
+    super("Gmail's quota has been reached, so this was not read. No more mail can be read for this message.");
+    this.name = "GmailQuotaError";
+  }
+}
+
+interface GoogleRefusal {
+  response?: {
+    status?: number;
+    headers?: { get?(name: string): string | null };
+    data?: { error?: { message?: string; errors?: Array<{ reason?: string }>; details?: Array<{ reason?: string; retryDelay?: string }> } };
+  };
+}
+
+/** When Gmail refused a read over a quota or rate limit: the time it says to try again, if it gave one. */
+function quotaRefusal(error: unknown): GmailQuota | undefined {
+  const response = (error as GoogleRefusal | null)?.response;
+  const body = response?.data?.error;
+  const details = body?.details ?? [];
+  const reasons = [...(body?.errors ?? []), ...details].flatMap(({ reason }) => reason ?? []);
+  if (response?.status !== 429 && !(response?.status === 403 && reasons.some((reason) => QUOTA_REASONS.has(reason)))) return undefined;
+  // A Retry-After header in seconds or as a date, a delay such as "12s", or a time in the message.
+  const now = Date.now();
+  const header = response.headers?.get?.("retry-after") ?? "";
+  const named = /retry after (\d{4}-\S+?Z)/i.exec(body?.message ?? "")?.[1] ?? "";
+  const times = [
+    Number.isFinite(Number(header)) ? now + Number(header) * 1000 : Date.parse(header),
+    ...details.map(({ retryDelay }) => now + parseFloat(retryDelay ?? "") * 1000),
+    Date.parse(named),
+  ].filter((at) => at > now);
+  const retryAt = times.length > 0 ? Math.max(...times) : undefined;
+  console.log(`gmail quota: a read was refused status=${response.status} reason=${reasons.join(",") || "none"} retry_at=${retryAt ? new Date(retryAt).toISOString() : "none"}`);
+  return { ...(retryAt ? { retryAt } : {}) };
+}
+
+/**
+ * One Gmail read. Refused over the quota, it puts that on the turn it belongs to, and no more
+ * mail is read for that turn: its email work ends there, and he is told (bot.ts).
+ */
+async function readMail<T>(read: () => Promise<T>): Promise<T> {
+  const turn = currentTurnControl();
+  const refused = (): GmailQuotaError => {
+    noteMailRefused();
+    noteIncompleteRead();
+    return new GmailQuotaError();
+  };
+  if (turn?.gmailQuota) throw refused();
+  try {
+    return await read();
+  } catch (error) {
+    const quota = quotaRefusal(error);
+    if (!quota) throw error;
+    if (turn) turn.gmailQuota = { ...turn.gmailQuota, ...quota };
+    throw refused();
+  }
+}
+
 /**
  * Every Gmail and Calendar call goes through client.request. Every request that changes
  * something (googleRequestWrites) is an external write: it is tracked until it resolves,
  * and refused before it is sent once a graceful shutdown has begun outside the current
- * turn. A read is never tracked, refused or recorded as uncertain.
+ * turn, and never repeated by itself. A read is never tracked, refused or recorded as
+ * uncertain.
  */
 function trackClientWrites(client: Auth.OAuth2Client): Auth.OAuth2Client {
   const original = client.request.bind(client) as (options: unknown, callback?: unknown) => unknown;
@@ -218,16 +286,20 @@ function trackClientWrites(client: Auth.OAuth2Client): Auth.OAuth2Client {
     const method = String((options as { method?: unknown } | undefined)?.method ?? "GET").toUpperCase();
     const url = (options as { url?: unknown } | undefined)?.url;
     if (!googleRequestWrites(method, url)) {
+      let read = options as { signal?: AbortSignal };
       const budget = executionBudget();
       if (budget) {
         budget.check();
-        const read = options as { signal?: AbortSignal };
-        return original({ ...read, signal: read.signal ? AbortSignal.any([read.signal, budget.controller.signal]) : budget.controller.signal }, callback);
+        read = { ...read, signal: read.signal ? AbortSignal.any([read.signal, budget.controller.signal]) : budget.controller.signal };
       }
-      return original(options, callback);
+      if (callback === undefined && requestTarget(url).startsWith("gmail.googleapis.com/")) {
+        return readMail(() => original({ ...read, retryConfig: { statusCodesToRetry: REPEATED_READS } }) as Promise<unknown>);
+      }
+      return original(read, callback);
     }
-    const target = writeTarget(url);
-    const write = trackExternalWrite({ kind: `google ${method}`, target }, () => original(options) as Promise<unknown>);
+    const target = requestTarget(url);
+    // Sent once. The library would repeat a PUT or DELETE whose outcome is unknown.
+    const write = trackExternalWrite({ kind: `google ${method}`, target }, () => original({ ...(options as object), retry: false }) as Promise<unknown>);
     if (typeof callback === "function") {
       void write.then(result => callback(null, result), error => callback(error));
       return;

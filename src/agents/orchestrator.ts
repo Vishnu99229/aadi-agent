@@ -122,7 +122,9 @@ export async function runCapability(input: {
   const text =
     result.state === "completed"
       ? result.text ?? "Done."
-      : result.inputRequired?.question ?? result.error?.message ?? result.text ?? "That didn't work.";
+      : leftFindings(result) && result.text
+        ? `${result.error!.message}\n\n${result.text}`
+        : result.inputRequired?.question ?? result.error?.message ?? result.text ?? "That didn't work.";
   return { text, buttons: buttonsOf(result.output), result };
 }
 

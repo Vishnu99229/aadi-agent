@@ -16,8 +16,10 @@ they were in release `46670de`, to its place now, and gives the reason for each 
 | `prompts/agents/<agent>.md` | that agent | What only it is told |
 
 `src/prompts.ts` puts them together. Aadi reads `system.md`, `core.md` and all six areas. An agent
-reads `_role.md`, `core.md`, its own area and its own file; the Sales Agent also reads
-`email.read.md`, because it can open work mail.
+reads `_role.md`, `core.md`, its own area and its own file. The Sales Agent also reads
+`email.read.md`, because it can open work mail, and the Email Agent `sales.read.md`, because it reads
+the account records beside the mail. How deals are weighed (Priorities, Follow-ups) stands there once,
+for both agents.
 
 A block between `<!-- if ... -->` and `<!-- end -->` is included only when it applies. A condition
 is `aadi`, `agent`, `changes` (this reader may change things) or the name of a tool, with `not` and
@@ -145,7 +147,7 @@ and so on.
 | `operations.md` 5, 7, 11–13 | operations.change |
 | `operations.md` 6, 8 | operations.read |
 | `operations.md` 14, 15 | operations.change, once and by meaning. They listed trigger words, which 53 of `system.md` rules out |
-| `sales.md` 2, 10, 11, 13, 16, 17 | `sales.md`. 6 asked for every live deal's whole thread and 11 said not to redo the Email Agent's search; now it starts from that agent's evidence, and what it opens or searches itself is its own judgment |
+| `sales.md` 2, 10, 11, 13, 16, 17 | `sales.md`; priorities and follow-ups in sales.read, agents only. 6 asked for every live deal's whole thread and 11 said not to redo the Email Agent's search; now it starts from that agent's evidence, and what it opens or searches itself is its own judgment |
 | `sales.md` 5 | sales.change |
 | `sales.md` 6 | `sales.md` (work mail only); sales.read (a saved stage can be behind) |
 | `sales.md` 7, 12, 21 | sales.read; checking for an existing account in sales.change |

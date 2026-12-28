@@ -1,3 +1,4 @@
+import { normalizeArgs } from "./cache.js";
 import type { DependencyResult } from "./handle.js";
 import { extractRefs, identityOf, makeRef, parseRef, type ResourceRef } from "./refs.js";
 import { isCoreTool, onlyReads } from "./registry.js";
@@ -116,6 +117,11 @@ function identities(refs: Iterable<ResourceRef>): Set<string> {
   return new Set([...refs].flatMap((ref) => identityOf(ref) ?? []));
 }
 
+/** The same search again has the same key, however its arguments are ordered or spaced. */
+function searchKey(input: unknown): string {
+  return JSON.stringify(normalizeArgs(input));
+}
+
 function sameSearch(a: Pick<Traversal, "query" | "mailbox">, b: Pick<Traversal, "query" | "mailbox">): boolean {
   return a.query === b.query && a.mailbox === b.mailbox;
 }
@@ -136,6 +142,8 @@ export interface SavedResearch {
   attachments?: Array<[string, string[]]>;
   attachmentsRead?: Array<[string, string[]]>;
   lookups?: Array<[string, number]>;
+  notOpened?: string[];
+  failedSearches?: string[];
 }
 
 export class ResearchLog {
@@ -151,6 +159,9 @@ export class ResearchLog {
   private readonly attachmentsRead: Map<string, Set<string>>;
   /** Calls of the other tools that only read. */
   private readonly lookups: Map<string, number>;
+  /** Ids of emails it tried to open and couldn't, and searches that failed, until a later try worked. */
+  private readonly notOpened: Set<string>;
+  private readonly failedSearches: Set<string>;
 
   constructor(saved?: SavedResearch) {
     this.searches = (saved?.searches ?? []).map((search) => ({ ...search, ids: new Set(search.ids), markers: new Set(search.markers) }));
@@ -161,6 +172,8 @@ export class ResearchLog {
     this.attachments = new Map((saved?.attachments ?? []).map(([email, names]) => [email, new Set(names)]));
     this.attachmentsRead = new Map((saved?.attachmentsRead ?? []).map(([email, names]) => [email, new Set(names)]));
     this.lookups = new Map(saved?.lookups);
+    this.notOpened = new Set(saved?.notOpened);
+    this.failedSearches = new Set(saved?.failedSearches);
   }
 
   save(): SavedResearch {
@@ -173,7 +186,19 @@ export class ResearchLog {
       attachments: [...this.attachments].map(([email, names]) => [email, [...names]]),
       attachmentsRead: [...this.attachmentsRead].map(([email, names]) => [email, [...names]]),
       lookups: [...this.lookups],
+      notOpened: [...this.notOpened],
+      failedSearches: [...this.failedSearches],
     };
+  }
+
+  /** One call that failed: what it was to read stays unread unless a later call reads it. */
+  noteFailure(tool: string, input: unknown): void {
+    if (tool === "search_emails") this.failedSearches.add(searchKey(input));
+    if (tool !== "read_email") return;
+    const { id, ids } = (input ?? {}) as { id?: unknown; ids?: unknown };
+    for (const one of [id, ...(Array.isArray(ids) ? ids : [])]) {
+      if (typeof one === "string" && one.trim()) this.notOpened.add(one.trim());
+    }
   }
 
   /** One call that finished, as its tool answered it. */
@@ -191,6 +216,7 @@ export class ResearchLog {
         if (at > Date.parse(this.newest.get(account) ?? "1970-01-01") && at < Date.now() + DAY_MS) this.newest.set(account, new Date(at).toISOString());
       }
       this.noteSearch(value, text((input as { next_page?: unknown } | null)?.next_page));
+      this.failedSearches.delete(searchKey(input));
     } else if (tool === "read_email") {
       const value = json(content);
       const [header = ""] = content.split("\nFrom: ", 1);
@@ -203,9 +229,11 @@ export class ResearchLog {
         if (typeof id !== "string" || typeof account !== "string") continue;
         const ref = makeRef("email", id, { account });
         this.opened.add(ref);
+        this.notOpened.delete(id);
         if (typeof thread === "string" && thread) this.threads.add(makeRef("email", thread, { account }));
         if (Array.isArray(files) && files.length > 0) this.attachments.set(identityOf(ref)!, new Set(files.map(String)));
       }
+      if (Array.isArray(value?.not_read)) this.noteFailure(tool, { ids: (value.not_read as EmailRecord[]).map(({ id }) => id) });
     } else if (tool === "read_document") {
       const id = (input as { id?: unknown } | null)?.id;
       if (id !== undefined) this.opened.add(makeRef("document", String(id)));
@@ -296,6 +324,8 @@ export class ResearchLog {
     const unread = [...this.attachments].reduce((sum, [email, names]) => sum + Math.max(0, names.size - (this.attachmentsRead.get(email)?.size ?? 0)), 0);
     return [
       ...mail,
+      ...(this.notOpened.size > 0 ? [`${counted(this.notOpened.size, "email")} it tried to open could not be opened`] : []),
+      ...(this.failedSearches.size > 0 ? [`${counted(this.failedSearches.size, "mail search", "mail searches")} failed`] : []),
       ...(unread > 0 ? [`${counted(unread, "attachment")} on the opened emails not read`] : []),
       ...(documents > 0 ? [`${counted(documents, "document")} opened`] : []),
       ...(this.lookups.size > 0 ? [`other lookups: ${[...this.lookups].map(([tool, count]) => (count > 1 ? `${tool} ${count} times` : tool)).join(", ")}`] : []),

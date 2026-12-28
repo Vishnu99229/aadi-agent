@@ -15,12 +15,37 @@ export class TurnStopped extends Error {
   }
 }
 
+/** Gmail refused to read more mail over its quota, and when it says to try again, if it said so. */
+export interface GmailQuota {
+  retryAt?: number;
+}
+
+/** Why an agent's work in his mail ended early. */
+export const GMAIL_QUOTA_REACHED = "Gmail's quota was reached";
+
+const mailRefusals = new AsyncLocalStorage<{ refused: boolean }>();
+
+/** Gmail's quota kept the tool call running now from reading mail, whether or not the tool says so. */
+export function noteMailRefused(): void {
+  const call = mailRefusals.getStore();
+  if (call) call.refused = true;
+}
+
+/** Runs one tool call, and says whether Gmail's quota kept it from reading mail. */
+export async function watchingMail<T>(run: () => Promise<T>): Promise<{ value: T; refused: boolean }> {
+  const call = { refused: false };
+  const value = await mailRefusals.run(call, run);
+  return { value, refused: call.refused };
+}
+
 export interface TurnControl {
   /** The chat turn's id, carried by its Stop button. */
   readonly id: number;
   readonly controller: AbortController;
   /** The agents at work for the turn now, by task id, for the progress message. */
   readonly working: Map<string, string>;
+  /** Set once Gmail refused a read of this turn over its quota (google/auth.ts). */
+  gmailQuota?: GmailQuota;
 }
 
 const scope = new AsyncLocalStorage<TurnControl | undefined>();

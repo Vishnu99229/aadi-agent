@@ -117,17 +117,18 @@ function numberedWhich(person: string, options: readonly Contact[]): string {
 }
 
 /**
- * The Email Agent: mail search and reading, drafts, sending, scheduled sends and
- * follow-up sequences. Every email Aadi sends leaves through this agent.
+ * The Email Agent: mail search and reading, the commercial research that rests on it, drafts,
+ * sending, scheduled sends and follow-up sequences. Every email Aadi sends leaves through this agent.
  */
 export const emailAgent: SpecialistDefinition = {
   id: "email",
   name: "Email Agent",
   description:
-    "Searches and reads Gmail, writes and updates drafts, sends email, and runs scheduled sends and follow-up sequences.",
+    "Searches and reads Gmail, and does the commercial research that rests on it: where deals stand, priorities, commitments and risks, with the account records read beside the mail. Writes and updates drafts, sends email, and runs scheduled sends and follow-up sequences.",
   version: "1.0.0",
   promptFile: "email.md",
   area: "email",
+  readsIn: ["sales"],
   tools: [
     { name: "search_emails", effect: "read", retry: "safe" },
     { name: "read_email", effect: "read", retry: "safe" },
@@ -151,6 +152,10 @@ export const emailAgent: SpecialistDefinition = {
     "get_current_time",
     "react_to_message",
     "search_notes",
+    // The account records, to read beside the mail. Changing them is the Sales Agent's.
+    "account_status",
+    "list_accounts",
+    "list_sales_facts",
     "resolve_contact",
     "list_ignored",
     "ignore_item",

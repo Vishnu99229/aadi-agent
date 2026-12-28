@@ -42,7 +42,7 @@ The tool code in `src/tools/` did not move; ownership is declared in
 | Agent | Tools it owns | Coded workflows |
 | --- | --- | --- |
 | Aadi | get_current_time, react_to_message, resolve_contact (shared with Email, Calendar and Sales) | routing, delegation, authorization, the reply |
-| Email | search_emails, read_email, read_draft, draft_reply, draft_new_email, update_draft, draft_mom, resend_draft_card, confirm_send_pending_draft, discard_pending_draft, send_email, cancel_scheduled_send, start_sequence, change_sequence, stop_sequence, set_sequence_timezone | outbox, check_reply, prepare_followups |
+| Email | search_emails, read_email, read_draft, draft_reply, draft_new_email, update_draft, draft_mom, resend_draft_card, confirm_send_pending_draft, discard_pending_draft, send_email, cancel_scheduled_send, start_sequence, change_sequence, stop_sequence, set_sequence_timezone. Also reads account_status, list_accounts and list_sales_facts | outbox, check_reply, prepare_followups |
 | Calendar | list_events, propose_calendar_event, create_event, create_meeting, book_meeting, move_event, delete_calendar_event, add_calendar_attendee | next_meeting, check_conflicts, book_confirmed_meeting |
 | Sales | account_status, list_accounts, add_account, update_account, remove_account, list_sales_facts, add_sales_fact, remove_sales_fact, find_crm_leads (only with CRM_LEADS_ENABLED), request_lead_call and lead_call_status (only with VOICE_CALLS_ENABLED as well) | pipeline, accounts_needing_followup |
 | Knowledge | read_document, list_documents, read_attachment, list_attachments, read_drive_file, search_drive, read_sheet, search_qa_bank, learn_qa_bank, web_search, latest_release, search_memories, list_memories, remember, update_memory, forget_memory, search_history, search_notes | extract_bill |
@@ -55,8 +55,10 @@ Each agent publishes three kinds of capability:
 - **workflow**: coded steps over its tools (for example `check_reply`). At most one small extraction call.
 - **goal**: its own model loop with only its tools and its own prompt, on its own model. All six specialists have one. `src/prompts.ts` puts the prompt together from what everybody reads (`core.md`), what every agent reads (`agents/_role.md`), its area (`areas/`) and its own file (`docs/PROMPT_RULES_MAP.md`).
 
-Sales decides who to follow up and why; the Email Agent does every send, draft
-and sequence. Operations owns reminders. There is no second follow-up engine.
+Research that rests on his inbox (where deals stand, priorities, commitments, risks) is one goal for
+the Email Agent, which reads the account records beside the mail and weighs what it finds itself. Sales
+keeps the accounts, the sales records, the CRM and calls to its leads, and decides which accounts to
+follow up; the Email Agent does every send, draft and sequence. Operations owns reminders. There is no second follow-up engine.
 
 ### Sending mail
 
@@ -239,6 +241,13 @@ emails from each mailbox in the chat and 50 in an agent's task, where a larger
 page saves a step of its model; there is no upper limit. `read_email` opens one
 email, several, or whole threads in one call, and names the attachments, which it
 does not read.
+
+**Gmail's quota.** When Gmail refuses a read over a quota or rate limit, `src/google/auth.ts` neither
+waits nor tries again. It notes that on the chat turn, and no more mail is read for that turn. An agent at
+work in the mail ends there, incomplete, without another model call; steps that need its result don't
+start; and `src/bot.ts` tells Vishnu on Telegram to try again later, with the time when Gmail gave one. A
+step's `coverage` counts the emails and searches that failed. A write to Google is sent once and never
+repeated by code.
 
 **One mailbox only.** An agent's definition can hold it to one mailbox
 (`mailbox`). The Sales Agent shares the Email Agent's two mail reading tools, for

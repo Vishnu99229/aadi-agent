@@ -3,7 +3,7 @@ import { config } from "./config.js";
 import type { CompleteResult, LlmMessage, LlmTool, ModelRoute, ToolCall } from "./llm.js";
 import { fixedTokens, historyRoom, READ_RESULT, roughTokens } from "./context_window.js";
 import { limitsFor } from "./models/limits.js";
-import { outsideStop, TurnStopped, turnStopped } from "./turn_stop.js";
+import { GMAIL_QUOTA_REACHED, outsideStop, TurnStopped, turnStopped, watchingMail } from "./turn_stop.js";
 import { earlierCalls, NO_EARLIER_CALLS, recordableArguments, type EarlierCalls } from "./tool_history.js";
 import { resolveAgentModel, resolveJobModel, type ReasoningTier, type ResolvedAgentModel } from "./models/agent_models.js";
 import type { LocalAgentModel } from "./models/local_agent_models.js";
@@ -220,6 +220,8 @@ export interface RunReport {
   succeeded?: boolean;
   /** Set when a delegated run ended before its work did: why. What it had found is its reply. */
   incomplete?: string;
+  /** Gmail's quota refused mail in its last step, so a report it gave in that step isn't a finished one. */
+  gmailQuota?: true;
   stopped?: string;
   /** The stop was "which person do you mean?": Vishnu's answer re-runs his request. */
   contactQuestion?: boolean;
@@ -257,6 +259,8 @@ export interface DelegationContext {
   findings?: ReadonlyArray<{ ref: string; text: string }>;
   /** Told of each tool call that succeeded, with its result (agents/research.ts). */
   onResult?: (tool: string, input: unknown, content: string) => void;
+  /** Told of each tool call that did not succeed. */
+  onFailure?: (tool: string, input: unknown) => void;
 }
 
 function sendIntentContext(confirmation: SendConfirmation | undefined): string {
@@ -298,6 +302,8 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   confirmationResources?: string[];
   /** Earlier confirmations this call undid (withdrawConfirmation). */
   withdrawn?: string[];
+  /** A read that Gmail's quota kept from some or all of the mail it needed. */
+  mailRefused?: true;
   /** How the call ended, from the dispatcher's records (F05). Absent for a meta tool. */
   status?: ToolStatus;
 };
@@ -308,7 +314,7 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
  * they leave out. Built from the outcome records, never from the reply's words.
  */
 function toolResultForModel(result: AgentToolResult): LlmMessage {
-  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, held: _held, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ...raw } = result;
+  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, held: _held, mailRefused: _mailRefused, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ...raw } = result;
   const content = emailRecovery
     ? raw.content.replace(/\bTry again\./gi, "").trim() + emailRecoveryForModel(emailRecovery, executionId)
     : raw.content + (retryLink && executionId ? retryLinkForModel(executionId, retryLink) : "");
@@ -370,7 +376,7 @@ async function runTool(
       return { role: "tool", toolCallId: call.id, content: `Tool failed: ${message}`, isError: true };
     }
   }
-  const outcome = await dispatchTool(call, turn, state.turnContext);
+  const { value: outcome, refused } = await watchingMail(() => dispatchTool(call, turn, state.turnContext));
   // His confirmation is code's to show: the model is told it is already on screen.
   const shown = [...ownerVisibleOutcomes(outcome.emailOutcomes ?? []), ...(outcome.confirmation ? [outcome.confirmation] : [])];
   const retryLink = outcome.executionId && !outcome.held && !outcome.emailRecovery && LINKABLE_FAILURE.has(outcome.status) && acceptsRetryLink(call.name)
@@ -391,6 +397,7 @@ async function runTool(
     ...(outcome.confirmation ? { confirmation: outcome.confirmation } : {}),
     ...(outcome.confirmationResources?.length ? { confirmationResources: outcome.confirmationResources } : {}),
     ...(outcome.withdrawn?.length ? { withdrawn: outcome.withdrawn } : {}),
+    ...(refused && onlyReads(call.name) ? { mailRefused: true as const } : {}),
     ...(outcome.isError ? { isError: true } : {}),
   };
 }
@@ -1541,8 +1548,9 @@ async function runAgentLoop(
           // execution id for it (recordEmailRecovery with { operation, recovery }).
           recoveryRecorded: result.emailRecovery !== undefined && result.executionId !== undefined,
         });
-        if (success && !metaTools.has(call.name)) {
-          options.delegation?.onResult?.(call.name, call.input, result.content);
+        if (!metaTools.has(call.name)) {
+          if (success) options.delegation?.onResult?.(call.name, call.input, result.content);
+          else options.delegation?.onFailure?.(call.name, call.input);
         }
         const draftBody = draftBodyFromCall(call.name, call.input, success);
         if (draftBody) {
@@ -1580,6 +1588,8 @@ async function runAgentLoop(
       });
       const answers = new Map(clientToolCalls.map((call, index) => [call, kept(call, toolResultForModel(toolResults[index]!))]));
       messages.push(...requested.map((call) => answers.get(call) ?? readAgain(call)));
+      const quotaReached = toolResults.some(({ mailRefused }) => mailRefused);
+      if (quotaReached && report) report.gmailQuota = true;
       const whichPerson = stoppedReply === undefined ? contactQuestionAsked(askChatId, contactMark) : undefined;
       if (whichPerson) {
         console.log(`contact question: asked iteration=${iteration}`);
@@ -1594,6 +1604,11 @@ async function runAgentLoop(
         }
         succeeded = turnSucceeded();
         return saveReply(stoppedReply, saveAssistantMessage, [{ origin: whichPerson ? "code" : "unattributed", length: stoppedReply.length }]);
+      }
+      // An agent at work in his mail ends here, without another model call. Aadi answers from what there is.
+      if (quotaReached) {
+        const findings = leaveIncomplete(GMAIL_QUOTA_REACHED);
+        if (findings !== undefined) return findings;
       }
       continue;
     }

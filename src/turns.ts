@@ -1,8 +1,9 @@
 import { attachInboxTurn, noteTurnFailure } from "./telegram_inbox.js";
-import { TurnStopped, turnStopped } from "./turn_stop.js";
+import { TurnStopped, turnStopped, type GmailQuota } from "./turn_stop.js";
 import { InlineKeyboard } from "grammy";
 import { turnMayHaveChanged, type EmailTurnOutcomes } from "./email_outcomes.js";
 import { LlmChainError } from "./llm.js";
+import { formatKolkataTime } from "./meeting_logic.js";
 import { NoModelError } from "./model_settings.js";
 import type { CallOutcome } from "./models/circuit.js";
 import { PROVIDER_LABELS, type ProviderId } from "./models/registry.js";
@@ -103,6 +104,13 @@ export function formatTurnFailure(cause: TurnFailureCause, changed = false): str
     return changed ? `${cause.message} ${CHECK_BEFORE_RETRY}` : cause.message;
   }
   return `${plainFailure(cause)} ${changed ? CHECK_BEFORE_RETRY : SAFE_TO_RETRY}`;
+}
+
+/** Sent before the reply of a turn whose email work Gmail's quota ended. */
+export function gmailQuotaNotice({ retryAt }: GmailQuota): string {
+  return `Gmail's quota has been reached, so I stopped going through your mail before I was done. Please try again ${
+    // Shown to the minute, so never earlier than Gmail said.
+    retryAt ? `after ${formatKolkataTime(new Date(Math.ceil(retryAt / 60_000) * 60_000).toISOString())}, the time Gmail gave` : "later"}.`;
 }
 
 /** In place of a reply that was raw data: he is asked to ask again only when nothing changed. */
