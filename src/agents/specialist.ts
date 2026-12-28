@@ -321,6 +321,7 @@ async function runGoal(
         shared,
         findings: findingsInTask(message, allowed, mailbox),
         onResult: (tool, given, content) => research.note(tool, given, content),
+        onFailure: (tool, given) => research.noteFailure(tool, given),
       },
       metaTools: [
         requestInputTool,

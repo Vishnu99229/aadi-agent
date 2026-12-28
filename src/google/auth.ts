@@ -1,8 +1,9 @@
-import { executionBudget } from "../execution_budget.js";
+import { executionBudget, waitForRead } from "../execution_budget.js";
 import { access, readFile } from "node:fs/promises";
+import { setTimeout as sleep } from "node:timers/promises";
 import { google, type Auth } from "googleapis";
 import { writeDurableFile } from "../heartbeat.js";
-import { trackExternalWrite } from "../lifecycle.js";
+import { isShuttingDown, trackExternalWrite } from "../lifecycle.js";
 import { dataPath } from "../paths.js";
 import { assertTestSeam } from "../test_seam.js";
 
@@ -167,8 +168,8 @@ function attachTokenSaver(
   return client;
 }
 
-/** The API path a request writes to, without its query or body (never message content). */
-function writeTarget(url: unknown): string {
+/** The API path of a request, without its query or body (never message content). */
+function requestTarget(url: unknown): string {
   try {
     const parsed = new URL(String(url));
     return `${parsed.host}${parsed.pathname}`;
@@ -206,28 +207,108 @@ export function googleRequestWrites(method: string, url: unknown): boolean {
   }
 }
 
+/** What the Google library itself repeats within seconds: its own list without 429, which quotaBackoff waits out. */
+const RETRIED_AT_ONCE = [[100, 199], [408, 408], [500, 599]];
+/** Gmail counts a mailbox's reads by the minute, refused ones included, so the first wait isn't shorter. */
+const QUOTA_FIRST_WAIT_MS = 4_000;
+const QUOTA_LONGEST_WAIT_MS = 32_000;
+/** The most one read waits for its mailbox's quota, over all its tries. */
+const QUOTA_WAIT_MS = 2 * 60_000;
+
+interface GoogleRefusal {
+  response?: {
+    status?: number;
+    headers?: { get?(name: string): string | null };
+    data?: { error?: { message?: string; errors?: Array<{ reason?: string }>; details?: Array<{ reason?: string; retryDelay?: string }> } };
+  };
+}
+
+/**
+ * How long Gmail asks to wait, in milliseconds, when it refused a read over its quota for the
+ * moment: 0 when it names no time. Undefined for every other error, the daily limit included.
+ */
+function quotaRefusal(error: unknown): number | undefined {
+  const response = (error as GoogleRefusal | null)?.response;
+  const body = response?.data?.error;
+  const details = body?.details ?? [];
+  const reasons = [...(body?.errors ?? []), ...details].map(({ reason }) => reason);
+  const refused = response?.status === 429 ||
+    (response?.status === 403 && reasons.some((reason) => ["rateLimitExceeded", "userRateLimitExceeded", "RATE_LIMIT_EXCEEDED"].includes(reason ?? "")));
+  if (!refused || reasons.includes("dailyLimitExceeded")) return undefined;
+  // A Retry-After header in seconds or as a date, a delay such as "12s", or a time in the message.
+  const header = response.headers?.get?.("retry-after") ?? "";
+  const named = /retry after (\S+)/i.exec(body?.message ?? "")?.[1] ?? "";
+  const asked = [
+    Number.isFinite(Number(header)) ? Number(header) * 1000 : Date.parse(header) - Date.now(),
+    ...details.map(({ retryDelay }) => parseFloat(retryDelay ?? "") * 1000),
+    Date.parse(named) - Date.now(),
+  ];
+  return Math.max(0, ...asked.filter((ms) => ms > 0));
+}
+
+/**
+ * Runs one mailbox's Gmail reads, and waits when Gmail refuses one over its quota for the moment:
+ * as long as Gmail asks, or else longer each time. The quota is the mailbox's, so its other reads
+ * wait too instead of using it up. Only for reads: nothing here ever repeats a write.
+ */
+function quotaBackoff(): <T>(read: () => Promise<T>) => Promise<T> {
+  let pausedUntil = 0;
+  return async (read) => {
+    const started = Date.now();
+    const giveUpAt = started + QUOTA_WAIT_MS;
+    for (let wait = QUOTA_FIRST_WAIT_MS; ; wait = Math.min(wait * 2, QUOTA_LONGEST_WAIT_MS)) {
+      while (pausedUntil > Date.now() && Date.now() < giveUpAt) {
+        // Up to a second apart, so they don't all come back at once. Stop ends the wait.
+        await waitForRead(sleep(pausedUntil - Date.now() + Math.random() * 1000));
+      }
+      try {
+        return await read();
+      } catch (error) {
+        const asked = quotaRefusal(error);
+        if (asked === undefined) throw error;
+        const until = Date.now() + Math.max(asked, wait);
+        if (until > giveUpAt || isShuttingDown()) {
+          const waited = Math.round((Date.now() - started) / 1000);
+          (error as Error).message = `Not read: Gmail's limit on reads for this mailbox is reached${waited > 0 ? `, also after waiting ${waited} seconds` : ""}${asked > 0 ? `, and Gmail asks to wait ${Math.ceil(asked / 1000)} more` : ""}.`;
+          throw error;
+        }
+        if (until > pausedUntil) {
+          if (pausedUntil <= Date.now()) console.log(`gmail quota: reads of one mailbox wait ${Math.round((until - Date.now()) / 1000)}s`);
+          pausedUntil = until;
+        }
+      }
+    }
+  };
+}
+
 /**
  * Every Gmail and Calendar call goes through client.request. Every request that changes
  * something (googleRequestWrites) is an external write: it is tracked until it resolves,
  * and refused before it is sent once a graceful shutdown has begun outside the current
- * turn. A read is never tracked, refused or recorded as uncertain.
+ * turn, and never repeated by itself. A read is never tracked, refused or recorded as
+ * uncertain, and a Gmail read waits out the mailbox's quota.
  */
 function trackClientWrites(client: Auth.OAuth2Client): Auth.OAuth2Client {
   const original = client.request.bind(client) as (options: unknown, callback?: unknown) => unknown;
+  const withinQuota = quotaBackoff();
   const tracked = (options: unknown, callback?: unknown): unknown => {
     const method = String((options as { method?: unknown } | undefined)?.method ?? "GET").toUpperCase();
     const url = (options as { url?: unknown } | undefined)?.url;
     if (!googleRequestWrites(method, url)) {
+      let read = options as { signal?: AbortSignal };
       const budget = executionBudget();
       if (budget) {
         budget.check();
-        const read = options as { signal?: AbortSignal };
-        return original({ ...read, signal: read.signal ? AbortSignal.any([read.signal, budget.controller.signal]) : budget.controller.signal }, callback);
+        read = { ...read, signal: read.signal ? AbortSignal.any([read.signal, budget.controller.signal]) : budget.controller.signal };
       }
-      return original(options, callback);
+      if (callback === undefined && requestTarget(url).startsWith("gmail.googleapis.com/")) {
+        return withinQuota(() => original({ ...read, retryConfig: { statusCodesToRetry: RETRIED_AT_ONCE } }) as Promise<unknown>);
+      }
+      return original(read, callback);
     }
-    const target = writeTarget(url);
-    const write = trackExternalWrite({ kind: `google ${method}`, target }, () => original(options) as Promise<unknown>);
+    const target = requestTarget(url);
+    // Sent once. The library would repeat a PUT or DELETE whose outcome is unknown.
+    const write = trackExternalWrite({ kind: `google ${method}`, target }, () => original({ ...(options as object), retry: false }) as Promise<unknown>);
     if (typeof callback === "function") {
       void write.then(result => callback(null, result), error => callback(error));
       return;

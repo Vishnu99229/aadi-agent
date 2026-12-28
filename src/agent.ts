@@ -257,6 +257,8 @@ export interface DelegationContext {
   findings?: ReadonlyArray<{ ref: string; text: string }>;
   /** Told of each tool call that succeeded, with its result (agents/research.ts). */
   onResult?: (tool: string, input: unknown, content: string) => void;
+  /** Told of each tool call that did not succeed. */
+  onFailure?: (tool: string, input: unknown) => void;
 }
 
 function sendIntentContext(confirmation: SendConfirmation | undefined): string {
@@ -1541,8 +1543,9 @@ async function runAgentLoop(
           // execution id for it (recordEmailRecovery with { operation, recovery }).
           recoveryRecorded: result.emailRecovery !== undefined && result.executionId !== undefined,
         });
-        if (success && !metaTools.has(call.name)) {
-          options.delegation?.onResult?.(call.name, call.input, result.content);
+        if (!metaTools.has(call.name)) {
+          if (success) options.delegation?.onResult?.(call.name, call.input, result.content);
+          else options.delegation?.onFailure?.(call.name, call.input);
         }
         const draftBody = draftBodyFromCall(call.name, call.input, success);
         if (draftBody) {
