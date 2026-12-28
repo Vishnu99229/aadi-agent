@@ -3,7 +3,7 @@ import { config } from "./config.js";
 import type { CompleteResult, LlmMessage, LlmTool, ModelRoute, ToolCall } from "./llm.js";
 import { fixedTokens, historyRoom, READ_RESULT, roughTokens } from "./context_window.js";
 import { limitsFor } from "./models/limits.js";
-import { currentTurnControl, outsideStop, TurnStopped, turnStopped } from "./turn_stop.js";
+import { currentTurnControl, GMAIL_QUOTA_REACHED, outsideStop, TurnStopped, turnStopped } from "./turn_stop.js";
 import { earlierCalls, NO_EARLIER_CALLS, recordableArguments, type EarlierCalls } from "./tool_history.js";
 import { resolveAgentModel, resolveJobModel, type ReasoningTier, type ResolvedAgentModel } from "./models/agent_models.js";
 import type { LocalAgentModel } from "./models/local_agent_models.js";
@@ -220,6 +220,8 @@ export interface RunReport {
   succeeded?: boolean;
   /** Set when a delegated run ended before its work did: why. What it had found is its reply. */
   incomplete?: string;
+  /** Gmail's quota refused mail in its last step, so a report it gave in that step isn't a finished one. */
+  gmailQuota?: true;
   stopped?: string;
   /** The stop was "which person do you mean?": Vishnu's answer re-runs his request. */
   contactQuestion?: boolean;
@@ -1587,6 +1589,8 @@ async function runAgentLoop(
       });
       const answers = new Map(clientToolCalls.map((call, index) => [call, kept(call, toolResultForModel(toolResults[index]!))]));
       messages.push(...requested.map((call) => answers.get(call) ?? readAgain(call)));
+      const quotaReached = currentTurnControl()?.gmailQuota !== undefined && clientToolCalls.some(({ name }) => readsMail(name));
+      if (quotaReached && report) report.gmailQuota = true;
       const whichPerson = stoppedReply === undefined ? contactQuestionAsked(askChatId, contactMark) : undefined;
       if (whichPerson) {
         console.log(`contact question: asked iteration=${iteration}`);
@@ -1603,8 +1607,8 @@ async function runAgentLoop(
         return saveReply(stoppedReply, saveAssistantMessage, [{ origin: whichPerson ? "code" : "unattributed", length: stoppedReply.length }]);
       }
       // An agent at work in his mail ends here, without another model call. Aadi answers from what there is.
-      if (currentTurnControl()?.gmailQuota && clientToolCalls.some(({ name }) => readsMail(name))) {
-        const findings = leaveIncomplete("Gmail's quota was reached");
+      if (quotaReached) {
+        const findings = leaveIncomplete(GMAIL_QUOTA_REACHED);
         if (findings !== undefined) return findings;
       }
       continue;

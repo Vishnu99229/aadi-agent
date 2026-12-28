@@ -30,7 +30,7 @@ import { ResearchLog, type SavedResearch } from "./research.js";
 import { findCapability, onlyReads, type Mailbox } from "./registry.js";
 import { currentTaskRules } from "./task_scope.js";
 import { acquire } from "../governor.js";
-import { TurnStopped } from "../turn_stop.js";
+import { GMAIL_QUOTA_REACHED, TurnStopped } from "../turn_stop.js";
 import {
   AgentTaskError,
   AuthRequiredSignal,
@@ -336,6 +336,12 @@ async function runGoal(
     slot.release();
   }
   report.context = contextMeasure;
+  if (reported.done && report.gmailQuota) {
+    // It wrote its last report before it knew that the mail it asked for in that step was refused.
+    reported.done = false;
+    report.incomplete = GMAIL_QUOTA_REACHED;
+    reply = "";
+  }
   if (failure instanceof LlmChainError && report.llmCalls === 0 && report.tools.length === 0) {
     // Its models were refused on the very first call: the same as having none.
     failure = unavailable(agent, failure.message.replace(/\.$/, ""));

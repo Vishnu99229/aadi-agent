@@ -20,6 +20,9 @@ export interface GmailQuota {
   retryAt?: number;
 }
 
+/** Why an agent's work in his mail ended early. */
+export const GMAIL_QUOTA_REACHED = "Gmail's quota was reached";
+
 export interface TurnControl {
   /** The chat turn's id, carried by its Stop button. */
   readonly id: number;
