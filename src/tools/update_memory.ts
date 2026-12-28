@@ -4,6 +4,7 @@ import { isMemoryCategory, isSensitiveMemoryText, normalizedMemoryText } from ".
 import {
   dropSavedThisTurn,
   memoryPresentedThisTurn,
+  noteDeliberateForget,
   noteDeliberateMemoryWrite,
   notePresentedMemories,
   onOwnMessage,
@@ -17,7 +18,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "update_memory",
   description:
-    "Update a saved memory by id, when its fact changed (a demo moved, a deal stage changed). The old text is kept in its history. The id must be one shown to you in this turn (in context, or by search_memory, list_memories or save_memory), with expected_content exactly as shown: if either does not match the stored memory, nothing is changed and you find the intended memory again by meaning with search_memory, not by retrying the id.",
+    "Update a saved memory by id, when its fact changed (a demo moved, a deal stage changed). The old text is kept in its history, unless forget_previous is true. The id must be one shown to you in this turn (in context, or by search_memory, list_memories or save_memory), with expected_content exactly as shown: if either does not match the stored memory, nothing is changed and you find the intended memory again by meaning with search_memory, not by retrying the id.",
   inputSchema: {
     type: "object",
     properties: {
@@ -35,6 +36,11 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       event_date: {
         type: "string",
         description: "YYYY-MM-DD, or empty to clear.",
+      },
+      forget_previous: {
+        type: "boolean",
+        description:
+          "True only when he asks to forget part of this memory. new_fact is then the saved text without that part, the rest word for word. The old text and every earlier version are erased.",
       },
       replaces_saved_id: {
         type: "number",
@@ -57,6 +63,7 @@ export function handler(input: unknown, turn: ToolTurn): string {
     category?: unknown;
     tag?: unknown;
     event_date?: unknown;
+    forget_previous?: unknown;
     replaces_saved_id?: unknown;
   };
   if (
@@ -113,7 +120,8 @@ export function handler(input: unknown, turn: ToolTurn): string {
           ? values.event_date
           : undefined,
   };
-  if (Object.values(asked).every((value) => value === undefined)) {
+  const forget = values.forget_previous === true;
+  if (!forget && Object.values(asked).every((value) => value === undefined)) {
     // No value for the memory was given: nothing is written, relabelled or removed.
     return toolOutcome("no_op", JSON.stringify({
       id: before.id,
@@ -133,12 +141,15 @@ export function handler(input: unknown, turn: ToolTurn): string {
   // category or date alone never promotes text he did not give.
   const sourceOnly = !factChanged && asked.content !== undefined && before.source === "auto";
   // His own change through his own turn, like save_memory: whatever wrote the memory before.
-  const updated = factChanged || sourceOnly ? updateMemory(values.id, { ...asked, source: "explicit" }) : before;
+  const updated = factChanged || sourceOnly || forget
+    ? updateMemory(values.id, { ...asked, source: "explicit", forgetPrevious: forget })
+    : before;
   if (!updated) {
     throw new Error(`Memory ${values.id} was not found.`);
   }
   // His own change: an autosave of an earlier message never overwrites it.
-  noteDeliberateMemoryWrite(updated.id);
+  if (forget) noteDeliberateForget([updated.id]);
+  else noteDeliberateMemoryWrite(updated.id);
   notePresentedMemories(turn.confirmation, [updated.id]);
   // Only a save from this same turn can be removed; any other id is left alone.
   const removed = typeof replaces === "number" ? dropSavedThisTurn(turn.confirmation, replaces) : false;
@@ -147,7 +158,7 @@ export function handler(input: unknown, turn: ToolTurn): string {
       ? { removed_new_save: replaces }
       : { not_removed: `#${replaces} was not saved by save_memory in this turn, so it was left as it is.` }
     : {};
-  if (!factChanged && !sourceOnly) {
+  if (!factChanged && !sourceOnly && !forget) {
     // This memory was not written. Removing the turn's duplicate save is still a completed change.
     return toolOutcome(removed ? "ok" : "no_op", JSON.stringify({
       id: updated.id,
@@ -162,7 +173,9 @@ export function handler(input: unknown, turn: ToolTurn): string {
     id: updated.id,
     updated: true,
     memory: updated.content,
-    ...(updated.content !== before.content ? { previous: before.content } : {}),
+    ...(forget
+      ? { earlier_versions: "erased" }
+      : updated.content !== before.content ? { previous: before.content } : {}),
     ...(sourceOnly ? { note: "The text is unchanged. It is now saved as his own request." } : {}),
     ...(kept ? { previous_kept_in_history: kept.id } : {}),
     ...replacedNote,

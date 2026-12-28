@@ -4870,6 +4870,8 @@ export function updateMemory(
     tag?: ItemTag;
     eventDate?: string | null;
     source?: MemorySource;
+    /** He asked to forget part of it: as when a memory is deleted, no earlier version stays. */
+    forgetPrevious?: boolean;
   },
 ): MemoryRecord | undefined {
   const changed = db.transaction((): boolean => {
@@ -4884,7 +4886,12 @@ export function updateMemory(
       eventDate: update.eventDate === undefined ? current.event_date : update.eventDate,
       source: update.source ?? current.source,
     };
-    if (
+    if (update.forgetPrevious) {
+      // What deleteMemory and its trigger clear, for a memory that stays.
+      memoryDeletions += 1;
+      db.prepare(`DELETE FROM memory_history WHERE memory_id = ?`).run(id);
+      db.prepare(`UPDATE tool_call_provenance SET arguments_json = NULL WHERE arguments_json IS NOT NULL`).run();
+    } else if (
       next.content !== current.content ||
       next.category !== current.category ||
       next.tag !== current.tag ||
@@ -4947,8 +4954,8 @@ export function restoreMemoryVersion(historyId: number): MemoryRecord | undefine
 
 let memoryDeletions = 0;
 
-/** How often memories were deleted since start: tells a caller that something was forgotten
- *  while it was working. */
+/** How often memories were deleted, or part of one forgotten, since start: tells a caller
+ *  that something was forgotten while it was working. */
 export function memoryDeletionCount(): number {
   return memoryDeletions;
 }
