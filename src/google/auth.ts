@@ -4,8 +4,9 @@ import { google, type Auth } from "googleapis";
 import { writeDurableFile } from "../heartbeat.js";
 import { trackExternalWrite } from "../lifecycle.js";
 import { dataPath } from "../paths.js";
+import { noteIncompleteRead } from "../receipt.js";
 import { assertTestSeam } from "../test_seam.js";
-import { currentTurnControl, type GmailQuota } from "../turn_stop.js";
+import { currentTurnControl, noteMailRefused, type GmailQuota } from "../turn_stop.js";
 
 export const GOOGLE_API_TIMEOUT_MS = 30_000;
 google.options({ timeout: GOOGLE_API_TIMEOUT_MS });
@@ -256,14 +257,19 @@ function quotaRefusal(error: unknown): GmailQuota | undefined {
  */
 async function readMail<T>(read: () => Promise<T>): Promise<T> {
   const turn = currentTurnControl();
-  if (turn?.gmailQuota) throw new GmailQuotaError();
+  const refused = (): GmailQuotaError => {
+    noteMailRefused();
+    noteIncompleteRead();
+    return new GmailQuotaError();
+  };
+  if (turn?.gmailQuota) throw refused();
   try {
     return await read();
   } catch (error) {
     const quota = quotaRefusal(error);
     if (!quota) throw error;
     if (turn) turn.gmailQuota = { ...turn.gmailQuota, ...quota };
-    throw new GmailQuotaError();
+    throw refused();
   }
 }
 

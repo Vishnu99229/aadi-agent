@@ -3,7 +3,7 @@ import { config } from "./config.js";
 import type { CompleteResult, LlmMessage, LlmTool, ModelRoute, ToolCall } from "./llm.js";
 import { fixedTokens, historyRoom, READ_RESULT, roughTokens } from "./context_window.js";
 import { limitsFor } from "./models/limits.js";
-import { currentTurnControl, GMAIL_QUOTA_REACHED, outsideStop, TurnStopped, turnStopped } from "./turn_stop.js";
+import { GMAIL_QUOTA_REACHED, outsideStop, TurnStopped, turnStopped, watchingMail } from "./turn_stop.js";
 import { earlierCalls, NO_EARLIER_CALLS, recordableArguments, type EarlierCalls } from "./tool_history.js";
 import { resolveAgentModel, resolveJobModel, type ReasoningTier, type ResolvedAgentModel } from "./models/agent_models.js";
 import type { LocalAgentModel } from "./models/local_agent_models.js";
@@ -302,6 +302,8 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   confirmationResources?: string[];
   /** Earlier confirmations this call undid (withdrawConfirmation). */
   withdrawn?: string[];
+  /** A read that Gmail's quota kept from some or all of the mail it needed. */
+  mailRefused?: true;
   /** How the call ended, from the dispatcher's records (F05). Absent for a meta tool. */
   status?: ToolStatus;
 };
@@ -312,7 +314,7 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
  * they leave out. Built from the outcome records, never from the reply's words.
  */
 function toolResultForModel(result: AgentToolResult): LlmMessage {
-  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, held: _held, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ...raw } = result;
+  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, held: _held, mailRefused: _mailRefused, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ...raw } = result;
   const content = emailRecovery
     ? raw.content.replace(/\bTry again\./gi, "").trim() + emailRecoveryForModel(emailRecovery, executionId)
     : raw.content + (retryLink && executionId ? retryLinkForModel(executionId, retryLink) : "");
@@ -332,10 +334,6 @@ function toolResultForModel(result: AgentToolResult): LlmMessage {
 function retryLinkForModel(executionId: string, recordArgument: string): string {
   return `\n\nThis attempt is recorded as execution ${JSON.stringify(executionId)}. If you make this same change again on the same ${recordArgument} with corrected arguments, pass retry_of=${JSON.stringify(executionId)}. Its failure is cleared only if that call completes on the same ${recordArgument}; otherwise it stays shown.`;
 }
-
-/** Reads of his mail by tools that aren't the Email Agent's own. */
-const OTHER_MAIL_READS: ReadonlySet<string> = new Set(["account_status", "read_attachment", "search_everywhere"]);
-const readsMail = (tool: string): boolean => OTHER_MAIL_READS.has(tool) || (toolOwnership(tool)?.owner === "email" && onlyReads(tool));
 
 /** Statuses of a call that did not happen, which a later linked call may resolve. */
 const LINKABLE_FAILURE: ReadonlySet<ToolStatus> = new Set<ToolStatus>(["failed", "refused", "expired", "cancelled"]);
@@ -378,7 +376,7 @@ async function runTool(
       return { role: "tool", toolCallId: call.id, content: `Tool failed: ${message}`, isError: true };
     }
   }
-  const outcome = await dispatchTool(call, turn, state.turnContext);
+  const { value: outcome, refused } = await watchingMail(() => dispatchTool(call, turn, state.turnContext));
   // His confirmation is code's to show: the model is told it is already on screen.
   const shown = [...ownerVisibleOutcomes(outcome.emailOutcomes ?? []), ...(outcome.confirmation ? [outcome.confirmation] : [])];
   const retryLink = outcome.executionId && !outcome.held && !outcome.emailRecovery && LINKABLE_FAILURE.has(outcome.status) && acceptsRetryLink(call.name)
@@ -399,6 +397,7 @@ async function runTool(
     ...(outcome.confirmation ? { confirmation: outcome.confirmation } : {}),
     ...(outcome.confirmationResources?.length ? { confirmationResources: outcome.confirmationResources } : {}),
     ...(outcome.withdrawn?.length ? { withdrawn: outcome.withdrawn } : {}),
+    ...(refused && onlyReads(call.name) ? { mailRefused: true as const } : {}),
     ...(outcome.isError ? { isError: true } : {}),
   };
 }
@@ -1589,7 +1588,7 @@ async function runAgentLoop(
       });
       const answers = new Map(clientToolCalls.map((call, index) => [call, kept(call, toolResultForModel(toolResults[index]!))]));
       messages.push(...requested.map((call) => answers.get(call) ?? readAgain(call)));
-      const quotaReached = currentTurnControl()?.gmailQuota !== undefined && clientToolCalls.some(({ name }) => readsMail(name));
+      const quotaReached = toolResults.some(({ mailRefused }) => mailRefused);
       if (quotaReached && report) report.gmailQuota = true;
       const whichPerson = stoppedReply === undefined ? contactQuestionAsked(askChatId, contactMark) : undefined;
       if (whichPerson) {
