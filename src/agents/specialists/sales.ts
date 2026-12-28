@@ -1,15 +1,15 @@
 import type { SpecialistDefinition } from "../specialist.js";
 
 /**
- * The Sales Agent: the Epicode deal records. It decides which accounts need
- * attention, and can read the work mail behind them. It never drafts or sends email:
- * follow-ups go to the Email Agent.
+ * The Sales Agent: the Epicode accounts and sales records, the CRM and calls to its leads. It
+ * decides which accounts need attention, and can read the work mail behind them. Research into
+ * his inbox, drafts and sending are the Email Agent's.
  */
 export const salesAgent: SpecialistDefinition = {
   id: "sales",
   name: "Sales Agent",
   description:
-    "Keeps the Epicode accounts: stage, next step, who is waiting on whom, account status and sales facts. Decides which accounts need a follow-up.",
+    "Keeps the Epicode accounts and sales records: stage, next step, who is waiting on whom, account status and sales facts, and, where switched on, the CRM leads and the calls to them. Decides which accounts need a follow-up.",
   version: "1.0.0",
   promptFile: "sales.md",
   area: "sales",
