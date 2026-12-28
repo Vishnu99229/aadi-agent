@@ -242,11 +242,12 @@ page saves a step of its model; there is no upper limit. `read_email` opens one
 email, several, or whole threads in one call, and names the attachments, which it
 does not read.
 
-**Gmail's quota.** Gmail limits what is read from a mailbox per minute, and a refused read counts too.
-`src/google/auth.ts` waits when a read is refused for that: as long as Gmail asks, otherwise 4 seconds,
-doubling to 32, for up to two minutes, with that mailbox's other reads waiting too. Stop ends the wait.
-A read that still fails says so, and the step's `coverage` counts the emails and searches that
-failed. A write to Google is sent once and never repeated by code.
+**Gmail's quota.** When Gmail refuses a read over a quota or rate limit, `src/google/auth.ts` neither
+waits nor tries again. It notes that on the chat turn, and no more mail is read for that turn. An agent at
+work in the mail ends there, incomplete, without another model call; steps that need its result don't
+start; and `src/bot.ts` tells Vishnu on Telegram to try again later, with the time when Gmail gave one. A
+step's `coverage` counts the emails and searches that failed. A write to Google is sent once and never
+repeated by code.
 
 **One mailbox only.** An agent's definition can hold it to one mailbox
 (`mailbox`). The Sales Agent shares the Email Agent's two mail reading tools, for

@@ -3,7 +3,7 @@ import { config } from "./config.js";
 import type { CompleteResult, LlmMessage, LlmTool, ModelRoute, ToolCall } from "./llm.js";
 import { fixedTokens, historyRoom, READ_RESULT, roughTokens } from "./context_window.js";
 import { limitsFor } from "./models/limits.js";
-import { outsideStop, TurnStopped, turnStopped } from "./turn_stop.js";
+import { currentTurnControl, outsideStop, TurnStopped, turnStopped } from "./turn_stop.js";
 import { earlierCalls, NO_EARLIER_CALLS, recordableArguments, type EarlierCalls } from "./tool_history.js";
 import { resolveAgentModel, resolveJobModel, type ReasoningTier, type ResolvedAgentModel } from "./models/agent_models.js";
 import type { LocalAgentModel } from "./models/local_agent_models.js";
@@ -330,6 +330,10 @@ function toolResultForModel(result: AgentToolResult): LlmMessage {
 function retryLinkForModel(executionId: string, recordArgument: string): string {
   return `\n\nThis attempt is recorded as execution ${JSON.stringify(executionId)}. If you make this same change again on the same ${recordArgument} with corrected arguments, pass retry_of=${JSON.stringify(executionId)}. Its failure is cleared only if that call completes on the same ${recordArgument}; otherwise it stays shown.`;
 }
+
+/** Reads of his mail by tools that aren't the Email Agent's own. */
+const OTHER_MAIL_READS: ReadonlySet<string> = new Set(["account_status", "read_attachment", "search_everywhere"]);
+const readsMail = (tool: string): boolean => OTHER_MAIL_READS.has(tool) || (toolOwnership(tool)?.owner === "email" && onlyReads(tool));
 
 /** Statuses of a call that did not happen, which a later linked call may resolve. */
 const LINKABLE_FAILURE: ReadonlySet<ToolStatus> = new Set<ToolStatus>(["failed", "refused", "expired", "cancelled"]);
@@ -1597,6 +1601,11 @@ async function runAgentLoop(
         }
         succeeded = turnSucceeded();
         return saveReply(stoppedReply, saveAssistantMessage, [{ origin: whichPerson ? "code" : "unattributed", length: stoppedReply.length }]);
+      }
+      // An agent at work in his mail ends here, without another model call. Aadi answers from what there is.
+      if (currentTurnControl()?.gmailQuota && clientToolCalls.some(({ name }) => readsMail(name))) {
+        const findings = leaveIncomplete("Gmail's quota was reached");
+        if (findings !== undefined) return findings;
       }
       continue;
     }

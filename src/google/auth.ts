@@ -1,11 +1,11 @@
-import { executionBudget, waitForRead } from "../execution_budget.js";
+import { executionBudget } from "../execution_budget.js";
 import { access, readFile } from "node:fs/promises";
-import { setTimeout as sleep } from "node:timers/promises";
 import { google, type Auth } from "googleapis";
 import { writeDurableFile } from "../heartbeat.js";
-import { isShuttingDown, trackExternalWrite } from "../lifecycle.js";
+import { trackExternalWrite } from "../lifecycle.js";
 import { dataPath } from "../paths.js";
 import { assertTestSeam } from "../test_seam.js";
+import { currentTurnControl, type GmailQuota } from "../turn_stop.js";
 
 export const GOOGLE_API_TIMEOUT_MS = 30_000;
 google.options({ timeout: GOOGLE_API_TIMEOUT_MS });
@@ -207,13 +207,19 @@ export function googleRequestWrites(method: string, url: unknown): boolean {
   }
 }
 
-/** What the Google library itself repeats within seconds: its own list without 429, which quotaBackoff waits out. */
-const RETRIED_AT_ONCE = [[100, 199], [408, 408], [500, 599]];
-/** Gmail counts a mailbox's reads by the minute, refused ones included, so the first wait isn't shorter. */
-const QUOTA_FIRST_WAIT_MS = 4_000;
-const QUOTA_LONGEST_WAIT_MS = 32_000;
-/** The most one read waits for its mailbox's quota, over all its tries. */
-const QUOTA_WAIT_MS = 2 * 60_000;
+/** What the Google library repeats by itself for a Gmail read: its own list without 429, so a quota refusal isn't tried again. */
+const REPEATED_READS = [[100, 199], [408, 408], [500, 599]];
+const QUOTA_REASONS: ReadonlySet<string> = new Set([
+  "rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded", "quotaExceeded", "RATE_LIMIT_EXCEEDED",
+]);
+
+/** Gmail refused a read over its quota. Code neither waits for it nor tries it again. */
+export class GmailQuotaError extends Error {
+  constructor() {
+    super("Gmail's quota has been reached, so this was not read. No more mail can be read for this message.");
+    this.name = "GmailQuotaError";
+  }
+}
 
 interface GoogleRefusal {
   response?: {
@@ -223,62 +229,42 @@ interface GoogleRefusal {
   };
 }
 
-/**
- * How long Gmail asks to wait, in milliseconds, when it refused a read over its quota for the
- * moment: 0 when it names no time. Undefined for every other error, the daily limit included.
- */
-function quotaRefusal(error: unknown): number | undefined {
+/** When Gmail refused a read over a quota or rate limit: the time it says to try again, if it gave one. */
+function quotaRefusal(error: unknown): GmailQuota | undefined {
   const response = (error as GoogleRefusal | null)?.response;
   const body = response?.data?.error;
   const details = body?.details ?? [];
-  const reasons = [...(body?.errors ?? []), ...details].map(({ reason }) => reason);
-  const refused = response?.status === 429 ||
-    (response?.status === 403 && reasons.some((reason) => ["rateLimitExceeded", "userRateLimitExceeded", "RATE_LIMIT_EXCEEDED"].includes(reason ?? "")));
-  if (!refused || reasons.includes("dailyLimitExceeded")) return undefined;
+  const reasons = [...(body?.errors ?? []), ...details].flatMap(({ reason }) => reason ?? []);
+  if (response?.status !== 429 && !(response?.status === 403 && reasons.some((reason) => QUOTA_REASONS.has(reason)))) return undefined;
   // A Retry-After header in seconds or as a date, a delay such as "12s", or a time in the message.
+  const now = Date.now();
   const header = response.headers?.get?.("retry-after") ?? "";
-  const named = /retry after (\S+)/i.exec(body?.message ?? "")?.[1] ?? "";
-  const asked = [
-    Number.isFinite(Number(header)) ? Number(header) * 1000 : Date.parse(header) - Date.now(),
-    ...details.map(({ retryDelay }) => parseFloat(retryDelay ?? "") * 1000),
-    Date.parse(named) - Date.now(),
-  ];
-  return Math.max(0, ...asked.filter((ms) => ms > 0));
+  const named = /retry after (\d{4}-\S+?Z)/i.exec(body?.message ?? "")?.[1] ?? "";
+  const times = [
+    Number.isFinite(Number(header)) ? now + Number(header) * 1000 : Date.parse(header),
+    ...details.map(({ retryDelay }) => now + parseFloat(retryDelay ?? "") * 1000),
+    Date.parse(named),
+  ].filter((at) => at > now);
+  const retryAt = times.length > 0 ? Math.max(...times) : undefined;
+  console.log(`gmail quota: a read was refused status=${response.status} reason=${reasons.join(",") || "none"} retry_at=${retryAt ? new Date(retryAt).toISOString() : "none"}`);
+  return { ...(retryAt ? { retryAt } : {}) };
 }
 
 /**
- * Runs one mailbox's Gmail reads, and waits when Gmail refuses one over its quota for the moment:
- * as long as Gmail asks, or else longer each time. The quota is the mailbox's, so its other reads
- * wait too instead of using it up. Only for reads: nothing here ever repeats a write.
+ * One Gmail read. Refused over the quota, it puts that on the turn it belongs to, and no more
+ * mail is read for that turn: its email work ends there, and he is told (bot.ts).
  */
-function quotaBackoff(): <T>(read: () => Promise<T>) => Promise<T> {
-  let pausedUntil = 0;
-  return async (read) => {
-    const started = Date.now();
-    const giveUpAt = started + QUOTA_WAIT_MS;
-    for (let wait = QUOTA_FIRST_WAIT_MS; ; wait = Math.min(wait * 2, QUOTA_LONGEST_WAIT_MS)) {
-      while (pausedUntil > Date.now() && Date.now() < giveUpAt) {
-        // Up to a second apart, so they don't all come back at once. Stop ends the wait.
-        await waitForRead(sleep(pausedUntil - Date.now() + Math.random() * 1000));
-      }
-      try {
-        return await read();
-      } catch (error) {
-        const asked = quotaRefusal(error);
-        if (asked === undefined) throw error;
-        const until = Date.now() + Math.max(asked, wait);
-        if (until > giveUpAt || isShuttingDown()) {
-          const waited = Math.round((Date.now() - started) / 1000);
-          (error as Error).message = `Not read: Gmail's limit on reads for this mailbox is reached${waited > 0 ? `, also after waiting ${waited} seconds` : ""}${asked > 0 ? `, and Gmail asks to wait ${Math.ceil(asked / 1000)} more` : ""}.`;
-          throw error;
-        }
-        if (until > pausedUntil) {
-          if (pausedUntil <= Date.now()) console.log(`gmail quota: reads of one mailbox wait ${Math.round((until - Date.now()) / 1000)}s`);
-          pausedUntil = until;
-        }
-      }
-    }
-  };
+async function readMail<T>(read: () => Promise<T>): Promise<T> {
+  const turn = currentTurnControl();
+  if (turn?.gmailQuota) throw new GmailQuotaError();
+  try {
+    return await read();
+  } catch (error) {
+    const quota = quotaRefusal(error);
+    if (!quota) throw error;
+    if (turn) turn.gmailQuota = { ...turn.gmailQuota, ...quota };
+    throw new GmailQuotaError();
+  }
 }
 
 /**
@@ -286,11 +272,10 @@ function quotaBackoff(): <T>(read: () => Promise<T>) => Promise<T> {
  * something (googleRequestWrites) is an external write: it is tracked until it resolves,
  * and refused before it is sent once a graceful shutdown has begun outside the current
  * turn, and never repeated by itself. A read is never tracked, refused or recorded as
- * uncertain, and a Gmail read waits out the mailbox's quota.
+ * uncertain.
  */
 function trackClientWrites(client: Auth.OAuth2Client): Auth.OAuth2Client {
   const original = client.request.bind(client) as (options: unknown, callback?: unknown) => unknown;
-  const withinQuota = quotaBackoff();
   const tracked = (options: unknown, callback?: unknown): unknown => {
     const method = String((options as { method?: unknown } | undefined)?.method ?? "GET").toUpperCase();
     const url = (options as { url?: unknown } | undefined)?.url;
@@ -302,7 +287,7 @@ function trackClientWrites(client: Auth.OAuth2Client): Auth.OAuth2Client {
         read = { ...read, signal: read.signal ? AbortSignal.any([read.signal, budget.controller.signal]) : budget.controller.signal };
       }
       if (callback === undefined && requestTarget(url).startsWith("gmail.googleapis.com/")) {
-        return withinQuota(() => original({ ...read, retryConfig: { statusCodesToRetry: RETRIED_AT_ONCE } }) as Promise<unknown>);
+        return readMail(() => original({ ...read, retryConfig: { statusCodesToRetry: REPEATED_READS } }) as Promise<unknown>);
       }
       return original(read, callback);
     }

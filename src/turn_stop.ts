@@ -15,12 +15,19 @@ export class TurnStopped extends Error {
   }
 }
 
+/** Gmail refused to read more mail over its quota, and when it says to try again, if it said so. */
+export interface GmailQuota {
+  retryAt?: number;
+}
+
 export interface TurnControl {
   /** The chat turn's id, carried by its Stop button. */
   readonly id: number;
   readonly controller: AbortController;
   /** The agents at work for the turn now, by task id, for the progress message. */
   readonly working: Map<string, string>;
+  /** Set once Gmail refused a read of this turn over its quota (google/auth.ts). */
+  gmailQuota?: GmailQuota;
 }
 
 const scope = new AsyncLocalStorage<TurnControl | undefined>();

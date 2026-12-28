@@ -5,6 +5,7 @@ import { clientLines } from "./findings.js";
 import { leftFindings, toAgentResult, wholeText, type AgentResult } from "./protocol.js";
 import { sameSource } from "./refs.js";
 import { getTask, taskDependencies } from "./store.js";
+import { currentTurnControl } from "../turn_stop.js";
 
 /**
  * What Aadi gets when a job of the agents ends, and when it opens an earlier one again. For each
@@ -34,6 +35,9 @@ const INCOMPLETE =
 
 const FAILED =
   "A step that failed or could not start found nothing, and steps that didn't need it ran as planned. When his request needs what it was to find, recover that in this turn, in the way you judge best: look it up with your own tools, or give the goal to an agent that can work. Then start what was waiting for it, with what you found in facts and depends_on [], without the steps that finished. This is for reading only: never repeat a step that changed something or may have, or make its change yourself, unless he asks again. Tell him which agent could not work and the real reason, and which findings are your own.";
+
+const GMAIL_QUOTA =
+  "Gmail's quota was reached, which ended the email work before it was done. Code tells him so, and to try again later. Don't look up in this turn what that work was to find, and don't give it to an agent again. Give what was already found only as unfinished, say what is missing, and don't rank or conclude as if everything had been read.";
 
 const MAY_HAVE_HAPPENED =
   "Where may_have_happened is true, it isn't certain whether that was done. Say so, and that he should check before it is done again.";
@@ -120,6 +124,7 @@ export function jobReport(job: WorkflowSummary, { noChanges = false, givenAt }: 
     ...(found ? FROM_FINDINGS : [FROM_RESULTS]),
     ...(reports.some(({ status }) => status === "incomplete") ? [INCOMPLETE] : []),
     ...(notStarted && !givenAt ? [FAILED] : []),
+    ...(!givenAt && currentTurnControl()?.gmailQuota ? [GMAIL_QUOTA] : []),
     ...(steps.some(({ task }) => task.error?.uncertain) ? [MAY_HAVE_HAPPENED] : []),
     ...(steps.some(({ task }) => isWaiting(task)) ? [WAITING] : []),
     ...(unconfirmed.length > 0 ? [UNCONFIRMED] : []),

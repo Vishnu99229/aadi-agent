@@ -184,6 +184,7 @@ import {
   failureCause,
   formatTurnFailure,
   garbledReplyNotice,
+  gmailQuotaNotice,
   offerRetry,
   RETRY_CLOSED_TEXT,
   takeRetry,
@@ -381,6 +382,11 @@ async function completeChatReply(
     trace("response.generate");
     const execute = () => withEmailTurn(journal, () => held ? held.run(work) : work());
     const settled = await settleChatWork(() => stoppable(control, execute));
+    if (control.gmailQuota) {
+      await ctx.reply(gmailQuotaNotice(control.gmailQuota)).catch((error: unknown) => {
+        console.error(`Gmail quota notice failed: ${safeErrorText(error)}`);
+      });
+    }
     const prose = settled.status === "ok" ? settled.reply : "";
     const composed = composeEmailOutcomes(journal, prose);
     const reply = composed.text;

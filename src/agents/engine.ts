@@ -490,9 +490,11 @@ function startTask(taskId: string): boolean {
   return true;
 }
 
-/** A step a later one can go on from: it finished, or it left what it had found for the later one to judge. */
+/** A step a later one can go on from: it finished, or it left what it had found for the later one to
+ *  judge. Once Gmail's quota has ended the turn's email work, nothing is built on an unfinished step. */
 function canBuildOn(task: TaskRecord | undefined): boolean {
-  return task !== undefined && (task.state === "completed" || leftFindings({ state: task.state, error: parseTaskError(task) }));
+  return task !== undefined && (task.state === "completed" ||
+    (!currentTurnControl()?.gmailQuota && leftFindings({ state: task.state, error: parseTaskError(task) })));
 }
 
 async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
