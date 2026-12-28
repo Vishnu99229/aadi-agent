@@ -30,7 +30,7 @@ import { ResearchLog, type SavedResearch } from "./research.js";
 import { findCapability, onlyReads, type Mailbox } from "./registry.js";
 import { currentTaskRules } from "./task_scope.js";
 import { acquire } from "../governor.js";
-import { GMAIL_QUOTA_REACHED, TurnStopped } from "../turn_stop.js";
+import { GMAIL_QUOTA_REACHED, TurnStopped, watchingMail } from "../turn_stop.js";
 import {
   AgentTaskError,
   AuthRequiredSignal,
@@ -1025,9 +1025,12 @@ export class LocalSpecialist implements AgentHandle {
       if (env.signal.aborted) {
         throw new AgentTaskError({ code: "canceled", message: "Canceled before it started.", retryable: false });
       }
-      const produced = tool
+      const { value: produced, refused } = await watchingMail(async () => tool
         ? await this.runOwnedTool(tool, request, env)
-        : await this.capabilities.get(request.capability)!.handler(request.input, this.context(request, env));
+        : await this.capabilities.get(request.capability)!.handler(request.input, this.context(request, env)));
+      // A goal says so itself (runGoal). Any other read may have gone on without the mail it couldn't reach.
+      const incomplete = produced.incomplete ??
+        (refused && effect === "read" ? `The ${this.definition.name} did not finish this: ${GMAIL_QUOTA_REACHED}.` : undefined);
       const outputProblems = validateSchema(produced.output ?? {}, descriptor.outputSchema, "output");
       if (descriptor.outputSchema && outputProblems.length > 0) {
         throw new AgentTaskError({
@@ -1039,8 +1042,8 @@ export class LocalSpecialist implements AgentHandle {
       result = {
         taskId: request.taskId,
         contextId: request.contextId,
-        ...(produced.incomplete
-          ? { state: "failed" as const, error: { code: "incomplete" as const, message: produced.incomplete, retryable: false } }
+        ...(incomplete
+          ? { state: "failed" as const, error: { code: "incomplete" as const, message: incomplete, retryable: false } }
           : { state: "completed" as const }),
         text: produced.text,
         output: produced.output,
