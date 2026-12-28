@@ -610,7 +610,7 @@ function reportResultTool(into: ReportDraft): MetaTool {
                   type: "string",
                   enum: [...FINDING_KINDS],
                   description:
-                    "deal: an opportunity and where it stands. term: a price, scope or condition offered or agreed. deadline: a date something is due. commitment: what someone said they would do. draft: something written and not sent. obligation: something owed that isn't a sale.",
+                    "deal: an opportunity and where it stands. term: a price, scope or condition offered or agreed. deadline: a date something is due. commitment: what someone said they would do. draft: something written and not sent, whatever it asks or promises. obligation: something owed that isn't a sale.",
                 },
                 statement: { type: "string", description: "The finding itself, in a sentence." },
                 quote: { type: "string", description: "The few words of the source that show it, copied exactly." },
