@@ -1,10 +1,10 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { Request, Response } from "express";
 import { config } from "./config.js";
 import { isShuttingDown } from "./lifecycle.js";
-import { callRef, persistVoiceRequest, voiceIdentity } from "./telegram_inbox.js";
+import { callRef, olderThanTaken, persistVoiceRequest, spokenIdentity } from "./telegram_inbox.js";
 import {
-  callerTurnCount, callerWords, expectRequest, finishRequest, overtakeOlder, SAY, stopWaiting, waitFor, type CallTurn, type VoiceRequest,
+  callerWords, expectRequest, finishRequest, overtakeOlder, SAY, stopWaiting, waitFor, type CallTurn, type VoiceRequest,
   type WaitingCaller,
 } from "./voice_session.js";
 
@@ -38,8 +38,9 @@ export async function answerCompletion(req: Request, res: Response, notify: () =
 
   const { callUuid } = parsed;
   // One thing he says is one request, however often it is delivered.
-  const digest = createHash("sha256").update(said).digest("hex").slice(0, 24);
-  const identity = voiceIdentity(callUuid, `l${callerTurnCount(parsed.turns)}:${digest}`);
+  const identity = spokenIdentity(callUuid, parsed.turns.filter((turn) => turn.by === "caller").map((turn) => turn.text));
+  // The call has moved on: it stops nothing, runs nothing, and an answer to it is not said again.
+  if (olderThanTaken(identity)) return line.end("ignored: older than what he said since");
   const request: VoiceRequest = { callUuid, request: said, transcript: parsed.turns, live: true };
   const caller: WaitingCaller = {
     send: (text) => line.say(text, "answered"),

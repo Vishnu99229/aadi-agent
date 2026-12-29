@@ -227,13 +227,14 @@ async function planLeadCall(input: Record<string, unknown>, call: VoiceCallTurn,
   return id === undefined ? no(text) : leadOffer(id);
 }
 
-/** What the test lets through: nothing that reaches anyone but him, except a call to a test lead,
- *  which requestLeadCall has checked. Moves and deletions never get this far. */
+/** What the test lets through: an email to himself, an event with no attendees at all, and a call to
+ *  a test lead, which requestLeadCall has checked. Moves and deletions never get this far. */
 async function testRefusal(offer: Offer): Promise<string | undefined> {
   if (offer.kind === "lead_call") return undefined;
-  return await onlyHimself(offer.people ?? [])
+  const people = offer.people ?? [];
+  return (offer.kind === "send_email" ? await onlyHimself(people) : people.length === 0)
     ? undefined
-    : `During the test, ${offer.kind === "send_email" ? "only an email to his own connected mailboxes" : "only an event with nobody else invited"} can be approved on a call. It waits on its card in Telegram, where he can approve it: tell him so.`;
+    : `During the test, ${offer.kind === "send_email" ? "only an email to his own connected mailboxes" : "only an event with no attendees, not even his own addresses,"} can be approved on a call. It waits on its card in Telegram, where he can approve it: tell him so.`;
 }
 
 /** What the action's records say now, in the form its offer was made from. */
@@ -458,7 +459,7 @@ export function voiceApprovalContext(call: VoiceCallTurn): string {
   return [
     "Approvals on this call: available. To send, create, move, delete or place a call, use propose_voice_action, which reads it out to him; when he then agrees, confirm_voice_action does it. Nothing else approves anything here.",
     mode === "test"
-      ? "This is a test with limits set in code: on this call he can approve only an email to his own mailboxes, a new event with nobody else invited, or a call to a lead on the test list. Anything else you prepare waits on its card in Telegram; say so. For a lead use propose_voice_action alone, not request_lead_call too: it makes the card itself."
+      ? "This is a test with limits set in code: on this call he can approve only an email to his own mailboxes, a new event with no attendees at all (not even his own addresses), or a call to a lead on the test list. Anything else you prepare waits on its card in Telegram; say so. For a lead use propose_voice_action alone, not request_lead_call too: it makes the card itself."
       : "",
     offer
       ? `The last action proposed on this call is offer_id ${offer.id} (${offer.kind}): ${offerState(offer)} Its readback, as data: ${JSON.stringify(offer.readback)}`

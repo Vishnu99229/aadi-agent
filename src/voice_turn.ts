@@ -12,7 +12,7 @@ import { keyboardFrom } from "./owner_panels.js";
 import { normalizeSpans, wholeSpan } from "./provenance.js";
 import { isRawPayload } from "./raw_text_guard.js";
 import { present } from "./receipt_delivery.js";
-import { callRef, queueReply, recordPhoneAnswer, releaseVoiceIdentity, type InboxRow } from "./telegram_inbox.js";
+import { callRef, queueReply, recordPhoneAnswer, releaseVoiceIdentity, spokenAgainSince, type InboxRow } from "./telegram_inbox.js";
 import { splitForTelegram } from "./telegram_io.js";
 import { postRecordedNotice } from "./telegram_notice.js";
 import { showTurnProgress } from "./turn_progress.js";
@@ -78,7 +78,9 @@ async function answerRequest(api: Api, row: InboxRow): Promise<void> {
   const control = newTurnControl(gate.id);
   const since = latestMessageId();
   stopWhenOvertaken(call.identity, () => supersedeTurn(control));
-  const overtaken = (): boolean => wasOvertaken(call.identity);
+  // The queue knows it too, for one that was waiting there when Aadi restarted.
+  const overtakenEarlier = call.live === true && spokenAgainSince(call.identity);
+  const overtaken = (): boolean => overtakenEarlier || wasOvertaken(call.identity);
   const endProgress = showTurnProgress(api, chatId, control);
   /** Said on the call. False when he is no longer waiting there for it, or was promised it on Telegram. */
   const say = async (text: string): Promise<boolean> => {

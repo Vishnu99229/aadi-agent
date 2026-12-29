@@ -55,7 +55,7 @@ import {
 import { parseAddressList } from "./address_list.js";
 import { installCaptionEditFallback, installOutgoingTextGuard } from "./telegram_io.js";
 import { holdForVoiceNote, shortCardText } from "./voice_cards.js";
-import { outsideTest } from "./voice_test_mode.js";
+import { emailOutsideTest, eventOutsideTest } from "./voice_test_mode.js";
 import { draftSendCallback, postConfirmCard, type ConfirmCardSpec } from "./confirm_cards.js";
 import { repliedDraftForTurn } from "./email_references.js";
 import { recordShownToOwner, shownDraftText } from "./conversation_record.js";
@@ -1274,7 +1274,7 @@ function eventIdFor(action: PendingAction): string {
 async function performEventInsert(
   action: PendingAction,
   /** For an approval on a call: why it may not be made after all, asked right before it is. */
-  refusal?: () => Promise<string | undefined>,
+  refusal?: (attendees: readonly string[]) => string | undefined,
 ): Promise<EventOutcome> {
   if (
     !action.event_title ||
@@ -1290,7 +1290,7 @@ async function performEventInsert(
     const attendees = parseEventAttendees(action.event_attendees).map(
       (email) => ({ email }),
     );
-    const refused = await refusal?.();
+    const refused = refusal?.(attendees.map(({ email }) => email));
     if (refused) return { ok: false, reason: "refused", detail: refused };
     const created = await calendar.events.insert({
       calendarId: "primary",
@@ -1470,7 +1470,7 @@ export async function sendDraftApprovedOnCall(input: {
       const now = await readDraftForCall(input.draftId);
       if (!now.ok || now.draft.fingerprint !== input.fingerprint) return false;
       // The people on the draft as it is now, and the time: nothing is awaited between this and the send.
-      refusal = await outsideTest(input.approvalId, toAddresses([now.draft.to, now.draft.cc, now.draft.bcc].filter(Boolean).join(", ")));
+      refusal = await emailOutsideTest(input.approvalId, toAddresses([now.draft.to, now.draft.cc, now.draft.bcc].filter(Boolean).join(", ")));
       return refusal === undefined;
     });
     if (!outcome.ok && refusal) return { status: "failed", text: `Not sent: ${refusal}. The draft still waits on its card.` };
@@ -1540,7 +1540,7 @@ export async function createEventApprovedOnCall(input: { approvalId: number; act
   }
   activeActions.add(action.id);
   try {
-    const outcome = await performEventInsert(action, () => outsideTest(input.approvalId, parseEventAttendees(action.event_attendees)));
+    const outcome = await performEventInsert(action, (attendees) => eventOutsideTest(input.approvalId, attendees));
     const title = oneLine(action.event_title ?? "the event");
     if (!outcome.ok && outcome.reason === "refused") {
       return { status: "failed", text: `${title} wasn't created: ${outcome.detail}. It still waits on its card.` };

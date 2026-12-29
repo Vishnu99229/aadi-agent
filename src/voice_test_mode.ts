@@ -6,8 +6,8 @@ import { getVoiceApproval } from "./db.js";
  * The test of approvals on a call, while BotCompose's history can't show what he really heard
  * (VOICE_APPROVAL_TEST_UNTIL). It says nothing about that history: every approval given in it is
  * recorded as one whose playback was not verified, and it covers only what does no harm if he
- * approved it by mistake: an email to his own mailboxes, an event with nobody else invited, and a
- * call to a lead on the test list, which is the only kind there is (voice_calls.ts).
+ * approved it by mistake: an email to his own mailboxes, an event with nobody invited, and a call
+ * to a lead on the test list, which is the only kind there is (voice_calls.ts).
  *
  * The limits are checked when an action is proposed, and again by what carries it out, right
  * before it does.
@@ -31,15 +31,20 @@ export function testOver(approvalId: number): string | undefined {
   return givenInTest(approvalId) && !voiceTestOpen() ? TEST_OVER : undefined;
 }
 
-/** Whether every one of these people is Vishnu himself, at a mailbox connected here. */
-export async function onlyHimself(emails: readonly string[]): Promise<boolean> {
-  if (emails.length === 0) return true;
+/** Whether an email goes to Vishnu alone, at mailboxes connected here. */
+export async function onlyHimself(recipients: readonly string[]): Promise<boolean> {
   const own = await connectedMailboxes();
-  return emails.every((email) => own.has(email.trim().toLowerCase()));
+  return recipients.length > 0 && recipients.every((email) => own.has(email.trim().toLowerCase()));
 }
 
-/** The same for an action that reaches people: who it reaches now, then the time, last. */
-export async function outsideTest(approvalId: number, emails: readonly string[]): Promise<string | undefined> {
-  if (givenInTest(approvalId) && !await onlyHimself(emails)) return "in the test, only you can be on it";
+/** The same for an email about to go out: who it goes to now, then the time, last. */
+export async function emailOutsideTest(approvalId: number, recipients: readonly string[]): Promise<string | undefined> {
+  if (givenInTest(approvalId) && !await onlyHimself(recipients)) return "in the test, only you can be on it";
+  return testOver(approvalId);
+}
+
+/** And for an event about to be made. It has no attendees at all, not even his own addresses. */
+export function eventOutsideTest(approvalId: number, attendees: readonly string[]): string | undefined {
+  if (givenInTest(approvalId) && attendees.length > 0) return "in the test, nobody can be invited, not even you";
   return testOver(approvalId);
 }

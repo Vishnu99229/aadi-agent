@@ -36,6 +36,7 @@ Set the two `CONFIRMED` settings only after checking them on real calls (below).
 
 - **Waiting.** There is no time limit. "One moment." is said when Aadi first has to look something up or do something. BotCompose closes a request after 60 seconds without data, so comments that nobody hears are sent every few seconds. If the connection closes first, the answer goes to Telegram.
 - **Interruptions and pauses.** BotCompose sends a new request each time he speaks, also after a short pause, and doesn't close the older one. Aadi closes it, stops its work, and answers all of his words that have had no answer together. No model writes a closing reply for the older one. A write that had begun is finished and recorded; Aadi then knows about it and he is told on Telegram.
+- **Late and repeated requests.** Which request is newer is judged by what he had said on the call, not by when it arrives. One that is older than a request already taken in gets an empty answer: it stops nothing and runs nothing, after a restart too. A repeat of the newest one joins it, or gets the same answer again.
 - **What he may have heard.** The history shows what was sent, not what was played, and Aadi is told so.
 - **The answer** is sent as a whole once it is ready, because code checks it and puts confirmed outcomes above it first.
 
@@ -51,7 +52,7 @@ Set the two `CONFIRMED` settings only after checking them on real calls (below).
 | Action | Limit |
 |---|---|
 | Send an email | Every To, Cc and Bcc address is one of his own connected mailboxes |
-| Create an event | Nobody else is invited |
+| Create an event | It has no attendees at all, not even his own addresses |
 | Call a lead | The lead is on the test list, and no earlier call to any lead is still unconfirmed |
 
 Code checks the limits when the action is proposed, and again, with the end time, right before it is carried out. Moving and deleting events isn't part of the test. Each approval is stored with `"playback":"not verified"` and logged with `playback=not_verified`.
@@ -128,11 +129,11 @@ With the caller restriction confirmed and the bot set up as above:
 
 Then with `VOICE_APPROVAL_TEST_UNTIL` set to a time later the same day:
 
-4. An email to himself, a meeting with nobody else, and a call to the test lead, each approved in his own words: each happens once, as read out. If an earlier call is unconfirmed, its card comes first.
+4. An email to himself, a meeting without attendees, and a call to the test lead, each approved in his own words: each happens once, as read out. If an earlier call is unconfirmed, its card comes first.
 5. Interrupt a readback with "make the subject shorter": nothing is sent, and the new version is read out.
 6. "Yes" again after it was sent, "yes" on a new call, and "wait, don't": nothing happens.
 7. Tap the card while saying yes: it happens once.
-8. Ask for an email to someone else and approve it: refused on the call, and the draft waits on its card.
+8. Ask for an email to someone else, then for a meeting with himself as an attendee: both are refused on the call and wait on their cards.
 9. Say "yes" halfway through a readback, once, with an email to himself. Whatever happens is the **known gap above, not a pass**.
 10. After the end time, a "yes" does nothing.
 

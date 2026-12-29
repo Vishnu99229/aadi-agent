@@ -74,7 +74,7 @@ export function expectRequest(identity: string, liveCall?: string): void {
 
 /**
  * He said something new on a live call: whatever is still open there is closed, queued or
- * running. BotCompose never closes it itself, and would go on to say an answer to old words.
+ * running. Only for a request known to be the newest (telegram_inbox.ts olderThanTaken). BotCompose never closes it itself, and would go on to say an answer to old words.
  */
 export function overtakeOlder(callUuid: string, identity: string): number {
   let overtaken = 0;
