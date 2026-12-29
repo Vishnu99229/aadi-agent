@@ -65,7 +65,7 @@ export function setOwnerSurfaceForTests(value: OwnerSurface | undefined): void {
   surface = value;
 }
 
-function keyboardFrom(rows: readonly CardButton[][]): InlineKeyboard | undefined {
+export function keyboardFrom(rows: readonly CardButton[][]): InlineKeyboard | undefined {
   if (rows.length === 0) {
     return undefined;
   }

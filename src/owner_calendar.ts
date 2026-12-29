@@ -3,7 +3,7 @@ import { focusBookedMeeting, getPendingAction, matchOwnerSupplied } from "./acti
 import { rememberOwnerSuppliedAddress } from "./contacts.js";
 import { nameTokens } from "./command_logic.js";
 import { namesFuzzyEqual } from "./contact_logic.js";
-import { listCalendarEventRefs, type CalendarEventRefRecord } from "./db.js";
+import { getVoiceApproval, listCalendarEventRefs, type CalendarEventRefRecord } from "./db.js";
 import { getGoogleAccount, loadGoogleAccounts, type GoogleAccountId } from "./google/auth.js";
 import { beforeWriting, writeDidNotHappen } from "./lifecycle.js";
 import { istInclusiveRange } from "./tools/list_events.js";
@@ -11,6 +11,7 @@ import {
   allowOwnerChatAddAttendee,
   allowOwnerChatDeleteEvent,
   allowOwnerChatMoveEvent,
+  allowSpokenApproval,
 } from "./security/send_approval.js";
 import { routeMiss, type PreRouteResult } from "./pre_route.js";
 import { assertTestSeam } from "./test_seam.js";
@@ -918,7 +919,8 @@ async function listMatchingEvents(
   return found;
 }
 
-async function deleteEvent(event: OwnerCalendarEvent): Promise<void> {
+/** `etag`: only the version of the event that was read out to him (an approval on a call). */
+async function deleteEvent(event: OwnerCalendarEvent, etag?: string): Promise<void> {
   if (testHooks.delete) {
     await testHooks.delete(event);
     return;
@@ -930,7 +932,7 @@ async function deleteEvent(event: OwnerCalendarEvent): Promise<void> {
     sendUpdates: event.attendeeCount > 0 ? "all" : "none",
     // Not repeated by the client itself: after a delete that did go through, the repeat is
     // answered "not found", which would read as a refusal.
-  }, { retry: false });
+  }, { retry: false, ...(etag ? { headers: { "If-Match": etag } } : {}) });
 }
 
 /** Whether a change to an event that failed may have been made all the same. Missing permission
@@ -944,17 +946,8 @@ function unconfirmedChange(what: string, event: OwnerCalendarEvent): string {
   return toolOutcome("uncertain", `Not confirmed: Google Calendar gave no clear answer to ${what} ${event.title} on ${formatEventDate(event.start)}, so it may or may not have happened.`);
 }
 
-export async function deleteOwnerCalendarEvent(input: {
-  eventTitle: string;
-  date?: string;
-  confirmation: { chatId: number; messageId: number } | undefined;
-}): Promise<string> {
-  try {
-    allowOwnerChatDeleteEvent(input.confirmation);
-  } catch {
-    return "Not deleted: only Vishnu's own chat message can delete a calendar event.";
-  }
-
+/** The one event he means, or why it can't be deleted, before anything is changed. */
+async function planDelete(input: { eventTitle: string; date?: string }): Promise<string | OwnerCalendarEvent> {
   const title = input.eventTitle.trim();
   if (!title) {
     return "Not deleted: I need the event title.";
@@ -979,8 +972,24 @@ export async function deleteOwnerCalendarEvent(input: {
     const lines = matches.map((event, index) => formatMatch(event, index));
     return `Not deleted: several matches — which one?\n${lines.join("\n")}`;
   }
+  return matches[0]!;
+}
 
-  const event = matches[0]!;
+export async function deleteOwnerCalendarEvent(input: {
+  eventTitle: string;
+  date?: string;
+  confirmation: { chatId: number; messageId: number } | undefined;
+}): Promise<string> {
+  try {
+    allowOwnerChatDeleteEvent(input.confirmation);
+  } catch {
+    return "Not deleted: only Vishnu's own chat message can delete a calendar event.";
+  }
+
+  const event = await planDelete(input);
+  if (typeof event === "string") {
+    return event;
+  }
   try {
     await deleteEvent(event);
   } catch (error) {
@@ -1212,7 +1221,7 @@ export async function addOwnerCalendarAttendee(input: {
   return toolOutcome("ok", `Added ${email} to ${event.title}.`);
 }
 
-async function moveEvent(event: OwnerCalendarEvent, startIso: string, endIso: string): Promise<void> {
+async function moveEvent(event: OwnerCalendarEvent, startIso: string, endIso: string, etag?: string): Promise<void> {
   if (testHooks.move) {
     await testHooks.move(event, startIso, endIso);
     return;
@@ -1226,23 +1235,13 @@ async function moveEvent(event: OwnerCalendarEvent, startIso: string, endIso: st
       start: { dateTime: startIso, timeZone: TIME_ZONE },
       end: { dateTime: endIso, timeZone: TIME_ZONE },
     },
-  });
+  }, etag ? { headers: { "If-Match": etag } } : {});
 }
 
-/** Moves one matched event, keeping its length unless he gave an end. */
-export async function moveOwnerCalendarEvent(input: {
-  eventTitle: string;
-  date?: string;
-  newStart: string;
-  newEnd?: string;
-  confirmation: { chatId: number; messageId: number } | undefined;
-  now?: Date;
-}): Promise<string> {
-  try {
-    allowOwnerChatMoveEvent(input.confirmation);
-  } catch {
-    return "Not moved: only Vishnu's own message can move a calendar event.";
-  }
+/** The one event he means and its new times, or why it can't be moved, before anything is changed. */
+async function planMove(input: {
+  eventTitle: string; date?: string; newStart: string; newEnd?: string; now?: Date;
+}): Promise<string | { event: OwnerCalendarEvent; newStart: Date; newEnd: Date }> {
   const title = input.eventTitle.trim();
   if (!title) {
     return "Not moved: I need the event title.";
@@ -1281,6 +1280,28 @@ export async function moveOwnerCalendarEvent(input: {
   if (!Number.isFinite(newEnd.getTime()) || newEnd.getTime() <= newStart.getTime()) {
     return "Not moved: I couldn't work out when it should end. Ask Vishnu for the end time.";
   }
+  return { event, newStart, newEnd };
+}
+
+/** Moves one matched event, keeping its length unless he gave an end. */
+export async function moveOwnerCalendarEvent(input: {
+  eventTitle: string;
+  date?: string;
+  newStart: string;
+  newEnd?: string;
+  confirmation: { chatId: number; messageId: number } | undefined;
+  now?: Date;
+}): Promise<string> {
+  try {
+    allowOwnerChatMoveEvent(input.confirmation);
+  } catch {
+    return "Not moved: only Vishnu's own message can move a calendar event.";
+  }
+  const plan = await planMove(input);
+  if (typeof plan === "string") {
+    return plan;
+  }
+  const { event, newStart, newEnd } = plan;
   try {
     await moveEvent(event, newStart.toISOString(), newEnd.toISOString());
   } catch (error) {
@@ -1308,4 +1329,123 @@ export async function moveOwnerCalendarEvent(input: {
   const moved = `Moved ${event.title} to ${clock} IST.${event.attendeeCount > 0 ? " Attendees were told." : ""}`;
   confirmAction(moved);
   return moved;
+}
+
+// ---------------------------------------------------------------- approved on a phone call
+
+/** One event as it was read out to him, with the version Google gave it. */
+export interface EventOnCall extends OwnerCalendarEvent {
+  etag: string;
+  /** One date of a repeating event: only that date is changed. */
+  repeats: boolean;
+}
+
+export interface MoveOnCall {
+  event: EventOnCall;
+  startIso: string;
+  endIso: string;
+}
+
+export interface CalendarCallOutcome {
+  status: "done" | "failed" | "unconfirmed";
+  text: string;
+}
+
+export const calendarTarget = (event: Pick<OwnerCalendarEvent, "accountId" | "eventId">): string => `event:${event.accountId}:${event.eventId}`;
+
+/** The matched event as it is now, with its version. Undefined when it is gone or can't be read. */
+async function versioned(event: OwnerCalendarEvent): Promise<EventOnCall | undefined> {
+  try {
+    const calendar = await calendarFor(event.accountId);
+    const { data } = await calendar.events.get({ calendarId: "primary", eventId: event.eventId, timeZone: TIME_ZONE });
+    if (!data.etag || data.status === "cancelled") return undefined;
+    return {
+      ...event,
+      title: data.summary ?? event.title,
+      start: startOfEvent(data) || event.start,
+      end: data.end?.dateTime ?? data.end?.date ?? event.end,
+      attendeeCount: (data.attendees ?? []).filter((person) => person.self !== true && person.email).length,
+      etag: data.etag,
+      repeats: Boolean(data.recurringEventId),
+    };
+  } catch (error) {
+    console.log(`calendar event read failed for a call (${error instanceof Error ? error.name : "UnknownError"})`);
+    return undefined;
+  }
+}
+
+const EVENT_UNREADABLE = "the event couldn't be read from Google Calendar just now.";
+
+/** What a move he asks for on a call would do, found the way move_event finds it. Nothing is changed. */
+export async function planMoveForCall(input: {
+  eventTitle: string; date?: string; newStart: string; newEnd?: string;
+}): Promise<{ ok: true; move: MoveOnCall } | { ok: false; text: string }> {
+  const plan = await planMove(input);
+  if (typeof plan === "string") return { ok: false, text: plan };
+  const event = await versioned(plan.event);
+  // The new end was worked out from the times the search gave, so they have to be this version's.
+  if (!event || Date.parse(event.start) !== Date.parse(plan.event.start) || Date.parse(event.end ?? "") !== Date.parse(plan.event.end ?? "")) {
+    return { ok: false, text: `Not moved: ${EVENT_UNREADABLE}` };
+  }
+  return { ok: true, move: { event, startIso: plan.newStart.toISOString(), endIso: plan.newEnd.toISOString() } };
+}
+
+/** What a deletion he asks for on a call would do. Nothing is changed. */
+export async function planDeleteForCall(input: {
+  eventTitle: string; date?: string;
+}): Promise<{ ok: true; event: EventOnCall } | { ok: false; text: string }> {
+  const plan = await planDelete(input);
+  if (typeof plan === "string") return { ok: false, text: plan };
+  const event = await versioned(plan);
+  return event ? { ok: true, event } : { ok: false, text: `Not deleted: ${EVENT_UNREADABLE}` };
+}
+
+/** Carries out one change to the version of the event he was read. Google refuses it for any other. */
+async function changeOnCall(
+  approvalId: number, kind: "move_event" | "delete_event", event: EventOnCall, change: () => Promise<void>, done: string,
+): Promise<CalendarCallOutcome> {
+  allowSpokenApproval(getVoiceApproval(approvalId), { kind, target: calendarTarget(event) });
+  const what = kind === "move_event" ? "moved" : "deleted";
+  try {
+    await change();
+    return { status: "done", text: done };
+  } catch (error) {
+    const failure = error as { code?: unknown; status?: unknown; response?: { status?: unknown } } | null;
+    const code = Number(failure?.response?.status ?? failure?.status ?? failure?.code);
+    console.log(`${kind}: approved on a call, not completed (${error instanceof Error ? error.name : "UnknownError"} status=${Number.isFinite(code) ? code : "none"})`);
+    if (code === 412) {
+      return { status: "failed", text: `${event.title} wasn't ${what}: it changed after I read it out.` };
+    }
+    if (mayHaveHappened(error)) {
+      return { status: "unconfirmed", text: `Google Calendar gave no clear answer about ${event.title}, so it may or may not have been ${what}. Check your calendar.` };
+    }
+    return {
+      status: "failed",
+      text: event.accountId === "personal" && (code === 403 || /insufficient/i.test(error instanceof Error ? error.message : ""))
+        ? `${event.title} wasn't ${what}: your personal calendar is read-only for me.`
+        : `${event.title} wasn't ${what}: Google Calendar didn't accept it.`,
+    };
+  }
+}
+
+export function moveApprovedOnCall(approvalId: number, move: MoveOnCall): Promise<CalendarCallOutcome> {
+  const { event, startIso, endIso } = move;
+  return changeOnCall(approvalId, "move_event", event, () => moveEvent(event, startIso, endIso, event.etag),
+    `Moved ${event.title} to ${spokenTime(startIso)}.`);
+}
+
+export function deleteApprovedOnCall(approvalId: number, event: EventOnCall): Promise<CalendarCallOutcome> {
+  return changeOnCall(approvalId, "delete_event", event, () => deleteEvent(event, event.etag),
+    `Deleted ${event.title}, ${spokenTime(event.start)}.`);
+}
+
+/** "Thursday 31 December at 3:00 pm", or the day alone for an all-day event. */
+export function spokenTime(iso: string): string {
+  const timed = iso.includes("T");
+  const instant = timed ? new Date(iso) : new Date(`${iso}T00:00:00+05:30`);
+  if (!Number.isFinite(instant.getTime())) return iso;
+  const day = new Intl.DateTimeFormat("en-GB", { timeZone: TIME_ZONE, weekday: "long", day: "numeric", month: "long" }).format(instant);
+  return timed
+    ? `${day} at ${new Intl.DateTimeFormat("en-GB", { timeZone: TIME_ZONE, hour: "numeric", minute: "2-digit", hour12: true }).format(instant)}`
+    : day;
 }

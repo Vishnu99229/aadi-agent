@@ -261,6 +261,7 @@ function writesOnRecord(workflowId: string): JobWrites {
 
 /** The message a run works for, when it is his own. */
 function messageKey(grant: AuthGrant | undefined): string | undefined {
+  if (grant?.source === "voice_call" && grant.voice) return `message:${grant.voice.identity}`;
   const from = grant?.source === "owner_chat" ? grant.confirmation : undefined;
   return from ? `message:${from.chatId}:${from.messageId}` : undefined;
 }
@@ -269,7 +270,7 @@ function messageKey(grant: AuthGrant | undefined): string | undefined {
  *  that is neither in a job nor on his own message keeps a record of its own. */
 function jobWritesFor(ctx: TurnContext): JobWrites {
   const job = ctx.parentTaskId ? ctx.workflowId : undefined;
-  if (!job && !isOwnChatTurn(ctx, ctx.grant?.confirmation)) return ctx.ownWrites ??= noWrites();
+  if (!job && !isOwnChatTurn(ctx, ctx.grant?.confirmation) && !isOwnCallTurn(ctx)) return ctx.ownWrites ??= noWrites();
   // A second job Aadi starts for the same message, to recover a step, shares the first one's
   // record, and so does Aadi's own turn on that message.
   const message = messageKey(ctx.grant);
@@ -429,6 +430,11 @@ export function isOwnChatTurn(
     Number.isSafeInteger(confirmation.chatId) &&
     Number.isSafeInteger(confirmation.messageId)
   );
+}
+
+/** Aadi's own turn on a phone call: it shares its record of writes with the jobs it starts. */
+function isOwnCallTurn(ctx: Pick<TurnContext, "origin" | "depth" | "grant">): boolean {
+  return ctx.origin === "chat" && (ctx.depth ?? 0) === 0 && ctx.grant?.source === "voice_call";
 }
 
 /** A job's step carried out on his own live message, by one of Aadi's own agents: for what
@@ -721,7 +727,10 @@ async function runCall(
   const rules = currentTaskRules();
   const delegated = rules !== undefined;
   const noChanges = ctx.noChanges === true || rules?.noChanges === true;
-  const marks = { delegated, noChanges, forOwner: isForOwner(ctx, turn.confirmation), scheduledChanges: rules?.scheduledChanges };
+  const voice = ctx.grant?.source === "voice_call" ? ctx.grant.voice : undefined;
+  // An email already scheduled goes out without another approval, so no phone call may change one.
+  const scheduledChanges = voice ? [] : rules?.scheduledChanges;
+  const marks = { delegated, noChanges, forOwner: isForOwner(ctx, turn.confirmation), scheduledChanges, voice };
   // A file read without keeping it leaves no document, no cached text and no excerpt in the
   // call's record. A read that stores the file is a different result, so neither gets the other's.
   const readOnce = ownership.keepsCopy === true && readsOnce(marks, input);

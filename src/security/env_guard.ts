@@ -14,7 +14,7 @@ const SECRET_PATTERNS: Array<{ name: string; pattern: RegExp }> = [
 ];
 
 /** Settings whose exact value is a secret with no recognisable shape. */
-const SECRET_ENV_VALUES = ["VOICE_CALL_URL"] as const;
+const SECRET_ENV_VALUES = ["VOICE_CALL_URL", "VOICE_ASK_TOKEN"] as const;
 
 export const REQUIRED_ENV_VARS = [
   "TELEGRAM_BOT_TOKEN",

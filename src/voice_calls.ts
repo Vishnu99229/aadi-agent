@@ -10,6 +10,7 @@ import {
   expireLeadCallCards,
   finishLeadCall,
   getLeadCall,
+  getVoiceApproval,
   leadCallInTheWay,
   leadCallUnsettled,
   leadCallsWithoutCheckCard,
@@ -22,6 +23,7 @@ import {
   type LeadCallReport,
 } from "./db.js";
 import { ExternalWritesClosedError, trackExternalWrite } from "./lifecycle.js";
+import { allowSpokenApproval } from "./security/send_approval.js";
 import { ownerChat } from "./owner_chat.js";
 import { toolOutcome } from "./receipt.js";
 import { postRecordedNotice, postScheduledNotice } from "./telegram_notice.js";
@@ -250,17 +252,30 @@ async function refreshCheckCard(api: Api, call: LeadCall, messageId: number, crm
   }
 }
 
+/** A request made on one of his phone calls (voice_approvals.ts), in place of his own chat turn. */
+export interface LeadCallFromPhone {
+  api: Api;
+  /** Stands for his message: the lead search of the same request is on record under it. */
+  asked: { chatId: number; messageId: number };
+  onCard: (id: number) => void;
+}
+
 /** Posts a Call/Cancel card for one lead. Nothing is dialled here. */
-export async function requestLeadCall(input: { leadId: string; again: boolean }, turn: ToolTurn): Promise<string> {
+export async function requestLeadCall(input: { leadId: string; again: boolean }, turn: ToolTurn, phone?: LeadCallFromPhone): Promise<string> {
   const refuse = (text: string): string => toolOutcome("refused", `No card was made and nothing was called. ${text}`);
   if (!voiceCallsOn()) {
     return refuse("Calling leads is switched off.");
   }
   const chat = ownerChat();
-  if (turn.ownTurn !== true || !turn.confirmation || !chat?.chat || chat.chat.id !== turn.confirmation.chatId) {
+  const own = turn.ownTurn === true && turn.confirmation && chat?.chat?.id === turn.confirmation.chatId
+    ? { api: chat.api, asked: turn.confirmation }
+    : undefined;
+  const from = phone ?? own;
+  if (!from) {
     return refuse("A call can only be asked for in Vishnu's own chat turn, not in a forwarded message, a Retry tap, a delegated task or background work.");
   }
-  if (!wasOnlyMatch(turn.confirmation, input.leadId)) {
+  const { api, asked } = from;
+  if (!wasOnlyMatch(asked, input.leadId)) {
     return refuse("In this turn no search has returned this lead as its only match. Search with find_crm_leads now, narrow enough to return just the lead he means; when his words fit more than one, ask him which.");
   }
   if (!mayCall(input.leadId)) {
@@ -276,7 +291,7 @@ export async function requestLeadCall(input: { leadId: string; again: boolean },
       return refuse("A call to this lead is being placed right now.");
     }
     if (leadCallUnsettled(earlier)) {
-      return askWhatHappened(earlier, chat.api, turn.confirmation.messageId);
+      return askWhatHappened(earlier, api, asked.messageId);
     }
     // The card shows him this earlier call, so his tap is on a repeat he can see.
     if (!input.again) {
@@ -304,15 +319,16 @@ export async function requestLeadCall(input: { leadId: string; again: boolean },
     company: lead.company,
     phone_ending: lead.phoneEnding,
     number_key: lead.numberKey,
-    chat_id: turn.confirmation.chatId,
-    message_id: turn.confirmation.messageId,
+    chat_id: asked.chatId,
+    message_id: asked.messageId,
     earlier_id: earlier?.id ?? null,
   }, new Date().toISOString());
   try {
-    const card = await chat.api.sendMessage(turn.confirmation.chatId, cardText(getLeadCall(id)!, earlier), {
+    const card = await api.sendMessage(asked.chatId, cardText(getLeadCall(id)!, earlier), {
       reply_markup: new InlineKeyboard().text("Call", `leadcall:call:${id}`).text("Cancel", `leadcall:cancel:${id}`),
     });
     setLeadCallCard(id, card.message_id);
+    phone?.onCard(id);
   } catch (error) {
     dropLeadCall(id, "card_not_shown", new Date().toISOString());
     console.error(`Lead call ${id}: card failed (${error instanceof Error ? error.name : "UnknownError"})`);
@@ -374,6 +390,12 @@ export async function handleLeadCallTap(ctx: Context): Promise<LeadCall | undefi
   if (!taken || !call) {
     return undefined;
   }
+  return carryOut(row, ctx.api);
+}
+
+/** An approved call, whichever way he approved it: one attempt, its outcome on record and on its card. */
+async function carryOut(row: LeadCall, api: Api): Promise<LeadCall | undefined> {
+  const { id } = row;
   try {
     await placeCall(row);
   } catch (error) {
@@ -382,13 +404,62 @@ export async function handleLeadCallTap(ctx: Context): Promise<LeadCall | undefi
     finishLeadCall(id, { status: getLeadCall(id)?.requested_at ? "unconfirmed" : "failed", reason: "internal_error" }, new Date().toISOString());
   }
   const ended = getLeadCall(id)!;
-  await showLeadCallOutcome(ctx.api, ended);
+  await showLeadCallOutcome(api, ended);
   if (leadCallUnsettled(ended)) {
     // Its own delivery time, not what is left of this tap's.
-    await postRecordedNotice(() => showCheckCard(ctx.api, ended)).catch((error: unknown) => logCheckCardFailure(id, error));
+    await postRecordedNotice(() => showCheckCard(api, ended)).catch((error: unknown) => logCheckCardFailure(id, error));
   }
   return getLeadCall(id);
 }
+
+export const leadTarget = (leadId: string): string => `lead:${leadId}`;
+
+/** A card that can still be approved, for reading out on a call: who it calls, and any earlier call it repeats. */
+export function leadCallForCall(id: number): { call: LeadCall; readback: string } | undefined {
+  expireLeadCallCards(new Date().toISOString());
+  const call = getLeadCall(id);
+  if (!call || call.status !== "awaiting_approval" || call.approved_at !== null || call.card_message_id === null) return undefined;
+  const earlier = earlierOf(call);
+  return {
+    call,
+    readback: `The automated voice agent will call ${who(call)}, on the number ending ${call.phone_ending.split("").join(" ")}.` +
+      (earlier ? ` This lead was already called at ${when(earlier.requested_at ?? earlier.created_at)}.` : ""),
+  };
+}
+
+/** Places the call he approved on the phone, through the same steps as a tap on its card. */
+export async function placeLeadCallApprovedOnCall(approvalId: number, id: number, api: Api): Promise<{ status: "done" | "failed" | "unconfirmed"; text: string }> {
+  const waiting = getLeadCall(id);
+  const about = waiting ? who(waiting) : "the lead";
+  allowSpokenApproval(getVoiceApproval(approvalId), { kind: "lead_call", target: leadTarget(waiting?.lead_id ?? "") });
+  const taken = voiceCallsOn() && waiting?.card_message_id != null &&
+    takeLeadCallTap(id, { chatId: waiting.chat_id, cardMessageId: waiting.card_message_id, call: true }, new Date().toISOString());
+  if (!taken) {
+    return { status: "failed", text: `${about} wasn't called: that request was already used, cancelled or out of date.` };
+  }
+  const row = getLeadCall(id)!;
+  await showOnCard(api, row.chat_id, row.card_message_id!, cardText(row, earlierOf(row), "Approved"));
+  console.log(`Lead call ${id}: approved on a call`);
+  const ended = await carryOut(row, api) ?? row;
+  if (ended.status === "initiated") {
+    return { status: "done", text: `The call to ${about} was started. Whether anyone answers isn't known yet.` };
+  }
+  return ended.status === "failed"
+    ? { status: "failed", text: `${about} wasn't called: ${CALL_NOT_STARTED[ended.reason ?? ""] ?? "something went wrong before the call was placed"}.` }
+    : { status: "unconfirmed", text: `The calling service gave no clear answer, so the call to ${about} may or may not have gone out. There's a card on Telegram asking whether it rang.` };
+}
+
+/** Why an approved call was not placed, as he can be told on the phone. */
+const CALL_NOT_STARTED: Readonly<Record<string, string>> = {
+  service_refused: "the calling service refused the request",
+  not_allowed: "this lead may not be called, or the calling service isn't set up",
+  lead_missing: "the CRM no longer has this lead",
+  lead_not_checked: "the CRM couldn't be read to check the lead",
+  lead_changed: "the lead's details in the CRM changed after I read them out",
+  duplicate: "another call to this lead stood in the way",
+  late: "too much time passed before it could be placed",
+  restarting: "I was restarting",
+};
 
 /** Everything after his approval: check, claim, one request, one outcome on record. */
 async function placeCall(call: LeadCall): Promise<void> {
