@@ -7,7 +7,7 @@ import {
   noteDeliberateForget,
   noteDeliberateMemoryWrite,
   notePresentedMemories,
-  onOwnMessage,
+  ownMessage,
   OWN_MESSAGE_ONLY,
   SENSITIVE_REFUSAL,
 } from "../memory.js";
@@ -53,7 +53,8 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 };
 
 export function handler(input: unknown, turn: ToolTurn): string {
-  if (!onOwnMessage(turn)) {
+  const message = ownMessage(turn);
+  if (!message) {
     return OWN_MESSAGE_ONLY;
   }
   const values = input as {
@@ -79,7 +80,7 @@ export function handler(input: unknown, turn: ToolTurn): string {
   }
   // Identity checks, by record ids and stored text only. The model chose this id; code
   // changes the memory only if the model was shown it in this turn and read it as it is.
-  if (!memoryPresentedThisTurn(turn.confirmation, values.id)) {
+  if (!memoryPresentedThisTurn(message, values.id)) {
     throw new Error(
       `Memory #${values.id} was not shown to you in this turn, so nothing was changed. That id may be wrong: do not retry it or open it just to get past this. Find the memory he means by meaning: call search_memory with a standalone description of the fact he wants changed (his words and the subject), choose the memory whose text is that fact, then call update_memory with the id and text shown there. If none matches, tell him you couldn't find it.`,
     );
@@ -150,9 +151,9 @@ export function handler(input: unknown, turn: ToolTurn): string {
   // His own change: an autosave of an earlier message never overwrites it.
   if (forget) noteDeliberateForget([updated.id]);
   else noteDeliberateMemoryWrite(updated.id);
-  notePresentedMemories(turn.confirmation, [updated.id]);
+  notePresentedMemories(message, [updated.id]);
   // Only a save from this same turn can be removed; any other id is left alone.
-  const removed = typeof replaces === "number" ? dropSavedThisTurn(turn.confirmation, replaces) : false;
+  const removed = typeof replaces === "number" ? dropSavedThisTurn(message, replaces) : false;
   const replacedNote = typeof replaces === "number"
     ? removed
       ? { removed_new_save: replaces }

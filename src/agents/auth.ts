@@ -41,6 +41,9 @@ const grants = new Map<string, AuthGrant>();
 const forwardedTools: ReadonlySet<string> = new Set(FORWARDED_TOOLS);
 /** Besides reading, all a phone call may run: each one only makes or edits something that waits for his approval. */
 const voiceCallTools: ReadonlySet<string> = new Set(["draft_mom", "draft_reply", "draft_new_email", "update_draft", "propose_calendar_event"]);
+/** And on a call Aadi answers directly (voice_llm.ts), where each thing he says is his own message:
+ *  his memories, and a Call card for a lead, which places nothing until he approves it. */
+const liveCallTools: ReadonlySet<string> = new Set([...voiceCallTools, "save_memory", "update_memory", "forget_memory", "request_lead_call"]);
 
 function sweep(now: number): void {
   for (const [ref, grant] of grants) {
@@ -122,11 +125,12 @@ export function authorize(
     if (grant?.voice?.readOnly && capability.effect !== "read") {
       return { ok: false, reason: "BotCompose sent neither a transcript nor an id with this request, so it could run twice. It can only look things up. He can ask for the rest on Telegram." };
     }
+    const live = grant?.voice?.live === true;
     const allowed = capability.effect === "read" ||
-      (capability.tool ? voiceCallTools.has(capability.tool) : capability.effect === "draft");
+      (capability.tool ? (live ? liveCallTools : voiceCallTools).has(capability.tool) : capability.effect === "draft");
     return allowed
       ? { ok: true }
-      : { ok: false, reason: "on a phone call you can only read, look things up, and prepare emails and event proposals. An action you have a propose_voice_action for goes through that; anything else he has to ask for or tap on Telegram." };
+      : { ok: false, reason: `on a phone call you can only read, look things up, ${live ? "keep his memories, put a lead's Call card on Telegram, " : ""}and prepare emails and event proposals. An action you have a propose_voice_action for goes through that; anything else he has to ask for or tap on Telegram.` };
   }
   if (source === "forwarded") {
     const allowed = capability.tool

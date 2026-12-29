@@ -1,6 +1,6 @@
 import type { LlmTool } from "../llm.js";
 import { isMemoryCategory } from "../memory_logic.js";
-import { onOwnMessage, OWN_MESSAGE_ONLY, saveMemoryFromTool } from "../memory.js";
+import { ownMessage, OWN_MESSAGE_ONLY, saveMemoryFromTool } from "../memory.js";
 import type { ToolTurn } from "./index.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
@@ -36,7 +36,8 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 };
 
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
-  if (!onOwnMessage(turn)) {
+  const message = ownMessage(turn);
+  if (!message) {
     return OWN_MESSAGE_ONLY;
   }
   const values = input as {
@@ -69,6 +70,6 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     category: values.category,
     tag: values.tag === "personal" ? "personal" : "work",
     eventDate,
-    confirmation: turn.confirmation,
+    confirmation: message,
   });
 }

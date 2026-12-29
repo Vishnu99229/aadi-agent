@@ -82,6 +82,41 @@ export type VoiceRowState =
 export function voiceIdentity(callUuid: string, request: string): string {
   return `voice|${callUuid}|${request}`;
 }
+const SPOKEN = "l:";
+/**
+ * The identity of one thing he said on a live call: all he has said on it so far, a digest for
+ * each time he spoke. Aadi's own replies are no part of it, since BotCompose adds or moves those
+ * later. It only ever adds to what he said, so this also tells which of two requests is older.
+ */
+export function spokenIdentity(callUuid: string, said: readonly string[]): string {
+  return voiceIdentity(callUuid, SPOKEN + said.map((text) => createHash("sha256").update(text).digest("hex").slice(0, 12)).join("."));
+}
+/** Every request taken in on that live call, in the order they came. An older one never joins them late. */
+function spokenOn(callUuid: string): string[] {
+  const start = voiceIdentity(callUuid, SPOKEN);
+  return (db.prepare("SELECT identity FROM telegram_inbox WHERE substr(identity, 1, ?) = ? ORDER BY seq").all(start.length, start) as Array<{ identity: string }>)
+    .map((row) => row.identity);
+}
+/** Whether a request taken in on a live call has been followed by a newer one, before a restart too. */
+export function spokenAgainSince(identity: string): boolean {
+  const taken = spokenOn(callOf(identity));
+  return taken.includes(identity) && taken.at(-1) !== identity;
+}
+/**
+ * Whether a request arriving now is older than one already taken in: a repeat of an earlier one,
+ * or one held up on its way, whose call had not got as far. Judged by what he had said, not by
+ * when it arrived. The last thing said may read differently there; anything before it may not, so
+ * that a history BotCompose has shortened isn't taken for an old one.
+ */
+export function olderThanTaken(identity: string): boolean {
+  if (spokenAgainSince(identity)) return true;
+  const saidIn = (id: string): string[] => id.slice(id.lastIndexOf(SPOKEN) + SPOKEN.length).split(".");
+  const said = saidIn(identity);
+  return spokenOn(callOf(identity)).some((other) => {
+    const later = saidIn(other);
+    return said.length < later.length && said.every((digest, index) => digest === later[index] || (index > 0 && index === said.length - 1));
+  });
+}
 /** Queues a request from a call beside his Telegram messages. The unique identity is what keeps a
  *  repeated delivery from running again, after a restart too. */
 export const persistVoiceRequest = db.transaction((identity: string, payload: unknown, chatId: number): VoiceRowState => {

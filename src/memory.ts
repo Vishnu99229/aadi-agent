@@ -44,6 +44,7 @@ import {
   TELEGRAM_MESSAGE_LIMIT,
 } from "./telegram_io.js";
 import { holdForVoiceNote, postCard, shortCardText, type VoiceCard } from "./voice_cards.js";
+import type { VoiceCallTurn } from "./voice_session.js";
 import {
   addDaysYmd,
   autoCaptureSkip,
@@ -78,12 +79,25 @@ export const SENSITIVE_REFUSAL =
 export const OWN_MESSAGE_ONLY =
   "Not changed: memories are saved, changed or forgotten only from Vishnu's own typed or voice message.";
 
-/** His own typed or voice message: the chat turn itself, or an agent he asked for working on
- *  it. The dispatcher sets both marks, never a caller. */
-export function onOwnMessage<T extends { confirmation?: unknown; ownTurn?: boolean; forOwner?: boolean }>(
-  turn: T,
-): turn is T & { confirmation: NonNullable<T["confirmation"]> } {
-  return (turn.ownTurn === true || turn.forOwner === true) && turn.confirmation !== undefined;
+type MessageRef = { chatId: number; messageId: number };
+
+/** What he said on a call Aadi answers directly (voice_llm.ts), where a Telegram message would
+ *  stand. None for a request that only came through BotCompose's own model. */
+export function spokenMessage(call: VoiceCallTurn): MessageRef | undefined {
+  return call.live && !call.readOnly ? { chatId: config.ownerTelegramId, messageId: call.updateId } : undefined;
+}
+
+/** The message a turn answers, which what it was shown and saved is kept under. */
+export function turnMessage(turn: { confirmation?: MessageRef; voice?: VoiceCallTurn } | undefined): MessageRef | undefined {
+  return turn?.voice ? spokenMessage(turn.voice) : turn?.confirmation;
+}
+
+/** His own typed, voice or phone message: the turn itself, or an agent he asked for working on
+ *  it. The dispatcher sets all three marks, never a caller. */
+export function ownMessage(
+  turn: { confirmation?: MessageRef; voice?: VoiceCallTurn; ownTurn?: boolean; forOwner?: boolean },
+): MessageRef | undefined {
+  return turn.voice || turn.ownTurn === true || turn.forOwner === true ? turnMessage(turn) : undefined;
 }
 
 let telegram: Api | undefined;
