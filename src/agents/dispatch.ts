@@ -261,7 +261,7 @@ function writesOnRecord(workflowId: string): JobWrites {
 
 /** The message a run works for, when it is his own. */
 function messageKey(grant: AuthGrant | undefined): string | undefined {
-  if (grant?.source === "voice_call" && grant.voice) return `message:${grant.voice.identity}`;
+  if (grant?.source === "voice_call" && grant.voice) return `message:voice:${-grant.voice.updateId}`;
   const from = grant?.source === "owner_chat" ? grant.confirmation : undefined;
   return from ? `message:${from.chatId}:${from.messageId}` : undefined;
 }

@@ -230,7 +230,7 @@ function mayRunAgain(earlier: TaskRecord): boolean {
 
 /** The message, or the request on a phone call, that a turn answers. */
 function askedIn(turn: ToolTurn): string | undefined {
-  return turn.voice ? turn.voice.identity : turn.confirmation && `${turn.confirmation.chatId}:${turn.confirmation.messageId}`;
+  return turn.voice ? `voice:${-turn.voice.updateId}` : turn.confirmation && `${turn.confirmation.chatId}:${turn.confirmation.messageId}`;
 }
 
 /** The same goal for the same agent, under the same rules, from the same message of his runs once

@@ -20,7 +20,7 @@ import { SpokenApprovalError } from "./security/send_approval.js";
 import { recentSendLine } from "./security/send_decision.js";
 import { callRef } from "./telegram_inbox.js";
 import { leadCallForCall, leadTarget, placeLeadCallApprovedOnCall, requestLeadCall } from "./voice_calls.js";
-import { callerTurnCount, spokeAfterReadback, takenInHere, type VoiceCallTurn } from "./voice_session.js";
+import { answeredReadback, callerTurnCount, takenInHere, type VoiceCallTurn } from "./voice_session.js";
 
 /**
  * His approval, given in words on a phone call, for one exact action.
@@ -31,15 +31,15 @@ import { callerTurnCount, spokeAfterReadback, takenInHere, type VoiceCallTurn } 
  *   confirm_voice_action  carries out the stored action, never what the model describes.
  *
  * Whether what he said means yes is Aadi's to judge, as it is on Telegram. What that yes may set
- * off is not: code checks that the platform's transcript has him speaking after the assistant
- * did, that this very offer was delivered on this call before he spoke, and that nothing it
- * covers has changed. The stored row is then claimed before anything runs, so a repeated
+ * off is not: code checks that the platform's transcript has the assistant saying all of the
+ * readback and him speaking after it, that this very offer was delivered on this call before he
+ * spoke, and that nothing it covers has changed. The stored row is then claimed before anything runs, so a repeated
  * delivery, a second yes, another call or a restart can't carry it out again.
  */
 
 /** Off until he has confirmed both what BotCompose sends and who can call, and without a transcript of this call. */
 export function canApproveOnCall(call: VoiceCallTurn): boolean {
-  return config.voiceCallerRestrictionConfirmed && config.voiceTranscriptConfirmed && call.transcript !== undefined;
+  return config.voiceCallerRestrictionConfirmed && config.voiceTranscriptConfirmed && call.transcript !== undefined && !call.readOnly;
 }
 
 interface Offer {
@@ -50,6 +50,17 @@ interface Offer {
   readback: string;
 }
 type Planned = { ok: true; offer: Offer } | { ok: false; text: string };
+
+/** What every readback ends with. He may well answer before it is finished, so it is no part of
+ *  what the transcript has to show was read out. */
+const QUESTION: Record<VoiceApprovalKind, string> = {
+  send_email: "Should I send it?",
+  create_event: "Should I create it?",
+  move_event: "Should I move it?",
+  delete_event: "Should I delete it?",
+  lead_call: "Should I place the call?",
+};
+const actionRead = (offer: VoiceApproval): string => offer.readback.slice(0, -QUESTION[offer.kind].length);
 
 const no = (text: string): Planned => ({ ok: false, text });
 const digest = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -90,7 +101,7 @@ async function planEmail(draftId: string): Promise<Planned> {
         draft.body ? sentence(`It says: ${flat(draft.body)}`) : "It has no text.",
         draft.attachments.length > 0 ? sentence(`Attached: ${listed(draft.attachments)}`) : "",
         draft.recentSends.length > 0 ? recentSendLine(draft.recentSends).replace(" Send another?", "") : "",
-        "Should I send it?",
+        QUESTION.send_email,
       ].filter(Boolean).join(" "),
     },
   };
@@ -112,7 +123,7 @@ async function planCreate(actionId: number): Promise<Planned> {
         sentence(`This creates ${flat(event.title)} in your ${event.action.google_account} calendar, from ${spokenTime(event.startIso)} to ${spokenTime(event.endIso)}`),
         event.attendees.length > 0 ? `${listed(event.attendees)} will be invited.` : "Nobody else is invited.",
         event.description ? sentence(`The description says: ${flat(event.description)}`) : "",
-        "Should I create it?",
+        QUESTION.create_event,
       ].filter(Boolean).join(" "),
     },
   };
@@ -146,7 +157,7 @@ async function planMove(input: { event_title?: unknown; date?: unknown; new_star
       readback: [
         `This moves ${eventLine(move.event)}. The new time is from ${spokenTime(move.startIso)} to ${spokenTime(move.endIso)}.`,
         ...eventEffects(move.event),
-        "Should I move it?",
+        QUESTION.move_event,
       ].join(" "),
     },
   };
@@ -162,7 +173,7 @@ async function planDelete(input: { event_title?: unknown; date?: unknown }): Pro
       target: calendarTarget(plan.event),
       details: plan.event satisfies EventOnCall,
       fingerprint: digest(plan.event),
-      readback: [`This deletes ${eventLine(plan.event)}.`, ...eventEffects(plan.event), "Should I delete it?"].join(" "),
+      readback: [`This deletes ${eventLine(plan.event)}.`, ...eventEffects(plan.event), QUESTION.delete_event].join(" "),
     },
   };
 }
@@ -177,7 +188,7 @@ function leadOffer(id: number): Planned {
       target: leadTarget(waiting.call.lead_id),
       details: { leadCallId: id } satisfies LeadDetails,
       fingerprint: digest([id, waiting.readback]),
-      readback: `${flat(waiting.readback)} Should I place the call?`,
+      readback: `${flat(waiting.readback)} ${QUESTION.lead_call}`,
     },
   };
 }
@@ -329,8 +340,9 @@ async function confirm(id: number, turn: Parameters<MetaTool["handler"]>[1], api
   if (offer.status !== "offered") return refused(`That offer can't be used: ${offerState(offer)}`);
   // A request left over from before a restart is not a yes he is giving now.
   if (!takenInHere(call.identity)) return refused("This request came in before a restart. Read the action out again.");
-  if (offer.offered_at === null || call.receivedAt <= offer.offered_at || !spokeAfterReadback(call.transcript, offer.caller_turns)) {
-    return refused("The call's transcript doesn't show him answering after it was read out. Read it out again.");
+  if (offer.offered_at === null || call.receivedAt <= offer.offered_at || !answeredReadback(call.transcript, offer.caller_turns, actionRead(offer))) {
+    console.log(`Voice approval ${offer.id}: refused, the transcript doesn't show the whole readback and then an answer`);
+    return refused("The call's transcript doesn't show all of it being read out and him answering after that: it may have been shortened, reworded or cut off. Propose it again so that he hears it. If that has already been tried on this call, tell him he can approve it or ask for it on Telegram.");
   }
   if (await fingerprintNow(offer) !== offer.fingerprint) {
     closeVoiceApproval(offer.id, "changed after it was read out");
@@ -389,6 +401,9 @@ function offerState(offer: VoiceApproval): string {
 
 /** The state of approvals on this call, from their records, for Aadi's context. */
 export function voiceApprovalContext(call: VoiceCallTurn): string {
+  if (call.readOnly) {
+    return "This request can only look things up: BotCompose sent neither a transcript nor an id with it, so a repeat of it couldn't be told apart. Nothing can be prepared, changed or approved here. If he wants that, say he can ask for it on Telegram.";
+  }
   if (!canApproveOnCall(call)) {
     return "Approvals on this call: not available. You can look things up and prepare emails and event proposals; they wait on their cards in Telegram, where he approves them. Don't ask him to approve anything on this call, and don't say that you did it.";
   }

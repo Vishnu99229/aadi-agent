@@ -95,6 +95,11 @@ export const persistVoiceRequest = db.transaction((identity: string, payload: un
     .run(updateId, identity, JSON.stringify({ update_id: updateId, voice: payload }), Date.now(), chatId);
   return { kind: "accepted", updateId };
 });
+/** For a request known only by its words (VoiceRequest.readOnly), once it is over and he has heard
+ *  back about it: the same words after that are a new request, not a repeated delivery. */
+export function releaseVoiceIdentity(identity: string): void {
+  db.prepare("UPDATE telegram_inbox SET identity = identity || '|' || seq WHERE identity = ?").run(identity);
+}
 /** The answer he was given on the call, kept so that a repeated delivery gets the same one. */
 export function recordPhoneAnswer(text: string): void {
   const seq = active.getStore();

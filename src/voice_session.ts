@@ -15,6 +15,9 @@ export interface VoiceRequest {
   request: string;
   /** The platform's own transcript of the call so far. Undefined when it sent none that can be read. */
   transcript?: CallTurn[];
+  /** Neither his own words nor an id of the tool call came with it, so a repeated delivery can't be
+   *  told from a second request. It may only read: running it twice then changes nothing. */
+  readOnly?: true;
 }
 
 /** The request a turn answers. Set by code only, and only while that request is being answered. */
@@ -99,19 +102,39 @@ export function callerTurnCount(turns: readonly CallTurn[]): number {
 }
 
 /**
- * Whether the transcript shows him speaking after the assistant did, both later than the point
- * the call had reached when an action was worked out: the least there must be for an approval.
+ * Text as it is compared with a transcript. Only what can't change its meaning is evened out:
+ * spacing, the case of words, curly quotes and dashes, and punctuation that ends a word. Whatever
+ * stands inside a word or before it stays (a.b@x.com, 1,500.50, -5, $20, 12/01), and so does
+ * the case of anything with a digit in it.
  */
-export function spokeAfterReadback(turns: readonly CallTurn[], callerTurnsBefore: number): boolean {
+function comparable(text: string): string {
+  return text.normalize("NFC")
+    .replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"').replace(/[\u2010-\u2015\u2212]/g, "-")
+    .split(/\s+/)
+    .map((word) => word.replace(/[.,!?;:\u2026]+$/, ""))
+    .map((word) => (/\p{N}/u.test(word) ? word : word.toLowerCase()))
+    .filter(Boolean)
+    .join(" ");
+}
+
+/**
+ * Whether the transcript shows the assistant saying all of `readback`, later than the point the
+ * call had reached when the action was worked out, and him speaking after that: the least there
+ * must be for an approval. It may have come in several turns, with other words before or after it.
+ */
+export function answeredReadback(turns: readonly CallTurn[], callerTurnsBefore: number, readback: string): boolean {
+  const wanted = comparable(readback);
+  if (!wanted) return false;
   let callers = 0;
-  let assistantSpoke = false;
+  let said = "";
   for (const turn of turns) {
-    if (turn.by === "caller") {
-      if (assistantSpoke) return true;
-      callers += 1;
-    } else if (callers >= callerTurnsBefore) {
-      assistantSpoke = true;
+    if (turn.by === "assistant") {
+      if (callers >= callerTurnsBefore) said += ` ${turn.text}`;
+      continue;
     }
+    // Whole words only: "15" is not read out by "150".
+    if (said && ` ${comparable(said)} `.includes(` ${wanted} `)) return true;
+    callers += 1;
   }
   return false;
 }

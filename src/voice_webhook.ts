@@ -3,9 +3,9 @@ import type { Server } from "node:http";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { config } from "./config.js";
 import { isShuttingDown } from "./lifecycle.js";
-import { callRef, persistVoiceRequest, voiceIdentity } from "./telegram_inbox.js";
+import { callRef, persistVoiceRequest, releaseVoiceIdentity, voiceIdentity } from "./telegram_inbox.js";
 import {
-  callerTurnCount, expectRequest, finishRequest, promiseTelegram, stopWaiting, waitFor, type CallTurn, type VoiceRequest, type WaitingCaller,
+  callerTurnCount, callerWords, expectRequest, finishRequest, promiseTelegram, stopWaiting, waitFor, type CallTurn, type VoiceRequest, type WaitingCaller,
 } from "./voice_session.js";
 
 /**
@@ -125,13 +125,15 @@ async function answer(req: Request, res: Response, notify: () => void): Promise<
       return;
     }
     if (row.state === "queued") return instead(SAY.late, "repeated delivery of one queued before a restart");
+    // He is told how that one ended. Asked in the same words after this, it is a new request.
+    if (request.readOnly) releaseVoiceIdentity(identity);
     return row.state === "completed"
       ? instead(SAY.sent, "repeated delivery, answered on Telegram")
       : instead(SAY.interrupted, "repeated delivery of one that did not finish");
   }
   expectRequest(identity);
   waitFor(identity, caller);
-  console.log(`Voice webhook: call=${ref} queued request=${-row.updateId}`);
+  console.log(`Voice webhook: call=${ref} queued request=${-row.updateId} read_only=${request.readOnly === true}`);
   try {
     notify();
   } catch (error) {
@@ -159,16 +161,18 @@ function parseRequest(body: unknown): { identity: string; request: VoiceRequest 
   if (!request) return undefined;
   const transcript = readTranscript(body.transcript);
   const toolCallId = typeof body.tool_call_id === "string" && body.tool_call_id.trim() ? body.tool_call_id.trim() : undefined;
-  // Which spoken request this is, the same however often it is delivered. By BotCompose's own id for
-  // the tool call if it sends one; else by how far the call had got; else by the words alone, where
-  // asking the same thing twice on one call can't be told from a repeated delivery.
-  const words = createHash("sha256").update(request).digest("hex").slice(0, 24);
-  const which = toolCallId
-    ? `id:${createHash("sha256").update(toolCallId).digest("hex").slice(0, 24)}`
-    : transcript ? `t${callerTurnCount(transcript)}:${words}` : `r:${words}`;
+  // Which spoken request this is, the same however often it is delivered. By his own words and how
+  // often he had spoken, when the transcript has them: one thing he says runs once, also when
+  // BotCompose's model words it again or splits it into several tool calls, since Aadi is given all
+  // of what he said. Else by the id of the tool call. Else by the words of the request, which hold
+  // only until he has had an answer (releaseVoiceIdentity).
+  const said = transcript ? callerWords(transcript) : "";
+  const digest = (value: string): string => createHash("sha256").update(value).digest("hex").slice(0, 24);
+  const which = said ? `t${callerTurnCount(transcript!)}:${digest(said)}` : toolCallId ? `id:${digest(toolCallId)}` : `r:${digest(request)}`;
+  const readOnly = !said && !toolCallId;
   return {
     identity: voiceIdentity(callUuid, which),
-    request: { callUuid, request, ...(transcript ? { transcript } : {}) },
+    request: { callUuid, request, ...(transcript ? { transcript } : {}), ...(readOnly ? { readOnly } : {}) },
   };
 }
 

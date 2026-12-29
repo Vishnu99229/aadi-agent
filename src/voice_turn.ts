@@ -12,7 +12,7 @@ import { keyboardFrom } from "./owner_panels.js";
 import { normalizeSpans, wholeSpan } from "./provenance.js";
 import { isRawPayload } from "./raw_text_guard.js";
 import { present } from "./receipt_delivery.js";
-import { callRef, queueReply, recordPhoneAnswer, type InboxRow } from "./telegram_inbox.js";
+import { callRef, queueReply, recordPhoneAnswer, releaseVoiceIdentity, type InboxRow } from "./telegram_inbox.js";
 import { splitForTelegram } from "./telegram_io.js";
 import { postRecordedNotice } from "./telegram_notice.js";
 import { showTurnProgress } from "./turn_progress.js";
@@ -150,6 +150,7 @@ async function answerRequest(api: Api, row: InboxRow): Promise<void> {
     endProgress();
     // A delivery that joined while the answer was being said gets the same one.
     if (answered !== undefined) void answerOnCall(call.identity, answered);
+    if (call.readOnly && (answered !== undefined || telegramPromised(call.identity))) releaseVoiceIdentity(call.identity);
     finishRequest(call.identity);
   }
 }

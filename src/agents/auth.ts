@@ -119,6 +119,9 @@ export function authorize(
     return { ok: true };
   }
   if (source === "voice_call") {
+    if (grant?.voice?.readOnly && capability.effect !== "read") {
+      return { ok: false, reason: "BotCompose sent neither a transcript nor an id with this request, so it could run twice. It can only look things up. He can ask for the rest on Telegram." };
+    }
     const allowed = capability.effect === "read" ||
       (capability.tool ? voiceCallTools.has(capability.tool) : capability.effect === "draft");
     return allowed
