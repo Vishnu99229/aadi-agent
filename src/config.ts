@@ -528,6 +528,18 @@ function readVoiceNumber(name: string, fallback: number, min: number, max: numbe
   return fallback;
 }
 
+const VOICE_TEST_MAX_MS = 24 * 60 * 60_000;
+
+/** When the test of approvals on a call ends. Anything unreadable, or more than a day away, is no test at all. */
+function readVoiceTestEnd(name: string): number | undefined {
+  const raw = process.env[name]?.trim();
+  if (!raw) return undefined;
+  const until = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/.test(raw) ? Date.parse(raw) : Number.NaN;
+  if (Number.isFinite(until) && until - Date.now() <= VOICE_TEST_MAX_MS) return until;
+  console.error(`${name} must be a date and time with its offset, at most 24 hours away; ignoring it.`);
+  return undefined;
+}
+
 export interface A2aServerClient {
   /** Who is calling, for the log and for scoping its tasks. */
   id: string;
@@ -672,9 +684,13 @@ export const config = {
   /** Set only once BotCompose is confirmed to answer calls from his number alone. Until then no
    *  request is run: nothing private is said and nothing is done. */
   voiceCallerRestrictionConfirmed: parseBool(process.env.VOICE_CALLER_RESTRICTION_CONFIRMED, false),
-  /** Set only once BotCompose is confirmed to send its own transcript with each tool call. Until
-   *  then nothing can be approved by voice. */
+  /** Set only once BotCompose's own history of a call is confirmed to show what was actually
+   *  played to him, cut where he interrupted. Until then nothing can be approved by voice,
+   *  except in the test below. */
   voiceTranscriptConfirmed: parseBool(process.env.VOICE_TRANSCRIPT_CONFIRMED, false),
+  /** Until then (epoch ms), a few harmless actions can be approved on a call without that
+   *  confirmation (voice_test_mode.ts). Undefined: no test. */
+  voiceApprovalTestUntil: readVoiceTestEnd("VOICE_APPROVAL_TEST_UNTIL"),
   backupPassword: process.env.BACKUP_PASSWORD?.trim() ?? "",
   googleVisionApiKey: process.env.GOOGLE_VISION_API_KEY?.trim() ?? "",
   cursorApiKey: process.env.CURSOR_API_KEY?.trim() ?? "",

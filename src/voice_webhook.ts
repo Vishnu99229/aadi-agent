@@ -4,8 +4,9 @@ import express, { type NextFunction, type Request, type Response } from "express
 import { config } from "./config.js";
 import { isShuttingDown } from "./lifecycle.js";
 import { callRef, persistVoiceRequest, releaseVoiceIdentity, voiceIdentity } from "./telegram_inbox.js";
+import { answerCompletion, LLM_PATH } from "./voice_llm.js";
 import {
-  callerTurnCount, callerWords, expectRequest, finishRequest, promiseTelegram, stopWaiting, waitFor, type CallTurn, type VoiceRequest, type WaitingCaller,
+  callerTurnCount, callerWords, expectRequest, finishRequest, promiseTelegram, SAY, stopWaiting, waitFor, type CallTurn, type VoiceRequest, type WaitingCaller,
 } from "./voice_session.js";
 
 /**
@@ -17,22 +18,14 @@ import {
  * work at once, and voice_turn.ts answers it. A delivery that comes again joins the first one.
  * Until he has confirmed that only his number can reach the bot, nothing is queued at all: the
  * request's shape is logged and the caller hears a fixed sentence.
+ *
+ * The same server also answers a call directly, as the model BotCompose uses for it (voice_llm.ts).
  */
 const PATH = "/voice/ask";
 const TOOL = "ask_aadi";
 const MIN_TOKEN = 24;
 /** Room for the transcript of a long call. */
 const BODY_LIMIT = "1mb";
-
-const SAY = {
-  locked: "I can't help over the phone yet. Please use Telegram.",
-  unclear: "Sorry, I didn't get that. Could you say it again?",
-  late: "This is taking a little longer. I'll send the answer to you on Telegram.",
-  busy: "I have too much waiting right now. Please try again in a few minutes.",
-  restarting: "I'm restarting. Please ask me again in a minute.",
-  sent: "I sent the answer to that on Telegram.",
-  interrupted: "I was interrupted while working on that. Please check Telegram before asking again.",
-} as const;
 
 export function startVoiceWebhook(notify: () => void): Server | undefined {
   if (!config.voiceAskToken || config.voiceAskToken.length < MIN_TOKEN) {
@@ -53,6 +46,13 @@ export function startVoiceWebhook(notify: () => void): Server | undefined {
       if (!res.headersSent) res.status(500).json({ answer: SAY.interrupted });
     });
   });
+  app.post(LLM_PATH, express.json({ limit: BODY_LIMIT }), (req: Request, res: Response) => {
+    void answerCompletion(req, res, notify).catch((error: unknown) => {
+      console.error(`Voice call: failed (${error instanceof Error ? error.name : "UnknownError"})`);
+      if (!res.headersSent) res.status(500).json({ error: { message: "internal error" } });
+      else res.end();
+    });
+  });
   app.use((_req: Request, res: Response) => { res.status(404).json({ error: "not found" }); });
   // Never the parser's own message: it can quote the body.
   app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
@@ -62,7 +62,7 @@ export function startVoiceWebhook(notify: () => void): Server | undefined {
   });
   const server = app.listen(config.voiceAskPort, "127.0.0.1", (error?: Error) => {
     if (error) return;
-    console.log(`Voice webhook: listening on 127.0.0.1:${config.voiceAskPort}; caller_restriction_confirmed=${config.voiceCallerRestrictionConfirmed} transcript_confirmed=${config.voiceTranscriptConfirmed} window_ms=${config.voiceAskWindowMs}`);
+    console.log(`Voice webhook: listening on 127.0.0.1:${config.voiceAskPort}; caller_restriction_confirmed=${config.voiceCallerRestrictionConfirmed} transcript_confirmed=${config.voiceTranscriptConfirmed} window_ms=${config.voiceAskWindowMs}${config.voiceApprovalTestUntil ? ` approval_test_until=${new Date(config.voiceApprovalTestUntil).toISOString()}` : ""}`);
   });
   // A port in use must never take Telegram down with it.
   server.on("error", (error: NodeJS.ErrnoException) => console.error(`Voice webhook: server error (${error.code ?? error.name})`));

@@ -19,6 +19,7 @@ import {
   setLeadCallCheckCard,
   takeLeadCallReport,
   takeLeadCallTap,
+  unsettledLeadCall,
   type LeadCall,
   type LeadCallReport,
 } from "./db.js";
@@ -27,7 +28,10 @@ import { allowSpokenApproval } from "./security/send_approval.js";
 import { ownerChat } from "./owner_chat.js";
 import { toolOutcome } from "./receipt.js";
 import { postRecordedNotice, postScheduledNotice } from "./telegram_notice.js";
+import { deliveryApi } from "./telegram_transport.js";
 import type { ToolTurn } from "./tools/index.js";
+import { turnStopped } from "./turn_stop.js";
+import { testOver } from "./voice_test_mode.js";
 
 /**
  * Outbound calls to CRM leads through the calling service (BotCompose). A tool can only post
@@ -207,7 +211,8 @@ async function askWhatHappened(call: LeadCall, api: Api, messageId: number): Pro
   }
   const shown = now.check_card_message_id;
   try {
-    if (shown === null || messageId - shown > NEAR_MESSAGES || !(await refreshCheckCard(api, now, shown, crmLine))) {
+    // A request on a call has no place in the chat (its id is negative), so its card goes to the end.
+    if (shown === null || messageId < 0 || messageId - shown > NEAR_MESSAGES || !(await refreshCheckCard(api, now, shown, crmLine))) {
       const card = await postScheduledNotice(`lead-call-check:${call.id}:${messageId}`, () =>
         api.sendMessage(call.chat_id, checkCardText(call, crmLine), { reply_markup: checkCardKeyboard(call) }));
       if (!card) {
@@ -270,7 +275,12 @@ export async function requestLeadCall(input: { leadId: string; again: boolean },
   const own = turn.ownTurn === true && turn.confirmation && chat?.chat?.id === turn.confirmation.chatId
     ? { api: chat.api, asked: turn.confirmation }
     : undefined;
-  const from = phone ?? own;
+  // Asked for on a call: the card goes to the same chat, and nothing but his tap on it, or his
+  // approval through voice_approvals.ts, places the call.
+  const called = turn.voice?.live && !turn.delegated
+    ? { api: deliveryApi(config.telegramBotToken), asked: { chatId: config.ownerTelegramId, messageId: turn.voice.updateId } }
+    : undefined;
+  const from = phone ?? own ?? called;
   if (!from) {
     return refuse("A call can only be asked for in Vishnu's own chat turn, not in a forwarded message, a Retry tap, a delegated task or background work.");
   }
@@ -285,6 +295,11 @@ export async function requestLeadCall(input: { leadId: string; again: boolean },
     return refuse("The calling service is not set up.");
   }
 
+  // On a call no attempt to any lead may be left open: he can't look at its card while he talks.
+  const open = turn.voice ? unsettledLeadCall() : undefined;
+  if (open && open.lead_id !== input.leadId) {
+    return askWhatHappened(open, api, asked.messageId);
+  }
   const earlier = leadCallInTheWay(input.leadId, new Date().toISOString());
   if (earlier) {
     if (earlier.status === "requested" || earlier.status === "awaiting_approval") {
@@ -394,10 +409,10 @@ export async function handleLeadCallTap(ctx: Context): Promise<LeadCall | undefi
 }
 
 /** An approved call, whichever way he approved it: one attempt, its outcome on record and on its card. */
-async function carryOut(row: LeadCall, api: Api): Promise<LeadCall | undefined> {
+async function carryOut(row: LeadCall, api: Api, refusal?: () => string | undefined): Promise<LeadCall | undefined> {
   const { id } = row;
   try {
-    await placeCall(row);
+    await placeCall(row, refusal);
   } catch (error) {
     // Not reached by a service or CRM failure. Once claimed, the request may have gone out.
     console.error(`Lead call ${id}: stopped by an error (${error instanceof Error ? error.name : "UnknownError"})`);
@@ -440,7 +455,10 @@ export async function placeLeadCallApprovedOnCall(approvalId: number, id: number
   const row = getLeadCall(id)!;
   await showOnCard(api, row.chat_id, row.card_message_id!, cardText(row, earlierOf(row), "Approved"));
   console.log(`Lead call ${id}: approved on a call`);
-  const ended = await carryOut(row, api) ?? row;
+  const ended = await carryOut(row, api, () => {
+    if (testOver(approvalId)) return "test_over";
+    return unsettledLeadCall() ? "earlier_unsettled" : undefined;
+  }) ?? row;
   if (ended.status === "initiated") {
     return { status: "done", text: `The call to ${about} was started. Whether anyone answers isn't known yet.` };
   }
@@ -459,10 +477,14 @@ const CALL_NOT_STARTED: Readonly<Record<string, string>> = {
   duplicate: "another call to this lead stood in the way",
   late: "too much time passed before it could be placed",
   restarting: "I was restarting",
+  stopped: "it was stopped before it was placed",
+  test_over: "the test of approvals on calls has ended",
+  earlier_unsettled: "whether an earlier call rang is still open, and the card on Telegram that asks about it comes first",
 };
 
-/** Everything after his approval: check, claim, one request, one outcome on record. */
-async function placeCall(call: LeadCall): Promise<void> {
+/** Everything after his approval: check, claim, one request, one outcome on record. An approval on
+ *  a call has a last check of its own (`refusal`), which gives the reason to record. */
+async function placeCall(call: LeadCall, refusal?: () => string | undefined): Promise<void> {
   const finish = (status: "initiated" | "failed" | "unconfirmed", reason: string, httpStatus?: number): void => {
     finishLeadCall(call.id, { status, reason, httpStatus }, new Date().toISOString());
     console.log(`Lead call ${call.id}: status -> ${status} reason=${reason}${httpStatus ? ` http=${httpStatus}` : ""}`);
@@ -481,6 +503,10 @@ async function placeCall(call: LeadCall): Promise<void> {
   try {
     await trackExternalWrite({ kind: "voice call", target: `lead call ${call.id}` }, async () => {
       // The claim comes after every check and right before the request, with nothing awaited between.
+      const refused = refusal?.();
+      if (refused) {
+        return finish("failed", refused);
+      }
       const claim = claimLeadCall(call.id, new Date().toISOString());
       if (claim !== "claimed") {
         return finish("failed", claim);
@@ -493,7 +519,7 @@ async function placeCall(call: LeadCall): Promise<void> {
     if (!(error instanceof ExternalWritesClosedError)) {
       throw error;
     }
-    finish("failed", "restarting");
+    finish("failed", turnStopped() ? "stopped" : "restarting");
   }
 }
 
@@ -557,6 +583,9 @@ const NOT_STARTED: Readonly<Record<string, string>> = {
   duplicate: "another attempt to call this lead stood in the way",
   late: "too much time passed between his tap and the call",
   restarting: "Aadi was restarting",
+  stopped: "it was stopped before the request was sent",
+  test_over: "the test of approvals on phone calls had ended",
+  earlier_unsettled: "whether an earlier attempt rang was still open",
 };
 
 /** One attempt as the records have it. */

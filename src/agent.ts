@@ -3,7 +3,7 @@ import { config } from "./config.js";
 import type { CompleteResult, LlmMessage, LlmTool, ModelRoute, ToolCall } from "./llm.js";
 import { fixedTokens, historyRoom, READ_RESULT, roughTokens } from "./context_window.js";
 import { limitsFor } from "./models/limits.js";
-import { GMAIL_QUOTA_REACHED, outsideStop, TurnStopped, turnStopped, watchingMail } from "./turn_stop.js";
+import { currentTurnControl, GMAIL_QUOTA_REACHED, outsideStop, TurnStopped, turnStopped, watchingMail } from "./turn_stop.js";
 import { earlierCalls, NO_EARLIER_CALLS, recordableArguments, type EarlierCalls } from "./tool_history.js";
 import { resolveAgentModel, resolveJobModel, type ReasoningTier, type ResolvedAgentModel } from "./models/agent_models.js";
 import type { LocalAgentModel } from "./models/local_agent_models.js";
@@ -30,7 +30,7 @@ import {
 } from "./db.js";
 import { complete, MAX_TOKENS, promptTokens } from "./llm.js";
 import { costLabel, modelHasPrice, type UsageTask } from "./usage.js";
-import { memoryContextBlock } from "./memory.js";
+import { memoryContextBlock, spokenMessage } from "./memory.js";
 import { recentUploadLine } from "./recent_upload.js";
 import {
   TOOL_ORDER,
@@ -522,7 +522,7 @@ export interface RunAgentOptions {
   /** Telegram context so react_to_message can call ctx.react. */
   ctx?: { react: (emoji: string) => Promise<unknown> };
   /** Parallel 👀 / 👍 on Vishnu's message when this turn uses tools. */
-  reactions?: ReactionSession;
+  reactions?: Pick<ReactionSession, "noteWorking" | "finish">;
   /** A voice note from Vishnu: answer as speech, or in full writing when he asked. */
   voiceAnswer?: "voice" | "spoken" | "written" | "phone";
   /** Set only for a request from a phone call of his (voice_turn.ts), never with sendConfirmation. */
@@ -974,7 +974,7 @@ async function runAgentLoop(
   const memoriesPending = shared ? Promise.resolve(shared.memories) : memoryContextBlock(
     userText,
     getActiveRecentMessages(6).filter((message) => !message.tool_name),
-    options.sendConfirmation,
+    options.sendConfirmation ?? (options.voiceCall ? spokenMessage(options.voiceCall) : undefined),
   ).catch((error: unknown) => {
     console.error(`memory-retrieval: failed (${error instanceof Error ? error.name : "UnknownError"}).`);
     return MEMORY_SEARCH_FAILED;
@@ -1390,6 +1390,8 @@ async function runAgentLoop(
     } catch (error) {
       if (local || executionBudget()?.controller.signal.aborted) throw error;
       const stopped = error instanceof TurnStopped;
+      // His next words on the call get the answer. No closing reply is written for these.
+      if (stopped && !options.delegation && currentTurnControl()?.superseded) throw error;
       if (stopped && !options.delegation) {
         console.log(`agent loop: stopped by his tap at iteration ${iteration}`);
         if (unfinished) unfinished = `${unfinished.trimEnd()}\n\n`;

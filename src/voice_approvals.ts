@@ -19,8 +19,10 @@ import {
 import { SpokenApprovalError } from "./security/send_approval.js";
 import { recentSendLine } from "./security/send_decision.js";
 import { callRef } from "./telegram_inbox.js";
+import { asOneChange, TurnStopped, turnStopped } from "./turn_stop.js";
 import { leadCallForCall, leadTarget, placeLeadCallApprovedOnCall, requestLeadCall } from "./voice_calls.js";
 import { answeredReadback, callerTurnCount, takenInHere, type VoiceCallTurn } from "./voice_session.js";
+import { onlyHimself, TEST_MARK, testOver, voiceTestOpen } from "./voice_test_mode.js";
 
 /**
  * His approval, given in words on a phone call, for one exact action.
@@ -37,9 +39,15 @@ import { answeredReadback, callerTurnCount, takenInHere, type VoiceCallTurn } fr
  * delivery, a second yes, another call or a restart can't carry it out again.
  */
 
-/** Off until he has confirmed both what BotCompose sends and who can call, and without a transcript of this call. */
-export function canApproveOnCall(call: VoiceCallTurn): boolean {
-  return config.voiceCallerRestrictionConfirmed && config.voiceTranscriptConfirmed && call.transcript !== undefined && !call.readOnly;
+/**
+ * Off until he has confirmed both what BotCompose sends and who can call, and without a transcript
+ * of this call. "test": the call's history isn't confirmed to show what he heard, so only what
+ * voice_test_mode.ts lets through can be approved, for as long as the test runs.
+ */
+function approvalMode(call: VoiceCallTurn): "confirmed" | "test" | undefined {
+  if (!config.voiceCallerRestrictionConfirmed || call.transcript === undefined || call.readOnly) return undefined;
+  if (config.voiceTranscriptConfirmed) return "confirmed";
+  return call.live && voiceTestOpen() ? "test" : undefined;
 }
 
 interface Offer {
@@ -48,6 +56,8 @@ interface Offer {
   details: unknown;
   fingerprint: string;
   readback: string;
+  /** Everyone it reaches: who an email goes to, who is invited. */
+  people?: string[];
 }
 type Planned = { ok: true; offer: Offer } | { ok: false; text: string };
 
@@ -93,6 +103,7 @@ async function planEmail(draftId: string): Promise<Planned> {
         recentSends: draft.recentSends.map(({ email, deliveryIds }) => ({ email, deliveryIds })),
       } satisfies EmailDetails,
       fingerprint: draft.fingerprint,
+      people: [draft.to, draft.cc, draft.bcc].flatMap((header) => parseAddressList(header).map(({ email }) => email)),
       readback: [
         `This email goes from your ${draft.action.google_account} mailbox to ${people(draft.to)}.`,
         draft.cc ? `Copied to ${people(draft.cc)}.` : "",
@@ -119,6 +130,7 @@ async function planCreate(actionId: number): Promise<Planned> {
       target: eventApprovalTarget(actionId),
       details: { actionId } satisfies CreateDetails,
       fingerprint: event.fingerprint,
+      people: event.attendees,
       readback: [
         sentence(`This creates ${flat(event.title)} in your ${event.action.google_account} calendar, from ${spokenTime(event.startIso)} to ${spokenTime(event.endIso)}`),
         event.attendees.length > 0 ? `${listed(event.attendees)} will be invited.` : "Nobody else is invited.",
@@ -215,6 +227,15 @@ async function planLeadCall(input: Record<string, unknown>, call: VoiceCallTurn,
   return id === undefined ? no(text) : leadOffer(id);
 }
 
+/** What the test lets through: nothing that reaches anyone but him, except a call to a test lead,
+ *  which requestLeadCall has checked. Moves and deletions never get this far. */
+async function testRefusal(offer: Offer): Promise<string | undefined> {
+  if (offer.kind === "lead_call") return undefined;
+  return await onlyHimself(offer.people ?? [])
+    ? undefined
+    : `During the test, ${offer.kind === "send_email" ? "only an email to his own connected mailboxes" : "only an event with nobody else invited"} can be approved on a call. It waits on its card in Telegram, where he can approve it: tell him so.`;
+}
+
 /** What the action's records say now, in the form its offer was made from. */
 async function fingerprintNow(offer: VoiceApproval): Promise<string | undefined> {
   const details = JSON.parse(offer.details) as unknown;
@@ -287,12 +308,18 @@ export function voiceApprovalTools(api: Api): MetaTool[] {
       },
       handler: async (raw, turn) => {
         const { voice: call } = turn;
-        if (!call || !canApproveOnCall(call)) return refused("Actions can't be approved on this call. What is prepared waits on Telegram.");
+        const mode = call && approvalMode(call);
+        if (!call || !mode) return refused("Actions can't be approved on this call. What is prepared waits on Telegram.");
         if (turn.noChanges) return refused("He asked for nothing to be changed.");
         const input = (raw ?? {}) as Record<string, unknown>;
+        if (mode === "test" && (input.kind === "move_event" || input.kind === "delete_event")) {
+          return refused("Moving and deleting events can't be approved on a call during the test. He can ask for it on Telegram.");
+        }
         const planned = await plan(input.kind, input, call, api, turn);
         if (!planned.ok) return refused(planned.text);
         const { offer } = planned;
+        const outside = mode === "test" ? await testRefusal(offer) : undefined;
+        if (outside) return refused(outside);
         if (voiceApprovalInDoubt(offer.target)) {
           return refused("He already approved this on a call, and whether it went through isn't confirmed. Look at the current records and tell him; never do it again from here.");
         }
@@ -300,13 +327,13 @@ export function voiceApprovalTools(api: Api): MetaTool[] {
           call_uuid: call.callUuid,
           kind: offer.kind,
           target: offer.target,
-          details: JSON.stringify(offer.details),
+          details: JSON.stringify(mode === "test" ? { ...(offer.details as object), ...TEST_MARK } : offer.details),
           fingerprint: offer.fingerprint,
           readback: offer.readback,
           proposed_by: call.identity,
           caller_turns: callerTurnCount(call.transcript ?? []),
         });
-        console.log(`Voice approval ${id}: prepared kind=${offer.kind} call=${callRef(call.callUuid)}`);
+        console.log(`Voice approval ${id}: prepared kind=${offer.kind} call=${callRef(call.callUuid)}${mode === "test" ? " test=true playback=not_verified" : ""}`);
         const first = words(input.say_first);
         return { content: "This is read out to him now.", stop: first ? `${first}\n\n${offer.readback}` : offer.readback };
       },
@@ -330,7 +357,8 @@ export function voiceApprovalTools(api: Api): MetaTool[] {
 
 async function confirm(id: number, turn: Parameters<MetaTool["handler"]>[1], api: Api): Promise<MetaToolResult> {
   const { voice: call } = turn;
-  if (!call || !canApproveOnCall(call) || !call.transcript) return refused("Actions can't be approved on this call. What is prepared waits on Telegram.");
+  const mode = call && approvalMode(call);
+  if (!call || !mode || !call.transcript) return refused("Actions can't be approved on this call. What is prepared waits on Telegram.");
   if (turn.noChanges) return refused("He asked for nothing to be changed.");
   const offer = Number.isSafeInteger(id) ? getVoiceApproval(id) : undefined;
   if (!offer || offer.call_uuid !== call.callUuid) return refused("Nothing with that offer_id was read out on this call.");
@@ -348,23 +376,36 @@ async function confirm(id: number, turn: Parameters<MetaTool["handler"]>[1], api
     closeVoiceApproval(offer.id, "changed after it was read out");
     return refused("It changed after it was read out, or is no longer waiting. Check its current state, and propose it again if he still wants it.");
   }
+  const over = testOver(offer.id);
+  if (over) return refused(`It can't be approved here any more: ${over}. It waits on Telegram.`);
+  // He spoke again while this was being checked: what he says now decides, and the offer stands.
+  if (turnStopped()) return refused("He spoke again, or stopped it, before it started.");
   if (!claimVoiceApproval(offer.id, { callUuid: call.callUuid, identity: call.identity, receivedAt: call.receivedAt, fingerprint: offer.fingerprint })) {
     return refused("Its approval was already used, or the same action is under way.");
   }
-  console.log(`Voice approval ${offer.id}: claimed kind=${offer.kind} call=${callRef(call.callUuid)}`);
+  console.log(`Voice approval ${offer.id}: claimed kind=${offer.kind} call=${callRef(call.callUuid)}${mode === "test" ? " test=true playback=not_verified" : ""}`);
   let outcome: SpokenOutcome;
   try {
-    outcome = await carryOut(offer, api);
+    // Once it has begun to write, all of it is finished and recorded, whatever he says meanwhile.
+    outcome = await asOneChange(async () => {
+      const ended = await carryOut(offer, api);
+      return ended.status === "failed" && turnStopped() ? { status: "failed", text: STOPPED_FIRST } : ended;
+    });
   } catch (error) {
     console.error(`Voice approval ${offer.id}: failed (${error instanceof Error ? error.name : "UnknownError"})`);
     outcome = error instanceof SpokenApprovalError
       ? { status: "failed", text: "That wasn't done: the approval didn't match the action." }
+      : error instanceof TurnStopped
+      ? { status: "failed", text: STOPPED_FIRST }
       : { status: "unconfirmed", text: `Something went wrong while I was doing that, so ${UNKNOWN[offer.kind]}` };
   }
   finishVoiceApproval(offer.id, outcome.status, outcome.text);
   console.log(`Voice approval ${offer.id}: ${outcome.status}`);
   return told(outcome, offer);
 }
+
+/** A stop reaches an approved action only before its write begins. */
+const STOPPED_FIRST = "That wasn't done: it was stopped before it started.";
 
 /** The outcome is code's to say, above whatever Aadi adds. A sent email already has its line. */
 function told(outcome: SpokenOutcome, offer: VoiceApproval): MetaToolResult {
@@ -404,7 +445,11 @@ export function voiceApprovalContext(call: VoiceCallTurn): string {
   if (call.readOnly) {
     return "This request can only look things up: BotCompose sent neither a transcript nor an id with it, so a repeat of it couldn't be told apart. Nothing can be prepared, changed or approved here. If he wants that, say he can ask for it on Telegram.";
   }
-  if (!canApproveOnCall(call)) {
+  const mode = approvalMode(call);
+  if (!mode && call.live) {
+    return "Approvals on this call: not available. You can look things up, keep his memories, prepare emails and event proposals, and put a Call card for a lead on Telegram with request_lead_call. What needs his approval waits on its card there. Don't ask him to approve anything on this call, and don't say that you did it.";
+  }
+  if (!mode) {
     return "Approvals on this call: not available. You can look things up and prepare emails and event proposals; they wait on their cards in Telegram, where he approves them. Don't ask him to approve anything on this call, and don't say that you did it.";
   }
   const offer = latestVoiceApproval(call.callUuid);
@@ -412,6 +457,9 @@ export function voiceApprovalContext(call: VoiceCallTurn): string {
     .map((action) => `approval_id ${action.id}: ${JSON.stringify(action.event_title ?? "")}, ${action.event_start ?? ""}`);
   return [
     "Approvals on this call: available. To send, create, move, delete or place a call, use propose_voice_action, which reads it out to him; when he then agrees, confirm_voice_action does it. Nothing else approves anything here.",
+    mode === "test"
+      ? "This is a test with limits set in code: on this call he can approve only an email to his own mailboxes, a new event with nobody else invited, or a call to a lead on the test list. Anything else you prepare waits on its card in Telegram; say so. For a lead use propose_voice_action alone, not request_lead_call too: it makes the card itself."
+      : "",
     offer
       ? `The last action proposed on this call is offer_id ${offer.id} (${offer.kind}): ${offerState(offer)} Its readback, as data: ${JSON.stringify(offer.readback)}`
       : "Nothing has been read out for approval on this call yet, so nothing he says now approves an action.",

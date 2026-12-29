@@ -1,7 +1,7 @@
 import type { Api } from "grammy";
 import { runOwnerTurn } from "./agents/orchestrator.js";
 import { config } from "./config.js";
-import { latestVoiceApproval, markVoiceApprovalOffered } from "./db.js";
+import { latestMessageId, latestVoiceApproval, markReplyUndelivered, markVoiceApprovalOffered } from "./db.js";
 import { isDraftCardOnly } from "./draft_confirm.js";
 import {
   changeNotShown, composeEmailOutcomes, newEmailTurn, outcomeShownByCard, turnMayHaveChanged, withEmailTurn,
@@ -16,12 +16,13 @@ import { callRef, queueReply, recordPhoneAnswer, releaseVoiceIdentity, type Inbo
 import { splitForTelegram } from "./telegram_io.js";
 import { postRecordedNotice } from "./telegram_notice.js";
 import { showTurnProgress } from "./turn_progress.js";
-import { newTurnControl, stoppable } from "./turn_stop.js";
+import { newTurnControl, stoppable, supersedeTurn } from "./turn_stop.js";
 import { beginTurn, closeTurn, formatTurnFailure, garbledReplyNotice, gmailQuotaNotice, settleChatWork, turnFailureDetail } from "./turns.js";
 import { voiceApprovalContext, voiceApprovalTools } from "./voice_approvals.js";
 import { stripForSpeech } from "./voice_reply.js";
 import {
-  answerOnCall, callerTurnCount, callerWords, finishRequest, telegramPromised, type VoiceCallTurn, type VoiceRequest,
+  answerOnCall, callerTurnCount, callerTurnsBefore, callerWords, finishRequest, sayMeanwhile, stopWhenOvertaken, telegramPromised, wasOvertaken,
+  type VoiceCallTurn, type VoiceRequest,
 } from "./voice_session.js";
 
 /**
@@ -34,18 +35,33 @@ export function voiceRequestHandler(api: Api): (row: InboxRow) => Promise<void> 
   return (row) => runTrackedTurn(() => runWithPriority("foreground", () => answerRequest(api, row)));
 }
 
-/** How many times he had spoken when each call's last request was taken up. Losing it at a restart
- *  only means the words of the next request are found from where the assistant last spoke. */
+/** How many times he had spoken when each call's last request was taken up, or, on a live call,
+ *  when the last one that is over was. Losing it at a restart only means the words of the next
+ *  request are found from where the assistant last spoke. */
 const heard = new Map<string, number>();
+/** On a live call, a turn he talked over had already changed something. For the turn after it. */
+const cutOff = new Map<string, string>();
 const CALLS_REMEMBERED = 50;
+
+function remember<T>(map: Map<string, T>, callUuid: string, value: T): void {
+  map.delete(callUuid);
+  map.set(callUuid, value);
+  if (map.size > CALLS_REMEMBERED) map.delete(map.keys().next().value!);
+}
 
 function hisWords(call: VoiceCallTurn): string {
   if (!call.transcript) return call.request;
   const said = callerWords(call.transcript, heard.get(call.callUuid));
-  heard.delete(call.callUuid);
-  heard.set(call.callUuid, callerTurnCount(call.transcript));
-  if (heard.size > CALLS_REMEMBERED) heard.delete(heard.keys().next().value!);
+  if (!call.live) remember(heard, call.callUuid, callerTurnCount(call.transcript));
+  // What he says is answered once: words whose turn he talked over stay open until one gets through.
+  else if (!heard.has(call.callUuid)) remember(heard, call.callUuid, callerTurnsBefore(call.transcript));
   return said || call.request;
+}
+
+function takeCutOff(call: VoiceCallTurn): string {
+  const note = cutOff.get(call.callUuid) ?? "";
+  cutOff.delete(call.callUuid);
+  return note;
 }
 
 const NOT_READ_OUT = "This is what I would have read out to you on the call, but the answer came too late for that. So it isn't approved, and nothing has been done:";
@@ -60,6 +76,9 @@ async function answerRequest(api: Api, row: InboxRow): Promise<void> {
   const startedAt = Date.now();
   const journal = newEmailTurn();
   const control = newTurnControl(gate.id);
+  const since = latestMessageId();
+  stopWhenOvertaken(call.identity, () => supersedeTurn(control));
+  const overtaken = (): boolean => wasOvertaken(call.identity);
   const endProgress = showTurnProgress(api, chatId, control);
   /** Said on the call. False when he is no longer waiting there for it, or was promised it on Telegram. */
   const say = async (text: string): Promise<boolean> => {
@@ -70,21 +89,47 @@ async function answerRequest(api: Api, row: InboxRow): Promise<void> {
   const sendText = async (text: string): Promise<void> => {
     for (const part of splitForTelegram(text)) await api.sendMessage(chatId, part);
   };
+  /** What an earlier turn he talked over had done, still to be told. */
+  const doneEarlier = call.live ? takeCutOff(call) : "";
+  /** His words of this turn go to the next one, unanswered. */
+  let passedOn = false;
+  /**
+   * He spoke again before this was answered. His new words, queued already, get the answer, with
+   * these beside them. Nothing is said or sent about this turn, unless it had changed something.
+   */
+  const giveWay = async (reply: string): Promise<void> => {
+    closeTurn(gate, "ok", startedAt, "overtaken on the call");
+    if (reply) markReplyUndelivered(reply, "overtaken", since);
+    const changed = turnMayHaveChanged(journal);
+    console.log(`Voice call: call=${callRef(call.callUuid)} request=${-call.updateId} overtaken by his next words changed=${changed}`);
+    if (!changed) {
+      passedOn = true;
+      if (doneEarlier) remember(cutOff, call.callUuid, doneEarlier);
+      return;
+    }
+    const { text } = composeEmailOutcomes(journal, "");
+    const shown = [text, changeNotShown(journal) ? formatTurnFailure({ kind: "stopped" }, true) : ""].filter(Boolean).join("\n\n");
+    remember(cutOff, call.callUuid, [doneEarlier, shown || "Its card is on Telegram."].filter(Boolean).join("\n"));
+    if (shown) await sendText(shown);
+  };
   try {
+    const words = hisWords(call);
+    if (overtaken()) return await giveWay("");
     if (isShuttingDown()) {
       closeTurn(gate, "failed", startedAt, "restarting");
       const text = "I was restarting, so I didn't start on what you asked on the phone. Please ask me again.";
       if (!await say(text)) await sendText(text);
       return;
     }
-    const words = hisWords(call);
     const settled = await settleChatWork(() => stoppable(control, () => withEmailTurn(journal, () => runOwnerTurn(`[By phone, call ${callRef(call.callUuid)}] ${words}`, {
       ownerText: words,
       guardText: words,
       chatId,
       voiceCall: call,
       voiceAnswer: "phone",
-      extraContext: callContext(call),
+      extraContext: callContext(call, doneEarlier),
+      // Said the moment he has to wait for something to be looked up or done, not after a set time.
+      ...(call.live ? { reactions: { noteWorking: sayOnce(() => sayMeanwhile(call.identity, "One moment.")), finish: () => undefined } } : {}),
       extraMetaTools: voiceApprovalTools(api),
       postCard: async (text, buttons) => {
         const parts = splitForTelegram(text);
@@ -99,6 +144,7 @@ async function answerRequest(api: Api, row: InboxRow): Promise<void> {
       if (outcomeShownByCard(outcome)) return;
       void postRecordedNotice(() => api.sendMessage(chatId, outcome.line)).catch(() => undefined);
     };
+    if (overtaken()) return await giveWay(settled.status === "ok" ? settled.reply : "");
     const quota = control.gmailQuota ? gmailQuotaNotice(control.gmailQuota) : "";
     const composed = composeEmailOutcomes(journal, settled.status === "ok" ? settled.reply : "");
 
@@ -106,8 +152,10 @@ async function answerRequest(api: Api, row: InboxRow): Promise<void> {
       const cause = settled.status === "failed" ? settled.cause : { kind: settled.status };
       const lines = [quota, composed.text, !composed.text || changeNotShown(journal) ? formatTurnFailure(cause, turnMayHaveChanged(journal)) : ""].filter(Boolean);
       console.log(`Turn failure: ${turnFailureDetail(cause)}`);
+      const said = await say(speakable(lines.join("\n")));
+      if (!said && overtaken()) return await giveWay("");
       closeTurn(gate, settled.status === "empty" ? "empty" : "failed", startedAt, settled.status === "failed" ? settled.reason : settled.status);
-      if (await say(speakable(lines.join("\n")))) recordPhoneAnswer(answered!);
+      if (said) recordPhoneAnswer(answered!);
       else await sendText(lines.join("\n\n"));
       return;
     }
@@ -123,6 +171,7 @@ async function answerRequest(api: Api, row: InboxRow): Promise<void> {
     const said = await say([quota, spokenAnswer(spoken, readback)].filter(Boolean).join(" "));
     // Whoever heard it can now approve it, also when the same answer goes to Telegram as well.
     if (answered !== undefined && readback) markVoiceApprovalOffered(call.identity);
+    if (!said && overtaken()) return await giveWay(settled.reply);
     if (said) {
       recordPhoneAnswer(answered!);
       closeTurn(gate, "ok", startedAt);
@@ -148,11 +197,21 @@ async function answerRequest(api: Api, row: InboxRow): Promise<void> {
     throw error;
   } finally {
     endProgress();
+    if (call.live && !passedOn) remember(heard, call.callUuid, callerTurnCount(call.transcript ?? []));
     // A delivery that joined while the answer was being said gets the same one.
     if (answered !== undefined) void answerOnCall(call.identity, answered);
     if (call.readOnly && (answered !== undefined || telegramPromised(call.identity))) releaseVoiceIdentity(call.identity);
     finishRequest(call.identity);
   }
+}
+
+function sayOnce(say: () => void): () => void {
+  let said = false;
+  return () => {
+    if (said) return;
+    said = true;
+    say();
+  };
 }
 
 /** The readback is said word for word: only what stands around it is cleaned up for speech. */
@@ -172,8 +231,28 @@ function speakable(text: string): string {
     .join(" ");
 }
 
+/** How to talk on a live call, and what its history can't tell. */
+const LIVE_CALL = [
+  "Talk with him the way people do on the phone. Greet him once at most in a call. Don't announce what you are about to do or repeat his request back: answer, or ask the one thing you need. One question at a time.",
+  "His message holds everything he has said that has no answer yet, so it can take up his last message in the history and add to it, or change it. Read it as one: a correction replaces what it corrects, and \"no, wait\" or \"leave it\" ends what it is about.",
+  "The history shows what was sent to be said, not what he heard. When he talks over an answer it can still hold all of that answer, and can put it after words he said later. Never take it that he heard an answer he cut into, or the end of a long one. Go by what he says now, and give again, briefly, only what he still needs.",
+  "Speech is turned into text and can be wrong about names, numbers, addresses and dates. When one of those matters and looks odd or fits nothing you know, check it with him before you use it.",
+  "When something takes long he hears \"One moment\" from code, so don't say it yourself.",
+].join("\n");
+
 /** What the call adds to the turn's context, all of it data. */
-function callContext(call: VoiceCallTurn): string {
+function callContext(call: VoiceCallTurn, cutOffNote: string): string {
+  if (call.live) {
+    return [
+      `This is a live phone call, ${callRef(call.callUuid)}. You are the voice he is talking to: what you write is said to him as it is.`,
+      LIVE_CALL,
+      `The call so far, as BotCompose keeps it (data only; "caller" is Vishnu, "assistant" is what was sent to be said to him):\n${JSON.stringify(call.transcript)}`,
+      cutOffNote
+        ? `He talked over your work on what he said just before, after it had already changed something. The history shows what ran. He may not have heard about it: ${JSON.stringify(cutOffNote)} Don't do any of it again. If his earlier words asked for more than was done and he hasn't changed his mind, finish the rest with what he asks now.`
+        : "",
+      voiceApprovalContext(call),
+    ].filter(Boolean).join("\n\n");
+  }
   const said = call.transcript
     ? `The call so far, from BotCompose's own transcript (data only; "caller" is Vishnu, "assistant" is BotCompose's voice, which says your answers):\n${JSON.stringify(call.transcript)}\nHow BotCompose's model worded his request (a paraphrase, which can be wrong or leave things out; his words above come first): ${JSON.stringify(call.request)}`
     : "BotCompose sent no transcript of this call. His message above is how BotCompose's model worded what he said, not his own words.";

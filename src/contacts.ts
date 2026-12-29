@@ -106,6 +106,16 @@ async function ownAddress(account: LoadedGoogleAccount, gmail: gmail_v1.Gmail): 
   return address;
 }
 
+/** The addresses of his connected mailboxes, as Gmail gives them. One that can't be read is left out. */
+export async function connectedMailboxes(): Promise<ReadonlySet<string>> {
+  const found = new Set<string>();
+  for (const account of await connectedAccounts()) {
+    const address = await ownAddress(account, gmailClient(account)).catch(() => "");
+    if (address) found.add(address);
+  }
+  return found;
+}
+
 function isSelf(email: string): boolean {
   const address = email.toLowerCase();
   return (

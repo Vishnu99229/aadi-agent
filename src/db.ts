@@ -2154,7 +2154,9 @@ export function latestMessageId(): number {
 const UNDELIVERED_NOTES = {
   failed: "[Not delivered by Telegram: Vishnu has not seen this reply]\n",
   uncertain: "[Delivery by Telegram uncertain: Vishnu may not have seen this reply]\n",
+  overtaken: "[Not said: Vishnu spoke again on the call before this reply, so he has not heard it]\n",
 } as const;
+type UndeliveredKind = keyof typeof UNDELIVERED_NOTES;
 
 /**
  * The conversation row a reply was stored as: the newest assistant row after `afterId`
@@ -2182,7 +2184,7 @@ export function replyRowFor(text: string, afterId: number): number | undefined {
  * A stored reply Telegram did not deliver stays in the conversation, marked as unseen, so
  * the next turn never treats it as something he read. Marks exactly this row, once.
  */
-export function markReplyRowUndelivered(id: number, outcome: "failed" | "uncertain"): boolean {
+export function markReplyRowUndelivered(id: number, outcome: UndeliveredKind): boolean {
   const marked = db.prepare(
     `UPDATE messages SET content = ? || content
      WHERE id = ? AND role = 'assistant' AND substr(content, 1, ?) != ? AND substr(content, 1, ?) != ?`,
@@ -2204,7 +2206,7 @@ export function markReplyRowUndelivered(id: number, outcome: "failed" | "uncerta
 }
 
 /** Marks the reply `text` stored by the turn whose rows come after `afterId`. */
-export function markReplyUndelivered(text: string, outcome: "failed" | "uncertain", afterId: number): boolean {
+export function markReplyUndelivered(text: string, outcome: UndeliveredKind, afterId: number): boolean {
   const id = replyRowFor(text, afterId);
   return id !== undefined && markReplyRowUndelivered(id, outcome);
 }
@@ -9017,6 +9019,13 @@ export function leadCallInTheWay(leadId: string, now: string, exceptId = 0): Lea
        ORDER BY (status = 'initiated' OR owner_report IS NOT NULL), id DESC LIMIT 1`,
     )
     .get(leadId, exceptId, before(now, LEAD_CALL_REPEAT_MS)) as LeadCall | undefined;
+}
+
+/** The newest attempt, to any lead, whose outcome is unknown and he has not reported on. */
+export function unsettledLeadCall(): LeadCall | undefined {
+  return db.prepare(
+    "SELECT * FROM lead_calls WHERE status = 'unconfirmed' AND owner_report IS NULL ORDER BY id DESC LIMIT 1",
+  ).get() as LeadCall | undefined;
 }
 
 /** Unsettled attempts with no card on record that asks him about them, oldest first. */

@@ -44,6 +44,9 @@ export interface TurnControl {
   readonly controller: AbortController;
   /** The agents at work for the turn now, by task id, for the progress message. */
   readonly working: Map<string, string>;
+  /** He spoke again on the call this turn answers, so his new words get the answer: this turn
+   *  ends without a closing reply. */
+  superseded?: true;
   /** Set once Gmail refused a read of this turn over its quota (google/auth.ts). */
   gmailQuota?: GmailQuota;
 }
@@ -81,6 +84,12 @@ export function requestStop(id: number): boolean {
     control.controller.abort(new TurnStopped());
   }
   return true;
+}
+
+/** Stops a turn whose request on a call was overtaken by what he said next, also before its work begins. */
+export function supersedeTurn(control: TurnControl): void {
+  control.superseded = true;
+  if (!control.controller.signal.aborted) control.controller.abort(new TurnStopped());
 }
 
 export function currentTurnControl(): TurnControl | undefined {

@@ -55,6 +55,7 @@ import {
 import { parseAddressList } from "./address_list.js";
 import { installCaptionEditFallback, installOutgoingTextGuard } from "./telegram_io.js";
 import { holdForVoiceNote, shortCardText } from "./voice_cards.js";
+import { outsideTest } from "./voice_test_mode.js";
 import { draftSendCallback, postConfirmCard, type ConfirmCardSpec } from "./confirm_cards.js";
 import { repliedDraftForTurn } from "./email_references.js";
 import { recordShownToOwner, shownDraftText } from "./conversation_record.js";
@@ -1257,9 +1258,24 @@ type EventOutcome =
       reason: "insert_failed" | "status_update_failed" | "missing_fields";
       /** For insert_failed: Google gave no clear answer, so the event may exist. */
       mayExist?: boolean;
-    };
+    }
+  /** Only for an approval on a call: its own last check said no. */
+  | { ok: false; reason: "refused"; detail: string };
 
-async function performEventInsert(action: PendingAction): Promise<EventOutcome> {
+/**
+ * The event's own id in Google Calendar, the same for every attempt at one proposal. Google
+ * refuses a second event with it, so a tap and a yes on a call, or a repeat after an unclear
+ * answer or a restart, can't make two.
+ */
+function eventIdFor(action: PendingAction): string {
+  return `aadi${createHash("sha256").update(JSON.stringify([action.id, action.created_at, action.google_account])).digest("hex").slice(0, 40)}`;
+}
+
+async function performEventInsert(
+  action: PendingAction,
+  /** For an approval on a call: why it may not be made after all, asked right before it is. */
+  refusal?: () => Promise<string | undefined>,
+): Promise<EventOutcome> {
   if (
     !action.event_title ||
     !action.event_start ||
@@ -1274,9 +1290,12 @@ async function performEventInsert(action: PendingAction): Promise<EventOutcome> 
     const attendees = parseEventAttendees(action.event_attendees).map(
       (email) => ({ email }),
     );
+    const refused = await refusal?.();
+    if (refused) return { ok: false, reason: "refused", detail: refused };
     const created = await calendar.events.insert({
       calendarId: "primary",
       requestBody: {
+        id: eventIdFor(action),
         summary: action.event_title,
         description: action.event_description ?? undefined,
         start: { dateTime: action.event_start, timeZone: "Asia/Kolkata" },
@@ -1284,6 +1303,14 @@ async function performEventInsert(action: PendingAction): Promise<EventOutcome> 
         attendees: attendees.length ? attendees : undefined,
       },
       sendUpdates: attendees.length ? "all" : "none",
+    }).catch(async (error: unknown) => {
+      // Already there, from an attempt whose answer never arrived: that is the event.
+      const { status, code } = (error ?? {}) as { status?: unknown; code?: unknown };
+      if (Number(status ?? code) !== 409) throw error;
+      const there = await calendar.events.get({ calendarId: "primary", eventId: eventIdFor(action) }).catch(() => undefined);
+      if (!there || there.data.status === "cancelled") throw error;
+      console.log(`Approval action ${action.id}: the event was already created by an earlier attempt`);
+      return there;
     });
     htmlLink = created.data.htmlLink ?? undefined;
   } catch (error) {
@@ -1313,7 +1340,7 @@ async function createEvent(ctx: Context, action: PendingAction): Promise<void> {
   const outcome = await performEventInsert(action);
   if (!outcome.ok) {
     const message =
-      outcome.reason === "insert_failed"
+      outcome.reason === "insert_failed" || outcome.reason === "refused"
         ? "Could not create the event. The approval is still pending; try again."
         : outcome.reason === "status_update_failed"
           ? "The event was created, but its approval status could not be updated."
@@ -1421,6 +1448,7 @@ export async function sendDraftApprovedOnCall(input: {
   const read = await readDraftForCall(input.draftId);
   if (!read.ok) return { status: "failed", text: `Not sent. ${read.text}` };
   const { action, to } = read.draft;
+  let refusal: string | undefined;
   allowSpokenApproval(getVoiceApproval(input.approvalId), { kind: "send_email", target: draftTarget(action.google_account, input.draftId) });
   if (activeActions.has(action.id)) return { status: "failed", text: "Not sent: that draft is already being handled." };
   activeActions.add(action.id);
@@ -1440,8 +1468,12 @@ export async function sendDraftApprovedOnCall(input: {
     }
     const outcome = await performDraftSend(action, to, verdict, undefined, input.acknowledged, async () => {
       const now = await readDraftForCall(input.draftId);
-      return now.ok && now.draft.fingerprint === input.fingerprint;
+      if (!now.ok || now.draft.fingerprint !== input.fingerprint) return false;
+      // The people on the draft as it is now, and the time: nothing is awaited between this and the send.
+      refusal = await outsideTest(input.approvalId, toAddresses([now.draft.to, now.draft.cc, now.draft.bcc].filter(Boolean).join(", ")));
+      return refusal === undefined;
     });
+    if (!outcome.ok && refusal) return { status: "failed", text: `Not sent: ${refusal}. The draft still waits on its card.` };
     if (!outcome.ok) {
       return { status: outcome.reason === "unconfirmed" ? "unconfirmed" : "failed", text: sendFailureText(outcome.reason, outcome.detail) };
     }
@@ -1508,8 +1540,11 @@ export async function createEventApprovedOnCall(input: { approvalId: number; act
   }
   activeActions.add(action.id);
   try {
-    const outcome = await performEventInsert(action);
+    const outcome = await performEventInsert(action, () => outsideTest(input.approvalId, parseEventAttendees(action.event_attendees)));
     const title = oneLine(action.event_title ?? "the event");
+    if (!outcome.ok && outcome.reason === "refused") {
+      return { status: "failed", text: `${title} wasn't created: ${outcome.detail}. It still waits on its card.` };
+    }
     if (!outcome.ok && outcome.reason !== "status_update_failed") {
       return outcome.mayExist
         ? { status: "unconfirmed", text: `Google Calendar gave no clear answer about ${title}, so it may or may not have been created. Check your calendar.` }
