@@ -9176,5 +9176,139 @@ if (!tableHasColumn("reminders", "button_action")) {
 if (!tableHasColumn("telegram_notices", "retry_at")) {
   db.exec("ALTER TABLE telegram_notices ADD COLUMN retry_at INTEGER");
 }
+
+/**
+ * What was read out to him on a call for his approval (voice_approvals.ts). The row, not
+ * memory, is what makes an approval usable once: it is claimed here before anything runs, so a
+ * repeated delivery, a second "yes" or a restart can't carry the same action out again.
+ *   prepared     worked out, but not yet known to have reached the call
+ *   offered      the answer with the readback was delivered on the call
+ *   claimed      his approval was taken; the action is being carried out
+ *   done, failed, unconfirmed   how it ended; unconfirmed is never tried again
+ *   closed       replaced, changed, or out of date before it was approved
+ * Additive: older releases ignore the table.
+ */
+db.exec(`CREATE TABLE IF NOT EXISTS voice_approvals (
+  id INTEGER PRIMARY KEY,
+  call_uuid TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('send_email', 'create_event', 'move_event', 'delete_event', 'lead_call')),
+  target TEXT NOT NULL,
+  details TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  readback TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'prepared'
+    CHECK (status IN ('prepared', 'offered', 'claimed', 'done', 'failed', 'unconfirmed', 'closed')),
+  proposed_by TEXT NOT NULL,
+  caller_turns INTEGER NOT NULL,
+  offered_at INTEGER,
+  approved_by TEXT,
+  claimed_at INTEGER,
+  outcome TEXT,
+  created_at INTEGER NOT NULL,
+  finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS voice_approvals_call ON voice_approvals(call_uuid, id);
+CREATE INDEX IF NOT EXISTS voice_approvals_target ON voice_approvals(target, status);`);
+
+export type VoiceApprovalKind = "send_email" | "create_event" | "move_event" | "delete_event" | "lead_call";
+export type VoiceApprovalStatus = "prepared" | "offered" | "claimed" | "done" | "failed" | "unconfirmed" | "closed";
+
+export interface VoiceApproval {
+  id: number;
+  call_uuid: string;
+  kind: VoiceApprovalKind;
+  /** What it acts on, the same for every offer of it: draft:work:<id>, approval:<id>, event:work:<id>, lead:<id>. */
+  target: string;
+  /** JSON: exactly what is to be done. */
+  details: string;
+  /** Of everything he was told and everything that would be done. */
+  fingerprint: string;
+  readback: string;
+  status: VoiceApprovalStatus;
+  /** The queued request that proposed it, and the one that approved it. */
+  proposed_by: string;
+  approved_by: string | null;
+  /** How many times he had spoken on the call, by the platform's transcript, when it was proposed. */
+  caller_turns: number;
+  offered_at: number | null;
+  claimed_at: number | null;
+  outcome: string | null;
+  created_at: number;
+  finished_at: number | null;
+}
+
+/**
+ * An approval of this exact thing that is being carried out, or whose outcome is unknown and
+ * which a repeat could do twice. A move or a deletion is bound to the event's version, so its
+ * repeat can't be; a call to a lead has its own record of unsettled attempts (lead_calls).
+ */
+export function voiceApprovalInDoubt(target: string): VoiceApproval | undefined {
+  return db.prepare(
+    `SELECT * FROM voice_approvals WHERE target = ?
+       AND (status = 'claimed' OR (status = 'unconfirmed' AND kind IN ('send_email', 'create_event')))
+     ORDER BY id DESC LIMIT 1`,
+  ).get(target) as VoiceApproval | undefined;
+}
+
+/** Stores what is about to be read out. Whatever this call was offered before is closed: one at a time. */
+export const createVoiceApproval = db.transaction((
+  offer: Pick<VoiceApproval, "call_uuid" | "kind" | "target" | "details" | "fingerprint" | "readback" | "proposed_by" | "caller_turns">,
+): number => {
+  const now = Date.now();
+  db.prepare("UPDATE voice_approvals SET status = 'closed', outcome = 'replaced', finished_at = ? WHERE call_uuid = ? AND status IN ('prepared', 'offered')")
+    .run(now, offer.call_uuid);
+  return Number(db.prepare(
+    `INSERT INTO voice_approvals (call_uuid, kind, target, details, fingerprint, readback, proposed_by, caller_turns, created_at)
+     VALUES (@call_uuid, @kind, @target, @details, @fingerprint, @readback, @proposed_by, @caller_turns, @now)`,
+  ).run({ ...offer, now }).lastInsertRowid);
+});
+
+export function getVoiceApproval(id: number): VoiceApproval | undefined {
+  return db.prepare("SELECT * FROM voice_approvals WHERE id = ?").get(id) as VoiceApproval | undefined;
+}
+
+/** The newest offer on this call, whatever became of it. */
+export function latestVoiceApproval(callUuid: string): VoiceApproval | undefined {
+  return db.prepare("SELECT * FROM voice_approvals WHERE call_uuid = ? ORDER BY id DESC LIMIT 1").get(callUuid) as VoiceApproval | undefined;
+}
+
+/** The answer holding the readback this request prepared was delivered on the live call. */
+export function markVoiceApprovalOffered(proposedBy: string): void {
+  db.prepare("UPDATE voice_approvals SET status = 'offered', offered_at = ? WHERE proposed_by = ? AND status = 'prepared'").run(Date.now(), proposedBy);
+}
+
+/** Not to be approved any more. One already claimed is left as it is. */
+export function closeVoiceApproval(id: number, reason: string): void {
+  db.prepare("UPDATE voice_approvals SET status = 'closed', outcome = ?, finished_at = ? WHERE id = ? AND status IN ('prepared', 'offered')")
+    .run(reason, Date.now(), id);
+}
+
+/**
+ * Takes his approval, once, and before anything is carried out. True for one caller only: the
+ * offer must have been read out on this same call, before the request that approves it came in,
+ * and nothing else may be under way or in doubt for the same thing.
+ */
+export const claimVoiceApproval = db.transaction((
+  id: number, by: { callUuid: string; identity: string; receivedAt: number; fingerprint: string },
+): boolean => {
+  const offer = getVoiceApproval(id);
+  if (!offer || voiceApprovalInDoubt(offer.target)) return false;
+  return db.prepare(
+    `UPDATE voice_approvals SET status = 'claimed', approved_by = @identity, claimed_at = @now
+     WHERE id = @id AND call_uuid = @callUuid AND status = 'offered' AND fingerprint = @fingerprint
+       AND offered_at < @receivedAt AND proposed_by <> @identity`,
+  ).run({ id, ...by, now: Date.now() }).changes === 1;
+});
+
+/** How a claimed approval ended. One that already has an outcome keeps it. */
+export function finishVoiceApproval(id: number, status: "done" | "failed" | "unconfirmed", outcome: string): void {
+  db.prepare("UPDATE voice_approvals SET status = ?, outcome = ?, finished_at = ? WHERE id = ? AND status = 'claimed'")
+    .run(status, outcome, Date.now(), id);
+}
+
+export function claimedVoiceApprovals(): VoiceApproval[] {
+  return db.prepare("SELECT * FROM voice_approvals WHERE status = 'claimed' ORDER BY id").all() as VoiceApproval[];
+}
+
 export const SCHEMA_VERSION = recordSchemaVersion(db, RELEASE_SCHEMA);
 markStartup("db");

@@ -94,6 +94,7 @@ import { draftOnRecord } from "./approval_state.js";
 import { saveOwnerMessageFirst } from "./conversation_record.js";
 import { maybeShadowFoldSummary } from "./local_model.js";
 import { assertTestSeam } from "./test_seam.js";
+import type { VoiceCallTurn } from "./voice_session.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 
@@ -141,6 +142,10 @@ const WRITTEN_ANSWER_NOTE =
 /** A voice turn: spoken by default; the model, reading what he said, may switch the answer
  *  to writing with answer_in_writing. No phrase list decides it. */
 const VOICE_ANSWER_NOTE = `${SPOKEN_ANSWER_NOTE} If he asks for the answer in writing (as text, written down, as a list he can keep), or says yes to your earlier offer to send something in writing, call answer_in_writing first and then give the full written answer instead: ${WRITTEN_ANSWER_NOTE}`;
+
+/** A phone call: his words come through BotCompose, and it says the answer back (voice_turn.ts). */
+const PHONE_ANSWER_NOTE =
+  "Vishnu is on the phone. Your answer is read out to him, so write only what you would say: short, natural sentences, the answer first. No markdown, lists, tables, headings, links, ids or emoji; say times, amounts and names the way people say them. For something long, say what matters and offer the rest. He can't see buttons while he talks: a card you make is in his Telegram chat, so say so rather than telling him to tap it here.";
 
 function formatCurrentTime(): string {
   return new Intl.DateTimeFormat("en-IN", {
@@ -519,7 +524,9 @@ export interface RunAgentOptions {
   /** Parallel 👀 / 👍 on Vishnu's message when this turn uses tools. */
   reactions?: ReactionSession;
   /** A voice note from Vishnu: answer as speech, or in full writing when he asked. */
-  voiceAnswer?: "voice" | "spoken" | "written";
+  voiceAnswer?: "voice" | "spoken" | "written" | "phone";
+  /** Set only for a request from a phone call of his (voice_turn.ts), never with sendConfirmation. */
+  voiceCall?: VoiceCallTurn;
   /** When set, only these tools are offered and executed. */
   toolNames?: readonly string[];
   /** Run as this specialist: its own prompt and only its own tools. */
@@ -1026,7 +1033,9 @@ async function runAgentLoop(
         ? SPOKEN_ANSWER_NOTE
         : options.voiceAnswer === "written"
           ? WRITTEN_ANSWER_NOTE
-          : "",
+          : options.voiceAnswer === "phone"
+            ? PHONE_ANSWER_NOTE
+            : "",
       recentUpload,
       memories,
       summary
@@ -1078,8 +1087,9 @@ async function runAgentLoop(
   const ownGrant = options.delegation
     ? undefined
     : issueGrant({
-        source: options.sendConfirmation ? "owner_chat" : options.toolNames ? "forwarded" : "background",
+        source: options.sendConfirmation ? "owner_chat" : options.voiceCall ? "voice_call" : options.toolNames ? "forwarded" : "background",
         confirmation: options.sendConfirmation,
+        voice: options.voiceCall,
         ownerText: guardText,
         ctx: options.ctx,
       });
@@ -1087,7 +1097,7 @@ async function runAgentLoop(
     actor: specialist?.definition.id,
     origin: options.delegation ? "delegate" : "chat",
     title: options.delegation ? `${specialist?.definition.id ?? "aadi"} goal` : "chat turn",
-    chatId: options.sendConfirmation?.chatId,
+    chatId: options.sendConfirmation?.chatId ?? (options.voiceCall ? config.ownerTelegramId : undefined),
     grant: options.delegation ? options.delegation.grant : ownGrant,
     allowed: scopedNames ? new Set(scopedNames) : undefined,
     notAllowedMessage: options.toolNames
@@ -1514,6 +1524,7 @@ async function runAgentLoop(
         calledTools: clientToolCalls.map((call) => call.name),
         noChanges: turnContext.noChanges,
         confirmation: options.sendConfirmation,
+        voice: options.voiceCall,
         userText: options.guardText ?? userText,
         ctx: options.ctx,
         // These calls came from the model's own response, not from code.

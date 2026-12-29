@@ -151,6 +151,10 @@ type CardPoster = (text: string, buttons: CardButton[][]) => Promise<void>;
 const DEFAULT_JOB_TITLE = "Delegated job";
 
 function ownerGrant(turn: ToolTurn, ownerText: string | undefined): AuthGrant | undefined {
+  // A job started on a phone call may do no more than the call itself (auth.ts).
+  if (turn.voice) {
+    return issueGrant({ source: "voice_call", voice: turn.voice, ownerText: ownerText ?? turn.userText });
+  }
   if (!turn.confirmation) {
     return undefined;
   }
@@ -224,27 +228,34 @@ function mayRunAgain(earlier: TaskRecord): boolean {
   return earlier.state !== "completed" && changedNothing(earlier);
 }
 
+/** The message, or the request on a phone call, that a turn answers. */
+function askedIn(turn: ToolTurn): string | undefined {
+  return turn.voice ? `voice:${-turn.voice.updateId}` : turn.confirmation && `${turn.confirmation.chatId}:${turn.confirmation.messageId}`;
+}
+
 /** The same goal for the same agent, under the same rules, from the same message of his runs once
  *  (mayRunAgain has the exception). */
 function goalIdempotencyKey(turn: ToolTurn, agentId: string, goal: string, rules: TaskRules): string | undefined {
-  if (!turn.confirmation) {
+  const asked = askedIn(turn);
+  if (!asked) {
     return undefined;
   }
   const digest = createHash("sha256").update(goal.trim().toLowerCase()).digest("hex").slice(0, 16);
   const fixed = [...(rules.noChanges ? ["read"] : []), ...rules.scheduledChanges].join("+");
-  return `goal:${turn.confirmation.chatId}:${turn.confirmation.messageId}:${agentId}:${digest}${fixed ? `:${fixed}` : ""}`;
+  return `goal:${asked}:${agentId}:${digest}${fixed ? `:${fixed}` : ""}`;
 }
 
 /** The same for a step that isn't a goal and can change something: one capability, on one input,
  *  after the same steps. */
 function stepIdempotencyKey(turn: ToolTurn, step: { agentId: string; capability: string; input: Record<string, unknown>; dependsOn: string[] }): string | undefined {
-  if (!turn.confirmation) {
+  const asked = askedIn(turn);
+  if (!asked) {
     return undefined;
   }
   const digest = createHash("sha256")
     .update(`${emailWriteDedupeKey(step.capability, step.input)}\n${[...step.dependsOn].sort().join("\n")}`)
     .digest("hex").slice(0, 16);
-  return `step:${turn.confirmation.chatId}:${turn.confirmation.messageId}:${step.agentId}:${digest}`;
+  return `step:${asked}:${step.agentId}:${digest}`;
 }
 
 /** Whether he wants nothing changed: by the job, or by his whole request. What isn't clear counts as the whole. */
@@ -926,7 +937,8 @@ export async function runOwnerTurn(modelText: string, options: OwnerTurnOptions)
   const meter = newTurnMeter();
   let reply = "";
   let failure: unknown;
-  const full = config.agentRouting === "full" && agentOptions.sendConfirmation !== undefined && !agentOptions.toolNames;
+  const onCall = agentOptions.voiceCall !== undefined;
+  const full = config.agentRouting === "full" && (agentOptions.sendConfirmation !== undefined || onCall) && !agentOptions.toolNames;
   // Aadi's open questions bind to his next own message only (not a Retry tap): after this
   // turn, one it did not answer or ask again is used up.
   const ownMessage = agentOptions.sendConfirmation !== undefined;
@@ -934,7 +946,7 @@ export async function runOwnerTurn(modelText: string, options: OwnerTurnOptions)
   const ignoreBefore = ownMessage ? pendingIgnoreAskedAt(chatId) : undefined;
   try {
     const pending = actionContext(chatId, agentOptions.sendConfirmation);
-    const waiting = full ? pausedContext(chatId) : "";
+    const waiting = full && !onCall ? pausedContext(chatId) : "";
     const cutOff = full ? interruptedJob(chatId) : undefined;
     const extra = [waiting, interruptedContext(cutOff), pending, agentOptions.extraContext].filter(Boolean).join("\n\n");
     reply = await runAgent(modelText, {
@@ -945,7 +957,8 @@ export async function runOwnerTurn(modelText: string, options: OwnerTurnOptions)
       // first one that differs from the turn before.
       metaTools: [
         ...(full ? [delegateTool(modelText, chatId, postCard, meter), jobResultsTool(chatId)] : []),
-        ...(waiting ? [continueTool(chatId, postCard), cancelTool(chatId)] : []),
+        // A waiting task may go on to change something, so it is answered on Telegram.
+        ...(waiting && !onCall ? [continueTool(chatId, postCard), cancelTool(chatId)] : []),
         ...extraMetaTools,
       ],
       report,

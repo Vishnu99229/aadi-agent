@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { SendConfirmation } from "../approvals.js";
 import { FORWARDED_TOOLS } from "../tools/index.js";
+import type { VoiceCallTurn } from "../voice_session.js";
 import type { CapabilityEffect } from "./types.js";
 
 /**
@@ -12,6 +13,8 @@ import type { CapabilityEffect } from "./types.js";
 export type AuthSource =
   /** Vishnu's own typed or spoken message. */
   | "owner_chat"
+  /** A phone call to Aadi (voice_turn.ts). It reads and prepares; what it approves goes through voice_approvals.ts. */
+  | "voice_call"
   /** Something he forwarded or pasted: content, not an instruction. */
   | "forwarded"
   /** Aadi's own scheduled work. */
@@ -24,6 +27,8 @@ export interface AuthGrant {
   source: AuthSource;
   /** Present only for owner_chat: the message that is the approval. */
   confirmation?: SendConfirmation;
+  /** Present only for voice_call: the request being answered. */
+  voice?: VoiceCallTurn;
   /** Vishnu's own words for the turn, which the send and booking gates read. */
   ownerText?: string;
   /** Lets react_to_message reach the message. */
@@ -34,6 +39,8 @@ export interface AuthGrant {
 
 const grants = new Map<string, AuthGrant>();
 const forwardedTools: ReadonlySet<string> = new Set(FORWARDED_TOOLS);
+/** Besides reading, all a phone call may run: each one only makes or edits something that waits for his approval. */
+const voiceCallTools: ReadonlySet<string> = new Set(["draft_mom", "draft_reply", "draft_new_email", "update_draft", "propose_calendar_event"]);
 
 function sweep(now: number): void {
   for (const [ref, grant] of grants) {
@@ -51,6 +58,7 @@ function sweep(now: number): void {
 export function issueGrant(input: {
   source: AuthSource;
   confirmation?: SendConfirmation;
+  voice?: VoiceCallTurn;
   ownerText?: string;
   ctx?: AuthGrant["ctx"];
   ttlMs?: number;
@@ -62,6 +70,7 @@ export function issueGrant(input: {
     source: input.source,
     // A confirmation only ever rides on his own message.
     confirmation: input.source === "owner_chat" ? input.confirmation : undefined,
+    ...(input.source === "voice_call" && input.voice ? { voice: input.voice } : {}),
     ownerText: input.ownerText,
     ctx: input.source === "owner_chat" ? input.ctx : undefined,
     ...(input.ttlMs ? { expiresAt: now + input.ttlMs } : {}),
@@ -108,6 +117,16 @@ export function authorize(
   const source: AuthSource = grant?.source ?? "background";
   if (source === "owner_chat") {
     return { ok: true };
+  }
+  if (source === "voice_call") {
+    if (grant?.voice?.readOnly && capability.effect !== "read") {
+      return { ok: false, reason: "BotCompose sent neither a transcript nor an id with this request, so it could run twice. It can only look things up. He can ask for the rest on Telegram." };
+    }
+    const allowed = capability.effect === "read" ||
+      (capability.tool ? voiceCallTools.has(capability.tool) : capability.effect === "draft");
+    return allowed
+      ? { ok: true }
+      : { ok: false, reason: "on a phone call you can only read, look things up, and prepare emails and event proposals. An action you have a propose_voice_action for goes through that; anything else he has to ask for or tap on Telegram." };
   }
   if (source === "forwarded") {
     const allowed = capability.tool

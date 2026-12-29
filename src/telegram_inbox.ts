@@ -1,6 +1,7 @@
 // The inbox owns execution and delivery independently. Payloads are only retained
 // while needed. A previously started execution is never reconstructed from chat history.
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import type { MessageEntity, Update } from "grammy/types";
 import { db, latestMessageId, markReplyRowUndelivered, replyRowFor } from "./db.js";
 import { checkExecution, milliseconds } from "./execution_budget.js";
@@ -12,7 +13,7 @@ import {
 import type { Presentation } from "./receipt_delivery.js";
 
 export const inboxCapacity = milliseconds("TELEGRAM_INBOX_CAPACITY", 256);
-export interface InboxRow { seq: number; update_id: number; payload: string; response: string; chat_id: number; turn_id: number | null; generated: number; started: number; message_id?: number | null; response_format?: string | null }
+export interface InboxRow { seq: number; update_id: number; identity: string; payload: string; response: string; received?: number; chat_id: number; turn_id: number | null; generated: number; started: number; message_id?: number | null; response_format?: string | null }
 
 /**
  * A queued reply's receipt formatting, bound to the exact response it was made for.
@@ -31,11 +32,24 @@ export interface QueuedPresentation {
   receiptsIn(start: number, end: number): ExecutionRef[];
   origin: string | null;
 }
+/** A request from one of his phone calls (voice_webhook.ts). Telegram's own update ids are positive. */
+export function isVoiceRow(row: Pick<InboxRow, "update_id">): boolean {
+  return row.update_id < 0;
+}
+/** Where a row's work and replies are traced to. A call is named by a digest of its call_uuid,
+ *  which is kept whole only in the row's identity. */
+export function rowCorrelation(row: Pick<InboxRow, "update_id" | "identity">): string {
+  return isVoiceRow(row) ? `voice:${callRef(callOf(row.identity))}:${-row.update_id}` : `telegram:${row.update_id}`;
+}
+export function callRef(callUuid: string): string {
+  return createHash("sha256").update(callUuid).digest("hex").slice(0, 12);
+}
+const callOf = (identity: string): string => identity.split("|")[1] ?? "";
 const active = new AsyncLocalStorage<number>();
 /** The newest conversation row when this update began: its own rows come after it. */
 const rowsAfter = new AsyncLocalStorage<number>();
 export function inUpdate<T>(row: InboxRow, fn: () => T): T {
-  return withCorrelation(`telegram:${row.update_id}`, () => active.run(row.seq, () => rowsAfter.run(latestMessageId(), fn)));
+  return withCorrelation(rowCorrelation(row), () => active.run(row.seq, () => rowsAfter.run(latestMessageId(), fn)));
 }
 export function outsideInboxUpdate<T>(fn: () => T): T { return active.exit(fn); }
 export function availableCapacity(): number {
@@ -58,6 +72,39 @@ export const persistUpdates = db.transaction((updates: Update[], owner: number) 
   if (pendingCount() > inboxCapacity) throw new Error("Inbox full");
   return accepted;
 });
+
+export type VoiceRowState =
+  | { kind: "accepted"; updateId: number }
+  /** The same request came before: where it got to, with the answer he was given on the call. */
+  | { kind: "seen"; state: string; delivery: string; answer: string | null }
+  | { kind: "full" };
+/** The identity of one spoken request, the same for every delivery of it. */
+export function voiceIdentity(callUuid: string, request: string): string {
+  return `voice|${callUuid}|${request}`;
+}
+/** Queues a request from a call beside his Telegram messages. The unique identity is what keeps a
+ *  repeated delivery from running again, after a restart too. */
+export const persistVoiceRequest = db.transaction((identity: string, payload: unknown, chatId: number): VoiceRowState => {
+  const seen = db.prepare("SELECT state, delivery, response FROM telegram_inbox WHERE identity=?").get(identity) as
+    { state: string; delivery: string; response: string | null } | undefined;
+  if (seen) return { kind: "seen", state: seen.state, delivery: seen.delivery, answer: seen.delivery === "answered" ? seen.response : null };
+  if (availableCapacity() === 0) return { kind: "full" };
+  const { lowest } = db.prepare("SELECT min(update_id) lowest FROM telegram_inbox").get() as { lowest: number | null };
+  const updateId = Math.min(-Date.now(), (lowest ?? 0) - 1);
+  db.prepare("INSERT INTO telegram_inbox(update_id,identity,payload,received,chat_id) VALUES(?,?,?,?,?)")
+    .run(updateId, identity, JSON.stringify({ update_id: updateId, voice: payload }), Date.now(), chatId);
+  return { kind: "accepted", updateId };
+});
+/** For a request known only by its words (VoiceRequest.readOnly), once it is over and he has heard
+ *  back about it: the same words after that are a new request, not a repeated delivery. */
+export function releaseVoiceIdentity(identity: string): void {
+  db.prepare("UPDATE telegram_inbox SET identity = identity || '|' || seq WHERE identity = ?").run(identity);
+}
+/** The answer he was given on the call, kept so that a repeated delivery gets the same one. */
+export function recordPhoneAnswer(text: string): void {
+  const seq = active.getStore();
+  if (seq !== undefined) db.prepare("UPDATE telegram_inbox SET response=?,delivery='answered' WHERE seq=? AND state='running'").run(text, seq);
+}
 
 export function takeUpdate(): InboxRow | undefined {
   return db.prepare(`UPDATE telegram_inbox SET state='running',started=? WHERE seq=(
@@ -164,5 +211,5 @@ export const recoverInbox = db.transaction(() => {
   for (const { seq } of cutOff) notice.run(RESTART_NOTICE, Date.now(), seq);
 });
 export function pruneInbox(): void {
-  db.prepare("DELETE FROM telegram_inbox WHERE received < ? AND payload IS NULL AND response IS NULL").run(Date.now()-48*3600_000);
+  db.prepare("DELETE FROM telegram_inbox WHERE received < ? AND payload IS NULL AND (response IS NULL OR delivery='answered')").run(Date.now()-48*3600_000);
 }

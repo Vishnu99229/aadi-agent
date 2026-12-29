@@ -3,7 +3,7 @@ import { GrammyError, type Bot } from "grammy";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ExecutionBudget, NO_DEADLINE } from "./execution_budget.js";
 import { trace, withCorrelation } from "./execution_trace.js";
-import { availableCapacity, finishReply, finishUpdate, inUpdate, persistUpdates, queuedFormat, pruneInbox, recoverInbox, takeReply, takeUpdate } from "./telegram_inbox.js";
+import { availableCapacity, finishReply, finishUpdate, inUpdate, isVoiceRow, persistUpdates, queuedFormat, pruneInbox, recoverInbox, rowCorrelation, takeReply, takeUpdate, type InboxRow } from "./telegram_inbox.js";
 import { neverConnected, telegramSignal, deliveryMs, pollTransportMs, pollSeconds, responseTtl } from "./telegram_transport.js";
 import { splitForTelegramSpans } from "./telegram_io.js";
 import { entitiesInRange } from "./provenance.js";
@@ -18,13 +18,21 @@ export class TelegramRuntime {
   private sender?: Promise<void>;
   private read?: AbortController;
   private lastPrune = 0;
-  constructor(private bot: Bot, private owner: number, private recycle: () => void, private pollCommitted: () => void = () => {}) {}
+  private initialized = false;
+  constructor(private bot: Bot, private owner: number, private recycle: () => void, private pollCommitted: () => void = () => {},
+    /** Answers a request from one of his phone calls, which waits its turn in the same queue. */
+    private voice?: (row: InboxRow) => Promise<void>) {}
 
   stop(): void { this.stopSignal.abort(); this.read?.abort(); }
   reconnect(): void {
     if (progress.poll === "polling") this.read?.abort();
   }
   work(): Promise<unknown>[] { return [this.worker, this.sender].filter((p): p is Promise<void> => Boolean(p)); }
+  /** A phone call has queued a request (voice_webhook.ts). Before Telegram has started nothing is
+   *  taken from the queue: a message of his in it could not be answered yet. start() wakes it then. */
+  notify(): void {
+    if (this.initialized) this.wake();
+  }
   private wake(): void {
     this.launch("worker");
     this.launch("sender");
@@ -66,7 +74,9 @@ export class TelegramRuntime {
       try {
         await inUpdate(row, () => budget.run(async () => {
           trace("update.start");
-          await this.bot.handleUpdate(JSON.parse(row.payload));
+          if (!isVoiceRow(row)) await this.bot.handleUpdate(JSON.parse(row.payload));
+          else if (this.voice) await this.voice(row);
+          else throw new Error("No handler for phone requests");
           trace("update.complete");
         }));
         finishUpdate(row.seq, "completed");
@@ -93,7 +103,7 @@ export class TelegramRuntime {
       const format = queuedFormat(row);
       const entities = format?.entities ?? [];
       try {
-        await withCorrelation(`telegram:${row.update_id}`, () => budget.run(async () => {
+        await withCorrelation(rowCorrelation(row), () => budget.run(async () => {
           for (const { start, end } of splitForTelegramSpans(row.response)) {
             budget.check();
             const chunk = row.response.slice(start, end);
@@ -134,17 +144,16 @@ export class TelegramRuntime {
     const signal = this.stopSignal.signal;
     recoverInbox();
     progress.pollTimeoutMs = pollTransportMs;
-    let initialized = false;
     let offset = 0;
     let advanced = 0;
     let failures = 0;
     while (!signal.aborted) {
       try {
-        if (!initialized) {
+        if (!this.initialized) {
           await this.bot.init(telegramSignal(signal));
           await this.bot.api.deleteWebhook({ drop_pending_updates: false }, telegramSignal(signal));
           await ready();
-          initialized = true;
+          this.initialized = true;
           if (signal.aborted) break;
         }
         this.wake();

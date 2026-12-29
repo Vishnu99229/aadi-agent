@@ -120,9 +120,10 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
         : "The search worked and returned no leads. That does not prove the lead is not in the CRM: it may be one this connection can't see, or have been added or edited moments ago. A different spelling, fewer words, or an email or phone search may still find them.",
     );
   }
-  if (result.coverage === "complete" && page === 1 && result.leads.length === 1 && turn.confirmation) {
+  const asked = turn.voice ? { chatId: config.ownerTelegramId, messageId: turn.voice.updateId } : turn.confirmation;
+  if (result.coverage === "complete" && page === 1 && result.leads.length === 1 && asked) {
     // What request_lead_call relies on: this turn's search returned one lead and no other.
-    noteOnlyMatch(turn.confirmation, result.leads[0]!.id);
+    noteOnlyMatch(asked, result.leads[0]!.id);
   }
   const coverage = {
     complete: page > 1 ? "The search returned no pages after this one." : "The search returned no other matches.",

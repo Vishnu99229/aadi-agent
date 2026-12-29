@@ -518,6 +518,16 @@ function readA2aPort(): number {
   return port;
 }
 
+/** A bad value never stops Aadi: voice is an extra, and Telegram has to start without it. */
+function readVoiceNumber(name: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const value = Number(raw);
+  if (Number.isInteger(value) && value >= min && value <= max) return value;
+  console.error(`${name} must be a whole number from ${min} to ${max}; using ${fallback}.`);
+  return fallback;
+}
+
 export interface A2aServerClient {
   /** Who is calling, for the log and for scoping its tasks. */
   id: string;
@@ -652,6 +662,19 @@ export const config = {
   voiceCallUrl: process.env.VOICE_CALL_URL?.trim() ?? "",
   /** The only leads that may be called. */
   voiceCallTestLeadIds: parseLeadIds(process.env.VOICE_CALL_TEST_LEAD_IDS),
+  /** Vishnu's own calls to Aadi through BotCompose (voice_webhook.ts, docs/VOICE_ASK.md). Off by default. */
+  voiceAskEnabled: parseBool(process.env.VOICE_ASK_ENABLED, false),
+  /** The bearer token BotCompose sends. It is a credential: whoever holds it can speak as a call. */
+  voiceAskToken: process.env.VOICE_ASK_TOKEN?.trim() ?? "",
+  voiceAskPort: readVoiceNumber("VOICE_ASK_PORT", 41242, 1024, 65535),
+  /** How long a caller is kept waiting before the short acknowledgement. */
+  voiceAskWindowMs: readVoiceNumber("VOICE_ASK_WINDOW_MS", 8_000, 1_000, 120_000),
+  /** Set only once BotCompose is confirmed to answer calls from his number alone. Until then no
+   *  request is run: nothing private is said and nothing is done. */
+  voiceCallerRestrictionConfirmed: parseBool(process.env.VOICE_CALLER_RESTRICTION_CONFIRMED, false),
+  /** Set only once BotCompose is confirmed to send its own transcript with each tool call. Until
+   *  then nothing can be approved by voice. */
+  voiceTranscriptConfirmed: parseBool(process.env.VOICE_TRANSCRIPT_CONFIRMED, false),
   backupPassword: process.env.BACKUP_PASSWORD?.trim() ?? "",
   googleVisionApiKey: process.env.GOOGLE_VISION_API_KEY?.trim() ?? "",
   cursorApiKey: process.env.CURSOR_API_KEY?.trim() ?? "",

@@ -4,7 +4,7 @@ import { editPresented, present } from "./receipt_delivery.js";
 import { allocateExecutionId } from "./tool_executions.js";
 import { deliveryApi } from "./telegram_transport.js";
 import { Api, InlineKeyboard, type Context } from "grammy";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { google, type gmail_v1 } from "googleapis";
 import { config } from "./config.js";
 import {
@@ -40,14 +40,17 @@ import {
   recentSendWarningsForMessage,
   recentSendWarningsShownBefore,
   recordImmediateDraftSend,
+  getVoiceApproval,
+  voiceApprovalInDoubt,
 } from "./db.js";
 import { draftRecentSendWarningKey, recentSendsFor, sameRecentSendWarnings, toAddresses } from "./recent_sends.js";
 import { getGoogleClientFor } from "./google/auth.js";
-import { ExternalWritesClosedError, writeDidNotHappen } from "./lifecycle.js";
+import { beforeWriting, ExternalWritesClosedError, writeDidNotHappen } from "./lifecycle.js";
 import {
   allowCreateEvent,
   allowOwnerChatSendDraft,
   allowSendDraft,
+  allowSpokenApproval,
 } from "./security/send_approval.js";
 import { parseAddressList } from "./address_list.js";
 import { installCaptionEditFallback, installOutgoingTextGuard } from "./telegram_io.js";
@@ -755,7 +758,9 @@ type SendOutcome =
   | { ok: true; sentMessageId?: string }
   | {
       ok: false;
-      reason: "send_failed" | "already_sent" | "in_progress" | "unconfirmed" | "not_decided" | "reread_failed" | "gate_refused" | "superseded" | "to_changed" | "recent_send" | "postponed";
+      reason: "send_failed" | "already_sent" | "in_progress" | "unconfirmed" | "not_decided" | "reread_failed" | "gate_refused" | "superseded" | "to_changed" | "recent_send" | "postponed"
+        /** Only for a send approved on a call: the draft is no longer the one read out. */
+        | "changed";
       /** The content gate's reason, for gate_refused. */
       detail?: string;
       /** For recent_send: who was emailed since the decision, from records. */
@@ -874,6 +879,7 @@ async function answerRecentSend(ctx: Context, action: PendingAction, shown: Read
 
 function sendFailureText(reason: Exclude<SendOutcome, { ok: true }>["reason"], detail?: string): string {
   if (reason === "recent_send") return "Not sent: you emailed them in the last 30 minutes. Check the newest card before sending another.";
+  if (reason === "changed") return "Not sent: the draft changed after it was read out.";
   if (reason === "superseded") return [DRAFT_REPLACED, detail].filter(Boolean).join("\n");
   if (reason === "to_changed") return "The draft's To addresses changed in Gmail. Ask me to show the updated card before sending.";
   if (reason === "gate_refused") {
@@ -975,6 +981,8 @@ async function performDraftSend(
   ownerEdit: OwnerToEdit | undefined,
   /** Any recent delivery missing from the card's recorded warning holds this send. */
   acknowledged: RecentSendAcknowledgements,
+  /** For an approval on a call: whether the draft is still, whole, the one that was read out. */
+  unchanged?: () => Promise<boolean>,
 ): Promise<SendOutcome> {
   const draftId = action.draft_id;
   if (!draftId) {
@@ -1030,6 +1038,10 @@ async function performDraftSend(
     }
     const { to, cc, bcc, subject, threadId } = live;
     const gmail = await gmailFor(action.google_account);
+    if (unchanged && !(await unchanged().catch(() => false))) {
+      console.log(`Approval action ${action.id}: send refused, changed since it was read out`);
+      return { ok: false, reason: "changed" };
+    }
     const current = getPendingAction(action.id);
     if (current?.status === "superseded") return { ok: false, reason: "superseded" };
     if (current?.status !== "pending") return { ok: false, reason: "not_decided" };
@@ -1240,7 +1252,12 @@ export async function sendCreatedDraftNow(params: {
 
 type EventOutcome =
   | { ok: true; htmlLink: string | undefined }
-  | { ok: false; reason: "insert_failed" | "status_update_failed" | "missing_fields" };
+  | {
+      ok: false;
+      reason: "insert_failed" | "status_update_failed" | "missing_fields";
+      /** For insert_failed: Google gave no clear answer, so the event may exist. */
+      mayExist?: boolean;
+    };
 
 async function performEventInsert(action: PendingAction): Promise<EventOutcome> {
   if (
@@ -1252,7 +1269,7 @@ async function performEventInsert(action: PendingAction): Promise<EventOutcome> 
   }
   let htmlLink: string | undefined;
   try {
-    const auth = await getGoogleClientFor(action.google_account);
+    const auth = await beforeWriting(() => getGoogleClientFor(action.google_account));
     const calendar = google.calendar({ version: "v3", auth });
     const attendees = parseEventAttendees(action.event_attendees).map(
       (email) => ({ email }),
@@ -1274,7 +1291,7 @@ async function performEventInsert(action: PendingAction): Promise<EventOutcome> 
     console.log(
       `Approval action ${action.id}: event insert failed (${errorType})`,
     );
-    return { ok: false, reason: "insert_failed" };
+    return { ok: false, reason: "insert_failed", mayExist: !writeDidNotHappen(error) };
   }
   if (!transitionPendingAction(action.id, "pending", "created")) {
     console.log(
@@ -1309,6 +1326,207 @@ async function createEvent(ctx: Context, action: PendingAction): Promise<void> {
     console.log(`Approval action ${action.id}: created preview update failed`);
   });
   await ctx.answerCallbackQuery("Created").catch(() => undefined);
+}
+
+// ---------------------------------------------------------------- approved on a phone call
+//
+// What voice_approvals.ts reads out and then carries out. The records, checks and provider calls
+// are the ones the cards above use; only the approval is spoken instead of tapped, and it is
+// bound to everything that was read out.
+
+/** How an action approved on a call ended, in words he can be told. */
+export interface SpokenOutcome {
+  status: "done" | "failed" | "unconfirmed";
+  text: string;
+}
+
+export const draftTarget = (account: GoogleAccountId, draftId: string): string => `draft:${account}:${draftId}`;
+export const eventApprovalTarget = (actionId: number): string => `approval:${actionId}`;
+
+export interface DraftForCall {
+  action: PendingAction;
+  to: string;
+  cc: string;
+  bcc: string;
+  subject: string;
+  body: string;
+  attachments: string[];
+  /** Emails to the same people in the last 30 minutes, which the readback has to mention. */
+  recentSends: ReturnType<typeof recentSendsFor>;
+  fingerprint: string;
+}
+
+type GmailPart = gmail_v1.Schema$MessagePart;
+
+/** Every part of a message as Gmail holds it. Attachment ids are left out: Gmail gives new ones at each read. */
+function messageParts(part: GmailPart | undefined): unknown[] {
+  if (!part) return [];
+  return [
+    [part.mimeType ?? "", part.filename ?? "", part.body?.size ?? 0, part.body?.data ?? ""],
+    ...(part.parts ?? []).flatMap(messageParts),
+  ];
+}
+
+/** A draft waiting on its Send card, whole, as Gmail has it now. */
+export async function readDraftForCall(draftId: string): Promise<{ ok: true; draft: DraftForCall } | { ok: false; text: string }> {
+  const action = getPendingActionForDraft(draftId);
+  if (!action || action.type !== "send_draft" || !action.draft_id) {
+    return { ok: false, text: "No email draft with that draft_id is waiting for his approval." };
+  }
+  if (isStale(action)) {
+    await expireAction(action);
+    return { ok: false, text: "That draft's approval has lapsed (3 hours after its last change). Its Gmail draft is kept. To send it he needs a new card: prepare the email again." };
+  }
+  if (draftWriteInProgress(action.draft_id, action.google_account)) {
+    return { ok: false, text: "That draft is being changed right now." };
+  }
+  let data: gmail_v1.Schema$Draft;
+  try {
+    const gmail = await gmailFor(action.google_account);
+    ({ data } = await gmail.users.drafts.get({ userId: "me", id: action.draft_id, format: "full" }));
+  } catch (error) {
+    console.log(`Approval action ${action.id}: draft unreadable for a call (${error instanceof Error ? error.name : "UnknownError"})`);
+    return { ok: false, text: "The draft couldn't be read from Gmail." };
+  }
+  const message = data.message;
+  const header = (name: string): string =>
+    message?.payload?.headers?.find((item) => (item.name ?? "").toLowerCase() === name)?.value?.trim() ?? "";
+  const [to, cc, bcc, subject] = [header("to"), header("cc"), header("bcc"), header("subject")];
+  if (!message?.id || parseAddressList(to).length === 0) {
+    return { ok: false, text: "The draft has no recipient, so it can't be sent." };
+  }
+  const fingerprint = createHash("sha256").update(JSON.stringify([
+    action.id, action.google_account, action.draft_id, message.id, message.threadId ?? "",
+    to, cc, bcc, subject, header("in-reply-to"), header("references"), messageParts(message.payload),
+  ])).digest("hex");
+  return {
+    ok: true,
+    draft: {
+      action, to, cc, bcc, subject, fingerprint,
+      body: stripSignature(plainTextBody(message.payload ?? {}).trim()).body.trim(),
+      attachments: collectAttachmentParts(message.payload).map((part) => part.filename || "an unnamed file"),
+      recentSends: recentSendsFor(toAddresses(to)),
+    },
+  };
+}
+
+/** Sends the draft he approved on a call, through the same delivery as its card's Send. */
+export async function sendDraftApprovedOnCall(input: {
+  approvalId: number;
+  draftId: string;
+  fingerprint: string;
+  /** The recent emails the readback told him about. */
+  acknowledged: RecentSendAcknowledgements;
+}): Promise<SpokenOutcome> {
+  const read = await readDraftForCall(input.draftId);
+  if (!read.ok) return { status: "failed", text: `Not sent. ${read.text}` };
+  const { action, to } = read.draft;
+  allowSpokenApproval(getVoiceApproval(input.approvalId), { kind: "send_email", target: draftTarget(action.google_account, input.draftId) });
+  if (activeActions.has(action.id)) return { status: "failed", text: "Not sent: that draft is already being handled." };
+  activeActions.add(action.id);
+  try {
+    // Everyone on To and Cc was read out to him, so his yes confirms them as his tap would.
+    const recipients = [...new Set([...parseAddressList(to), ...parseAddressList(read.draft.cc)].map((item) => item.email))];
+    const verdict = decideSendAction({
+      intent: "send",
+      ownTurn: true,
+      recipients,
+      known: new Set(),
+      confirmed: new Set(recipients.map((email) => email.toLowerCase())),
+      recentSends: recentSendsFor(toAddresses(to), input.acknowledged),
+    });
+    if (verdict.action !== "send") {
+      return { status: "failed", text: sendFailureText(verdict.action === "card" && verdict.recentSends ? "recent_send" : "not_decided") };
+    }
+    const outcome = await performDraftSend(action, to, verdict, undefined, input.acknowledged, async () => {
+      const now = await readDraftForCall(input.draftId);
+      return now.ok && now.draft.fingerprint === input.fingerprint;
+    });
+    if (!outcome.ok) {
+      return { status: outcome.reason === "unconfirmed" ? "unconfirmed" : "failed", text: sendFailureText(outcome.reason, outcome.detail) };
+    }
+    if (action.telegram_message_id) {
+      await telegram.editMessageText(config.ownerTelegramId, action.telegram_message_id, sentCardText(action), { reply_markup: new InlineKeyboard() })
+        .catch(() => console.log(`Approval action ${action.id}: sent preview update failed`));
+    }
+    console.log(`Approval action ${action.id}: sent on his approval in a call`);
+    return { status: "done", text: `Sent to ${outcomeRecipient(to)}.` };
+  } finally {
+    activeActions.delete(action.id);
+  }
+}
+
+export interface EventForCall {
+  action: PendingAction;
+  title: string;
+  startIso: string;
+  endIso: string;
+  attendees: string[];
+  description: string;
+  fingerprint: string;
+}
+
+function eventFingerprint(action: PendingAction): string {
+  return createHash("sha256").update(JSON.stringify([
+    action.id, action.google_account, action.event_title, action.event_start, action.event_end, action.event_attendees, action.event_description,
+  ])).digest("hex");
+}
+
+/** A proposed event waiting on its Create card, from its stored record. */
+export async function readEventForCall(actionId: number): Promise<{ ok: true; event: EventForCall } | { ok: false; text: string }> {
+  const action = getPendingAction(actionId);
+  if (!action || action.type !== "create_event" || action.status !== "pending" || !action.event_title || !action.event_start || !action.event_end) {
+    return { ok: false, text: "No proposed event with that approval_id is waiting for his approval." };
+  }
+  if (isStale(action)) {
+    await expireAction(action);
+    return { ok: false, text: "That proposal has lapsed (24 hours). Propose the event again." };
+  }
+  if (voiceApprovalInDoubt(eventApprovalTarget(action.id))) {
+    return { ok: false, text: "He already approved that event on a call, and whether it was created isn't confirmed. Check the calendar; never create it again from this proposal." };
+  }
+  const attendees = parseEventAttendees(action.event_attendees);
+  const description = action.event_description?.trim() ?? "";
+  return {
+    ok: true,
+    event: {
+      action, title: action.event_title, startIso: action.event_start, endIso: action.event_end, attendees, description,
+      fingerprint: eventFingerprint(action),
+    },
+  };
+}
+
+/** Creates the proposed event he approved on a call, once, through the same insert as its card. */
+export async function createEventApprovedOnCall(input: { approvalId: number; actionId: number; fingerprint: string }): Promise<SpokenOutcome> {
+  allowSpokenApproval(getVoiceApproval(input.approvalId), { kind: "create_event", target: eventApprovalTarget(input.actionId) });
+  const action = getPendingAction(input.actionId);
+  if (!action || action.type !== "create_event" || action.status !== "pending" || activeActions.has(input.actionId)) {
+    return { status: "failed", text: "Not created: that proposal is no longer waiting for your approval." };
+  }
+  if (eventFingerprint(action) !== input.fingerprint) {
+    return { status: "failed", text: "Not created: the proposal changed after it was read out." };
+  }
+  activeActions.add(action.id);
+  try {
+    const outcome = await performEventInsert(action);
+    const title = oneLine(action.event_title ?? "the event");
+    if (!outcome.ok && outcome.reason !== "status_update_failed") {
+      return outcome.mayExist
+        ? { status: "unconfirmed", text: `Google Calendar gave no clear answer about ${title}, so it may or may not have been created. Check your calendar.` }
+        : { status: "failed", text: `${title} wasn't created: ${outcome.reason === "missing_fields" ? "its details are incomplete" : "Google Calendar didn't accept it"}.` };
+    }
+    if (action.telegram_message_id) {
+      const text = `${eventPreviewText({
+        title: action.event_title!, startIso: action.event_start!, endIso: action.event_end!,
+        attendees: parseEventAttendees(action.event_attendees), description: action.event_description ?? undefined, googleAccount: action.google_account,
+      })}\n\nStatus: Created${outcome.ok && outcome.htmlLink ? `\nLink: ${outcome.htmlLink}` : ""}`;
+      await telegram.editMessageText(config.ownerTelegramId, action.telegram_message_id, text, { reply_markup: new InlineKeyboard() })
+        .catch(() => console.log(`Approval action ${action.id}: created preview update failed`));
+    }
+    return { status: "done", text: `Created ${title}, ${formatEventPreviewTime(action.event_start!)}.` };
+  } finally {
+    activeActions.delete(action.id);
+  }
 }
 
 async function cancelEvent(ctx: Context, action: PendingAction): Promise<void> {
@@ -2113,6 +2331,14 @@ async function processApprovalCallback(ctx: Context, operation: ApprovalOperatio
   if (activeActions.has(action.id)) {
     if (operation === "discard") checkpointDiscard({ status: "refused" });
     await ctx.answerCallbackQuery("This action is already being processed.");
+    return;
+  }
+  // Approved on a call, and whether the event was made isn't known: a tap could make it twice.
+  if (operation === "create" && voiceApprovalInDoubt(eventApprovalTarget(action.id))) {
+    await ctx.answerCallbackQuery({
+      text: "Not created again: you approved this on a call, and I couldn't confirm whether it went through. Check your calendar.",
+      show_alert: true,
+    });
     return;
   }
 

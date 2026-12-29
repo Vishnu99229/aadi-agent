@@ -89,6 +89,7 @@ import * as answerContactQuestion from "./answer_contact_question.js";
 import * as manageBigJob from "./manage_big_job.js";
 import * as proposeMeetingSlots from "./propose_meeting_slots.js";
 import { changeSetting, fileMeetingNotes, runMaintenance, showPanel } from "./owner_surface_tools.js";
+import type { VoiceCallTurn } from "../voice_session.js";
 
 export interface ToolTurn {
   /** 1 = the model's first step, decided from Vishnu's message alone. */
@@ -97,6 +98,8 @@ export interface ToolTurn {
   calledTools: readonly string[];
   /** Present only when the turn is Vishnu's own chat message (typed or voice). */
   confirmation?: SendConfirmation;
+  /** Set only by code (the agent loop, dispatch), from the turn's grant: this answers a phone call. */
+  voice?: VoiceCallTurn;
   /** Vishnu's own words for this turn (no quoted-message wrapper). */
   userText?: string;
   /** Set only by dispatch: this call comes straight from his own chat turn, not

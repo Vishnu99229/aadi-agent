@@ -18,7 +18,9 @@ import { db, clearUncertainExternalWrite, reconcileCommandClaims, reconcileLeadC
 import { noteGetUpdatesCompleted, writeHeartbeat } from "./heartbeat.js";
 import { gracefulShutdown, isShuttingDown, setUncertainWriteStore, writeShutdownReport } from "./lifecycle.js";
 import { onMeetingDraftSent } from "./meeting_book.js";
+import { settleInterruptedVoiceApprovals } from "./voice_approvals.js";
 import { showLeadCallOutcome } from "./voice_calls.js";
+import { voiceRequestHandler } from "./voice_turn.js";
 import { runMwfAudit } from "./mwf_audit.js";
 import { appRoot, dataDir, isReleaseFolder, releaseSha } from "./paths.js";
 import { activeJobWork, everyMs, registerMwfAuditJob } from "./scheduler.js";
@@ -80,11 +82,20 @@ for (const call of reconcileLeadCalls(new Date().toISOString())) {
   void showLeadCallOutcome(bot.api, call);
 }
 
+// What he approved on a phone call and the stop cut off: settled from the action's own record,
+// or unconfirmed. Never carried out again. After the lead calls above, whose records it reads.
+for (const notice of settleInterruptedVoiceApprovals()) {
+  void bot.api.sendMessage(config.ownerTelegramId, notice).catch((error: unknown) => {
+    console.error(`Voice approval: interrupted notice failed (${error instanceof Error ? error.name : "UnknownError"})`);
+  });
+}
+
 // Each agent starts the scheduled work it owns. Aadi keeps only what belongs to
 // no domain: the backup, the audit and the recovery scan for delegated tasks.
 const jobs: Stoppable[] = [];
 let a2aServer: { close: () => unknown } | undefined;
-const telegram = new TelegramRuntime(bot, config.ownerTelegramId, () => shutdown("SIGTERM"), pollCommitted);
+let voiceWebhook: { close: () => unknown } | undefined;
+const telegram = new TelegramRuntime(bot, config.ownerTelegramId, () => shutdown("SIGTERM"), pollCommitted, voiceRequestHandler(bot.api));
 process.on("SIGUSR2", () => telegram.reconnect());
 // A supervisor from PR #57 survives the release switch and cannot start a
 // monitor itself. Give its new child the same out-of-process observer.
@@ -126,6 +137,7 @@ function shutdown(signal: NodeJS.Signals): void {
         job.stop();
       }
       a2aServer?.close();
+      voiceWebhook?.close();
     },
     stopIntake: () => telegram.stop(),
     ordinaryWork: () => [polling, ...telegram.work(), ...activeJobWork()],
@@ -208,3 +220,8 @@ polling = isShuttingDown() ? Promise.resolve() : telegram.start(async () => {
     console.log("Aadi is running with Telegram long polling.");
     writeHeartbeat();
   });
+// After polling has taken stock of the queue the last process left (recoverInbox runs first in
+// start), so that a request from a call is never counted among what was cut off.
+if (config.voiceAskEnabled && !isShuttingDown()) {
+  voiceWebhook = (await import("./voice_webhook.js")).startVoiceWebhook(() => telegram.notify());
+}

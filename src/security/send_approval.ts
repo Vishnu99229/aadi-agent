@@ -14,6 +14,33 @@ export class EventNotApprovedError extends Error {
   }
 }
 
+export class SpokenApprovalError extends Error {
+  constructor() {
+    super("This is only allowed once Vishnu's approval on the call has been taken for exactly this action.");
+    this.name = "SpokenApprovalError";
+  }
+}
+
+/** The approval row of a call as it is stored now (db.ts voice_approvals). */
+export interface SpokenApproval {
+  kind: string;
+  target: string;
+  status: string;
+  approved_by: string | null;
+}
+
+/**
+ * Vishnu's spoken approval on a phone call, for one action. The proof is the stored row, claimed
+ * once by voice_approvals.ts after its checks: never a request, a transcript or a model's word.
+ * Every action a call can carry out checks it right before it starts.
+ */
+export function allowSpokenApproval(approval: SpokenApproval | undefined, action: { kind: string; target: string }): void {
+  if (!approval || approval.status !== "claimed" || !approval.approved_by ||
+      approval.kind !== action.kind || approval.target !== action.target) {
+    throw new SpokenApprovalError();
+  }
+}
+
 const SEND_CALLBACK = /^approval:send:(\d+)$/;
 const CREATE_EVENT_CALLBACK = /^approval:create:(\d+)$/;
 
