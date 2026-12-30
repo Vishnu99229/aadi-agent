@@ -35,6 +35,8 @@ export interface ResponsesUsage {
 
 export interface ParsedResponse {
   textParts: string[];
+  /** Those of textParts that are the answer. Set only when OpenAI marked others as commentary. */
+  answerParts?: string[];
   toolCalls: ToolCall[];
   providerItems?: { provider: "openai"; items: unknown[] };
   stopReason: LlmStopReason;
@@ -173,6 +175,7 @@ interface ResponseLike {
 
 export function parseResponsesOutput(response: ResponseLike): ParsedResponse {
   const textParts: string[] = [];
+  const answerParts: string[] = [];
   const toolCalls: ToolCall[] = [];
   const reasoning: unknown[] = [];
   let refused = false;
@@ -181,9 +184,11 @@ export function parseResponsesOutput(response: ResponseLike): ParsedResponse {
       for (const part of (item.content as Array<Record<string, unknown>> | undefined) ?? []) {
         if (part.type === "output_text" && typeof part.text === "string" && part.text) {
           textParts.push(part.text);
+          if (item.phase !== "commentary") answerParts.push(part.text);
         } else if (part.type === "refusal" && typeof part.refusal === "string") {
           refused = true;
           textParts.push(part.refusal);
+          answerParts.push(part.refusal);
         }
       }
     } else if (item.type === "function_call") {
@@ -216,6 +221,7 @@ export function parseResponsesOutput(response: ResponseLike): ParsedResponse {
           : "other";
   return {
     textParts,
+    ...(answerParts.length < textParts.length ? { answerParts } : {}),
     toolCalls,
     ...(reasoning.length > 0 ? { providerItems: { provider: "openai" as const, items: reasoning } } : {}),
     stopReason,

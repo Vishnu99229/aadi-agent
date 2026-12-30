@@ -525,7 +525,7 @@ export function voiceApprovalContext(call: VoiceCallTurn): string {
     "He needs no Telegram for an email or a call to a lead: never send him to a card for one. The card that is made as well is only a copy; approving here uses it up.",
     `For an email he wants written or sent, to anyone he names: draft it (draft_new_email, draft_reply, draft_mom), then propose it in the same turn, so that he hears it. send_email doesn't work on a call. What he wants changed: update_draft, then propose it again. When he only wanted the draft, or decides against sending, leave it unsent and say so. His own addresses, for one to himself: ${ownEmails().join(", ")}.`,
     voiceCallsOn() ? "For a call to a lead: find_crm_leads, then propose_voice_action. request_lead_call, and what it says about cards and taps, is for Telegram only." : "",
-    "Whether he agrees is yours to judge from what he means; he needs no particular words. A yes with a change in it is a change.",
+    "Whether he agrees is yours to judge from what he means; he needs no particular words. A yes with a change in it is a change, and banter is no yes.",
     mode === "unverified"
       ? "This call's history can't show whether he heard a readback to its end. When his words don't clearly answer it, or seem to have been said over it, ask him in a few words whether to go ahead, and act on his answer to that. Not when it is clear: don't ask twice."
       : "",

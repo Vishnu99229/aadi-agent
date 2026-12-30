@@ -34,8 +34,9 @@ Set the two `CONFIRMED` settings only after checking them on real calls (below).
 
 ### How it behaves
 
-- **Tone.** Aadi reads only the call's id from the bot's instructions, so how it talks is set here (`PHONE_ANSWER_NOTE` in `src/agent.ts`, `LIVE_CALL` in `src/voice_turn.ts`). It speaks to Vishnu as "you".
-- **Waiting.** There is no time limit, and no fixed phrase. When Aadi's model writes a sentence beside its tool calls, he hears it while they run: no extra model call is made for it, and with nothing written nothing is said. Code says it once at most until he has an answer, also when a pause started the request again, and only beside steps that look something up, prepare something or give the agents work. It is never said ahead of a readback or of an approved action. BotCompose closes a request after 60 seconds without data, so comments that nobody hears are sent every few seconds. If the connection closes first, the answer goes to Telegram.
+- **Tone.** Aadi reads only the call's id from the bot's instructions, so how it talks is set here (`PHONE_ANSWER_NOTE` in `src/agent.ts`, `LIVE_CALL` in `src/voice_turn.ts`). It is cheerful, chatty and witty, speaks to Vishnu as "you" and uses his name now and then. Emails it writes, readbacks and outcomes stay plain.
+- **What is never said.** On a call, what the model writes beside a tool call isn't kept as an answer, or as a part of one that was cut short, and neither is text that OpenAI marks as commentary. Code can't judge the wording of the answer itself: there, keeping its thinking out is an instruction to the model.
+- **Waiting.** There is no time limit, and no fixed phrase. When Aadi's model marks a sentence for him (`<say>…</say>`) beside its tool calls, he hears it while they run: no extra model call is made for it, and with nothing marked nothing is said. Other text there is never heard. Code says it once at most until he has an answer, also when a pause started the request again, and only beside steps that look something up, prepare something or give the agents work. It is never said ahead of a readback or of an approved action. BotCompose closes a request after 60 seconds without data, so comments that nobody hears are sent every few seconds. If the connection closes first, the answer goes to Telegram.
 - **Interruptions and pauses.** BotCompose sends a new request each time he speaks, also after a short pause, and doesn't close the older one. Aadi closes it, stops its work, and answers all of his words that have had no answer together. No model writes a closing reply for the older one. A write that had begun is finished and recorded; Aadi then knows about it and he is told on Telegram.
 - **Late and repeated requests.** Which request is newer is judged by what he had said on the call, not by when it arrives. One that is older than a request already taken in gets an empty answer: it stops nothing and runs nothing, after a restart too. A repeat of the newest one joins it, or gets the same answer again.
 - **What he may have heard.** The history shows what was sent, not what was played, and Aadi is told so.
@@ -69,7 +70,7 @@ If a call to a lead ends without a clear answer from the calling service, no oth
 - **Misheard names and addresses.** The readback says the exact address, but one letter can sound like another. A wrong address that he approves gets the email.
 - **Whether he agreed** is the model's judgement, as on Telegram.
 - **Whether a call rang** is his word. If he is wrong, the lead can be called twice.
-- **The sentence said while he waits** is the model's own. Code keeps it away from steps that change something, but doesn't check what it says.
+- **The sentence said while he waits** is the model's own. Code says only what the model marked for him and keeps it away from steps that change something, but doesn't check what it says. The same goes for the answer.
 
 ## What is posted to `/voice/ask`
 
@@ -137,7 +138,7 @@ With the caller restriction confirmed and the bot set up as above:
 
 1. A question, a pause in the middle of a sentence, and a long search: one answer each, no "One moment", at most one sentence while he waits, about what he asked, and nothing sent twice.
 2. Interrupt a long answer with something new: the new question is answered, and the old one isn't continued by Aadi.
-3. Save, correct and forget a memory. Aadi says "you", never "he".
+3. Save, correct and forget a memory. Aadi says "you", never "he", and says nothing about its own thinking, tools or agents.
 
 Approvals, starting with emails to himself:
 

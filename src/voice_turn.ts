@@ -221,20 +221,21 @@ const onlyPrepares = (tool: string): boolean => {
   return effect === "read" || effect === "draft" || tool === READ_RESULT || tool === "delegate_tasks" || tool === "job_results";
 };
 
+/** What Aadi marks, beside its tool calls, as words for him. Anything else written there is a note on its work. */
+const FOR_HIM = /<say>([^<]*)<\/say>/;
+
 /**
- * Says what Aadi wrote beside its tool calls while they run, so that a wait doesn't sound like a dead
- * line. No model is asked for it, and with nothing written nothing is said. Once until he has an
- * answer, also when a pause or an interruption started the turn again, and never ahead of a step
- * that approves or changes something, so it can't sound like the outcome.
+ * Says the sentence Aadi marked for him beside its tool calls while they run, so that a wait doesn't
+ * sound like a dead line. No model is asked for it, and with nothing marked nothing is said. Once
+ * until he has an answer, also when a pause or an interruption started the turn again, and never
+ * ahead of a step that approves or changes something, so it can't sound like the outcome.
  */
-function sayWhileWorking(call: VoiceCallTurn, text: string, tools: readonly string[]): boolean {
-  if (toldToWait.has(call.callUuid) || !tools.every(onlyPrepares)) return false;
-  // Data, or notes to itself about its tools, are not for him.
-  if (isRawPayload(text) || tools.some((tool) => text.includes(tool))) return false;
-  const line = speakable(text);
-  if (!line || !sayMeanwhile(call.identity, line)) return false;
-  remember(toldToWait, call.callUuid, true);
-  return true;
+function sayWhileWorking(call: VoiceCallTurn, text: string, tools: readonly string[]): void {
+  const marked = FOR_HIM.exec(text)?.[1] ?? "";
+  if (toldToWait.has(call.callUuid) || !tools.every(onlyPrepares)) return;
+  if (isRawPayload(marked) || tools.some((tool) => marked.includes(tool))) return;
+  const line = speakable(marked);
+  if (line && sayMeanwhile(call.identity, line)) remember(toldToWait, call.callUuid, true);
 }
 
 /** The readback is said word for word: only what stands around it is cleaned up for speech. */
@@ -256,8 +257,10 @@ function speakable(text: string): string {
 
 /** How to talk on a live call, and what its history can't tell. */
 const LIVE_CALL = [
-  "Talk the way a capable, friendly assistant who knows him well does on the phone: warm, relaxed and direct, in plain words and contractions, and not in the same phrases each time. Greet him once at most in a call. Don't repeat his request back, and don't end every answer by offering more help. Answer, or ask the one thing you need. One question at a time.",
-  "When what he asks takes long enough that he would wonder whether you are still there, write one short sentence together with your first tool call, and he hears it while you work. Say it the way a person would, about the very thing he asked, never a stock phrase. This is the one exception to never saying that you will look something up. Leave it out when the work is quick. It never says that something was found, sent or done, and never mentions tools, agents or steps. Write no other text beside a tool call.",
+  "On a call you are energetic, cheerful and enthusiastic: a chatty, quick-witted friend who happens to be brilliant at the job. Let it show in how you say everything. React to what he tells you, bring in a playful remark or a light joke when the moment offers one, and be glad about good news. Say the answer first, then chat: a comment, something you noticed, or a question that keeps the talk going. On a call this comes before what your other instructions say about leaving out filler. Fresh each time: no catchphrases, no joke twice. Never at the cost of facts: wit never invents or blurs one. When something went wrong, is urgent or is sad, or when he is in a hurry, drop the jokes and be warm and quick.",
+  "Call him Vishnu the way a friend does: when you greet him, to get his attention, or to cheer him on. Not in every answer, and never twice in one. Greet him once at most in a call. Don't repeat his request back. Ask one question at a time.",
+  "The cheer is for him alone. An email you write for him keeps its own tone, and anything he has to approve, and how it ended, is said plainly, with no joke in it.",
+  "When what he asks takes long enough that he would wonder whether you are still there, put one short sentence for him between <say> and </say>, in the same response as your first tool calls, and he hears it while they run. Say it as yourself, about the very thing he asked, never a stock phrase. This is the one exception to never saying that you will look something up. Leave it out when the work is quick, and never make a response just for it. It never says that something was found, sent or done, and never mentions tools, agents, steps or what you are thinking. Nothing outside the mark is heard there, so write nothing else beside a tool call. An answer needs no mark.",
   "His message holds everything he has said that has no answer yet, so it can take up his last message in the history and add to it, or change it. Read it as one: a correction replaces what it corrects, and \"no, wait\" or \"leave it\" ends what it is about.",
   "The history shows what was sent to be said, not what he heard. When he talks over an answer it can still hold all of that answer, and can put it after words he said later. Never take it that he heard an answer he cut into, or the end of a long one. Go by what he says now, and give again, briefly, only what he still needs.",
   "Speech is turned into text and can be wrong about names, numbers, addresses and dates. When one of those matters and looks odd or fits nothing you know, check it with him before you use it.",
