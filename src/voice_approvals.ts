@@ -9,7 +9,7 @@ import { parseAddressList } from "./address_list.js";
 import { config } from "./config.js";
 import {
   claimVoiceApproval, claimedVoiceApprovals, closeVoiceApproval, createVoiceApproval, finishVoiceApproval, getLeadCall,
-  getPendingAction, getVoiceApproval, latestVoiceApproval, voiceApprovalInDoubt, type VoiceApproval, type VoiceApprovalKind,
+  getPendingAction, getVoiceApproval, latestVoiceApproval, leadCallUnsettled, voiceApprovalInDoubt, type VoiceApproval, type VoiceApprovalKind,
 } from "./db.js";
 import { currentEmailTurn, noteConfirmation, noteEmailNotice } from "./email_outcomes.js";
 import {
@@ -506,19 +506,38 @@ function told(outcome: SpokenOutcome, offer: VoiceApproval): MetaToolResult {
   };
 }
 
-/** What a goodbye leaves undone: the action read out to him last on this call. A goodbye approves nothing. */
+/**
+ * What a goodbye leaves open: the action read out to him last on this call, if it still waits. A
+ * goodbye approves nothing. He may have tapped its card on Telegram meanwhile, even just now, so
+ * the line speaks of this call only.
+ */
 export function leftUnapproved(call: VoiceCallTurn): string {
   const offer = latestVoiceApproval(call.callUuid);
   if (offer?.status !== "offered" || !readbackSaidLast(call.transcript ?? [], actionRead(offer))) return "";
-  return reportOn(offer) === undefined ? NOT_DONE[offer.kind] : "Whether that call rang is still open.";
+  const about = reportOn(offer);
+  if (about !== undefined) {
+    const attempt = getLeadCall(about);
+    return attempt && leadCallUnsettled(attempt) ? "Whether that call rang is still open." : "";
+  }
+  return stillWaits(offer) ? LEFT_OPEN[offer.kind] : "";
 }
 
-const NOT_DONE: Record<VoiceApprovalKind, string> = {
-  send_email: "I haven't sent that email. It's waiting for you on Telegram.",
-  create_event: "I haven't created that event. It's waiting for you on Telegram.",
-  move_event: "I haven't moved that event.",
-  delete_event: "I haven't deleted that event.",
-  lead_call: "I haven't placed that call. Its card is on Telegram.",
+/** Whether the record behind an offer still waits for his approval. A move or deletion has only the offer. */
+function stillWaits(offer: VoiceApproval): boolean {
+  switch (offer.kind) {
+    case "send_email": return getPendingAction((JSON.parse(offer.details) as EmailDetails).actionId)?.status === "pending";
+    case "create_event": return getPendingAction((JSON.parse(offer.details) as CreateDetails).actionId)?.status === "pending";
+    case "lead_call": return leadCallForCall((JSON.parse(offer.details) as LeadDetails).leadCallId) !== undefined;
+    default: return true;
+  }
+}
+
+const LEFT_OPEN: Record<VoiceApprovalKind, string> = {
+  send_email: "I didn't send that email from this call. You'll find it on Telegram.",
+  create_event: "I didn't create that event from this call. You'll find it on Telegram.",
+  move_event: "I didn't move that event.",
+  delete_event: "I didn't delete that event.",
+  lead_call: "I didn't place that call. You'll find its card on Telegram.",
 };
 
 const UNKNOWN: Record<VoiceApprovalKind, string> = {
