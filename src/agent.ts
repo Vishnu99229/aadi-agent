@@ -1428,11 +1428,14 @@ async function runAgentLoop(
       `Agent ${what}: agent=${turnContext.actor}, backend=${response.servedBy ?? primaryKey}, tools_offered=${offered}, tools=[${response.toolCalls.map((call) => call.name).join(", ")}], input_tokens=${response.usage.inputTokens}, output_tokens=${response.usage.outputTokens}, cache_creation_input_tokens=${cacheCreationTokens}, cache_read_input_tokens=${cacheReadTokens}, estimated_cost_usd=${costLabel(response.usage.estimatedCostUsd, unpriced)}`,
     );
   };
+  /** What he has added on the call to the message this run answers. */
+  const saidSince: string[] = [];
   /** Takes in what he has said on the call since the run was last given his words. */
   const hear = async (): Promise<Heard | undefined> => {
     const heard = await hearing?.take();
     if (!heard) return undefined;
     guardText = `${guardText}\n${heard.words}`;
+    saidSince.push(heard.message);
     voice = heard.call;
     if (ownGrant) {
       ownGrant.voice = voice;
@@ -1457,7 +1460,8 @@ async function runAgentLoop(
     const said: Array<{ heard: Heard; reply?: string }> = [];
     if (!hearing) return said;
     const over = new AbortController();
-    const done = (): void => over.abort();
+    // An answer still being worked out then is let go: the results are in, and the next step has his words too.
+    const done = (): void => over.abort(new TurnStopped("Stopped: the step it was asked beside is over."));
     void work.then(done, done);
     while (!over.signal.aborted) {
       await hearing.keptWaiting(over.signal);
@@ -1470,7 +1474,7 @@ async function runAgentLoop(
       ]);
       said.push(entry);
       try {
-        const answer = await complete({
+        const answer = await endingWith(over.signal, () => complete({
           system,
           tools: offered,
           messages: [
@@ -1483,7 +1487,7 @@ async function runAgentLoop(
           route,
           task: options.usageTask ?? usageTaskForAgent(options.task),
           effort,
-        });
+        }));
         noteUsage(answer, "answering him during the step", offered.length);
         if (answer.toolCalls.some((call) => call.name === STOP_WORK)) {
           hearing.count("ended");
@@ -1652,6 +1656,7 @@ async function runAgentLoop(
         confirmation: options.sendConfirmation,
         voice,
         userText: guardText,
+        ...(saidSince.length > 0 ? { saidSince: [...saidSince] } : {}),
         ctx: options.ctx,
         // These calls came from the model's own response, not from code.
         modelCalled: true,

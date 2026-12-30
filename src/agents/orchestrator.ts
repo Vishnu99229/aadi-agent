@@ -488,7 +488,7 @@ function delegateTool(
       const facts = factsGiven(values.facts);
       const about: Omit<JobBrief, "others" | "replies"> = {
         // The message he replied to can hold a one-time code, which is stored nowhere.
-        request: withoutStoredCodes([{ role: "user", content: modelText }])[0]!.content,
+        request: withoutStoredCodes([{ role: "user", content: [modelText, ...turn.saidSince ?? []].join("\n") }])[0]!.content,
         reason: words(values.reason),
         objective: words(values.objective),
         ...(facts.length > 0 ? { facts } : {}),
