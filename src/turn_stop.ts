@@ -15,6 +15,14 @@ export class TurnStopped extends Error {
   }
 }
 
+/** He said something more on the live call. What hasn't begun waits until that has been read. */
+export class SpokeAgain extends TurnStopped {
+  constructor() {
+    super("Stopped: Vishnu spoke again on the call.");
+    this.name = "SpokeAgain";
+  }
+}
+
 /** Gmail refused to read more mail over its quota, and when it says to try again, if it said so. */
 export interface GmailQuota {
   retryAt?: number;
@@ -126,6 +134,16 @@ export function turnStopped(): boolean {
 
 export function checkStopped(): void {
   stopSignal()?.throwIfAborted();
+}
+
+/** He spoke again on the call before this change began. Not so for one that has begun, or at a Stop. */
+export function spokeFirst(): boolean {
+  return stopSignal()?.reason instanceof SpokeAgain;
+}
+
+/** For a change that looks something up before it writes: right before the write. */
+export function checkSpokeFirst(): void {
+  if (spokeFirst()) throw new SpokeAgain();
 }
 
 /** Lets go of a wait at Stop. What it waited for settles on its own, and is ignored. */

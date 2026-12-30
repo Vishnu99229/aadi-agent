@@ -46,6 +46,7 @@ import { issueGrant, revokeGrant, type AuthGrant } from "./agents/auth.js";
 import {
   closeTurnContext,
   dispatchTool,
+  HELD_FOR_HIS_WORDS,
   newTurnContext,
   STOPPED_BEFORE_START,
   type TurnContext,
@@ -306,6 +307,8 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   resolves?: string[];
   /** Refused only because an earlier change for this request may have gone through. */
   held?: true;
+  /** Not run because he spoke again on the call first (dispatch.ts). */
+  forHisWords?: true;
   /** A failed or refused call a later call may link to with retry_of: the record-id argument it must keep. */
   retryLink?: string;
   /** Ids of the outcomes the tool's write recorded (deliveries, cards). */
@@ -330,7 +333,7 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
  * they leave out. Built from the outcome records, never from the reply's words.
  */
 function toolResultForModel(result: AgentToolResult): LlmMessage {
-  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, held: _held, mailRefused: _mailRefused, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ...raw } = result;
+  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, held: _held, forHisWords: _forHisWords, mailRefused: _mailRefused, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ...raw } = result;
   const content = emailRecovery
     ? raw.content.replace(/\bTry again\./gi, "").trim() + emailRecoveryForModel(emailRecovery, executionId)
     : raw.content + (retryLink && executionId ? retryLinkForModel(executionId, retryLink) : "");
@@ -406,6 +409,7 @@ async function runTool(
     ...(outcome.executionId ? { executionId: outcome.executionId } : {}),
     ...(outcome.resolves?.length ? { resolves: outcome.resolves } : {}),
     ...(outcome.held ? { held: outcome.held } : {}),
+    ...(outcome.forHisWords ? { forHisWords: outcome.forHisWords } : {}),
     ...(retryLink ? { retryLink } : {}),
     ...(outcome.emailRecovery ? { emailRecovery: outcome.emailRecovery } : {}),
     ...(outcome.emailOutcomes?.length ? { recordIds: outcome.emailOutcomes.map((item) => item.id) } : {}),
@@ -486,8 +490,6 @@ const SAID_BEFORE_ANSWER =
 const CALLS_STILL_RUN =
   "[Code: he said this while the calls above are still running. They go on, and their results come to you after this. Answer only this now, in a sentence or two that he hears at once. If he asks how far you are, say what is being looked at, and never guess a result. If he changes or adds something, tell him you have it: you act on it once the results are in. If he no longer wants what is running, or his words make it pointless, call stop_current_work and write nothing. No other call runs now.]";
 const STILL_RUNNING = "Still running. There is no result yet.";
-const HELD_FOR_HIS_WORDS =
-  "Not run yet: Vishnu has just said something more, and it comes after these results. Read it first. Then make this call again, if it is still what he wants.";
 
 function saveAssistantReply(reply: string, save: boolean, parts?: DiscardReplyPart[], provenance?: StoredProvenance): string {
   if (!save) return reply;
@@ -1654,15 +1656,21 @@ async function runAgentLoop(
         // These calls came from the model's own response, not from code.
         modelCalled: true,
       };
+      // A change can still wait here, for a free slot or a lookup of its own. What he says until it
+      // writes comes first, and the reads beside it go on. An action he approves sees to that itself.
+      const run = (call: ToolCall): Promise<AgentToolResult> => {
+        const spokeAgain = hearing?.changes(call.name) && !metaTools.has(call.name) ? hearing.spokeAgain() : undefined;
+        return spokeAgain ? endingWith(spokeAgain, () => runTool(call, turn, allowedTools)) : runTool(call, turn, allowedTools);
+      };
       const runStep = async (): Promise<AgentToolResult[]> => {
         if (!clientToolCalls.some(call => hasEmailRecovery(call.name))) {
-          return Promise.all(clientToolCalls.map(call => runTool(call, turn, allowedTools)));
+          return Promise.all(clientToolCalls.map(run));
         }
         // An uncertain result must be observed before starting a second
         // write from this same batch. The normal dispatcher still dedupes it.
         const ended: AgentToolResult[] = [];
         for (const call of clientToolCalls) {
-          ended.push(await runTool(call, turn, allowedTools));
+          ended.push(await run(call));
         }
         return ended;
       };
@@ -1675,6 +1683,12 @@ async function runAgentLoop(
       for (let i = 0; i < clientToolCalls.length; i += 1) {
         const call = clientToolCalls[i]!;
         const result = toolResults[i]!;
+        // It didn't run and nothing failed: no receipt and no row, as for one held before the step.
+        if (result.forHisWords) {
+          hearing?.count("held");
+          console.log(`agent loop: ${call.name} waits for what he has just said`);
+          continue;
+        }
         // The dispatcher's recorded status; only a meta tool's plain text falls back.
         const status = result.status ?? legacyToolStatus(result.content, result.isError);
         const success = toolSucceeded(status);

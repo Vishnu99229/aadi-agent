@@ -122,6 +122,7 @@ async function answerRequest(api: Api, row: InboxRow): Promise<void> {
       return { words, message: `${spokenTag(callRef(call.callUuid), true)} ${words}`, call: { ...call }, memories: await fitting };
     },
     changes: (tool) => !onlyPrepares(tool),
+    spokeAgain: () => listening?.spokeAgain,
     keptWaiting: (over) => listening?.unreadFor(ANSWER_DURING_WORK_AFTER_MS, over) ?? Promise.resolve(),
     say: (text) => {
       const line = speakable(text);

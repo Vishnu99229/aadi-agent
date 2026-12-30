@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { TurnStopped } from "./turn_stop.js";
+import { SpokeAgain } from "./turn_stop.js";
 
 /**
  * One request from a phone call Vishnu makes to Aadi through BotCompose, and the callers still
@@ -53,6 +53,8 @@ export interface Hearing {
   take(): Promise<Heard | undefined>;
   /** Whether a tool may change something. None starts on words he has added to since. */
   changes(tool: string): boolean;
+  /** Aborted as soon as he says something the loop hasn't been given. */
+  spokeAgain(): AbortSignal | undefined;
   /** Settles once he has been kept waiting by the step at work, or at `over`. */
   keptWaiting(over: AbortSignal): Promise<void>;
   /** Says it to him now, and the turn goes on. */
@@ -137,7 +139,7 @@ export class LiveTurn {
     if (this.unread.length === 0) this.oldest = Date.now();
     this.unread.push(request);
     this.onWords(request);
-    this.spoke.abort(new TurnStopped("Stopped: Vishnu spoke again on the call."));
+    this.spoke.abort(new SpokeAgain());
   }
 
   /** What he has said since the last time, oldest first. The turn answers it from here on. */

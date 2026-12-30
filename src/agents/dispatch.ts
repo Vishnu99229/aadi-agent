@@ -2,7 +2,7 @@ import { beginDiscard, checkpointDiscard, discardTurnOrigin, noteDiscardExceptio
 import { repliedToSentEmail } from "../sent_email_reference.js";
 import { checkExecution, executionBudget } from "../execution_budget.js";
 import { observeExternalWrites, type ExternalWrites } from "../lifecycle.js";
-import { asOneChange, checkStopped, TurnStopped, turnStopped, untilStopped } from "../turn_stop.js";
+import { asOneChange, checkStopped, SpokeAgain, spokeFirst, TurnStopped, turnStopped, untilStopped } from "../turn_stop.js";
 import { currentCorrelation, trace } from "../execution_trace.js";
 import { withExecutionScope, type ExecutionRef } from "../provenance.js";
 import type { ToolCall } from "../llm.js";
@@ -100,6 +100,8 @@ export interface ToolOutcome {
   resolves?: string[];
   /** Refused only because an earlier change for the same request may have gone through (heldBack). */
   held?: true;
+  /** Not run because he spoke again on the call first. Nothing failed: the model reads his words and decides. */
+  forHisWords?: true;
   emailRecovery?: EmailRecovery;
   emailRecoveryUpdate?: EmailRecoveryUpdate;
   emailOutcomes?: readonly EmailOutcome[];
@@ -576,6 +578,15 @@ function withinMailbox(mailbox: Mailbox | undefined, tool: string, input: unknow
 
 /** The answer to a call made after he pressed Stop. */
 export const STOPPED_BEFORE_START = "Not run: Vishnu pressed Stop before this started, so nothing was done.";
+/** The answer to a change he spoke again before, on a live call. */
+export const HELD_FOR_HIS_WORDS =
+  "Not run yet: Vishnu has just said something more, and it comes after these results. Read it first. Then make this call again, if it is still what he wants.";
+
+function notRun(): ToolOutcome {
+  return spokeFirst()
+    ? { content: HELD_FOR_HIS_WORDS, status: "refused", isError: true, forHisWords: true }
+    : { content: STOPPED_BEFORE_START, status: "refused", isError: true };
+}
 
 export async function dispatchTool(
   call: ToolCall,
@@ -583,9 +594,7 @@ export async function dispatchTool(
   ctx: TurnContext,
 ): Promise<ToolOutcome> {
   executionBudget()?.check();
-  if (turnStopped()) {
-    return { content: STOPPED_BEFORE_START, status: "refused", isError: true };
-  }
+  if (turnStopped()) return notRun();
   ctx.emailTurn.calls += 1;
   // `fresh` / `retry_of` are dispatcher-only; the tool never sees them.
   const fresh = isRecord(call.input) && call.input.fresh === true;
@@ -781,25 +790,26 @@ async function runCall(
   // A slot in the global scheduler; queued, not refused, when tools are busy.
   trace("tool.queue");
   let slot: Slot | undefined;
-  /** Why it isn't started after all. */
-  let notStarted: string | undefined;
+  /** Its answer when it isn't started after all. */
+  let notStarted: ToolOutcome | undefined;
   try {
     slot = await acquire("tools");
     checkStopped();
     // A change beside it may have ended without a clear answer while this waited its turn.
-    if (heldBack(ctx, call.name, ownership, key)) notStarted = heldBackMessage(ctx);
+    if (heldBack(ctx, call.name, ownership, key)) notStarted = { content: heldBackMessage(ctx), status: "refused", isError: true, held: true };
   } catch (error) {
     if (!(error instanceof TurnStopped)) {
       slot?.release();
       throw error;
     }
-    // He pressed Stop while this waited its turn. That is this call's answer, not an error of the
-    // whole batch: a change running beside it is still waited for and recorded.
-    notStarted = STOPPED_BEFORE_START;
+    // He pressed Stop, or spoke again on the call, while this waited its turn. That is this call's
+    // answer, not an error of the whole batch: a change running beside it is still waited for and recorded.
+    notStarted = notRun();
   }
   if (!slot || notStarted !== undefined) {
     slot?.release();
-    const reason = notStarted ?? STOPPED_BEFORE_START;
+    const answer = notStarted ?? notRun();
+    const reason = answer.content;
     if (call.name === "discard_pending_draft") checkpointDiscard({ status: "refused" });
     if (taskId) {
       try {
@@ -814,7 +824,7 @@ async function runCall(
         console.error(`agent dispatch: record failed (${errorType}).`);
       }
     }
-    return { content: reason, status: "refused", isError: true, ...(reason === STOPPED_BEFORE_START ? {} : { held: true as const }) };
+    return answer;
   }
   trace("tool.start");
   const startedAt = Date.now();
@@ -898,7 +908,9 @@ async function runCall(
     if (call.name === "discard_pending_draft") noteDiscardException();
     const message = error instanceof Error ? error.message : String(error);
     if (error instanceof EmailOperationError && !observation.failure) observation.failure = error;
-    outcome = { content: `Tool failed: ${message}`, status: "failed", isError: true };
+    outcome = error instanceof SpokeAgain
+      ? { content: HELD_FOR_HIS_WORDS, status: "refused", forHisWords: true }
+      : { content: `Tool failed: ${message}`, status: "failed", isError: true };
   } finally {
     trace("tool.settle");
     slot.release();
