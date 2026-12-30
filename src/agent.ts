@@ -173,6 +173,8 @@ export { setToolInterceptorForTests } from "./agents/dispatch.js";
 export interface MetaToolResult {
   content: string;
   isError?: boolean;
+  /** Not done only because he spoke again on the call first. Nothing failed. */
+  forHisWords?: true;
   /** End the loop now with this as the reply. */
   stop?: string;
   /** He spoke again on the call before `stop` was said: undoes it and gives the result to go on with.
@@ -310,7 +312,7 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   resolves?: string[];
   /** Refused only because an earlier change for this request may have gone through. */
   held?: true;
-  /** Not run because he spoke again on the call first (dispatch.ts). */
+  /** Not run, or taken back, because he spoke again on the call first. */
   forHisWords?: true;
   /** From a meta tool that ends the turn (MetaToolResult.takeBack). */
   takeBack?: () => string;
@@ -394,6 +396,7 @@ async function runTool(
         delegatedRuns: result.toolsRun,
         ...(delegatedShown.length > 0 ? { shownToOwner: delegatedShown } : {}),
         ...(result.takeBack ? { takeBack: result.takeBack } : {}),
+        ...(result.forHisWords ? { forHisWords: result.forHisWords } : {}),
         ...(result.isError ? { isError: true } : {}),
       };
     } catch (error) {
@@ -1305,6 +1308,11 @@ async function runAgentLoop(
    * (the same operation on the same target); an uncertain call never does.
    */
   const turnSucceeded = (): boolean => turnTools.every((tool) => isSilentTool(tool.name) || !stillUnfinished(tool));
+  /** Tools that didn't finish and weren't called again with success. One with an unknown end stays. */
+  const unfinishedTools = (): string[] => turnTools
+    .filter((tool, index) => !isSilentTool(tool.name) && stillUnfinished(tool) &&
+      (tool.status === "uncertain" || !turnTools.slice(index + 1).some((later) => later.name === tool.name && !didNotFinish(later))))
+    .map((tool) => tool.name);
   /**
    * A write that did not finish and that no code-written line shows: stated from the records
    * above any reply, so a failed write never rests on the model's words. A failed read is the
@@ -1665,6 +1673,7 @@ async function runAgentLoop(
         voice,
         userText: guardText,
         ...(saidSince.length > 0 ? { saidSince: [...saidSince] } : {}),
+        unfinished: unfinishedTools(),
         ctx: options.ctx,
         // These calls came from the model's own response, not from code.
         modelCalled: true,
@@ -1697,9 +1706,8 @@ async function runAgentLoop(
       // changed or withdrawn it. It isn't said, and the next step has his words.
       for (const [index, { takeBack, toolCallId }] of toolResults.entries()) {
         if (!takeBack || !hearing?.waiting()) continue;
-        toolResults[index] = { role: "tool", toolCallId, content: takeBack(), isError: true };
+        toolResults[index] = { role: "tool", toolCallId, content: takeBack(), isError: true, forHisWords: true };
         stoppedReply = undefined;
-        hearing.count("held");
       }
       for (let i = 0; i < clientToolCalls.length; i += 1) {
         const call = clientToolCalls[i]!;

@@ -52,7 +52,7 @@ Set the two `CONFIRMED` settings only after checking them on real calls (below).
 - **Hanging up.** When he is done with the call, Aadi says a short goodbye and has BotCompose hang up. The model at work judges that from what he means, with its tool `end_call`: there is no list of phrases and no model call of its own for it. Cancelling a task, declining something or a "thanks" doesn't end the call, and when it isn't clear Aadi stays on the line.
   - BotCompose offers its tool `end_conversation` in every request. Aadi's answer streams the goodbye, then a call to that tool, and ends with `finish_reason: "tool_calls"`. BotCompose carries it out. Its reference doesn't say what the tool has to be given, so that is read from each request: arguments it requires are asked of Aadi's model, and the log names them (`BotCompose offers end_conversation`). A request that doesn't offer the tool gets no hang-up.
   - If he speaks before the goodbye is handed over, it isn't said, and his words are answered.
-  - It is refused beside other tool calls, and in a turn in which something failed, isn't confirmed or came with a note for him: he hears that first.
+  - It is refused beside other tool calls, and in a turn in which something failed (a lookup too), isn't confirmed or came with a note for him: he hears that first.
   - A goodbye approves nothing. If the last thing said to him was a readback he hasn't approved, and its record still waits, code says first that it wasn't done on this call.
   - If he has hung up himself, the goodbye isn't sent to Telegram. Anything else in the answer is.
   - `call.hang_up` is 1 when the goodbye was handed over, 0 when he was gone. It doesn't prove that BotCompose hung up.

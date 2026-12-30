@@ -348,7 +348,7 @@ export function voiceApprovalTools(api: Api): MetaTool[] {
         const planned = await plan(input.kind, input, call, api, turn);
         // Read out as it is, it could already be out of date. A call to a lead has its card by now: that
         // one is read out, and what he said is answered right after it.
-        if (planned.ok && planned.offer.kind !== "lead_call" && spokeAgain?.aborted) return refused(SPOKE_AGAIN);
+        if (planned.ok && planned.offer.kind !== "lead_call" && spokeAgain?.aborted) return { ...refused(SPOKE_AGAIN), forHisWords: true };
         if (!planned.ok) return refused(planned.text);
         const { offer } = planned;
         const outside = mode === "unverified" ? unverifiedRefusal(offer.kind, offer.people ?? []) : undefined;

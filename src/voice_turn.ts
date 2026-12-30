@@ -375,7 +375,8 @@ function endCallTool(offer: HangUpOffer, mustHear: () => boolean, ask: (hangUp: 
     handler: (raw, turn) => {
       const input = (raw ?? {}) as { farewell?: unknown; arguments?: unknown };
       if (turn.calledTools.length > 1) return goesOn("Finish the other calls first, then end it in a step of its own if he still wants that.");
-      if (mustHear()) {
+      // Its own refusals aside, which nothing came of.
+      if (mustHear() || turn.unfinished?.some((name) => name !== END_CALL)) {
         return goesOn("Something in this turn failed, isn't confirmed or came with a note for him, and he has to hear that while he can still answer. Tell him now, without a goodbye.");
       }
       const farewell = typeof input.farewell === "string" ? speakable(input.farewell) : "";
