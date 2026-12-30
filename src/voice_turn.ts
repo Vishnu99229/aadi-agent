@@ -342,9 +342,11 @@ const stopWorkTool: MetaTool = {
   handler: () => ({ content: "Nothing is running now. Just don't go on with what he no longer wants." }),
 };
 
-/** This turn has something he may want to answer: a step that failed, or one whose end isn't known. */
+/** This turn has something he may want to answer: a step that failed, one whose end isn't known, or
+ *  a change that no line of code's tells him about. */
 function somethingToHear(journal: ReturnType<typeof newEmailTurn>): boolean {
-  return journal.notices.size > 0 || journal.uncertain || journal.inFlight > 0 || journal.openWrites > 0;
+  return journal.notices.size > 0 || journal.recoveries.size > 0 || journal.uncertain || journal.inFlight > 0 || journal.openWrites > 0 ||
+    changeNotShown(journal);
 }
 
 /**
