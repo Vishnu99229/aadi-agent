@@ -368,7 +368,16 @@ export function voiceApprovalTools(api: Api): MetaTool[] {
         });
         console.log(`Voice approval ${id}: prepared kind=${offer.kind} call=${callRef(call.callUuid)}${mode === "unverified" ? " playback=not_verified" : ""}`);
         const first = words(input.say_first);
-        return { content: "This is read out to him now.", stop: first ? `${first}\n\n${offer.readback}` : offer.readback };
+        return {
+          content: "This is read out to him now.",
+          stop: first ? `${first}\n\n${offer.readback}` : offer.readback,
+          ...(offer.kind === "lead_call" ? {} : {
+            takeBack: () => {
+              closeVoiceApproval(id, "he spoke again before it was read out");
+              return refused(SPOKE_AGAIN).content;
+            },
+          }),
+        };
       },
     },
     {

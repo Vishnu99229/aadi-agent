@@ -175,6 +175,9 @@ export interface MetaToolResult {
   isError?: boolean;
   /** End the loop now with this as the reply. */
   stop?: string;
+  /** He spoke again on the call before `stop` was said: undoes it and gives the result to go on with.
+   *  Without it, `stop` is said all the same and his words are answered after it. */
+  takeBack?: () => string;
   /**
    * Tools that other agents ran while carrying this out. They are this turn's
    * records exactly as if called here, for the turn's code-written outcome lines.
@@ -309,6 +312,8 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   held?: true;
   /** Not run because he spoke again on the call first (dispatch.ts). */
   forHisWords?: true;
+  /** From a meta tool that ends the turn (MetaToolResult.takeBack). */
+  takeBack?: () => string;
   /** A failed or refused call a later call may link to with retry_of: the record-id argument it must keep. */
   retryLink?: string;
   /** Ids of the outcomes the tool's write recorded (deliveries, cards). */
@@ -333,7 +338,7 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
  * they leave out. Built from the outcome records, never from the reply's words.
  */
 function toolResultForModel(result: AgentToolResult): LlmMessage {
-  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, held: _held, forHisWords: _forHisWords, mailRefused: _mailRefused, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ...raw } = result;
+  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, held: _held, forHisWords: _forHisWords, takeBack: _takeBack, mailRefused: _mailRefused, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ...raw } = result;
   const content = emailRecovery
     ? raw.content.replace(/\bTry again\./gi, "").trim() + emailRecoveryForModel(emailRecovery, executionId)
     : raw.content + (retryLink && executionId ? retryLinkForModel(executionId, retryLink) : "");
@@ -388,6 +393,7 @@ async function runTool(
         content: result.content,
         delegatedRuns: result.toolsRun,
         ...(delegatedShown.length > 0 ? { shownToOwner: delegatedShown } : {}),
+        ...(result.takeBack ? { takeBack: result.takeBack } : {}),
         ...(result.isError ? { isError: true } : {}),
       };
     } catch (error) {
@@ -1687,6 +1693,14 @@ async function runAgentLoop(
       const saidDuring = clientToolCalls.some((call) => hearing?.changes(call.name)) ? [] : await answerDuring(work, step, response, iterationTools);
       const toolResults = await work;
       hearing?.resultsIn();
+      // What was to be read out waited for the calls beside it, and he spoke meanwhile: he may have
+      // changed or withdrawn it. It isn't said, and the next step has his words.
+      for (const [index, { takeBack, toolCallId }] of toolResults.entries()) {
+        if (!takeBack || !hearing?.waiting()) continue;
+        toolResults[index] = { role: "tool", toolCallId, content: takeBack(), isError: true };
+        stoppedReply = undefined;
+        hearing.count("held");
+      }
       for (let i = 0; i < clientToolCalls.length; i += 1) {
         const call = clientToolCalls[i]!;
         const result = toolResults[i]!;
