@@ -1,3 +1,6 @@
+import { setTimeout as sleep } from "node:timers/promises";
+import { SpokeAgain } from "./turn_stop.js";
+
 /**
  * One request from a phone call Vishnu makes to Aadi through BotCompose, and the callers still
  * waiting on the line for its answer. Types and in-memory plumbing only: what may run, and what
@@ -42,6 +45,42 @@ export interface WaitingCaller {
   drop?: () => void;
 }
 
+/** What he says on a live call while the turn that answers him is at work, as the agent loop reads it. */
+export interface Hearing {
+  /** He has said something the loop hasn't been given. */
+  waiting(): boolean;
+  /** Gives it to the loop. From then on the turn's answer is an answer to that as well. */
+  take(): Promise<Heard | undefined>;
+  /** Whether a tool may change something. None starts on words he has added to since. */
+  changes(tool: string): boolean;
+  /** Aborted as soon as he says something the loop hasn't been given. */
+  spokeAgain(): AbortSignal | undefined;
+  /** Settles once he has been kept waiting by the step at work, or at `over`. */
+  keptWaiting(over: AbortSignal): Promise<void>;
+  /** Says it to him now, and the turn goes on. */
+  say(text: string): boolean;
+  /** The step's results are in. */
+  resultsIn(): void;
+  count(what: HeardCount): void;
+}
+/** rethought: a finished answer was given up for one that fits what he added. held: a change waited
+ *  for his words. answered: he got an answer during the work. ended: he called the work off. */
+export type HeardCount = "rethought" | "held" | "answered" | "ended";
+
+export interface Heard {
+  /** His own words. */
+  words: string;
+  /** The same as they are kept in the conversation. */
+  message: string;
+  /** The call as it stands with them. */
+  call: VoiceCallTurn;
+  /** The memories that fit them. */
+  memories: string;
+}
+
+/** Ends what is running, at his word. Only on a live call (voice_turn.ts). */
+export const STOP_WORK = "stop_current_work";
+
 /** What code says on a call instead of an answer. */
 export const SAY = {
   locked: "I can't help over the phone yet. Please use Telegram.",
@@ -59,10 +98,8 @@ interface LiveRequest {
   promised: boolean;
   /** The live call it belongs to. */
   callUuid?: string;
-  /** He spoke again on that call before it was answered. */
+  /** He spoke again on that call before a turn had begun on it, or while its answer was being said. */
   overtaken?: true;
-  /** Ends the turn at work on it. */
-  stop?: () => void;
 }
 
 /** Requests this process took in and has not finished. */
@@ -72,30 +109,107 @@ export function expectRequest(identity: string, liveCall?: string): void {
   if (!live.has(identity)) live.set(identity, { callers: new Set(), promised: false, ...(liveCall ? { callUuid: liveCall } : {}) });
 }
 
+function openOn(callUuid: string): Array<[identity: string, request: LiveRequest]> {
+  return [...live].filter(([, request]) => request.callUuid === callUuid);
+}
+
 /**
- * He said something new on a live call: whatever is still open there is closed, queued or
- * running. Only for a request known to be the newest (telegram_inbox.ts olderThanTaken). BotCompose never closes it itself, and would go on to say an answer to old words.
+ * The turn at work on a live call. What he says meanwhile is handed to it and ends nothing: the
+ * turn reads it at its next step (agent.ts) and keeps all it has found. Listening ends just before
+ * the answer is said; from then on what he says is a request of its own.
  */
-export function overtakeOlder(callUuid: string, identity: string): number {
+export class LiveTurn {
+  private unread: VoiceCallTurn[] = [];
+  private oldest = 0;
+  private spoke = new AbortController();
+
+  constructor(readonly callUuid: string, private readonly onWords: (latest: VoiceCallTurn) => void) {}
+
+  /** He has said something the turn hasn't read. */
+  waiting(): boolean {
+    return this.unread.length > 0;
+  }
+
+  /** Aborted as soon as he says something the turn hasn't read. A new one after each take(). */
+  get spokeAgain(): AbortSignal {
+    return this.spoke.signal;
+  }
+
+  hear(request: VoiceCallTurn): void {
+    if (this.unread.length === 0) this.oldest = Date.now();
+    this.unread.push(request);
+    this.onWords(request);
+    this.spoke.abort(new SpokeAgain());
+  }
+
+  /** What he has said since the last time, oldest first. The turn answers it from here on. */
+  take(): VoiceCallTurn[] {
+    const said = this.unread;
+    if (said.length === 0) return [];
+    this.unread = [];
+    this.spoke = new AbortController();
+    return said;
+  }
+
+  /** Settles once something he said has gone unread for `ms`, or at `over`. */
+  async unreadFor(ms: number, over: AbortSignal): Promise<void> {
+    while (!over.aborted) {
+      if (!this.waiting()) {
+        await new Promise<void>((resolve) => {
+          for (const signal of [this.spokeAgain, over]) signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        continue;
+      }
+      const left = this.oldest + ms - Date.now();
+      if (left <= 0) return;
+      await sleep(left, undefined, { signal: over }).catch(() => undefined);
+    }
+  }
+
+  close(): void {
+    if (atWork.get(this.callUuid) === this) atWork.delete(this.callUuid);
+  }
+}
+
+const atWork = new Map<string, LiveTurn>();
+
+/** From here on the turn for this request takes in what he says on its call. Undefined when nobody
+ *  is known to be on the line, or he has said something newer already. */
+export function listenOn(call: VoiceCallTurn, onWords: (latest: VoiceCallTurn) => void): LiveTurn | undefined {
+  const request = live.get(call.identity);
+  if (!call.live || !request || request.overtaken) return undefined;
+  const turn = new LiveTurn(call.callUuid, onWords);
+  atWork.set(call.callUuid, turn);
+  return turn;
+}
+
+/** Aborted once he says something the turn at work on this call hasn't read. */
+export function spokeAgainOn(callUuid: string): AbortSignal | undefined {
+  return atWork.get(callUuid)?.spokeAgain;
+}
+
+/**
+ * He said something new on a live call. The older lines there are closed with nothing said, since
+ * BotCompose never closes them itself and only the newest should be answered. A turn at work goes
+ * on and reads it. Only for a request known to be the newest (telegram_inbox.ts olderThanTaken).
+ */
+export function handOver(next: VoiceCallTurn): { toTurn: boolean; overtaken: number } {
+  const turn = atWork.get(next.callUuid);
   let overtaken = 0;
-  for (const [id, request] of live) {
-    if (id === identity || request.callUuid !== callUuid || request.overtaken) continue;
-    request.overtaken = true;
-    overtaken += 1;
+  for (const [identity, request] of openOn(next.callUuid)) {
+    if (identity === next.identity) continue;
     for (const caller of request.callers) caller.drop?.();
     request.callers.clear();
-    request.stop?.();
+    if (turn || request.overtaken) continue;
+    request.overtaken = true;
+    overtaken += 1;
   }
-  return overtaken;
+  turn?.hear(next);
+  return { toTurn: turn !== undefined, overtaken };
 }
 
 export function wasOvertaken(identity: string): boolean {
   return live.get(identity)?.overtaken === true;
-}
-
-export function stopWhenOvertaken(identity: string, stop: () => void): void {
-  const request = live.get(identity);
-  if (request) request.stop = stop;
 }
 
 /** False when the request isn't being handled by this process, so nobody would ever answer. */
@@ -106,10 +220,12 @@ export function waitFor(identity: string, caller: WaitingCaller): boolean {
   return true;
 }
 
-/** Said to whoever waits, before the answer. True when it was said to anyone. */
-export function sayMeanwhile(identity: string, text: string): boolean {
+/** Said to whoever is on the live call's line, which stays open. True when it was handed over to anyone. */
+export function sayMeanwhile(callUuid: string, text: string): boolean {
   let said = false;
-  for (const caller of live.get(identity)?.callers ?? []) said = caller.meanwhile?.(text) === true || said;
+  for (const [, { callers }] of openOn(callUuid)) {
+    for (const caller of callers) said = caller.meanwhile?.(text) === true || said;
+  }
   return said;
 }
 
@@ -131,9 +247,9 @@ export function takenInHere(identity: string): boolean {
   return live.has(identity);
 }
 
-/** Says it on the call. True only when it was handed over to a caller still on the line. */
-export async function answerOnCall(identity: string, text: string): Promise<boolean> {
-  const callers = [...live.get(identity)?.callers ?? []];
+/** Says it on the call to whoever waits for any of these requests. True only when it was handed over to a caller still on the line. */
+export async function answerOnCall(identities: readonly string[], text: string): Promise<boolean> {
+  const callers = identities.flatMap((identity) => [...live.get(identity)?.callers ?? []]);
   const sent = await Promise.all(callers.map((caller) => caller.send(text)));
   return sent.some(Boolean);
 }
@@ -157,6 +273,16 @@ export function callerWords(turns: readonly CallTurn[], handled?: number): strin
   let start = end;
   while (start > 0 && turns[start - 1]!.by === "caller") start -= 1;
   return turns.slice(start, end).map((turn) => turn.text).join("\n");
+}
+
+/** What he has said between two transcripts of one call. BotCompose can add to his last words after a pause. */
+export function wordsSince(before: readonly CallTurn[], after: readonly CallTurn[]): string {
+  const said = (turns: readonly CallTurn[]): string[] => turns.filter((turn) => turn.by === "caller").map((turn) => turn.text);
+  const [earlier, now] = [said(before), said(after)];
+  let same = 0;
+  while (same < now.length && now[same] === earlier[same]) same += 1;
+  // Nothing in common to count from: a history that was shortened.
+  return same < now.length && (same > 0 || earlier.length <= 1) ? now.slice(same).join("\n") : callerWords(after);
 }
 
 /** How often he had spoken before the words callerWords gives when it has no count. */

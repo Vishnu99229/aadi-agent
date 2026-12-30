@@ -37,6 +37,7 @@ import { trace } from "./execution_trace.js";
 import { runDetachedPriority } from "./governor.js";
 import { isShuttingDown } from "./lifecycle.js";
 import { trackJobWork } from "./scheduler.js";
+import { checkSpokeFirst } from "./turn_stop.js";
 import { assertTestSeam } from "./test_seam.js";
 import {
   installCaptionEditFallback,
@@ -1036,6 +1037,7 @@ export async function saveMemoryFromTool(input: {
   }
   // Found before the save, so the new memory is never its own candidate.
   const { memories: similar, checked } = await memoryCandidates(content);
+  checkSpokeFirst();
   const memory = createMemory({
     content,
     category: input.category,

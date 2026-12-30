@@ -9,9 +9,17 @@ import { AsyncLocalStorage } from "node:async_hooks";
  * (agent.ts). Only the turn's own work is stopped: a detached job is not part of it.
  */
 export class TurnStopped extends Error {
-  constructor() {
-    super("Stopped: Vishnu pressed Stop.");
+  constructor(message = "Stopped: Vishnu pressed Stop.") {
+    super(message);
     this.name = "TurnStopped";
+  }
+}
+
+/** He said something more on the live call. What hasn't begun waits until that has been read. */
+export class SpokeAgain extends TurnStopped {
+  constructor() {
+    super("Stopped: Vishnu spoke again on the call.");
+    this.name = "SpokeAgain";
   }
 }
 
@@ -44,14 +52,13 @@ export interface TurnControl {
   readonly controller: AbortController;
   /** The agents at work for the turn now, by task id, for the progress message. */
   readonly working: Map<string, string>;
-  /** He spoke again on the call this turn answers, so his new words get the answer: this turn
-   *  ends without a closing reply. */
-  superseded?: true;
   /** Set once Gmail refused a read of this turn over its quota (google/auth.ts). */
   gmailQuota?: GmailQuota;
 }
 
 const scope = new AsyncLocalStorage<TurnControl | undefined>();
+/** A part of a turn that can be ended without the rest of it: the signal for that or for the turn. */
+const part = new AsyncLocalStorage<AbortSignal | undefined>();
 /** The turns that can still be stopped. */
 const running = new Map<number, TurnControl>();
 
@@ -63,15 +70,25 @@ export function newTurnControl(id: number): TurnControl {
 export async function stoppable<T>(control: TurnControl, work: () => Promise<T>): Promise<T> {
   running.set(control.id, control);
   try {
-    return await scope.run(control, work);
+    return await part.run(undefined, () => scope.run(control, work));
   } finally {
     running.delete(control.id);
   }
 }
 
+/**
+ * Runs a part of a turn that `signal` ends as a Stop would, and the turn goes on: a step he called
+ * off on the phone, or an approved action he spoke again before (voice_turn.ts). As with a Stop,
+ * a change that has begun is finished and recorded.
+ */
+export function endingWith<T>(signal: AbortSignal, work: () => T): T {
+  const outer = part.getStore() ?? scope.getStore()?.controller.signal;
+  return part.run(outer ? AbortSignal.any([outer, signal]) : signal, work);
+}
+
 /** Work that goes on whatever he does with the turn: a detached job, a closing reply. */
 export function outsideStop<T>(fn: () => T): T {
-  return scope.run(undefined, fn);
+  return part.run(undefined, () => scope.run(undefined, fn));
 }
 
 /** False when that turn has already ended. */
@@ -84,12 +101,6 @@ export function requestStop(id: number): boolean {
     control.controller.abort(new TurnStopped());
   }
   return true;
-}
-
-/** Stops a turn whose request on a call was overtaken by what he said next, also before its work begins. */
-export function supersedeTurn(control: TurnControl): void {
-  control.superseded = true;
-  if (!control.controller.signal.aborted) control.controller.abort(new TurnStopped());
 }
 
 export function currentTurnControl(): TurnControl | undefined {
@@ -114,7 +125,7 @@ export function noteWriteBegun(): void {
 
 /** The signal that ends the turn's work at Stop. None for a call that has begun to change something. */
 export function stopSignal(): AbortSignal | undefined {
-  return change.getStore()?.begun ? undefined : scope.getStore()?.controller.signal;
+  return change.getStore()?.begun ? undefined : part.getStore() ?? scope.getStore()?.controller.signal;
 }
 
 export function turnStopped(): boolean {
@@ -123,6 +134,16 @@ export function turnStopped(): boolean {
 
 export function checkStopped(): void {
   stopSignal()?.throwIfAborted();
+}
+
+/** He spoke again on the call before this change began. Not so for one that has begun, or at a Stop. */
+export function spokeFirst(): boolean {
+  return stopSignal()?.reason instanceof SpokeAgain;
+}
+
+/** For a change that looks something up before it writes: right before the write. */
+export function checkSpokeFirst(): void {
+  if (spokeFirst()) throw new SpokeAgain();
 }
 
 /** Lets go of a wait at Stop. What it waited for settles on its own, and is ignored. */

@@ -74,7 +74,7 @@ export const persistUpdates = db.transaction((updates: Update[], owner: number) 
 });
 
 export type VoiceRowState =
-  | { kind: "accepted"; updateId: number }
+  | { kind: "accepted"; updateId: number; received: number }
   /** The same request came before: where it got to, with the answer he was given on the call. */
   | { kind: "seen"; state: string; delivery: string; answer: string | null }
   | { kind: "full" };
@@ -125,16 +125,31 @@ export const persistVoiceRequest = db.transaction((identity: string, payload: un
   if (seen) return { kind: "seen", state: seen.state, delivery: seen.delivery, answer: seen.delivery === "answered" ? seen.response : null };
   if (availableCapacity() === 0) return { kind: "full" };
   const { lowest } = db.prepare("SELECT min(update_id) lowest FROM telegram_inbox").get() as { lowest: number | null };
-  const updateId = Math.min(-Date.now(), (lowest ?? 0) - 1);
+  const received = Date.now();
+  const updateId = Math.min(-received, (lowest ?? 0) - 1);
   db.prepare("INSERT INTO telegram_inbox(update_id,identity,payload,received,chat_id) VALUES(?,?,?,?,?)")
-    .run(updateId, identity, JSON.stringify({ update_id: updateId, voice: payload }), Date.now(), chatId);
-  return { kind: "accepted", updateId };
+    .run(updateId, identity, JSON.stringify({ update_id: updateId, voice: payload }), received, chatId);
+  return { kind: "accepted", updateId, received };
 });
 /** For a request known only by its words (VoiceRequest.readOnly), once it is over and he has heard
  *  back about it: the same words after that are a new request, not a repeated delivery. */
 export function releaseVoiceIdentity(identity: string): void {
   db.prepare("UPDATE telegram_inbox SET identity = identity || '|' || seq WHERE identity = ?").run(identity);
 }
+/**
+ * The turn at work on a live call takes in what he said next, so it isn't run again as a request of
+ * its own. It carries no turn id: after a restart only the turn's own row says that it was cut off.
+ * False when it isn't queued any more.
+ */
+export function takeIntoTurn(identity: string): boolean {
+  return db.prepare("UPDATE telegram_inbox SET state='running',started=? WHERE identity=? AND state='queued'").run(Date.now(), identity).changes === 1;
+}
+/** Closes what a turn took in, with the answer he was given on the call to all of it, if it was. */
+export const finishTaken = db.transaction((identities: readonly string[], state: "completed" | "failed", answer?: string) => {
+  const close = db.prepare(`UPDATE telegram_inbox SET state=@state, payload=NULL, response=@answer,
+    delivery=CASE WHEN @answer IS NULL THEN delivery ELSE 'answered' END WHERE identity=@identity AND state='running'`);
+  for (const identity of identities) close.run({ identity, state, answer: state === "completed" ? answer ?? null : null });
+});
 /** The answer he was given on the call, kept so that a repeated delivery gets the same one. */
 export function recordPhoneAnswer(text: string): void {
   const seq = active.getStore();

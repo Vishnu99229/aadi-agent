@@ -3,7 +3,7 @@ import { config } from "./config.js";
 import type { CompleteResult, LlmMessage, LlmTool, ModelRoute, ToolCall } from "./llm.js";
 import { fixedTokens, historyRoom, READ_RESULT, roughTokens } from "./context_window.js";
 import { limitsFor } from "./models/limits.js";
-import { currentTurnControl, GMAIL_QUOTA_REACHED, outsideStop, TurnStopped, turnStopped, watchingMail } from "./turn_stop.js";
+import { endingWith, GMAIL_QUOTA_REACHED, outsideStop, TurnStopped, turnStopped, watchingMail } from "./turn_stop.js";
 import { earlierCalls, NO_EARLIER_CALLS, recordableArguments, type EarlierCalls } from "./tool_history.js";
 import { resolveAgentModel, resolveJobModel, type ReasoningTier, type ResolvedAgentModel } from "./models/agent_models.js";
 import type { LocalAgentModel } from "./models/local_agent_models.js";
@@ -46,6 +46,7 @@ import { issueGrant, revokeGrant, type AuthGrant } from "./agents/auth.js";
 import {
   closeTurnContext,
   dispatchTool,
+  HELD_FOR_HIS_WORDS,
   newTurnContext,
   STOPPED_BEFORE_START,
   type TurnContext,
@@ -94,7 +95,7 @@ import { draftOnRecord } from "./approval_state.js";
 import { saveOwnerMessageFirst } from "./conversation_record.js";
 import { maybeShadowFoldSummary } from "./local_model.js";
 import { assertTestSeam } from "./test_seam.js";
-import type { VoiceCallTurn } from "./voice_session.js";
+import { STOP_WORK, type Heard, type Hearing, type VoiceCallTurn } from "./voice_session.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 
@@ -174,6 +175,9 @@ export interface MetaToolResult {
   isError?: boolean;
   /** End the loop now with this as the reply. */
   stop?: string;
+  /** He spoke again on the call before `stop` was said: undoes it and gives the result to go on with.
+   *  Without it, `stop` is said all the same and his words are answered after it. */
+  takeBack?: () => string;
   /**
    * Tools that other agents ran while carrying this out. They are this turn's
    * records exactly as if called here, for the turn's code-written outcome lines.
@@ -306,6 +310,10 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   resolves?: string[];
   /** Refused only because an earlier change for this request may have gone through. */
   held?: true;
+  /** Not run because he spoke again on the call first (dispatch.ts). */
+  forHisWords?: true;
+  /** From a meta tool that ends the turn (MetaToolResult.takeBack). */
+  takeBack?: () => string;
   /** A failed or refused call a later call may link to with retry_of: the record-id argument it must keep. */
   retryLink?: string;
   /** Ids of the outcomes the tool's write recorded (deliveries, cards). */
@@ -330,7 +338,7 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
  * they leave out. Built from the outcome records, never from the reply's words.
  */
 function toolResultForModel(result: AgentToolResult): LlmMessage {
-  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, held: _held, mailRefused: _mailRefused, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ...raw } = result;
+  const { emailRecovery, delegatedRuns, recordIds: _recordIds, executionId, resolves: _resolves, held: _held, forHisWords: _forHisWords, takeBack: _takeBack, mailRefused: _mailRefused, retryLink, shownToOwner, status: _status, confirmation: _confirmation, confirmationResources: _confirmationResources, withdrawn: _withdrawn, ...raw } = result;
   const content = emailRecovery
     ? raw.content.replace(/\bTry again\./gi, "").trim() + emailRecoveryForModel(emailRecovery, executionId)
     : raw.content + (retryLink && executionId ? retryLinkForModel(executionId, retryLink) : "");
@@ -385,6 +393,7 @@ async function runTool(
         content: result.content,
         delegatedRuns: result.toolsRun,
         ...(delegatedShown.length > 0 ? { shownToOwner: delegatedShown } : {}),
+        ...(result.takeBack ? { takeBack: result.takeBack } : {}),
         ...(result.isError ? { isError: true } : {}),
       };
     } catch (error) {
@@ -406,6 +415,7 @@ async function runTool(
     ...(outcome.executionId ? { executionId: outcome.executionId } : {}),
     ...(outcome.resolves?.length ? { resolves: outcome.resolves } : {}),
     ...(outcome.held ? { held: outcome.held } : {}),
+    ...(outcome.forHisWords ? { forHisWords: outcome.forHisWords } : {}),
     ...(retryLink ? { retryLink } : {}),
     ...(outcome.emailRecovery ? { emailRecovery: outcome.emailRecovery } : {}),
     ...(outcome.emailOutcomes?.length ? { recordIds: outcome.emailOutcomes.map((item) => item.id) } : {}),
@@ -477,6 +487,16 @@ const UNKNOWN_OUTPUT_ROOM = 8 * MAX_TOKENS;
 const STOPPED_PROMPT =
   "[Code: Vishnu pressed Stop. Nothing more runs in this turn. From the results above only, tell him in a short reply what you found or finished and what is not done. A call marked as not run did nothing.]";
 
+/** After what he said on a call while the loop worked: how it stands to the work so far. */
+const SAID_DURING_WORK =
+  "[Code: he said this while you were working on what he asked before. What you have found so far stands above. Go on from there with everything he has said.]";
+const SAID_BEFORE_ANSWER =
+  "[Code: he said this before he could hear the answer above, so that answer was not said. Give him the one that fits everything he has said now. If his words don't change it, give it again.]";
+/** For the answer he gets while calls are still running. */
+const CALLS_STILL_RUN =
+  "[Code: he said this while the calls above are still running. They go on, and their results come to you after this. Answer only this now, in a sentence or two that he hears at once. If he asks how far you are, say what is being looked at, and never guess a result. If he changes or adds something, tell him you have it: you act on it once the results are in. If he no longer wants what is running, or his words make it pointless, call stop_current_work and write nothing. No other call runs now.]";
+const STILL_RUNNING = "Still running. There is no result yet.";
+
 function saveAssistantReply(reply: string, save: boolean, parts?: DiscardReplyPart[], provenance?: StoredProvenance): string {
   if (!save) return reply;
   const journal = currentEmailTurn();
@@ -536,6 +556,8 @@ export interface RunAgentOptions {
   reactions?: Pick<ReactionSession, "noteWorking" | "finish">;
   /** On a phone call: gets what the model wrote beside a step's tool calls, before they run. */
   onWorking?: (text: string, tools: readonly string[]) => void;
+  /** On a live phone call: what he says while this run is at work, which it reads between its steps. */
+  hearing?: Hearing;
   /** A voice note from Vishnu: answer as speech, or in full writing when he asked. */
   voiceAnswer?: "voice" | "spoken" | "written" | "phone";
   /** Set only for a request from a phone call of his (voice_turn.ts), never with sendConfirmation. */
@@ -1075,7 +1097,10 @@ async function runAgentLoop(
   const startedAt = Date.now();
   const effort = resolved.effort;
   const toolsUsed = new Set<string>();
-  const guardText = options.guardText ?? userText;
+  /** His own words that this run answers. On a live call they grow as he speaks (hear). */
+  let guardText = options.guardText ?? userText;
+  let voice = options.voiceCall;
+  const { hearing } = options;
   // On the laptop model only the agent's own read tools are offered or run.
   const scopedNames: readonly string[] | undefined =
     local && ownScope ? ownScope.filter((name) => local.readTools.has(name)) : ownScope;
@@ -1372,11 +1397,136 @@ async function runAgentLoop(
   let cutAnswers = 0;
   let cutOffTold = false;
 
+  /** What one answer of the model took, for the report and the log. */
+  const noteUsage = (response: CompleteResult, what: string, offered: number): void => {
+    // The laptop's own model costs nothing.
+    const unpriced = !local && response.servedModel !== undefined && !modelHasPrice(response.servedModel);
+    const cacheReadTokens = response.usage.cacheReadInputTokens ?? 0;
+    if (report && response.queueMs) {
+      report.queueMs = (report.queueMs ?? 0) + response.queueMs;
+    }
+    if (report) {
+      const served = response.servedBy ?? primaryKey;
+      report.backend = served;
+      report.servedModels.push(served);
+      if (served !== primaryKey) {
+        report.fallbacks += 1;
+      }
+      if (report.firstModelMs === undefined) {
+        report.firstModelMs = Date.now() - startedAt;
+      }
+      report.llmCalls += 1;
+      report.costUsd += response.usage.estimatedCostUsd;
+      report.costUnknown ||= unpriced;
+      // Counted the provider's way: some providers include cache tokens in input, others don't.
+      const prompt = promptTokens(response.usage);
+      report.totalInputTokens += prompt;
+      report.cachedInputTokens += cacheReadTokens;
+      report.outputTokens += response.usage.outputTokens;
+      if (report.llmCalls === 1) {
+        report.inputTokens = prompt;
+        report.firstCachedTokens = cacheReadTokens;
+      }
+    }
+    const cacheCreationTokens = response.usage.cacheCreationInputTokens ?? 0;
+
+    console.log(
+      `Agent ${what}: agent=${turnContext.actor}, backend=${response.servedBy ?? primaryKey}, tools_offered=${offered}, tools=[${response.toolCalls.map((call) => call.name).join(", ")}], input_tokens=${response.usage.inputTokens}, output_tokens=${response.usage.outputTokens}, cache_creation_input_tokens=${cacheCreationTokens}, cache_read_input_tokens=${cacheReadTokens}, estimated_cost_usd=${costLabel(response.usage.estimatedCostUsd, unpriced)}`,
+    );
+  };
+  /** What he has added on the call to the message this run answers. */
+  const saidSince: string[] = [];
+  /** Takes in what he has said on the call since the run was last given his words. */
+  const hear = async (): Promise<Heard | undefined> => {
+    const heard = await hearing?.take();
+    if (!heard) return undefined;
+    guardText = `${guardText}\n${heard.words}`;
+    saidSince.push(heard.message);
+    voice = heard.call;
+    if (ownGrant) {
+      ownGrant.voice = voice;
+      ownGrant.ownerText = guardText;
+    }
+    return heard;
+  };
+  const heardMessage = (heard: Heard, note: string): LlmMessage => ({
+    role: "user",
+    content: [heard.message, note, heard.memories && heard.memories !== memories ? `[${heard.memories}]` : ""].filter(Boolean).join("\n\n"),
+  });
+  /** The answer he hasn't heard, because he spoke first, is in `messages`. */
+  let unsaid = false;
+  /** Once a turn, so that someone who keeps speaking still gets an answer. */
+  let rethought = false;
+  /**
+   * He spoke while a step runs that takes a while (a job of the agents, a slow search). He gets an
+   * answer at once, and can call the step off, while it goes on beside it. Whatever comes of this,
+   * his words are given to the next step as well.
+   */
+  const answerDuring = async (work: Promise<unknown>, step: AbortController, asked: CompleteResult, offered: LlmTool[]): Promise<Array<{ heard: Heard; reply?: string }>> => {
+    const said: Array<{ heard: Heard; reply?: string }> = [];
+    if (!hearing) return said;
+    const over = new AbortController();
+    // An answer still being worked out then is let go: the results are in, and the next step has his words too.
+    const done = (): void => over.abort(new TurnStopped("Stopped: the step it was asked beside is over."));
+    void work.then(done, done);
+    while (!over.signal.aborted) {
+      await hearing.keptWaiting(over.signal);
+      if (over.signal.aborted) break;
+      const heard = await hear();
+      if (!heard) break;
+      const entry: { heard: Heard; reply?: string } = { heard };
+      const earlier = said.flatMap((item): LlmMessage[] => [
+        heardMessage(item.heard, CALLS_STILL_RUN), ...(item.reply ? [{ role: "assistant" as const, textParts: [item.reply], toolCalls: [] }] : []),
+      ]);
+      said.push(entry);
+      try {
+        const answer = await endingWith(over.signal, () => complete({
+          system,
+          tools: offered,
+          messages: [
+            ...messages,
+            { role: "assistant", textParts: asked.textParts, toolCalls: asked.toolCalls, ...(asked.providerItems ? { providerItems: asked.providerItems } : {}) },
+            ...asked.toolCalls.filter((call) => call.execution === "client").map((call): LlmMessage => ({ role: "tool", toolCallId: call.id, content: STILL_RUNNING })),
+            ...earlier,
+            heardMessage(heard, CALLS_STILL_RUN),
+          ],
+          route,
+          task: options.usageTask ?? usageTaskForAgent(options.task),
+          effort,
+        }));
+        noteUsage(answer, "answering him during the step", offered.length);
+        if (answer.toolCalls.some((call) => call.name === STOP_WORK)) {
+          // He has said more since: it may take that back. The work goes on until that is read, with this before it.
+          if (hearing.waiting()) continue;
+          hearing.count("ended");
+          step.abort(new TurnStopped("Stopped: Vishnu called this off."));
+          continue;
+        }
+        const reply = spokenParts(answer).join("\n").trim();
+        if (reply && answer.stopReason !== "max_tokens" && !isRawPayload(reply) && hearing.say(reply)) {
+          entry.reply = reply;
+          hearing.count("answered");
+        }
+      } catch (error) {
+        // His words are answered at the next step instead, and a Stop ends the step by itself.
+        console.log(`agent loop: no answer during the step (${error instanceof Error ? error.name : "UnknownError"})`);
+      }
+    }
+    return said;
+  };
+
   try {
   for (let iteration = 1; options.maxIterations === undefined || iteration <= options.maxIterations; iteration += 1) {
     if (options.delegation?.signal?.aborted) {
       throw new AgentTaskError({ code: "canceled", message: "Canceled.", retryable: false });
     }
+    // Between his words and the go-on prompt nothing may come: the parts of a long answer are joined.
+    const heard = unfinished ? undefined : await hear();
+    if (heard) {
+      messages.push(heardMessage(heard, unsaid ? SAID_BEFORE_ANSWER : SAID_DURING_WORK));
+      if (saveUserMessage) saveMessage("user", heard.message);
+    }
+    unsaid = false;
     const iterationTools = turnContext.emailTurn.uncertain
       ? activeTools.filter(tool => tool.type === "function" && toolOwnership(tool.name)?.effect === "read")
       : activeTools;
@@ -1403,8 +1553,6 @@ async function runAgentLoop(
     } catch (error) {
       if (local || executionBudget()?.controller.signal.aborted) throw error;
       const stopped = error instanceof TurnStopped;
-      // His next words on the call get the answer. No closing reply is written for these.
-      if (stopped && !options.delegation && currentTurnControl()?.superseded) throw error;
       if (stopped && !options.delegation) {
         console.log(`agent loop: stopped by his tap at iteration ${iteration}`);
         if (unfinished) unfinished = `${unfinished.trimEnd()}\n\n`;
@@ -1440,40 +1588,7 @@ async function runAgentLoop(
     for (const name of calledTools) {
       toolsUsed.add(name);
     }
-    // The laptop's own model costs nothing.
-    const unpriced = !local && response.servedModel !== undefined && !modelHasPrice(response.servedModel);
-    const cacheReadTokens = response.usage.cacheReadInputTokens ?? 0;
-    if (report && response.queueMs) {
-      report.queueMs = (report.queueMs ?? 0) + response.queueMs;
-    }
-    if (report) {
-      const served = response.servedBy ?? primaryKey;
-      report.backend = served;
-      report.servedModels.push(served);
-      if (served !== primaryKey) {
-        report.fallbacks += 1;
-      }
-      if (report.firstModelMs === undefined) {
-        report.firstModelMs = Date.now() - startedAt;
-      }
-      report.llmCalls += 1;
-      report.costUsd += response.usage.estimatedCostUsd;
-      report.costUnknown ||= unpriced;
-      // Counted the provider's way: some providers include cache tokens in input, others don't.
-      const prompt = promptTokens(response.usage);
-      report.totalInputTokens += prompt;
-      report.cachedInputTokens += cacheReadTokens;
-      report.outputTokens += response.usage.outputTokens;
-      if (report.llmCalls === 1) {
-        report.inputTokens = prompt;
-        report.firstCachedTokens = cacheReadTokens;
-      }
-    }
-    const cacheCreationTokens = response.usage.cacheCreationInputTokens ?? 0;
-
-    console.log(
-      `Agent iteration ${iteration}: agent=${turnContext.actor}, backend=${response.servedBy ?? primaryKey}, tools_offered=${iterationTools.length}, tools=[${calledTools.join(", ")}], input_tokens=${response.usage.inputTokens}, output_tokens=${response.usage.outputTokens}, cache_creation_input_tokens=${cacheCreationTokens}, cache_read_input_tokens=${cacheReadTokens}, estimated_cost_usd=${costLabel(response.usage.estimatedCostUsd, unpriced)}`,
-    );
+    noteUsage(response, `iteration ${iteration}`, iterationTools.length);
 
     if (cutOff && response.toolCalls.length === 0 && answerParts.join("").trim()) {
       console.log(`agent loop: reply reached the length limit of one answer; going on (chars=${written.length})`);
@@ -1520,8 +1635,14 @@ async function runAgentLoop(
       if (requested.length === 0) {
         throw new Error("LLM requested tool use without a client tool call.");
       }
+      // On a call, nothing that changes something starts before he has been heard out.
+      const held = new Set(requested.filter((call) => hearing?.waiting() && hearing.changes(call.name)));
       // Reading on in a result this run holds is not a new call of any tool.
-      const clientToolCalls = requested.filter((call) => call.name !== READ_RESULT);
+      const clientToolCalls = requested.filter((call) => call.name !== READ_RESULT && !held.has(call));
+      if (held.size > 0) {
+        hearing?.count("held");
+        console.log(`agent loop: ${[...held].map((call) => call.name).join(", ")} waits for what he has just said`);
+      }
 
       const taskTools = calledTools.filter((name) => name !== "react_to_message");
       if (taskTools.length > 0) {
@@ -1541,25 +1662,54 @@ async function runAgentLoop(
         calledTools: clientToolCalls.map((call) => call.name),
         noChanges: turnContext.noChanges,
         confirmation: options.sendConfirmation,
-        voice: options.voiceCall,
-        userText: options.guardText ?? userText,
+        voice,
+        userText: guardText,
+        ...(saidSince.length > 0 ? { saidSince: [...saidSince] } : {}),
         ctx: options.ctx,
         // These calls came from the model's own response, not from code.
         modelCalled: true,
       };
-      const toolResults: AgentToolResult[] = [];
-      if (clientToolCalls.some(call => hasEmailRecovery(call.name))) {
+      // A change can still wait here, for a free slot or a lookup of its own. What he says until it
+      // writes comes first, and the reads beside it go on. An action he approves sees to that itself.
+      const run = (call: ToolCall): Promise<AgentToolResult> => {
+        const spokeAgain = hearing?.changes(call.name) && !metaTools.has(call.name) ? hearing.spokeAgain() : undefined;
+        return spokeAgain ? endingWith(spokeAgain, () => runTool(call, turn, allowedTools)) : runTool(call, turn, allowedTools);
+      };
+      const runStep = async (): Promise<AgentToolResult[]> => {
+        if (!clientToolCalls.some(call => hasEmailRecovery(call.name))) {
+          return Promise.all(clientToolCalls.map(run));
+        }
         // An uncertain result must be observed before starting a second
         // write from this same batch. The normal dispatcher still dedupes it.
+        const ended: AgentToolResult[] = [];
         for (const call of clientToolCalls) {
-          toolResults.push(await runTool(call, turn, allowedTools));
+          ended.push(await run(call));
         }
-      } else {
-        toolResults.push(...await Promise.all(clientToolCalls.map(call => runTool(call, turn, allowedTools))));
+        return ended;
+      };
+      const step = new AbortController();
+      const work = hearing ? endingWith(step.signal, runStep) : runStep();
+      // Beside an action, or a readback that ends the turn, he is answered after it.
+      const saidDuring = clientToolCalls.some((call) => hearing?.changes(call.name)) ? [] : await answerDuring(work, step, response, iterationTools);
+      const toolResults = await work;
+      hearing?.resultsIn();
+      // What was to be read out waited for the calls beside it, and he spoke meanwhile: he may have
+      // changed or withdrawn it. It isn't said, and the next step has his words.
+      for (const [index, { takeBack, toolCallId }] of toolResults.entries()) {
+        if (!takeBack || !hearing?.waiting()) continue;
+        toolResults[index] = { role: "tool", toolCallId, content: takeBack(), isError: true };
+        stoppedReply = undefined;
+        hearing.count("held");
       }
       for (let i = 0; i < clientToolCalls.length; i += 1) {
         const call = clientToolCalls[i]!;
         const result = toolResults[i]!;
+        // It didn't run and nothing failed: no receipt and no row, as for one held before the step.
+        if (result.forHisWords) {
+          hearing?.count("held");
+          console.log(`agent loop: ${call.name} waits for what he has just said`);
+          continue;
+        }
         // The dispatcher's recorded status; only a meta tool's plain text falls back.
         const status = result.status ?? legacyToolStatus(result.content, result.isError);
         const success = toolSucceeded(status);
@@ -1615,7 +1765,16 @@ async function runAgentLoop(
         ...(response.providerItems ? { providerItems: response.providerItems } : {}),
       });
       const answers = new Map(clientToolCalls.map((call, index) => [call, kept(call, toolResultForModel(toolResults[index]!))]));
-      messages.push(...requested.map((call) => answers.get(call) ?? readAgain(call)));
+      messages.push(...requested.map((call) => answers.get(call) ??
+        (held.has(call) ? { role: "tool" as const, toolCallId: call.id, content: HELD_FOR_HIS_WORDS, isError: true } : readAgain(call))));
+      for (const { heard, reply } of saidDuring) {
+        messages.push(heardMessage(heard, reply
+          ? `[Code: he said this while those calls ran, and you answered him at once: ${JSON.stringify(reply)}. Don't repeat that. Do now what he still wants.]`
+          : SAID_DURING_WORK));
+        // After the step's own rows, so that its calls stay with the message they were made for.
+        if (saveUserMessage) saveMessage("user", heard.message);
+        if (reply && saveAssistantMessage) saveMessage("assistant", reply);
+      }
       const quotaReached = toolResults.some(({ mailRefused }) => mailRefused);
       if (quotaReached && report) report.gmailQuota = true;
       const whichPerson = stoppedReply === undefined ? contactQuestionAsked(askChatId, contactMark) : undefined;
@@ -1645,6 +1804,19 @@ async function runAgentLoop(
       console.log("agent loop: provider continuation limit reached; reply is partial");
       succeeded = turnSucceeded();
       return leaveIncomplete("its provider ended the answer early") ?? savePartial();
+    }
+
+    // He spoke before he could hear this answer. What was found stays: it is only worded again, with
+    // what he said, and only once a turn. After that he hears the answer, and the next turn has the rest.
+    if (hearing?.waiting() && !rethought) {
+      rethought = true;
+      hearing.count("rethought");
+      if (responseText) {
+        unsaid = true;
+        collectedText.pop();
+        messages.push({ role: "assistant", textParts: answerParts, toolCalls: [] });
+      }
+      continue;
     }
 
     // The model wrote nothing: code-written lines are the reply. The email journal's (a card,

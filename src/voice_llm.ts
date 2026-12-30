@@ -2,11 +2,12 @@ import { randomUUID } from "node:crypto";
 import type { Request, Response } from "express";
 import { config } from "./config.js";
 import { isShuttingDown } from "./lifecycle.js";
-import { callRef, olderThanTaken, persistVoiceRequest, spokenIdentity } from "./telegram_inbox.js";
+import { callRef, olderThanTaken, persistVoiceRequest, rowCorrelation, spokenIdentity } from "./telegram_inbox.js";
 import {
-  callerWords, expectRequest, finishRequest, overtakeOlder, SAY, stopWaiting, waitFor, type CallTurn, type VoiceRequest,
+  callerWords, expectRequest, finishRequest, handOver, SAY, stopWaiting, waitFor, type CallTurn, type VoiceRequest,
   type WaitingCaller,
 } from "./voice_session.js";
+import { hisWordsWait } from "./voice_waiting.js";
 
 /**
  * Aadi as the model of a phone call. BotCompose sends the call so far each time Vishnu has said
@@ -15,7 +16,8 @@ import {
  * Nothing runs here either: what he said joins the same queue as his Telegram messages, and
  * voice_turn.ts answers it. BotCompose drops a request only after a minute without any data, so
  * one that takes longer is kept open with comments that nobody hears, for as long as the work
- * takes. It never closes an answer he talks over; his next words do that here (overtakeOlder).
+ * takes. It never closes a request he talks over: his next words do that here, and go to the turn at
+ * work, which answers on the newest line (handOver).
  */
 export const LLM_PATH = "/voice/v1/chat/completions";
 /** Well under BotCompose's minute: the phone's own timers can run three times slower than asked. */
@@ -45,7 +47,7 @@ export async function answerCompletion(req: Request, res: Response, notify: () =
   const caller: WaitingCaller = {
     send: (text) => line.say(text, "answered"),
     meanwhile: (text) => line.meanwhile(text),
-    drop: () => line.end("closed, he spoke again or nothing is left to say"),
+    drop: () => line.end("line closed, a newer one or nothing left to say"),
   };
   res.once("close", () => stopWaiting(identity, caller));
 
@@ -64,8 +66,9 @@ export async function answerCompletion(req: Request, res: Response, notify: () =
   }
   expectRequest(identity, callUuid);
   waitFor(identity, caller);
-  const overtaken = overtakeOlder(callUuid, identity);
-  console.log(`Voice call: call=${ref} queued request=${-row.updateId} overtook=${overtaken}`);
+  const { toTurn, overtaken } = handOver({ ...request, identity, updateId: row.updateId, receivedAt: row.received });
+  hisWordsWait(callUuid, rowCorrelation({ update_id: row.updateId, identity }));
+  console.log(`Voice call: call=${ref} queued request=${-row.updateId} ${toTurn ? "handed to the turn at work" : `overtook=${overtaken}`}`);
   try {
     notify();
   } catch (error) {

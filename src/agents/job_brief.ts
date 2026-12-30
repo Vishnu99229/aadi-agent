@@ -1,4 +1,4 @@
-import { messageTime } from "../chat_history.js";
+import { addedDuringWork, messageTime } from "../chat_history.js";
 import {
   CONVERSATION_SUMMARY_KEY,
   CONVERSATION_SUMMARY_UNTIL_KEY,
@@ -35,7 +35,7 @@ export interface BriefFact {
  * he had forgotten in between stays forgotten.
  */
 export interface JobBrief {
-  /** His message, complete, with the message he replied to. */
+  /** His message, complete, with the message he replied to and what he added on a call since. */
   request: string;
   /** Why Aadi is handing this over. */
   reason?: string;
@@ -69,9 +69,10 @@ function recentRows(): StoredMessage[] {
   return getMessagesAfter(Number(getSetting(CONVERSATION_SUMMARY_UNTIL_KEY) ?? 0));
 }
 
-/** The row of the message this turn answers: the newest of his, once the turn has stored it. */
+/** The row of the message this turn answers: the newest of his, once the turn has stored it. What
+ *  he added on a call while it ran belongs to the same turn. */
 export function currentMessageRow(): number | undefined {
-  return recentRows().filter((message) => message.role === "user").at(-1)?.id;
+  return recentRows().filter((message) => message.role === "user" && !addedDuringWork(message)).at(-1)?.id;
 }
 
 /** The stored conversation after the last clearing or folding, up to a message when one is given. */

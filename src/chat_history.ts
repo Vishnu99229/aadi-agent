@@ -489,6 +489,17 @@ interface Turn {
   replies: StoredMessage[];
 }
 
+/** What he says on a call is kept with this before it. `during`: said while Aadi worked on what he said before. */
+export function spokenTag(call: string, during = false): string {
+  return `[By phone, call ${call}${during ? DURING_WORK : ""}]`;
+}
+const DURING_WORK = ", while you were working";
+const SAID_DURING_WORK = new RegExp(`^\\[By phone, call [0-9a-f]{12}${DURING_WORK}\\] `);
+/** Words of his that a turn took in while it ran: they are part of that turn, not a new one. */
+export function addedDuringWork(message: Pick<StoredMessage, "role" | "content">): boolean {
+  return message.role === "user" && SAID_DURING_WORK.test(message.content);
+}
+
 /** Rows Aadi sent unprompted: they can follow a turn without being part of it. */
 const UNPROMPTED: ReadonlySet<string> = new Set(["outbound", "brief", "lead_call"]);
 
@@ -496,6 +507,8 @@ const UNPROMPTED: ReadonlySet<string> = new Set(["outbound", "brief", "lead_call
 function turnsOf(messages: readonly StoredMessage[], evidence: ExecutionEvidence): Turn[] {
   const turns: Turn[] = [];
   for (const { message, entry } of callEntries(messages)) {
+    // Words one turn took in and answered with the rest belong to that turn, as its calls and its reply do.
+    if (turns.length > 0 && addedDuringWork(message)) continue;
     if (message.role === "user") turns.push({ messageId: message.id, tag: messageTimeTag(message.created_at), calls: [], replies: [] });
     else if (entry) turns.at(-1)?.calls.push(entry);
     else if (!UNPROMPTED.has(evidence.replies.get(message.id)?.source ?? "")) turns.at(-1)?.replies.push(message);
