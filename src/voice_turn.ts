@@ -24,11 +24,12 @@ import { postRecordedNotice } from "./telegram_notice.js";
 import { showTurnProgress } from "./turn_progress.js";
 import { newTurnControl, stoppable } from "./turn_stop.js";
 import { beginTurn, closeTurn, formatTurnFailure, garbledReplyNotice, gmailQuotaNotice, settleChatWork, turnFailureDetail } from "./turns.js";
-import { voiceApprovalContext, voiceApprovalTools } from "./voice_approvals.js";
+import { leftUnapproved, voiceApprovalContext, voiceApprovalTools } from "./voice_approvals.js";
 import { stripForSpeech } from "./voice_reply.js";
 import {
-  answerOnCall, callerTurnCount, callerTurnsBefore, callerWords, finishRequest, listenOn, sayMeanwhile, STOP_WORK, telegramPromised,
-  wasOvertaken, wordsSince, type HeardCount, type Hearing, type VoiceCallTurn, type VoiceRequest,
+  answerOnCall, callerTurnCount, callerTurnsBefore, callerWords, END_CALL, finishRequest, listenOn, sayMeanwhile, STOP_WORK,
+  telegramPromised, wasOvertaken, wordsSince, type HangUp, type HangUpOffer, type HeardCount, type Hearing, type VoiceCallTurn,
+  type VoiceRequest,
 } from "./voice_session.js";
 import { answerDuringWork, endWait, hisWordsWait, nowDoing, onlyPrepares, recordWait, sayOwnLine } from "./voice_waiting.js";
 
@@ -136,12 +137,12 @@ async function answerRequest(api: Api, row: InboxRow): Promise<void> {
   };
   const endProgress = showTurnProgress(api, chatId, control);
   /** Said on the call. False when he is no longer waiting there for it, or was promised it on Telegram. */
-  const say = async (text: string): Promise<boolean> => {
+  const say = async (text: string, hangUp?: HangUp): Promise<boolean> => {
     listening?.close();
     endWait(call.callUuid);
     // He said something in the last moment: he hears this first, and that is answered on the same line.
     const more = hearing.waiting();
-    const sent = more ? sayMeanwhile(call.callUuid, text) : await answerOnCall(answers(), text);
+    const sent = more ? sayMeanwhile(call.callUuid, text) : await answerOnCall(answers(), text, hangUp);
     if (more) hisWordsWait(call.callUuid, rowCorrelation(row), text);
     if (!sent) return false;
     if (more) remember(saidAfterHisWords, call.callUuid, true);
@@ -157,6 +158,10 @@ async function answerRequest(api: Api, row: InboxRow): Promise<void> {
   const answerCameAfter = saidAfterHisWords.has(call.callUuid);
   /** His words of this turn go to the next one, unanswered. */
   let passedOn = false;
+  /** Nothing was said: what he said next is answered instead. */
+  let gaveWay = false;
+  /** Aadi has ended the call, with this for BotCompose. Taken back if he speaks before it is said. */
+  let hangUp: HangUp | undefined;
   let crashed = false;
   /**
    * He spoke again before a turn began on this, or before its answer got through. His new words,
@@ -164,6 +169,7 @@ async function answerRequest(api: Api, row: InboxRow): Promise<void> {
    * unless it had changed something.
    */
   const giveWay = async (reply: string): Promise<void> => {
+    gaveWay = true;
     closeTurn(gate, "ok", startedAt, "overtaken on the call");
     if (reply) markReplyUndelivered(reply, "overtaken", since);
     const changed = turnMayHaveChanged(journal);
@@ -205,7 +211,8 @@ async function answerRequest(api: Api, row: InboxRow): Promise<void> {
       ...(call.live ? { onWorking: (text, tools) => sayWhileWorking(call.callUuid, text, tools) } : {}),
       ...(listening ? { hearing } : {}),
       // Last, so that the tools before it are the same as on a request without it.
-      extraMetaTools: [...voiceApprovalTools(api), ...(listening ? [stopWorkTool] : [])],
+      extraMetaTools: [...voiceApprovalTools(api), ...(listening ? [stopWorkTool] : []),
+        ...(listening && call.hangUp ? [endCallTool(call.hangUp, () => control.gmailQuota !== undefined || somethingToHear(journal), (given) => { hangUp = given; })] : [])],
       postCard: async (text, buttons) => {
         const parts = splitForTelegram(text);
         for (const [index, part] of parts.entries()) {
@@ -214,6 +221,7 @@ async function answerRequest(api: Api, row: InboxRow): Promise<void> {
         }
       },
     }))));
+    if (settled.status !== "ok") hangUp = undefined;
     // Before anything is said: from here on a late outcome gets a message of its own.
     journal.onLateOutcome = (outcome) => {
       if (outcomeShownByCard(outcome)) return;
@@ -243,10 +251,23 @@ async function answerRequest(api: Api, row: InboxRow): Promise<void> {
     const offer = latestVoiceApproval(call.callUuid);
     const readback = offer?.proposed_by === call.identity && offer.status === "prepared" && spoken.includes(offer.readback) ? offer.readback : undefined;
 
-    const said = await say([quota, spokenAnswer(spoken, readback)].filter(Boolean).join(" "));
+    if (raw) hangUp = undefined;
+    // He spoke after all, before the goodbye was said: it isn't, and the call goes on with his words.
+    if (hangUp && hearing.waiting()) return await giveWay(settled.reply);
+    const said = await say([quota, spokenAnswer(spoken, readback)].filter(Boolean).join(" "), hangUp);
     // Whoever heard it can now approve it, also when the same answer goes to Telegram as well.
     if (answered !== undefined && readback) markVoiceApprovalOffered(call.identity);
     if (!said && overtaken()) return await giveWay(settled.reply);
+    if (hangUp) {
+      trace("call.hang_up", said ? 1 : 0);
+      console.log(`Voice call: call=${callRef(call.callUuid)} request=${-call.updateId} ${said ? "goodbye handed over, BotCompose asked to hang up" : "he had hung up before the goodbye"}`);
+      // A goodbye alone is no use on Telegram.
+      if (!said && !quota && !composed.report) {
+        markReplyUndelivered(settled.reply, "hung_up", since);
+        closeTurn(gate, "ok", startedAt, "he had hung up before the goodbye");
+        return;
+      }
+    }
     if (said) {
       recordPhoneAnswer(answered!);
       closeTurn(gate, "ok", startedAt);
@@ -265,6 +286,7 @@ async function answerRequest(api: Api, row: InboxRow): Promise<void> {
     }
   } catch (error) {
     crashed = true;
+    hangUp = undefined;
     closeTurn(gate, "failed", startedAt);
     if (answered === undefined) {
       const text = formatTurnFailure({ kind: "error", reason: "internal error" }, true);
@@ -280,11 +302,11 @@ async function answerRequest(api: Api, row: InboxRow): Promise<void> {
     }
     // With words of his still open the wait goes on, in the turn that answers them.
     if (!hearing.waiting() && !overtaken()) endWait(call.callUuid);
-    recordWait(call.callUuid, answered !== undefined ? "said" : overtaken() ? "none" : "telegram",
+    recordWait(call.callUuid, answered !== undefined ? "said" : overtaken() || gaveWay ? "none" : "telegram",
       `read_during_work=${taken.length} left_for_next=${hearing.waiting()} restarted=${passedOn} ${Object.entries(counts).map(([what, times]) => `${what}=${times}`).join(" ")}`);
     finishTaken(taken, crashed ? "failed" : "completed", answered);
     // A delivery that joined while the answer was being said gets the same one.
-    if (answered !== undefined) void answerOnCall(answers(), answered);
+    if (answered !== undefined) void answerOnCall(answers(), answered, hangUp);
     if (call.readOnly && (answered !== undefined || telegramPromised(call.identity))) releaseVoiceIdentity(call.identity);
     for (const identity of answers()) finishRequest(identity);
   }
@@ -320,6 +342,60 @@ const stopWorkTool: MetaTool = {
   handler: () => ({ content: "Nothing is running now. Just don't go on with what he no longer wants." }),
 };
 
+/** This turn has something he may want to answer: a step that failed, or one whose end isn't known. */
+function somethingToHear(journal: ReturnType<typeof newEmailTurn>): boolean {
+  return journal.notices.size > 0 || journal.uncertain || journal.inFlight > 0 || journal.openWrites > 0;
+}
+
+/**
+ * Hangs up. Whether he is done is Aadi's to judge from what he says: no word of his does it, and
+ * no other model is asked. Code sees to it that nothing is cut off. It is refused beside other
+ * calls and while something he has to hear isn't said yet, and a goodbye never stands in for an
+ * approval. If he speaks before it is said, it is taken back (agent.ts, takeBack).
+ */
+function endCallTool(offer: HangUpOffer, mustHear: () => boolean, ask: (hangUp: HangUp | undefined) => void): MetaTool {
+  const goesOn = (content: string): ReturnType<MetaTool["handler"]> => ({ content: `The call goes on. ${content}`, isError: true });
+  return {
+    definition: {
+      type: "function",
+      name: END_CALL,
+      description:
+        "On this phone call: say goodbye to Vishnu and hang up. Use it when he means that he is done with the call itself: he says goodbye, asks you to hang up, or, after you asked or finished, tells you there is nothing else. Judge that from what he says in this conversation, not from single words. Cancelling, stopping or postponing a task, declining an action, a thank-you on its own, or silence doesn't end the call. When you can't tell, answer him and stay on the line. If his words also ask for, change or approve something, do that first with its own tool, and call this alone in a later step. It ends your turn, and the farewell is all he still hears.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          farewell: { type: "string", description: "Your goodbye, as you say it to him: one short, warm sentence that fits this call, never a stock phrase. If he asked something in the same breath, its short answer comes first. No question, and nothing that wasn't done." },
+          ...(offer.needs ? { arguments: { ...offer.needs, description: "What the phone platform's own hang-up tool asks for." } } : {}),
+        },
+        required: ["farewell", ...(offer.needs ? ["arguments"] : [])],
+      },
+    },
+    handler: (raw, turn) => {
+      const input = (raw ?? {}) as { farewell?: unknown; arguments?: unknown };
+      if (turn.calledTools.length > 1) return goesOn("Finish the other calls first, then end it in a step of its own if he still wants that.");
+      if (mustHear()) {
+        return goesOn("Something in this turn failed, isn't confirmed or came with a note for him, and he has to hear that while he can still answer. Tell him now, without a goodbye.");
+      }
+      const farewell = typeof input.farewell === "string" ? speakable(input.farewell) : "";
+      if (!farewell || isRawPayload(farewell)) return goesOn("Give the farewell in plain words.");
+      const given = (typeof input.arguments === "object" && input.arguments !== null ? input.arguments : {}) as HangUp;
+      const needed = (offer.needs?.required ?? []) as string[];
+      const missing = needed.filter((name) => given[name] === undefined);
+      if (missing.length > 0) return goesOn(`arguments has to hold ${missing.join(", ")}.`);
+      ask(Object.fromEntries(needed.map((name) => [name, given[name]])));
+      const left = turn.voice ? leftUnapproved(turn.voice) : "";
+      return {
+        content: "The goodbye is said now, and then the call ends.",
+        stop: [left, farewell].filter(Boolean).join(" "),
+        takeBack: () => {
+          ask(undefined);
+          return "The call goes on: he spoke before the goodbye was said. What he said comes next. Answer that.";
+        },
+      };
+    },
+  };
+}
+
 /** The readback is said word for word: only what stands around it is cleaned up for speech. */
 function spokenAnswer(text: string, readback: string | undefined): string {
   if (!readback) return speakable(text) || ON_TELEGRAM;
@@ -349,6 +425,10 @@ const LIVE_CALL = [
   "Speech is turned into text and can be wrong about names, numbers, addresses and dates. When one of those matters and looks odd or fits nothing you know, check it with him before you use it.",
 ].join("\n");
 
+/** Only where the platform lets Aadi hang up. */
+const HANGING_UP =
+  "When Vishnu is done with the call, don't keep him talking: end it with end_call, which says your goodbye and hangs up. That he wants a task cancelled, stopped or left for later is about the task: the call goes on. A goodbye approves nothing that was read out to him.";
+
 /** What the call adds to the turn's context, all of it data. */
 function callContext(call: VoiceCallTurn, cutOffNote: string, answerCameAfter: boolean): string {
   if (call.live) {
@@ -363,6 +443,7 @@ function callContext(call: VoiceCallTurn, cutOffNote: string, answerCameAfter: b
         ? "He said this just before your last answer, the last one in the conversation, was said to him. He has that answer now, although the call above doesn't show it. Don't repeat it: add only what his words still need. If they only checked that you are there, a few friendly words will do."
         : "",
       voiceApprovalContext(call),
+      call.hangUp ? HANGING_UP : "",
     ].filter(Boolean).join("\n\n");
   }
   const said = call.transcript

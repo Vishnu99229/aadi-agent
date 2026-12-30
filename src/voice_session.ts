@@ -25,7 +25,17 @@ export interface VoiceRequest {
   /** Aadi is the model of this call itself (voice_llm.ts): it gets each thing he says, in the call's
    *  own history, not one BotCompose's model chose to pass on. */
   live?: true;
+  /** BotCompose lets the model of this call hang up. */
+  hangUp?: HangUpOffer;
 }
+
+/** BotCompose's own tool that ends the call, as the request at hand offers it. */
+export interface HangUpOffer {
+  /** JSON Schema of what it has to be given. Left out when that is nothing. */
+  needs?: Record<string, unknown>;
+}
+/** What that tool is given. */
+export type HangUp = Record<string, unknown>;
 
 /** The request a turn answers. Set by code only, and only while that request is being answered. */
 export interface VoiceCallTurn extends VoiceRequest {
@@ -37,8 +47,9 @@ export interface VoiceCallTurn extends VoiceRequest {
 }
 
 export interface WaitingCaller {
-  /** Answers the HTTP request. False when the caller is gone or was answered already. */
-  send: (text: string) => Promise<boolean>;
+  /** Answers the HTTP request, and has BotCompose hang up after it if asked to. False when the
+   *  caller is gone or was answered already. */
+  send: (text: string, hangUp?: HangUp) => Promise<boolean>;
   /** Says something short while the answer is still being worked out. False when it can't be said. */
   meanwhile?: (text: string) => boolean;
   /** Ends the request with nothing more said. */
@@ -80,6 +91,9 @@ export interface Heard {
 
 /** Ends what is running, at his word. Only on a live call (voice_turn.ts). */
 export const STOP_WORK = "stop_current_work";
+
+/** Says goodbye and hangs up. Only on a live call whose platform offers that (voice_turn.ts). */
+export const END_CALL = "end_call";
 
 /** What code says on a call instead of an answer. */
 export const SAY = {
@@ -248,9 +262,9 @@ export function takenInHere(identity: string): boolean {
 }
 
 /** Says it on the call to whoever waits for any of these requests. True only when it was handed over to a caller still on the line. */
-export async function answerOnCall(identities: readonly string[], text: string): Promise<boolean> {
+export async function answerOnCall(identities: readonly string[], text: string, hangUp?: HangUp): Promise<boolean> {
   const callers = identities.flatMap((identity) => [...live.get(identity)?.callers ?? []]);
-  const sent = await Promise.all(callers.map((caller) => caller.send(text)));
+  const sent = await Promise.all(callers.map((caller) => caller.send(text, hangUp)));
   return sent.some(Boolean);
 }
 
@@ -311,6 +325,13 @@ function comparable(text: string): string {
     .map((word) => (/\p{N}/u.test(word) ? word : word.toLowerCase()))
     .filter(Boolean)
     .join(" ");
+}
+
+/** Whether the last thing the assistant said was this readback, so that nothing has been said about his answer to it. */
+export function readbackSaidLast(turns: readonly CallTurn[], readback: string): boolean {
+  const last = turns.filter((turn) => turn.by === "assistant").at(-1);
+  const wanted = comparable(readback);
+  return wanted !== "" && last !== undefined && ` ${comparable(last.text)} `.includes(` ${wanted} `);
 }
 
 /**

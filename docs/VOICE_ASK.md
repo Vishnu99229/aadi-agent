@@ -30,7 +30,8 @@ Set the two `CONFIRMED` settings only after checking them on real calls (below).
 1. LLM: a custom, OpenAI-compatible one. Its base URL is the tunnel's address followed by `/voice/v1`, its key is `VOICE_ASK_TOKEN`, and any model name will do. Streaming on.
 2. The bot's instructions must contain `Call details: {{ call_info }}`. BotCompose fills in the call's id there, and Aadi reads it from the instructions only. Without it every caller hears "I can't help over the phone yet".
 3. Remove the `ask_aadi` tool from this bot. Keep the old configuration, so that putting it back is all it takes to return to the fallback.
-4. Don't start outbound calls with this bot. The caller restriction covers calls that come in.
+4. For Aadi to be able to hang up, `end_conversation` has to be in the bot's `builtin_tools`. Without it Aadi says goodbye and he ends the call.
+5. Don't start outbound calls with this bot. The caller restriction covers calls that come in.
 
 ### How it behaves
 
@@ -48,6 +49,13 @@ Set the two `CONFIRMED` settings only after checking them on real calls (below).
   - If a step takes longer (a job of the agents), he gets an answer beside it after about 3 seconds. He can ask how far it is, add something, or call it off (`stop_current_work`). What was found by then is kept. If he has said more by the time it would end, that is read first.
   - Nothing that saves, reads out for approval or carries out starts on words he has added to since. That is checked again when a memory change gets its turn, and right before it is saved. A readback that waited for a search beside it is withdrawn if he spoke meanwhile; only one for a call to a lead is still read out, and his words are answered after it. An approved action he speaks before is not begun, as before. Once its write has begun, it is finished and recorded.
   - Words that come before a turn has begun, or while its answer is being said, get a turn of their own.
+- **Hanging up.** When he is done with the call, Aadi says a short goodbye and has BotCompose hang up. The model at work judges that from what he means, with its tool `end_call`: there is no list of phrases and no model call of its own for it. Cancelling a task, declining something or a "thanks" doesn't end the call, and when it isn't clear Aadi stays on the line.
+  - BotCompose offers its tool `end_conversation` in every request. Aadi's answer streams the goodbye, then a call to that tool, and ends with `finish_reason: "tool_calls"`. BotCompose carries it out. Its reference doesn't say what the tool has to be given, so that is read from each request: arguments it requires are asked of Aadi's model, and the log names them (`BotCompose offers end_conversation`). A request that doesn't offer the tool gets no hang-up.
+  - If he speaks before the goodbye is handed over, it isn't said, and his words are answered.
+  - It is refused beside other tool calls, and in a turn in which something failed, isn't confirmed or came with a note for him: he hears that first.
+  - A goodbye approves nothing. If the last thing said to him was a readback he hasn't approved, code says first that it wasn't done.
+  - If he has hung up himself, the goodbye isn't sent to Telegram. Anything else in the answer is.
+  - `call.hang_up` is 1 when the goodbye was handed over, 0 when he was gone. It doesn't prove that BotCompose hung up.
 - **What is recorded.** The log line `wait over` says for each answer: how long until the first sound and until the answer (from the first and from the last of his words), how many waiting lines were sent or lost, how often he spoke again, and what came of it (`read_during_work`, `rethought`, `held`, `answered`, `ended`, `left_for_next`, `restarted`). Each waiting line has a log line of its own. The same is kept in `execution_events` under `call.*`, as numbers only. "Sent" means that BotCompose's connection took it, not that he heard it.
 - **Late and repeated requests.** Which request is newer is judged by what he had said on the call, not by when it arrives. One that is older than a request already taken in gets an empty answer: it stops nothing and runs nothing, after a restart too. A repeat of the newest one joins it, or gets the same answer again.
 - **What he may have heard.** The history shows what was sent, not what was played, and Aadi is told so.
@@ -82,6 +90,8 @@ If a call to a lead ends without a clear answer from the calling service, no oth
 - **Whether he agreed** is the model's judgement, as on Telegram.
 - **Whether a call rang** is his word. If he is wrong, the lead can be called twice.
 - **The model's own sentence while he waits**, and what it answers during the work, aren't checked by code beyond keeping them away from steps that change something. The same goes for the answer.
+- **Hanging up at the wrong moment.** Whether he is done is the model's judgement. What he says once the goodbye was handed over can come too late to stop it.
+- **A goodbye that is cut off.** Whether BotCompose plays all of it before it hangs up isn't documented.
 - **Waiting lines can be late.** The phone's timers can be held back while it sleeps. A line that is due is also said when a step begins or ends.
 
 ## What is posted to `/voice/ask`
@@ -151,6 +161,7 @@ With the caller restriction confirmed and the bot set up as above:
 1. A question, a pause in the middle of a sentence, and a long search: one answer each, no "One moment", never more than a few seconds of silence, waiting lines about what is really being done, and nothing sent twice.
 2. Interrupt a long answer with something new: the new question is answered, and the old one isn't continued by Aadi. During a search, say "hello?", then a correction, then ask how far it is, then call it off: the log shows no search made twice, `restarted=false`, and one answer.
 3. Save, correct and forget a memory. Aadi says "you", never "he", and says nothing about its own thinking, tools or agents.
+   Then end calls: by saying in his own words that he is done, and by asking Aadi to hang up. The whole goodbye is heard, and then the call ends. Cancel a task, decline a readback and say "thanks" in the middle: the call goes on. Say goodbye right after a readback: he hears that it wasn't done, and nothing is. Say goodbye and add something at once: the call goes on.
 
 Approvals, starting with emails to himself:
 

@@ -22,7 +22,7 @@ import { recentSendLine } from "./security/send_decision.js";
 import { callRef } from "./telegram_inbox.js";
 import { asOneChange, endingWith, TurnStopped, turnStopped } from "./turn_stop.js";
 import { leadCallForCall, leadTarget, placeLeadCallApprovedOnCall, reportOnCall, requestLeadCall, unsettledForCall, voiceCallsOn } from "./voice_calls.js";
-import { answeredReadback, callerTurnCount, spokeAgainOn, takenInHere, type VoiceCallTurn } from "./voice_session.js";
+import { answeredReadback, callerTurnCount, readbackSaidLast, spokeAgainOn, takenInHere, type VoiceCallTurn } from "./voice_session.js";
 import { eventOutsideTest, UNVERIFIED, voiceTestOpen } from "./voice_test_mode.js";
 
 /**
@@ -505,6 +505,21 @@ function told(outcome: SpokenOutcome, offer: VoiceApproval): MetaToolResult {
     isError: outcome.status !== "done",
   };
 }
+
+/** What a goodbye leaves undone: the action read out to him last on this call. A goodbye approves nothing. */
+export function leftUnapproved(call: VoiceCallTurn): string {
+  const offer = latestVoiceApproval(call.callUuid);
+  if (offer?.status !== "offered" || !readbackSaidLast(call.transcript ?? [], actionRead(offer))) return "";
+  return reportOn(offer) === undefined ? NOT_DONE[offer.kind] : "Whether that call rang is still open.";
+}
+
+const NOT_DONE: Record<VoiceApprovalKind, string> = {
+  send_email: "I haven't sent that email. It's waiting for you on Telegram.",
+  create_event: "I haven't created that event. It's waiting for you on Telegram.",
+  move_event: "I haven't moved that event.",
+  delete_event: "I haven't deleted that event.",
+  lead_call: "I haven't placed that call. Its card is on Telegram.",
+};
 
 const UNKNOWN: Record<VoiceApprovalKind, string> = {
   send_email: "I can't confirm the email went out. Check your Sent mail.",
