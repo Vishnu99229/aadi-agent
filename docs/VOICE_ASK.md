@@ -36,8 +36,19 @@ Set the two `CONFIRMED` settings only after checking them on real calls (below).
 
 - **Tone.** Aadi reads only the call's id from the bot's instructions, so how it talks is set here (`PHONE_ANSWER_NOTE` in `src/agent.ts`, `LIVE_CALL` in `src/voice_turn.ts`). It is cheerful, chatty and witty, speaks to Vishnu as "you" and uses his name now and then. Emails it writes, readbacks and outcomes stay plain.
 - **What is never said.** On a call, what the model writes beside a tool call isn't kept as an answer, or as a part of one that was cut short, and neither is text that OpenAI marks as commentary. Code can't judge the wording of the answer itself: there, keeping its thinking out is an instruction to the model.
-- **Waiting.** There is no time limit, and no fixed phrase. When Aadi's model marks a sentence for him (`<say>…</say>`) beside its tool calls, he hears it while they run: no extra model call is made for it, and with nothing marked nothing is said. Other text there is never heard. Code says it once at most until he has an answer, also when a pause started the request again, and only beside steps that look something up, prepare something or give the agents work. It is never said ahead of a readback or of an approved action. BotCompose closes a request after 60 seconds without data, so comments that nobody hears are sent every few seconds. If the connection closes first, the answer goes to Telegram.
-- **Interruptions and pauses.** BotCompose sends a new request each time he speaks, also after a short pause, and doesn't close the older one. Aadi closes it, stops its work, and answers all of his words that have had no answer together. No model writes a closing reply for the older one. A write that had begun is finished and recorded; Aadi then knows about it and he is told on Telegram.
+- **Waiting.** There is no time limit, and he isn't left in silence. No model call is made for any of this.
+  - The model's own sentence comes first: what it marks for him (`<say>…</say>`) beside its tool calls is said while they run, but only beside steps that look something up, prepare something or give the agents work. Other text there is never heard.
+  - When it stays quiet, code says a short line (`src/voice_waiting.ts`): after about 5 seconds, then after 10, 18 and 30 more. The line comes from the step that is really running (his inbox, his calendar, the web), is now and then a light one, and doesn't come twice on a call until all of its kind have been used. It never says that something was found, sent or done.
+  - When he speaks during the work he hears within about 3 seconds that he was heard. Code doesn't read what he said for that.
+  - While something is being changed or approved, code only says that Aadi is still there.
+  - BotCompose closes a request after 60 seconds without data, so comments that nobody hears are sent every few seconds. If the connection closes first, the answer goes to Telegram.
+- **Interruptions and pauses.** BotCompose sends a new request each time he speaks, also after a short pause, and doesn't close the older one. Aadi closes the older line and **goes on working**: his new words are handed to the turn at work, which answers on the newest line. Nothing is started again, and nothing found so far is lost. What his words mean is the model's to judge: no list of phrases decides it.
+  - The model reads them at its next step: before its next model call.
+  - If an answer is ready but he hasn't heard it, it is worded once more with what he added. That happens once a turn. If he speaks yet again, he hears the answer, and the next turn answers the rest on the same line.
+  - If a step takes longer (a job of the agents), he gets an answer beside it after about 3 seconds. He can ask how far it is, add something, or call it off (`stop_current_work`). What was found by then is kept.
+  - Nothing that saves, reads out for approval or carries out starts on words he has added to since. An approved action he speaks before is not begun, as before. Once its write has begun, it is finished and recorded.
+  - Words that come before a turn has begun, or while its answer is being said, get a turn of their own.
+- **What is recorded.** The log line `wait over` says for each answer: how long until the first sound and until the answer (from the first and from the last of his words), how many waiting lines were sent or lost, how often he spoke again, and what came of it (`read_during_work`, `rethought`, `held`, `answered`, `ended`, `left_for_next`, `restarted`). Each waiting line has a log line of its own. The same is kept in `execution_events` under `call.*`, as numbers only. "Sent" means that BotCompose's connection took it, not that he heard it.
 - **Late and repeated requests.** Which request is newer is judged by what he had said on the call, not by when it arrives. One that is older than a request already taken in gets an empty answer: it stops nothing and runs nothing, after a restart too. A repeat of the newest one joins it, or gets the same answer again.
 - **What he may have heard.** The history shows what was sent, not what was played, and Aadi is told so.
 - **The answer** is sent as a whole once it is ready, because code checks it and puts confirmed outcomes above it first.
@@ -70,7 +81,8 @@ If a call to a lead ends without a clear answer from the calling service, no oth
 - **Misheard names and addresses.** The readback says the exact address, but one letter can sound like another. A wrong address that he approves gets the email.
 - **Whether he agreed** is the model's judgement, as on Telegram.
 - **Whether a call rang** is his word. If he is wrong, the lead can be called twice.
-- **The sentence said while he waits** is the model's own. Code says only what the model marked for him and keeps it away from steps that change something, but doesn't check what it says. The same goes for the answer.
+- **The model's own sentence while he waits**, and what it answers during the work, aren't checked by code beyond keeping them away from steps that change something. The same goes for the answer.
+- **Waiting lines can be late.** The phone's timers can be held back while it sleeps. A line that is due is also said when a step begins or ends.
 
 ## What is posted to `/voice/ask`
 
@@ -136,8 +148,8 @@ On `/voice/ask`, an answer that isn't ready in time is replaced by a short ackno
 
 With the caller restriction confirmed and the bot set up as above:
 
-1. A question, a pause in the middle of a sentence, and a long search: one answer each, no "One moment", at most one sentence while he waits, about what he asked, and nothing sent twice.
-2. Interrupt a long answer with something new: the new question is answered, and the old one isn't continued by Aadi.
+1. A question, a pause in the middle of a sentence, and a long search: one answer each, no "One moment", never more than a few seconds of silence, waiting lines about what is really being done, and nothing sent twice.
+2. Interrupt a long answer with something new: the new question is answered, and the old one isn't continued by Aadi. During a search, say "hello?", then a correction, then ask how far it is, then call it off: the log shows no search made twice, `restarted=false`, and one answer.
 3. Save, correct and forget a memory. Aadi says "you", never "he", and says nothing about its own thinking, tools or agents.
 
 Approvals, starting with emails to himself:

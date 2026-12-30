@@ -485,9 +485,18 @@ interface Turn {
   /** The row id of his message. */
   messageId: number;
   tag: string;
+  /** What he added on a call while it ran. */
+  also: number[];
   calls: CallEntry[];
   replies: StoredMessage[];
 }
+
+/** What he says on a call is kept with this before it. `during`: said while Aadi worked on what he said before. */
+export function spokenTag(call: string, during = false): string {
+  return `[By phone, call ${call}${during ? DURING_WORK : ""}]`;
+}
+const DURING_WORK = ", while you were working";
+const SAID_DURING_WORK = new RegExp(`^\\[By phone, call [0-9a-f]{12}${DURING_WORK}\\] `);
 
 /** Rows Aadi sent unprompted: they can follow a turn without being part of it. */
 const UNPROMPTED: ReadonlySet<string> = new Set(["outbound", "brief", "lead_call"]);
@@ -496,7 +505,10 @@ const UNPROMPTED: ReadonlySet<string> = new Set(["outbound", "brief", "lead_call
 function turnsOf(messages: readonly StoredMessage[], evidence: ExecutionEvidence): Turn[] {
   const turns: Turn[] = [];
   for (const { message, entry } of callEntries(messages)) {
-    if (message.role === "user") turns.push({ messageId: message.id, tag: messageTimeTag(message.created_at), calls: [], replies: [] });
+    // Words one turn took in and answered with the rest belong to that turn, as its calls and its reply do.
+    const during = message.role === "user" && SAID_DURING_WORK.test(message.content) ? turns.at(-1) : undefined;
+    if (during) during.also.push(message.id);
+    else if (message.role === "user") turns.push({ messageId: message.id, tag: messageTimeTag(message.created_at), also: [], calls: [], replies: [] });
     else if (entry) turns.at(-1)?.calls.push(entry);
     else if (!UNPROMPTED.has(evidence.replies.get(message.id)?.source ?? "")) turns.at(-1)?.replies.push(message);
   }
@@ -603,7 +615,7 @@ function ranNothingNew(entry: CallEntry, turn: Turn, evidence: ExecutionEvidence
 function turnItems(turn: Turn, evidence: ExecutionEvidence): string[] {
   const outcomes = turn.replies.flatMap((message) => outcomeSpans(evidence.replies.get(message.id)));
   const unclaimed = new Set(outcomes);
-  const steps = evidence.jobs?.get(turn.messageId) ?? [];
+  const steps = [turn.messageId, ...turn.also].flatMap((id) => evidence.jobs?.get(id) ?? []);
   const calls = distinctCalls(turn, evidence).filter(({ tool, ending }) => steps.length === 0 || tool !== "delegate_tasks" || ending !== "ok");
   const items = calls.map((entry) => {
     const own = outcomesOf(entry, turn, outcomes, evidence);

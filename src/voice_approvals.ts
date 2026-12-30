@@ -20,9 +20,9 @@ import { ownEmails } from "./mom_logic.js";
 import { SpokenApprovalError } from "./security/send_approval.js";
 import { recentSendLine } from "./security/send_decision.js";
 import { callRef } from "./telegram_inbox.js";
-import { asOneChange, TurnStopped, turnStopped } from "./turn_stop.js";
+import { asOneChange, endingWith, TurnStopped, turnStopped } from "./turn_stop.js";
 import { leadCallForCall, leadTarget, placeLeadCallApprovedOnCall, reportOnCall, requestLeadCall, unsettledForCall, voiceCallsOn } from "./voice_calls.js";
-import { answeredReadback, callerTurnCount, takenInHere, type VoiceCallTurn } from "./voice_session.js";
+import { answeredReadback, callerTurnCount, spokeAgainOn, takenInHere, type VoiceCallTurn } from "./voice_session.js";
 import { eventOutsideTest, UNVERIFIED, voiceTestOpen } from "./voice_test_mode.js";
 
 /**
@@ -344,7 +344,11 @@ export function voiceApprovalTools(api: Api): MetaTool[] {
         const input = (raw ?? {}) as Record<string, unknown>;
         const early = mode === "unverified" ? unverifiedRefusal(input.kind, []) : undefined;
         if (early) return refused(early);
+        const spokeAgain = spokeAgainOn(call.callUuid);
         const planned = await plan(input.kind, input, call, api, turn);
+        // Read out as it is, it could already be out of date. A call to a lead has its card by now: that
+        // one is read out, and what he said is answered right after it.
+        if (planned.ok && planned.offer.kind !== "lead_call" && spokeAgain?.aborted) return refused(SPOKE_AGAIN);
         if (!planned.ok) return refused(planned.text);
         const { offer } = planned;
         const outside = mode === "unverified" ? unverifiedRefusal(offer.kind, offer.people ?? []) : undefined;
@@ -403,7 +407,7 @@ export function voiceApprovalTools(api: Api): MetaTool[] {
         if (!answered.ok) return refused(answered.text);
         const about = reportOn(answered.offer);
         if (about === undefined) return refused("That offer doesn't ask whether a call rang.");
-        if (turnStopped()) return refused("He spoke again before it was recorded.");
+        if (turnStopped() || spokeAgainOn(answered.call.callUuid)?.aborted) return refused(SPOKE_AGAIN);
         closeVoiceApproval(answered.offer.id, `he answered that it ${input.rang ? "rang" : "didn't ring"}`);
         return { content: await reportOnCall(about, input.rang, api) };
       },
@@ -439,6 +443,8 @@ async function confirm(id: number, turn: Parameters<MetaTool["handler"]>[1], api
   const answered = answeredOffer(id, turn);
   if (!answered.ok) return refused(answered.text);
   const { offer, call, mode } = answered;
+  // From here until the action begins, anything he says comes first.
+  const spokeAgain = spokeAgainOn(call.callUuid);
   if (reportOn(offer) !== undefined) return refused("That was the question whether an earlier call rang, not an action. Record his answer with record_call_report.");
   if (await fingerprintNow(offer) !== offer.fingerprint) {
     closeVoiceApproval(offer.id, "changed after it was read out");
@@ -447,7 +453,8 @@ async function confirm(id: number, turn: Parameters<MetaTool["handler"]>[1], api
   const over = offer.kind === "create_event" ? eventOutsideTest(offer.id, []) : undefined;
   if (over) return refused(`It can't be approved here any more: ${over}. It waits on Telegram.`);
   // He spoke again while this was being checked: what he says now decides, and the offer stands.
-  if (turnStopped()) return refused("He spoke again, or stopped it, before it started.");
+  if (spokeAgain?.aborted) return refused(SPOKE_AGAIN);
+  if (turnStopped()) return refused("He stopped it before it started.");
   if (!claimVoiceApproval(offer.id, { callUuid: call.callUuid, identity: call.identity, receivedAt: call.receivedAt, fingerprint: offer.fingerprint })) {
     return refused("Its approval was already used, or the same action is under way.");
   }
@@ -455,10 +462,11 @@ async function confirm(id: number, turn: Parameters<MetaTool["handler"]>[1], api
   let outcome: SpokenOutcome;
   try {
     // Once it has begun to write, all of it is finished and recorded, whatever he says meanwhile.
-    outcome = await asOneChange(async () => {
+    const run = (): Promise<SpokenOutcome> => asOneChange(async (): Promise<SpokenOutcome> => {
       const ended = await carryOut(offer, api);
       return ended.status === "failed" && turnStopped() ? { status: "failed", text: STOPPED_FIRST } : ended;
     });
+    outcome = await (spokeAgain ? endingWith(spokeAgain, run) : run());
   } catch (error) {
     console.error(`Voice approval ${offer.id}: failed (${error instanceof Error ? error.name : "UnknownError"})`);
     outcome = error instanceof SpokenApprovalError
@@ -472,8 +480,9 @@ async function confirm(id: number, turn: Parameters<MetaTool["handler"]>[1], api
   return told(outcome, offer);
 }
 
-/** A stop reaches an approved action only before its write begins. */
+/** A stop, or his next words, reach an approved action only before its write begins. */
 const STOPPED_FIRST = "That wasn't done: it was stopped before it started.";
+const SPOKE_AGAIN = "He spoke again before it started, and what he said comes next. Read that first; do this again only if it is still what he wants.";
 
 /** The outcome is code's to say, above whatever Aadi adds. A sent email already has its line. */
 function told(outcome: SpokenOutcome, offer: VoiceApproval): MetaToolResult {
