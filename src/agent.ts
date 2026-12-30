@@ -1490,6 +1490,8 @@ async function runAgentLoop(
         }));
         noteUsage(answer, "answering him during the step", offered.length);
         if (answer.toolCalls.some((call) => call.name === STOP_WORK)) {
+          // He has said more since: it may take that back. The work goes on until that is read, with this before it.
+          if (hearing.waiting()) continue;
           hearing.count("ended");
           step.abort(new TurnStopped("Stopped: Vishnu called this off."));
           continue;
