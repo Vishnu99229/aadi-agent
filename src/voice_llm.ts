@@ -119,7 +119,7 @@ function textOf(content: unknown): string | undefined {
 interface Line {
   /** The whole answer. True once all of it was handed to the connection; false if it closed first. */
   say: (text: string, how: string) => Promise<boolean>;
-  meanwhile: (text: string) => void;
+  meanwhile: (text: string) => boolean;
   end: (how: string) => void;
 }
 
@@ -163,7 +163,11 @@ function openLine(res: Response, body: Fields, log: (how: string, chars: number)
   };
   return {
     say: finish,
-    meanwhile: (text) => { if (stream && !done && !res.destroyed) delta({ content: `${text} ` }); },
+    meanwhile: (text) => {
+      if (!stream || done || res.destroyed) return false;
+      delta({ content: `${text} ` });
+      return true;
+    },
     end: (how) => { void finish("", how); },
   };
 }

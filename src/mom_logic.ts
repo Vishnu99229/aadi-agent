@@ -52,6 +52,11 @@ function configuredSelfEmails(): Set<string> {
   );
 }
 
+/** His own addresses, as known here. */
+export function ownEmails(): string[] {
+  return [...new Set([...SELF_EMAILS, ...configuredSelfEmails()])];
+}
+
 export function isSelfEmail(email: string): boolean {
   const normalized = email.trim().toLowerCase();
   return SELF_EMAILS.has(normalized) || configuredSelfEmails().has(normalized);

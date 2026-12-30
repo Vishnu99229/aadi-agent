@@ -14,6 +14,7 @@ import {
   signatureHtmlFor,
 } from "../google/mail.js";
 import { linkPublishedDraft } from "../action_context.js";
+import { formatMailboxList } from "../draft_recipients.js";
 import { parseAddressList } from "../mail_helpers.js";
 import { isSelfEmail } from "../mom_logic.js";
 import { photoOnlyRecipients } from "../email_references.js";
@@ -114,6 +115,12 @@ export function dropSelf(header: string): string {
         : item.email,
     )
     .join(", ");
+}
+
+/** Recipients he named himself. His own address is taken off, except on a live call: there all of
+ *  the email is read out before he approves it, so one to himself is what he meant. */
+export function namedRecipients(header: string, turn: ToolTurn | undefined): string {
+  return turn?.voice?.live ? formatMailboxList(parseAddressList(header)) : dropSelf(header);
 }
 
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {

@@ -530,7 +530,7 @@ function readVoiceNumber(name: string, fallback: number, min: number, max: numbe
 
 const VOICE_TEST_MAX_MS = 24 * 60 * 60_000;
 
-/** When the test of approvals on a call ends. Anything unreadable, or more than a day away, is no test at all. */
+/** When the test of creating events on a call ends. Anything unreadable, or more than a day away, is no test at all. */
 function readVoiceTestEnd(name: string): number | undefined {
   const raw = process.env[name]?.trim();
   if (!raw) return undefined;
@@ -685,11 +685,11 @@ export const config = {
    *  request is run: nothing private is said and nothing is done. */
   voiceCallerRestrictionConfirmed: parseBool(process.env.VOICE_CALLER_RESTRICTION_CONFIRMED, false),
   /** Set only once BotCompose's own history of a call is confirmed to show what was actually
-   *  played to him, cut where he interrupted. Until then nothing can be approved by voice,
-   *  except in the test below. */
+   *  played to him, cut where he interrupted. Until then only a live call can approve anything:
+   *  emails, calls to leads, and what the test below allows (voice_test_mode.ts). */
   voiceTranscriptConfirmed: parseBool(process.env.VOICE_TRANSCRIPT_CONFIRMED, false),
-  /** Until then (epoch ms), a few harmless actions can be approved on a call without that
-   *  confirmation (voice_test_mode.ts). Undefined: no test. */
+  /** Until then (epoch ms), an event with nobody invited can be approved on a live call without
+   *  that confirmation. Undefined: no test. */
   voiceApprovalTestUntil: readVoiceTestEnd("VOICE_APPROVAL_TEST_UNTIL"),
   backupPassword: process.env.BACKUP_PASSWORD?.trim() ?? "",
   googleVisionApiKey: process.env.GOOGLE_VISION_API_KEY?.trim() ?? "",

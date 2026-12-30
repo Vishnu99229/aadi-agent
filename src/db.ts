@@ -9051,6 +9051,13 @@ export function takeLeadCallReport(
   ).run({ id, ...tap, now }).changes === 1;
 }
 
+/** The same report given on a phone call, once, in answer to a question read out there about this attempt. */
+export function takeSpokenLeadCallReport(id: number, report: LeadCallReport, now: string): boolean {
+  return db.prepare(
+    "UPDATE lead_calls SET owner_report = ?, owner_reported_at = ? WHERE id = ? AND status = 'unconfirmed' AND owner_report IS NULL",
+  ).run(report, now, id).changes === 1;
+}
+
 /** Closes cards nobody tapped in time. */
 export function expireLeadCallCards(now: string): void {
   db.prepare(

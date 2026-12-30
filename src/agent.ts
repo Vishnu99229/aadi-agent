@@ -145,7 +145,7 @@ const VOICE_ANSWER_NOTE = `${SPOKEN_ANSWER_NOTE} If he asks for the answer in wr
 
 /** A phone call: his words come through BotCompose, and it says the answer back (voice_turn.ts). */
 const PHONE_ANSWER_NOTE =
-  "Vishnu is on the phone. Your answer is read out to him, so write only what you would say: short, natural sentences, the answer first. No markdown, lists, tables, headings, links, ids or emoji; say times, amounts and names the way people say them. For something long, say what matters and offer the rest. He can't see buttons while he talks: a card you make is in his Telegram chat, so say so rather than telling him to tap it here.";
+  "You are on the phone with Vishnu himself, and your answer is read out to him. Say \"you\" and \"your\" to him, never \"he\", \"his\" or \"Vishnu\" for him, although these instructions, the records and your tools' results write about him that way. Write only what you would say: short, natural sentences, the answer first. No markdown, lists, tables, headings, links, ids or emoji; say times, amounts and names the way people say them. For something long, say what matters and offer the rest. He can't see or tap a card while he talks, so never tell him to tap one here. What can be approved on this call, and what waits on its card in Telegram, is under Approvals on this call.";
 
 function formatCurrentTime(): string {
   return new Intl.DateTimeFormat("en-IN", {
@@ -523,6 +523,8 @@ export interface RunAgentOptions {
   ctx?: { react: (emoji: string) => Promise<unknown> };
   /** Parallel 👀 / 👍 on Vishnu's message when this turn uses tools. */
   reactions?: Pick<ReactionSession, "noteWorking" | "finish">;
+  /** Gets what the model wrote beside a step's tool calls, before they run. True when he was told it. */
+  onWorking?: (text: string, tools: readonly string[]) => boolean;
   /** A voice note from Vishnu: answer as speech, or in full writing when he asked. */
   voiceAnswer?: "voice" | "spoken" | "written" | "phone";
   /** Set only for a request from a phone call of his (voice_turn.ts), never with sendConfirmation. */
@@ -1512,6 +1514,8 @@ async function runAgentLoop(
       const taskTools = calledTools.filter((name) => name !== "react_to_message");
       if (taskTools.length > 0) {
         options.reactions?.noteWorking();
+        // Told already, so it is never the answer as well.
+        if (responseText && options.onWorking?.(responseText, taskTools)) collectedText.pop();
       }
 
       // Independent calls can arrive together and are all executed. Consecutive

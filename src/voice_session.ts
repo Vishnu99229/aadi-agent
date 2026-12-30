@@ -36,8 +36,8 @@ export interface VoiceCallTurn extends VoiceRequest {
 export interface WaitingCaller {
   /** Answers the HTTP request. False when the caller is gone or was answered already. */
   send: (text: string) => Promise<boolean>;
-  /** Says something short while the answer is still being worked out. */
-  meanwhile?: (text: string) => void;
+  /** Says something short while the answer is still being worked out. False when it can't be said. */
+  meanwhile?: (text: string) => boolean;
   /** Ends the request with nothing more said. */
   drop?: () => void;
 }
@@ -106,9 +106,11 @@ export function waitFor(identity: string, caller: WaitingCaller): boolean {
   return true;
 }
 
-/** Said to whoever waits, before the answer. */
-export function sayMeanwhile(identity: string, text: string): void {
-  for (const caller of live.get(identity)?.callers ?? []) caller.meanwhile?.(text);
+/** Said to whoever waits, before the answer. True when it was said to anyone. */
+export function sayMeanwhile(identity: string, text: string): boolean {
+  let said = false;
+  for (const caller of live.get(identity)?.callers ?? []) said = caller.meanwhile?.(text) === true || said;
+  return said;
 }
 
 export function stopWaiting(identity: string, caller: WaitingCaller): void {

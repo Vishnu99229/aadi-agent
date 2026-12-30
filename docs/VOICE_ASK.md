@@ -18,10 +18,10 @@ Everything is off by default. Calls to leads (settings named `VOICE_CALL_*`) are
 | `VOICE_ASK_PORT` | `41242` | Loopback port. BotCompose needs a tunnel to it, which this doesn't set up |
 | `VOICE_ASK_WINDOW_MS` | `8000` | How long a caller waits before the short acknowledgement. Set it below BotCompose's real timeout |
 | `VOICE_CALLER_RESTRICTION_CONFIRMED` | `false` | Until true, no request is run and nothing private is said |
-| `VOICE_TRANSCRIPT_CONFIRMED` | `false` | True only if BotCompose's history of a call is known to show **what was actually played**, cut where he interrupted. Until then nothing can be approved on a call, except in the test below |
-| `VOICE_APPROVAL_TEST_UNTIL` | none | End of a test of approvals on live calls, for example `2027-01-05T18:00:00+05:30`. Needs an offset. Read at startup, and ignored if it is more than 24 hours away then |
+| `VOICE_TRANSCRIPT_CONFIRMED` | `false` | True only if BotCompose's history of a call is known to show **what was actually played**, cut where he interrupted. It isn't, so it stays `false`. Until then only a live call can approve anything, within the limits below, and `/voice/ask` nothing |
+| `VOICE_APPROVAL_TEST_UNTIL` | none | End of a test of creating events on live calls. Emails and calls to leads don't need it. For example `2027-01-05T18:00:00+05:30`. Needs an offset. Read at startup, and ignored if it is more than 24 hours away then |
 
-Set the two `CONFIRMED` settings only after checking them on real calls (below).
+Set the two `CONFIRMED` settings only after checking them on real calls (below). **On a live call, `VOICE_CALLER_RESTRICTION_CONFIRMED=true` is all it takes to approve emails to anyone and calls to leads.** There is no separate switch: setting it back to `false` and restarting turns phone access off altogether.
 
 ## Live call
 
@@ -34,7 +34,8 @@ Set the two `CONFIRMED` settings only after checking them on real calls (below).
 
 ### How it behaves
 
-- **Waiting.** There is no time limit. "One moment." is said when Aadi first has to look something up or do something. BotCompose closes a request after 60 seconds without data, so comments that nobody hears are sent every few seconds. If the connection closes first, the answer goes to Telegram.
+- **Tone.** Aadi reads only the call's id from the bot's instructions, so how it talks is set here (`PHONE_ANSWER_NOTE` in `src/agent.ts`, `LIVE_CALL` in `src/voice_turn.ts`). It speaks to Vishnu as "you".
+- **Waiting.** There is no time limit, and no fixed phrase. When Aadi's model writes a sentence beside its tool calls, he hears it while they run: no extra model call is made for it, and with nothing written nothing is said. Code says it once at most until he has an answer, also when a pause started the request again, and only beside steps that look something up, prepare something or give the agents work. It is never said ahead of a readback or of an approved action. BotCompose closes a request after 60 seconds without data, so comments that nobody hears are sent every few seconds. If the connection closes first, the answer goes to Telegram.
 - **Interruptions and pauses.** BotCompose sends a new request each time he speaks, also after a short pause, and doesn't close the older one. Aadi closes it, stops its work, and answers all of his words that have had no answer together. No model writes a closing reply for the older one. A write that had begun is finished and recorded; Aadi then knows about it and he is told on Telegram.
 - **Late and repeated requests.** Which request is newer is judged by what he had said on the call, not by when it arrives. One that is older than a request already taken in gets an empty answer: it stops nothing and runs nothing, after a restart too. A repeat of the newest one joins it, or gets the same answer again.
 - **What he may have heard.** The history shows what was sent, not what was played, and Aadi is told so.
@@ -43,21 +44,32 @@ Set the two `CONFIRMED` settings only after checking them on real calls (below).
 ### What a live call can do besides the list below
 
 - Save, correct and forget memories. "Forget everything", or a request that fits several, still gets its card on Telegram.
-- Put the Call/Cancel card for a lead on Telegram. Only leads in `VOICE_CALL_TEST_LEAD_IDS` can be called.
+- Place a call to a lead, once approved.
 
-### Testing approvals
+### What can be approved
 
-`VOICE_TRANSCRIPT_CONFIRMED` stays `false`: BotCompose keeps the whole of an interrupted answer in its history, so the history can't prove that he heard a readback. While `VOICE_APPROVAL_TEST_UNTIL` lies ahead, and the caller restriction is confirmed, these can be approved on a live call all the same:
+`VOICE_TRANSCRIPT_CONFIRMED` stays `false`: BotCompose keeps the whole of an interrupted answer in its history, so the history can't prove that he heard a readback. Vishnu chose on 30 December 2026 to approve emails and calls to leads on live calls all the same:
 
-| Action | Limit |
+| Action | On a live call |
 |---|---|
-| Send an email | Every To, Cc and Bcc address is one of his own connected mailboxes |
-| Create an event | It has no attendees at all, not even his own addresses |
-| Call a lead | The lead is on the test list, and no earlier call to any lead is still unconfirmed |
+| Send an email | To anyone, himself included. Drafted, changed, read out and approved without Telegram |
+| Call a lead | Any lead in `VOICE_CALL_TEST_LEAD_IDS`, the same list as for the card on Telegram |
+| Say whether an unconfirmed call rang | By answering the question code reads out about it. It places nothing |
+| Create an event | Only while `VOICE_APPROVAL_TEST_UNTIL` lies ahead, and with no attendees at all, not even his own addresses |
+| Move or delete an event | Not on a call |
 
-Code checks the limits when the action is proposed, and again, with the end time, right before it is carried out. Moving and deleting events isn't part of the test. Each approval is stored with `"playback":"not verified"` and logged with `playback=not_verified`.
+Each approval is stored with `"playback":"not verified"` and logged with `playback=not_verified`. The rules that every approval has to meet are under "What a call can do". A card still appears on Telegram for each draft and each lead call. It needs no tap: it shows the same record, which can be used up once, from either side.
 
-**Known gap.** If he says "yes" in the middle of a readback, the history can still show all of it, and the action may be carried out though he didn't hear the rest. The test can't show otherwise, and passing it is no reason to set `VOICE_TRANSCRIPT_CONFIRMED`. That needs BotCompose to stop an interrupted answer, close its request, and keep only the words that were played.
+If a call to a lead ends without a clear answer from the calling service, no other call can be placed from the phone until he says whether it rang. Code reads out the question, and `record_call_report` stores his answer, once. That is his report, not a verified outcome. If he doesn't know, it stays open.
+
+### Remaining risks
+
+- **A yes to something he didn't fully hear.** If he says "yes" in the middle of a readback, the history can still show all of it, and the email can go out or the call can be placed. This now covers other people, not only himself. Aadi is told to ask again when his words seem to cut in, but that is its judgement and not a check. The recipient is read first, the text after it. Closing the gap needs BotCompose to stop an interrupted answer, close its request, and keep only the words that were played.
+- **Who is calling.** The caller restriction is the only check, and caller numbers can be faked. Someone who gets through can send email as Vishnu.
+- **Misheard names and addresses.** The readback says the exact address, but one letter can sound like another. A wrong address that he approves gets the email.
+- **Whether he agreed** is the model's judgement, as on Telegram.
+- **Whether a call rang** is his word. If he is wrong, the lead can be called twice.
+- **The sentence said while he waits** is the model's own. Code keeps it away from steps that change something, but doesn't check what it says.
 
 ## What is posted to `/voice/ask`
 
@@ -95,7 +107,7 @@ How a repeated delivery is recognised:
 ## What a call can do
 
 - Read and look things up, and prepare emails and event proposals. Their cards appear on Telegram as usual.
-- Approve one action at a time: sending a prepared email, creating a proposed event, moving or deleting an event, or a call to a lead.
+- Approve one action at a time: sending a prepared email, creating a proposed event, moving or deleting an event, or a call to a lead. While `VOICE_TRANSCRIPT_CONFIRMED` is `false`, only what the table above allows.
 - Everything else that changes something is refused on a call.
 
 An approval takes two requests on the same call. First Aadi works out the exact action and code writes the readback of all of it. Then, when he agrees in his own words, code carries out that stored action. Whether he agreed is Aadi's judgement, as on Telegram. Before anything runs, code requires that:
@@ -123,19 +135,20 @@ On `/voice/ask`, an answer that isn't ready in time is replaced by a short ackno
 
 With the caller restriction confirmed and the bot set up as above:
 
-1. A question, a pause in the middle of a sentence, and a long search: one answer each, "One moment" at most once, and nothing sent twice.
+1. A question, a pause in the middle of a sentence, and a long search: one answer each, no "One moment", at most one sentence while he waits, about what he asked, and nothing sent twice.
 2. Interrupt a long answer with something new: the new question is answered, and the old one isn't continued by Aadi.
-3. Save, correct and forget a memory.
+3. Save, correct and forget a memory. Aadi says "you", never "he".
 
-Then with `VOICE_APPROVAL_TEST_UNTIL` set to a time later the same day:
+Approvals, starting with emails to himself:
 
-4. An email to himself, a meeting without attendees, and a call to the test lead, each approved in his own words: each happens once, as read out. If an earlier call is unconfirmed, its card comes first.
-5. Interrupt a readback with "make the subject shorter": nothing is sent, and the new version is read out.
+4. An email to himself: draft, "make the subject shorter", approve in his own words. The new version is read out before it goes, and it goes once.
+5. Interrupt a readback with a change: nothing is sent.
 6. "Yes" again after it was sent, "yes" on a new call, and "wait, don't": nothing happens.
 7. Tap the card while saying yes: it happens once.
-8. Ask for an email to someone else, then for a meeting with himself as an attendee: both are refused on the call and wait on their cards.
-9. Say "yes" halfway through a readback, once, with an email to himself. Whatever happens is the **known gap above, not a pass**.
-10. After the end time, a "yes" does nothing.
+8. An email to someone else, and a call to the test lead: each once, as read out, with nothing tapped on Telegram.
+9. After an unconfirmed call, ask for another: he is asked whether it rang, and the new call is read out only after he answers.
+10. A meeting: it waits on its card, and Aadi says so. With `VOICE_APPROVAL_TEST_UNTIL` set, one without attendees can be approved, until the end time.
+11. Say "yes" halfway through a readback, once, with an email to himself. Whatever happens is the **remaining risk above, not a pass**.
 
 ## Checks on `/voice/ask`
 

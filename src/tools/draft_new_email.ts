@@ -15,7 +15,8 @@ import { getGoogleAccount } from "../google/auth.js";
 import { createNewEmailDraft, signatureHtmlFor, signaturePlainText } from "../google/mail.js";
 import { linkPublishedDraft } from "../action_context.js";
 import { photoRecipientForNewEmail } from "../email_references.js";
-import { dropSelf, toAddressList } from "./draft_reply.js";
+import { isSelfEmail } from "../mom_logic.js";
+import { dropSelf, namedRecipients, toAddressList } from "./draft_reply.js";
 import type { ToolTurn } from "./index.js";
 import { emailProviderRead, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget } from "../email_outcomes.js";
 import { composeGreeting, greetingField, parseRecipientNameClaims, recipientNamesField, requestedGreetingField } from "../email_grounding.js";
@@ -146,19 +147,21 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   // A bound recreation uses the card's own recipients, subject and body: what he was shown.
   const subject = recreation ? recreation.card.subject.trim() : values.subject.trim();
   let body = recreation ? recreation.card.body : values.body;
-  let toHeader = dropSelf(recreation ? recreation.card.to : selectedTo);
+  let toHeader = recreation ? dropSelf(recreation.card.to) : namedRecipients(selectedTo, turn);
   let ccHeader = "";
   if (recreation) {
     ccHeader = recreation.card.cc ? dropSelf(recreation.card.cc) : "";
   } else if (values.cc !== undefined) {
-    ccHeader = dropSelf(toAddressList(values.cc).join(", "));
+    ccHeader = namedRecipients(toAddressList(values.cc).join(", "), turn);
   } else if (!photo.recipient) {
+    const named = parseAddressList(toHeader);
     const split = splitDraftRecipients(
-      parseAddressList(toHeader),
+      named,
       `${subject}\n${body}`,
       decodedAccounts(),
     );
-    toHeader = formatMailboxList(split.to);
+    // The split leaves his own address out; one still here was meant (namedRecipients).
+    toHeader = formatMailboxList([...split.to, ...named.filter(({ email }) => isSelfEmail(email))]);
     ccHeader = formatMailboxList(split.cc);
   }
   if (!toHeader) {

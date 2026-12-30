@@ -16,13 +16,14 @@ import {
   calendarTarget, deleteApprovedOnCall, moveApprovedOnCall, planDeleteForCall, planMoveForCall, spokenTime,
   type EventOnCall, type MoveOnCall,
 } from "./owner_calendar.js";
+import { ownEmails } from "./mom_logic.js";
 import { SpokenApprovalError } from "./security/send_approval.js";
 import { recentSendLine } from "./security/send_decision.js";
 import { callRef } from "./telegram_inbox.js";
 import { asOneChange, TurnStopped, turnStopped } from "./turn_stop.js";
-import { leadCallForCall, leadTarget, placeLeadCallApprovedOnCall, requestLeadCall } from "./voice_calls.js";
+import { leadCallForCall, leadTarget, placeLeadCallApprovedOnCall, reportOnCall, requestLeadCall, unsettledForCall, voiceCallsOn } from "./voice_calls.js";
 import { answeredReadback, callerTurnCount, takenInHere, type VoiceCallTurn } from "./voice_session.js";
-import { onlyHimself, TEST_MARK, testOver, voiceTestOpen } from "./voice_test_mode.js";
+import { eventOutsideTest, UNVERIFIED, voiceTestOpen } from "./voice_test_mode.js";
 
 /**
  * His approval, given in words on a phone call, for one exact action.
@@ -40,14 +41,15 @@ import { onlyHimself, TEST_MARK, testOver, voiceTestOpen } from "./voice_test_mo
  */
 
 /**
- * Off until he has confirmed both what BotCompose sends and who can call, and without a transcript
- * of this call. "test": the call's history isn't confirmed to show what he heard, so only what
- * voice_test_mode.ts lets through can be approved, for as long as the test runs.
+ * Off until he has confirmed who can call, and without a transcript of this call. "unverified": the
+ * call's history isn't confirmed to show what he really heard. He chose to approve emails and calls
+ * to leads on a live call all the same; each such approval is recorded that way, and the rest keeps
+ * its limits (unverifiedRefusal).
  */
-function approvalMode(call: VoiceCallTurn): "confirmed" | "test" | undefined {
+function approvalMode(call: VoiceCallTurn): "confirmed" | "unverified" | undefined {
   if (!config.voiceCallerRestrictionConfirmed || call.transcript === undefined || call.readOnly) return undefined;
   if (config.voiceTranscriptConfirmed) return "confirmed";
-  return call.live && voiceTestOpen() ? "test" : undefined;
+  return call.live ? "unverified" : undefined;
 }
 
 interface Offer {
@@ -70,7 +72,8 @@ const QUESTION: Record<VoiceApprovalKind, string> = {
   delete_event: "Should I delete it?",
   lead_call: "Should I place the call?",
 };
-const actionRead = (offer: VoiceApproval): string => offer.readback.slice(0, -QUESTION[offer.kind].length);
+const actionRead = (offer: VoiceApproval): string =>
+  (reportOn(offer) === undefined ? offer.readback.slice(0, -QUESTION[offer.kind].length) : offer.readback);
 
 const no = (text: string): Planned => ({ ok: false, text });
 const digest = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -87,6 +90,13 @@ function people(header: string): string {
 interface EmailDetails { actionId: number; draftId: string; recentSends: Array<{ email: string; deliveryIds: readonly string[] }> }
 interface CreateDetails { actionId: number }
 interface LeadDetails { leadCallId: number }
+/** Not an action: the question whether an earlier attempt rang. It places nothing. */
+interface ReportDetails { reportOn: number }
+
+/** The attempt an offer asks about. Undefined for every offer of an action. */
+function reportOn(offer: VoiceApproval): number | undefined {
+  return offer.kind === "lead_call" ? (JSON.parse(offer.details) as Partial<ReportDetails>).reportOn : undefined;
+}
 
 async function planEmail(draftId: string): Promise<Planned> {
   if (!draftId) return no("send_email needs the draft_id of an email draft that is waiting for his approval. Prepare the draft first.");
@@ -205,6 +215,21 @@ function leadOffer(id: number): Planned {
   };
 }
 
+/** While an attempt is unsettled no other call can be placed, so he is asked about it first. */
+function planReport(): Planned | undefined {
+  const open = voiceCallsOn() ? unsettledForCall() : undefined;
+  return open && {
+    ok: true,
+    offer: {
+      kind: "lead_call",
+      target: `lead-report:${open.id}`,
+      details: { reportOn: open.id } satisfies ReportDetails,
+      fingerprint: digest(open),
+      readback: flat(open.question),
+    },
+  };
+}
+
 function plan(kind: unknown, input: Record<string, unknown>, call: VoiceCallTurn, api: Api, turn: Parameters<MetaTool["handler"]>[1]): Promise<Planned> {
   switch (kind) {
     case "send_email": return planEmail(words(input.draft_id));
@@ -212,11 +237,14 @@ function plan(kind: unknown, input: Record<string, unknown>, call: VoiceCallTurn
     case "move_event": return planMove(input);
     case "delete_event": return planDelete(input);
     case "lead_call": return planLeadCall(input, call, api, turn);
-    default: return Promise.resolve(no("kind must be send_email, create_event, move_event, delete_event or lead_call."));
+    case "lead_call_report": return Promise.resolve(planReport() ?? no("No earlier call to a lead is unsettled."));
+    default: return Promise.resolve(no("kind must be send_email, create_event, move_event, delete_event, lead_call or lead_call_report."));
   }
 }
 
 async function planLeadCall(input: Record<string, unknown>, call: VoiceCallTurn, api: Api, turn: Parameters<MetaTool["handler"]>[1]): Promise<Planned> {
+  const report = planReport();
+  if (report) return report;
   const leadId = words(input.lead_id);
   if (!/^\d{1,30}$/.test(leadId)) return no("lead_call needs the lead_id find_crm_leads returned in this turn.");
   let id: number | undefined;
@@ -227,14 +255,15 @@ async function planLeadCall(input: Record<string, unknown>, call: VoiceCallTurn,
   return id === undefined ? no(text) : leadOffer(id);
 }
 
-/** What the test lets through: an email to himself, an event with no attendees at all, and a call to
- *  a test lead, which requestLeadCall has checked. Moves and deletions never get this far. */
-async function testRefusal(offer: Offer): Promise<string | undefined> {
-  if (offer.kind === "lead_call") return undefined;
-  const people = offer.people ?? [];
-  return (offer.kind === "send_email" ? await onlyHimself(people) : people.length === 0)
+/** What can't be approved while the call's history doesn't show what he heard. Emails to anyone and
+ *  calls to leads can. */
+function unverifiedRefusal(kind: unknown, people: readonly string[]): string | undefined {
+  if (kind === "move_event" || kind === "delete_event") return "Moving and deleting events can't be approved on a call for now. He can ask for it on Telegram.";
+  if (kind !== "create_event") return undefined;
+  if (!voiceTestOpen()) return "Creating events can't be approved on a call for now. The proposed event waits on its card in Telegram, where he can approve it: tell him so.";
+  return people.length === 0
     ? undefined
-    : `During the test, ${offer.kind === "send_email" ? "only an email to his own connected mailboxes" : "only an event with no attendees, not even his own addresses,"} can be approved on a call. It waits on its card in Telegram, where he can approve it: tell him so.`;
+    : "During the test, only an event with no attendees, not even his own addresses, can be approved on a call. It waits on its card in Telegram, where he can approve it: tell him so.";
 }
 
 /** What the action's records say now, in the form its offer was made from. */
@@ -289,11 +318,11 @@ export function voiceApprovalTools(api: Api): MetaTool[] {
         type: "function",
         name: "propose_voice_action",
         description:
-          "On this phone call, ask Vishnu to approve one action that is ready: sending an email draft that waits for his approval, creating a proposed event, moving or deleting a calendar event, or an automated call to a CRM lead. Use it when he wants that action done, also when he asked for it to be done right away. It does nothing yet: code reads all of it out to him with the question, and that ends your turn. Prepare the email or the event first with your usual tools, and for a lead run find_crm_leads in this same turn, narrow enough to return only that lead. After any change to what was read out, propose it again. One action at a time; a new proposal replaces the one before.",
+          "On this phone call, ask Vishnu to approve one action that is ready: sending an email draft that waits for his approval, creating a proposed event, moving or deleting a calendar event, or an automated call to a CRM lead. Use it when he wants that action done, also when he asked for it to be done right away. It does nothing yet: code reads all of it out to him with the question, and that ends your turn. Prepare the email or the event first with your usual tools, and for a lead run find_crm_leads in this same turn, narrow enough to return only that lead. After any change to what was read out, propose it again. While it is unknown whether an earlier call to a lead rang, lead_call reads out that question instead, and record_call_report takes his answer. One action at a time; a new proposal replaces the one before.",
         inputSchema: {
           type: "object",
           properties: {
-            kind: { type: "string", enum: ["send_email", "create_event", "move_event", "delete_event", "lead_call"] },
+            kind: { type: "string", enum: ["send_email", "create_event", "move_event", "delete_event", "lead_call", "lead_call_report"], description: "lead_call_report only asks him whether an earlier, unconfirmed call to a lead rang." },
             draft_id: { type: "string", description: "send_email: the draft's id." },
             approval_id: { type: "integer", description: "create_event: the proposed event's approval_id, from your context." },
             event_title: { type: "string", description: "move_event, delete_event: the title of the event he means." },
@@ -313,13 +342,12 @@ export function voiceApprovalTools(api: Api): MetaTool[] {
         if (!call || !mode) return refused("Actions can't be approved on this call. What is prepared waits on Telegram.");
         if (turn.noChanges) return refused("He asked for nothing to be changed.");
         const input = (raw ?? {}) as Record<string, unknown>;
-        if (mode === "test" && (input.kind === "move_event" || input.kind === "delete_event")) {
-          return refused("Moving and deleting events can't be approved on a call during the test. He can ask for it on Telegram.");
-        }
+        const early = mode === "unverified" ? unverifiedRefusal(input.kind, []) : undefined;
+        if (early) return refused(early);
         const planned = await plan(input.kind, input, call, api, turn);
         if (!planned.ok) return refused(planned.text);
         const { offer } = planned;
-        const outside = mode === "test" ? await testRefusal(offer) : undefined;
+        const outside = mode === "unverified" ? unverifiedRefusal(offer.kind, offer.people ?? []) : undefined;
         if (outside) return refused(outside);
         if (voiceApprovalInDoubt(offer.target)) {
           return refused("He already approved this on a call, and whether it went through isn't confirmed. Look at the current records and tell him; never do it again from here.");
@@ -328,13 +356,13 @@ export function voiceApprovalTools(api: Api): MetaTool[] {
           call_uuid: call.callUuid,
           kind: offer.kind,
           target: offer.target,
-          details: JSON.stringify(mode === "test" ? { ...(offer.details as object), ...TEST_MARK } : offer.details),
+          details: JSON.stringify(mode === "unverified" ? { ...(offer.details as object), ...UNVERIFIED } : offer.details),
           fingerprint: offer.fingerprint,
           readback: offer.readback,
           proposed_by: call.identity,
           caller_turns: callerTurnCount(call.transcript ?? []),
         });
-        console.log(`Voice approval ${id}: prepared kind=${offer.kind} call=${callRef(call.callUuid)}${mode === "test" ? " test=true playback=not_verified" : ""}`);
+        console.log(`Voice approval ${id}: prepared kind=${offer.kind} call=${callRef(call.callUuid)}${mode === "unverified" ? " playback=not_verified" : ""}`);
         const first = words(input.say_first);
         return { content: "This is read out to him now.", stop: first ? `${first}\n\n${offer.readback}` : offer.readback };
       },
@@ -353,10 +381,41 @@ export function voiceApprovalTools(api: Api): MetaTool[] {
       },
       handler: (raw, turn) => confirm(Number((raw as { offer_id?: unknown } | null)?.offer_id), turn, api),
     },
+    {
+      definition: {
+        type: "function",
+        name: "record_call_report",
+        description:
+          "Record what Vishnu answers, now, to the question read out on this phone call whether an earlier call to a lead rang. Judge it from his own words. Leave it open when he doesn't know or answers something else. It places no call: when he still wants one, propose it in the same turn.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            offer_id: { type: "integer", description: "The question's offer id, from your context." },
+            rang: { type: "boolean", description: "Whether he says that it rang." },
+          },
+          required: ["offer_id", "rang"],
+        },
+      },
+      handler: async (raw, turn) => {
+        const input = (raw ?? {}) as { offer_id?: unknown; rang?: unknown };
+        if (typeof input.rang !== "boolean") return refused("rang must be true or false, from what he said.");
+        const answered = answeredOffer(Number(input.offer_id), turn);
+        if (!answered.ok) return refused(answered.text);
+        const about = reportOn(answered.offer);
+        if (about === undefined) return refused("That offer doesn't ask whether a call rang.");
+        if (turnStopped()) return refused("He spoke again before it was recorded.");
+        closeVoiceApproval(answered.offer.id, `he answered that it ${input.rang ? "rang" : "didn't ring"}`);
+        return { content: await reportOnCall(about, input.rang, api) };
+      },
+    },
   ];
 }
 
-async function confirm(id: number, turn: Parameters<MetaTool["handler"]>[1], api: Api): Promise<MetaToolResult> {
+type Answered = { ok: true; offer: VoiceApproval; call: VoiceCallTurn; mode: "confirmed" | "unverified" } | { ok: false; text: string };
+
+/** The offer, if the call's own records show that it was read out here and that he spoke after it. */
+function answeredOffer(id: number, turn: Parameters<MetaTool["handler"]>[1]): Answered {
+  const refused = (text: string): Answered => ({ ok: false, text });
   const { voice: call } = turn;
   const mode = call && approvalMode(call);
   if (!call || !mode || !call.transcript) return refused("Actions can't be approved on this call. What is prepared waits on Telegram.");
@@ -371,20 +430,28 @@ async function confirm(id: number, turn: Parameters<MetaTool["handler"]>[1], api
   if (!takenInHere(call.identity)) return refused("This request came in before a restart. Read the action out again.");
   if (offer.offered_at === null || call.receivedAt <= offer.offered_at || !answeredReadback(call.transcript, offer.caller_turns, actionRead(offer))) {
     console.log(`Voice approval ${offer.id}: refused, the transcript doesn't show the whole readback and then an answer`);
-    return refused("The call's transcript doesn't show all of it being read out and him answering after that: it may have been shortened, reworded or cut off. Propose it again so that he hears it. If that has already been tried on this call, tell him he can approve it or ask for it on Telegram.");
+    return refused("The call's transcript doesn't show all of it being read out and him answering after that: it may have been shortened, reworded or cut off. Propose it again so that he hears it. If that has already been tried on this call, tell him it can't be approved on this call, and that he can approve it or ask for it on Telegram.");
   }
+  return { ok: true, offer, call, mode };
+}
+
+async function confirm(id: number, turn: Parameters<MetaTool["handler"]>[1], api: Api): Promise<MetaToolResult> {
+  const answered = answeredOffer(id, turn);
+  if (!answered.ok) return refused(answered.text);
+  const { offer, call, mode } = answered;
+  if (reportOn(offer) !== undefined) return refused("That was the question whether an earlier call rang, not an action. Record his answer with record_call_report.");
   if (await fingerprintNow(offer) !== offer.fingerprint) {
     closeVoiceApproval(offer.id, "changed after it was read out");
     return refused("It changed after it was read out, or is no longer waiting. Check its current state, and propose it again if he still wants it.");
   }
-  const over = testOver(offer.id);
+  const over = offer.kind === "create_event" ? eventOutsideTest(offer.id, []) : undefined;
   if (over) return refused(`It can't be approved here any more: ${over}. It waits on Telegram.`);
   // He spoke again while this was being checked: what he says now decides, and the offer stands.
   if (turnStopped()) return refused("He spoke again, or stopped it, before it started.");
   if (!claimVoiceApproval(offer.id, { callUuid: call.callUuid, identity: call.identity, receivedAt: call.receivedAt, fingerprint: offer.fingerprint })) {
     return refused("Its approval was already used, or the same action is under way.");
   }
-  console.log(`Voice approval ${offer.id}: claimed kind=${offer.kind} call=${callRef(call.callUuid)}${mode === "test" ? " test=true playback=not_verified" : ""}`);
+  console.log(`Voice approval ${offer.id}: claimed kind=${offer.kind} call=${callRef(call.callUuid)}${mode === "unverified" ? " playback=not_verified" : ""}`);
   let outcome: SpokenOutcome;
   try {
     // Once it has begun to write, all of it is finished and recorded, whatever he says meanwhile.
@@ -447,9 +514,6 @@ export function voiceApprovalContext(call: VoiceCallTurn): string {
     return "This request can only look things up: BotCompose sent neither a transcript nor an id with it, so a repeat of it couldn't be told apart. Nothing can be prepared, changed or approved here. If he wants that, say he can ask for it on Telegram.";
   }
   const mode = approvalMode(call);
-  if (!mode && call.live) {
-    return "Approvals on this call: not available. You can look things up, keep his memories, prepare emails and event proposals, and put a Call card for a lead on Telegram with request_lead_call. What needs his approval waits on its card there. Don't ask him to approve anything on this call, and don't say that you did it.";
-  }
   if (!mode) {
     return "Approvals on this call: not available. You can look things up and prepare emails and event proposals; they wait on their cards in Telegram, where he approves them. Don't ask him to approve anything on this call, and don't say that you did it.";
   }
@@ -458,12 +522,19 @@ export function voiceApprovalContext(call: VoiceCallTurn): string {
     .map((action) => `approval_id ${action.id}: ${JSON.stringify(action.event_title ?? "")}, ${action.event_start ?? ""}`);
   return [
     "Approvals on this call: available. To send, create, move, delete or place a call, use propose_voice_action, which reads it out to him; when he then agrees, confirm_voice_action does it. Nothing else approves anything here.",
-    mode === "test"
-      ? "This is a test with limits set in code: on this call he can approve only an email to his own mailboxes, a new event with no attendees at all (not even his own addresses), or a call to a lead on the test list. Anything else you prepare waits on its card in Telegram; say so. For a lead use propose_voice_action alone, not request_lead_call too: it makes the card itself."
+    "He needs no Telegram for an email or a call to a lead: never send him to a card for one. The card that is made as well is only a copy; approving here uses it up.",
+    `For an email he wants written or sent, to anyone he names: draft it (draft_new_email, draft_reply, draft_mom), then propose it in the same turn, so that he hears it. send_email doesn't work on a call. What he wants changed: update_draft, then propose it again. When he only wanted the draft, or decides against sending, leave it unsent and say so. His own addresses, for one to himself: ${ownEmails().join(", ")}.`,
+    voiceCallsOn() ? "For a call to a lead: find_crm_leads, then propose_voice_action. request_lead_call, and what it says about cards and taps, is for Telegram only." : "",
+    "Whether he agrees is yours to judge from what he means; he needs no particular words. A yes with a change in it is a change.",
+    mode === "unverified"
+      ? "This call's history can't show whether he heard a readback to its end. When his words don't clearly answer it, or seem to have been said over it, ask him in a few words whether to go ahead, and act on his answer to that. Not when it is clear: don't ask twice."
+      : "",
+    mode === "unverified"
+      ? `Events: ${voiceTestOpen() ? "for now he can approve only a new one with no attendees at all here (not even his own addresses)" : "for now none can be approved here"}. The rest you can propose with propose_calendar_event, and it waits on its card in Telegram; moving and deleting he has to ask for there.`
       : "",
     offer
       ? `The last action proposed on this call is offer_id ${offer.id} (${offer.kind}): ${offerState(offer)} Its readback, as data: ${JSON.stringify(offer.readback)}`
-      : "Nothing has been read out for approval on this call yet, so nothing he says now approves an action.",
+      : "Nothing has been read out for approval on this call yet, so nothing he says now approves an action, also when he asks for it to be done right away.",
     events.length > 0 ? `Proposed events waiting for approval: ${events.join("; ")}.` : "",
   ].filter(Boolean).join("\n");
 }

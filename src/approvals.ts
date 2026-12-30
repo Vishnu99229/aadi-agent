@@ -55,7 +55,7 @@ import {
 import { parseAddressList } from "./address_list.js";
 import { installCaptionEditFallback, installOutgoingTextGuard } from "./telegram_io.js";
 import { holdForVoiceNote, shortCardText } from "./voice_cards.js";
-import { emailOutsideTest, eventOutsideTest } from "./voice_test_mode.js";
+import { eventOutsideTest } from "./voice_test_mode.js";
 import { draftSendCallback, postConfirmCard, type ConfirmCardSpec } from "./confirm_cards.js";
 import { repliedDraftForTurn } from "./email_references.js";
 import { recordShownToOwner, shownDraftText } from "./conversation_record.js";
@@ -1394,8 +1394,9 @@ function messageParts(part: GmailPart | undefined): unknown[] {
   ];
 }
 
-/** A draft waiting on its Send card, whole, as Gmail has it now. */
-export async function readDraftForCall(draftId: string): Promise<{ ok: true; draft: DraftForCall } | { ok: false; text: string }> {
+/** A draft waiting on its Send card, whole, as Gmail has it now. `sending`: for the send that holds
+ *  this draft itself, whose own hold is no change by someone else. */
+export async function readDraftForCall(draftId: string, sending = false): Promise<{ ok: true; draft: DraftForCall } | { ok: false; text: string }> {
   const action = getPendingActionForDraft(draftId);
   if (!action || action.type !== "send_draft" || !action.draft_id) {
     return { ok: false, text: "No email draft with that draft_id is waiting for his approval." };
@@ -1404,7 +1405,7 @@ export async function readDraftForCall(draftId: string): Promise<{ ok: true; dra
     await expireAction(action);
     return { ok: false, text: "That draft's approval has lapsed (3 hours after its last change). Its Gmail draft is kept. To send it he needs a new card: prepare the email again." };
   }
-  if (draftWriteInProgress(action.draft_id, action.google_account)) {
+  if (!sending && draftWriteInProgress(action.draft_id, action.google_account)) {
     return { ok: false, text: "That draft is being changed right now." };
   }
   let data: gmail_v1.Schema$Draft;
@@ -1448,7 +1449,6 @@ export async function sendDraftApprovedOnCall(input: {
   const read = await readDraftForCall(input.draftId);
   if (!read.ok) return { status: "failed", text: `Not sent. ${read.text}` };
   const { action, to } = read.draft;
-  let refusal: string | undefined;
   allowSpokenApproval(getVoiceApproval(input.approvalId), { kind: "send_email", target: draftTarget(action.google_account, input.draftId) });
   if (activeActions.has(action.id)) return { status: "failed", text: "Not sent: that draft is already being handled." };
   activeActions.add(action.id);
@@ -1467,13 +1467,9 @@ export async function sendDraftApprovedOnCall(input: {
       return { status: "failed", text: sendFailureText(verdict.action === "card" && verdict.recentSends ? "recent_send" : "not_decided") };
     }
     const outcome = await performDraftSend(action, to, verdict, undefined, input.acknowledged, async () => {
-      const now = await readDraftForCall(input.draftId);
-      if (!now.ok || now.draft.fingerprint !== input.fingerprint) return false;
-      // The people on the draft as it is now, and the time: nothing is awaited between this and the send.
-      refusal = await emailOutsideTest(input.approvalId, toAddresses([now.draft.to, now.draft.cc, now.draft.bcc].filter(Boolean).join(", ")));
-      return refusal === undefined;
+      const now = await readDraftForCall(input.draftId, true);
+      return now.ok && now.draft.fingerprint === input.fingerprint;
     });
-    if (!outcome.ok && refusal) return { status: "failed", text: `Not sent: ${refusal}. The draft still waits on its card.` };
     if (!outcome.ok) {
       return { status: outcome.reason === "unconfirmed" ? "unconfirmed" : "failed", text: sendFailureText(outcome.reason, outcome.detail) };
     }
