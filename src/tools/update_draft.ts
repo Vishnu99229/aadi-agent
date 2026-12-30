@@ -26,7 +26,7 @@ import {
   signatureHtmlFor,
   stripSignature,
 } from "../google/mail.js";
-import { dropSelf, toAddressList } from "./draft_reply.js";
+import { namedRecipients, toAddressList } from "./draft_reply.js";
 import { applyBodyEdits, revisableBody, type BodyEdit } from "../draft_body.js";
 import type { ToolTurn } from "./index.js";
 import { sameConversation } from "../subject_logic.js";
@@ -234,7 +234,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   const to =
     values.to === undefined
       ? header(headers, "To")
-      : dropSelf(toAddressList(values.to).join(", "));
+      : namedRecipients(toAddressList(values.to).join(", "), turn);
   const subject = typeof values.subject === "string" && values.subject.trim()
     ? safeHeader(values.subject)
     : header(headers, "Subject");
@@ -259,7 +259,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
   const cc =
     values.cc === undefined
       ? header(headers, "Cc")
-      : dropSelf(toAddressList(values.cc).join(", "));
+      : namedRecipients(toAddressList(values.cc).join(", "), turn);
   // The greeting is checked only when what it depends on changes: the recipients, or the
   // greeting itself. A greeting he or an earlier check settled stays as it is through
   // unrelated edits, and code never rewrites it here: an unverified one is refused (below,

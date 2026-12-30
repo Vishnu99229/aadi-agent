@@ -819,7 +819,7 @@ function pausedProvidersNote(): string {
  * email or meeting, the questions Aadi asked last turn and the items a list tool just
  * showed. The model reads his message against it; nothing here reads his wording.
  */
-function actionContext(chatId: number | undefined, confirmation?: RunAgentOptions["sendConfirmation"]): string {
+function actionContext(chatId: number | undefined, confirmation?: RunAgentOptions["sendConfirmation"], onLiveCall = false): string {
   const approvals = approvalStateNote(chatId, confirmation);
   const pending = chatId === undefined ? undefined : getPendingAction(chatId);
   const meeting = chatId === undefined ? "" : activeMeetingNote(chatId);
@@ -834,7 +834,7 @@ function actionContext(chatId: number | undefined, confirmation?: RunAgentOption
     ignoreQuestion,
     openQuestionsNote(chatId, [contactQuestion, ignoreQuestion]),
     presentedItemsContext(chatId),
-    leadCallsContext(chatId),
+    leadCallsContext(chatId, onLiveCall),
   ].filter(Boolean).join("\n\n");
 }
 
@@ -945,7 +945,7 @@ export async function runOwnerTurn(modelText: string, options: OwnerTurnOptions)
   const contactBefore = ownMessage ? openContactQuestionId(chatId) : undefined;
   const ignoreBefore = ownMessage ? pendingIgnoreAskedAt(chatId) : undefined;
   try {
-    const pending = actionContext(chatId, agentOptions.sendConfirmation);
+    const pending = actionContext(chatId, agentOptions.sendConfirmation, agentOptions.voiceCall?.live);
     const waiting = full && !onCall ? pausedContext(chatId) : "";
     const cutOff = full ? interruptedJob(chatId) : undefined;
     const extra = [waiting, interruptedContext(cutOff), pending, agentOptions.extraContext].filter(Boolean).join("\n\n");

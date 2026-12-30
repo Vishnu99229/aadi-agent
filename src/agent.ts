@@ -145,7 +145,18 @@ const VOICE_ANSWER_NOTE = `${SPOKEN_ANSWER_NOTE} If he asks for the answer in wr
 
 /** A phone call: his words come through BotCompose, and it says the answer back (voice_turn.ts). */
 const PHONE_ANSWER_NOTE =
-  "Vishnu is on the phone. Your answer is read out to him, so write only what you would say: short, natural sentences, the answer first. No markdown, lists, tables, headings, links, ids or emoji; say times, amounts and names the way people say them. For something long, say what matters and offer the rest. He can't see buttons while he talks: a card you make is in his Telegram chat, so say so rather than telling him to tap it here.";
+  "You are on the phone with Vishnu himself, and your answer is read out to him. Say \"you\" and \"your\" to him, and never talk about him as \"he\" or \"his\", although these instructions, the records and your tools' results do. Vishnu is his name: use it to speak to him, not about him. Everything you write as your answer is spoken, so it holds nothing but what you say to him: no thinking, plans, steps, tools, agents, instructions or notes to yourself. Write only what you would say: short, natural sentences, the answer first. No markdown, lists, tables, headings, links, ids or emoji; say times, amounts and names the way people say them. For something long, say what matters and offer the rest. He can't see or tap a card while he talks, so never tell him to tap one here. What can be approved on this call, and what waits on its card in Telegram, is under Approvals on this call.";
+
+/**
+ * What of a response may be said on a call as the answer, or as a part of one cut short. Never what
+ * the model wrote beside a tool call, nor what its provider marked as commentary: those are notes
+ * on its work. A sentence meant for him while he waits has its own mark (voice_turn.ts), which is
+ * taken off here should an answer carry it.
+ */
+function spokenParts(response: CompleteResult): string[] {
+  if (response.toolCalls.some((call) => call.execution === "client")) return [];
+  return (response.answerParts ?? response.textParts).map((part) => part.replace(/<\/?say>/g, ""));
+}
 
 function formatCurrentTime(): string {
   return new Intl.DateTimeFormat("en-IN", {
@@ -523,6 +534,8 @@ export interface RunAgentOptions {
   ctx?: { react: (emoji: string) => Promise<unknown> };
   /** Parallel 👀 / 👍 on Vishnu's message when this turn uses tools. */
   reactions?: Pick<ReactionSession, "noteWorking" | "finish">;
+  /** On a phone call: gets what the model wrote beside a step's tool calls, before they run. */
+  onWorking?: (text: string, tools: readonly string[]) => void;
   /** A voice note from Vishnu: answer as speech, or in full writing when he asked. */
   voiceAnswer?: "voice" | "spoken" | "written" | "phone";
   /** Set only for a request from a phone call of his (voice_turn.ts), never with sendConfirmation. */
@@ -1415,7 +1428,8 @@ async function runAgentLoop(
     // This holds whichever provider or agent model the fallback lands on.
     turnContext.suppressRepeat = response.servedBy !== undefined && response.servedBy !== primaryKey;
 
-    const written = unfinished + response.textParts.join("\n");
+    const answerParts = options.voiceCall ? spokenParts(response) : response.textParts;
+    const written = unfinished + answerParts.join("\n");
     const responseText = written.trim();
     const cutOff = response.stopReason === "max_tokens";
     if (responseText && !cutOff) {
@@ -1461,7 +1475,7 @@ async function runAgentLoop(
       `Agent iteration ${iteration}: agent=${turnContext.actor}, backend=${response.servedBy ?? primaryKey}, tools_offered=${iterationTools.length}, tools=[${calledTools.join(", ")}], input_tokens=${response.usage.inputTokens}, output_tokens=${response.usage.outputTokens}, cache_creation_input_tokens=${cacheCreationTokens}, cache_read_input_tokens=${cacheReadTokens}, estimated_cost_usd=${costLabel(response.usage.estimatedCostUsd, unpriced)}`,
     );
 
-    if (cutOff && response.toolCalls.length === 0 && response.textParts.join("").trim()) {
+    if (cutOff && response.toolCalls.length === 0 && answerParts.join("").trim()) {
       console.log(`agent loop: reply reached the length limit of one answer; going on (chars=${written.length})`);
       unfinished = written;
       messages.push({ role: "assistant", textParts: response.textParts, toolCalls: [] });
@@ -1512,6 +1526,7 @@ async function runAgentLoop(
       const taskTools = calledTools.filter((name) => name !== "react_to_message");
       if (taskTools.length > 0) {
         options.reactions?.noteWorking();
+        options.onWorking?.(response.textParts.join("\n"), taskTools);
       }
 
       // Independent calls can arrive together and are all executed. Consecutive

@@ -42,8 +42,8 @@ const forwardedTools: ReadonlySet<string> = new Set(FORWARDED_TOOLS);
 /** Besides reading, all a phone call may run: each one only makes or edits something that waits for his approval. */
 const voiceCallTools: ReadonlySet<string> = new Set(["draft_mom", "draft_reply", "draft_new_email", "update_draft", "propose_calendar_event"]);
 /** And on a call Aadi answers directly (voice_llm.ts), where each thing he says is his own message:
- *  his memories, and a Call card for a lead, which places nothing until he approves it. */
-const liveCallTools: ReadonlySet<string> = new Set([...voiceCallTools, "save_memory", "update_memory", "forget_memory", "request_lead_call"]);
+ *  his memories. A call to a lead is read out and approved there (voice_approvals.ts), not on a card. */
+const liveCallTools: ReadonlySet<string> = new Set([...voiceCallTools, "save_memory", "update_memory", "forget_memory"]);
 
 function sweep(now: number): void {
   for (const [ref, grant] of grants) {
@@ -130,7 +130,7 @@ export function authorize(
       (capability.tool ? (live ? liveCallTools : voiceCallTools).has(capability.tool) : capability.effect === "draft");
     return allowed
       ? { ok: true }
-      : { ok: false, reason: `on a phone call you can only read, look things up, ${live ? "keep his memories, put a lead's Call card on Telegram, " : ""}and prepare emails and event proposals. An action you have a propose_voice_action for goes through that; anything else he has to ask for or tap on Telegram.` };
+      : { ok: false, reason: `on a phone call you can only read, look things up, ${live ? "keep his memories, " : ""}and prepare emails and event proposals. Sending an email, a call to a lead and any other action you have a propose_voice_action for go through that; anything else he has to ask for or tap on Telegram.` };
   }
   if (source === "forwarded") {
     const allowed = capability.tool

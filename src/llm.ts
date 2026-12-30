@@ -298,6 +298,8 @@ export function openAiToolChoice(
 
 export interface CompleteResult {
   textParts: string[];
+  /** Those of textParts that are the answer. Set only when the provider marked others as commentary. */
+  answerParts?: string[];
   toolCalls: ToolCall[];
   usage: LlmUsage;
   stopReason: LlmStopReason;
@@ -1130,6 +1132,7 @@ async function completeWithOpenAiResponses(
   );
   return {
     textParts: parsed.textParts,
+    ...(parsed.answerParts ? { answerParts: parsed.answerParts } : {}),
     toolCalls: parsed.toolCalls,
     usage,
     stopReason: parsed.stopReason,
