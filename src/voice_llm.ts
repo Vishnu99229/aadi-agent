@@ -4,8 +4,8 @@ import { config } from "./config.js";
 import { isShuttingDown } from "./lifecycle.js";
 import { callRef, olderThanTaken, persistVoiceRequest, rowCorrelation, spokenIdentity } from "./telegram_inbox.js";
 import {
-  callerWords, expectRequest, finishRequest, handOver, SAY, stopWaiting, waitFor, type CallTurn, type VoiceRequest,
-  type WaitingCaller,
+  callerWords, expectRequest, finishRequest, handOver, SAY, stopWaiting, waitFor, type CallTurn, type HangUp, type HangUpOffer,
+  type VoiceRequest, type WaitingCaller,
 } from "./voice_session.js";
 import { hisWordsWait } from "./voice_waiting.js";
 
@@ -18,6 +18,9 @@ import { hisWordsWait } from "./voice_waiting.js";
  * one that takes longer is kept open with comments that nobody hears, for as long as the work
  * takes. It never closes a request he talks over: his next words do that here, and go to the turn at
  * work, which answers on the newest line (handOver).
+ *
+ * To hang up, BotCompose's model calls the tool end_conversation, which BotCompose offers in each
+ * request and carries out itself. Here that call follows the farewell, in the same answer.
  */
 export const LLM_PATH = "/voice/v1/chat/completions";
 /** Well under BotCompose's minute: the phone's own timers can run three times slower than asked. */
@@ -43,9 +46,10 @@ export async function answerCompletion(req: Request, res: Response, notify: () =
   const identity = spokenIdentity(callUuid, parsed.turns.filter((turn) => turn.by === "caller").map((turn) => turn.text));
   // The call has moved on: it stops nothing, runs nothing, and an answer to it is not said again.
   if (olderThanTaken(identity)) return line.end("ignored: older than what he said since");
-  const request: VoiceRequest = { callUuid, request: said, transcript: parsed.turns, live: true };
+  const hangUp = offeredHangUp(body);
+  const request: VoiceRequest = { callUuid, request: said, transcript: parsed.turns, live: true, ...(hangUp ? { hangUp } : {}) };
   const caller: WaitingCaller = {
-    send: (text) => line.say(text, "answered"),
+    send: (text, end) => (end && hangUp ? line.say(text, "answered, then asked BotCompose to hang up", end) : line.say(text, "answered")),
     meanwhile: (text) => line.meanwhile(text),
     drop: () => line.end("line closed, a newer one or nothing left to say"),
   };
@@ -55,6 +59,8 @@ export async function answerCompletion(req: Request, res: Response, notify: () =
   const row = persistVoiceRequest(identity, request, config.ownerTelegramId);
   if (row.kind === "full") return instead(SAY.busy, "refused: queue full");
   if (row.kind === "seen") {
+    // He has said nothing since: this is BotCompose telling its model that the tool ran.
+    if (hungUpSince(body)) return line.end("nothing more to say: BotCompose came back from hanging up");
     if (row.answer) return instead(row.answer, "repeated delivery, same answer again");
     if (row.state === "queued" || row.state === "running") {
       if (waitFor(identity, caller)) return console.log(`Voice call: call=${ref} repeated delivery joined the request under way`);
@@ -110,6 +116,35 @@ function readCall(body: Fields): { callUuid?: string; turns?: CallTurn[] } {
   return { callUuid: ids.size === 1 ? [...ids][0] : undefined, turns: readable ? turns : undefined };
 }
 
+const END_CONVERSATION = "end_conversation";
+/** Far more than it takes to describe a few arguments. It goes into Aadi's own tool (voice_turn.ts). */
+const MAX_NEEDS_CHARS = 4_000;
+let lastOffer = "";
+
+/** Whether this request lets its model hang up, and what the tool has to be given. BotCompose's
+ *  reference names the tool without its arguments, so they are read from what it sends. */
+function offeredHangUp(body: Fields): HangUpOffer | undefined {
+  if (body.stream !== true || !Array.isArray(body.tools)) return undefined;
+  const tool = body.tools.map((item) => (isFields(item) && isFields(item.function) ? item.function : undefined)).find((item) => item?.name === END_CONVERSATION);
+  if (!tool) return undefined;
+  const schema = isFields(tool.parameters) ? tool.parameters : {};
+  const known = isFields(schema.properties) ? schema.properties : {};
+  const required = Array.isArray(schema.required) ? schema.required.filter((name): name is string => typeof name === "string") : [];
+  const offer = `arguments=[${Object.keys(known).join(",")}] required=[${required.join(",")}]`;
+  if (offer !== lastOffer) console.log(`Voice call: BotCompose offers ${END_CONVERSATION} ${(lastOffer = offer).slice(0, 300)}`);
+  if (required.length === 0) return {};
+  const needs = { type: "object", properties: Object.fromEntries(required.map((name) => [name, isFields(known[name]) ? known[name] : {}])), required };
+  return JSON.stringify(needs).length <= MAX_NEEDS_CHARS ? { needs } : undefined;
+}
+
+/** Whether its model has called for the hang-up since the last thing he said. */
+function hungUpSince(body: Fields): boolean {
+  const messages = Array.isArray(body.messages) ? body.messages.filter(isFields) : [];
+  return messages.slice(messages.map((message) => message.role).lastIndexOf("user") + 1)
+    .flatMap((message) => (Array.isArray(message.tool_calls) ? message.tool_calls : []))
+    .some((call) => isFields(call) && isFields(call.function) && call.function.name === END_CONVERSATION);
+}
+
 function textOf(content: unknown): string | undefined {
   if (typeof content === "string") return content.trim();
   if (!Array.isArray(content)) return undefined;
@@ -121,7 +156,7 @@ function textOf(content: unknown): string | undefined {
 
 interface Line {
   /** The whole answer. True once all of it was handed to the connection; false if it closed first. */
-  say: (text: string, how: string) => Promise<boolean>;
+  say: (text: string, how: string, hangUp?: HangUp) => Promise<boolean>;
   meanwhile: (text: string) => boolean;
   end: (how: string) => void;
 }
@@ -136,7 +171,7 @@ function openLine(res: Response, body: Fields, log: (how: string, chars: number)
   const event = (fields: Fields): void => {
     res.write(`data: ${JSON.stringify({ ...about, object: "chat.completion.chunk", ...fields })}\n\n`);
   };
-  const delta = (content: Fields, finish: "stop" | null = null): void => event({ choices: [{ index: 0, delta: content, finish_reason: finish }] });
+  const delta = (content: Fields, finish: "stop" | "tool_calls" | null = null): void => event({ choices: [{ index: 0, delta: content, finish_reason: finish }] });
   if (stream) {
     res.status(200).set({ "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no" });
     res.flushHeaders();
@@ -145,7 +180,7 @@ function openLine(res: Response, body: Fields, log: (how: string, chars: number)
   }
   res.once("close", () => { done = true; clearInterval(beat); });
 
-  const finish = (text: string, how: string): Promise<boolean> => {
+  const finish = (text: string, how: string, hangUp?: HangUp): Promise<boolean> => {
     if (done || res.destroyed) return Promise.resolve(false);
     done = true;
     clearInterval(beat);
@@ -159,7 +194,11 @@ function openLine(res: Response, body: Fields, log: (how: string, chars: number)
         return;
       }
       if (text) delta({ content: text });
-      delta({}, "stop");
+      // After the farewell, so that it is being said by the time the call is ended.
+      if (hangUp) {
+        delta({ tool_calls: [{ index: 0, id: `call_${randomUUID().replaceAll("-", "")}`, type: "function", function: { name: END_CONVERSATION, arguments: JSON.stringify(hangUp) } }] });
+      }
+      delta({}, hangUp ? "tool_calls" : "stop");
       if (wantsUsage) event({ choices: [], usage });
       res.end("data: [DONE]\n\n");
     });

@@ -104,6 +104,8 @@ export interface ToolTurn {
   userText?: string;
   /** What he added on a live call after the message the turn began with, as the conversation keeps it. */
   saidSince?: readonly string[];
+  /** Set only by the agent loop: tools whose last call in an earlier step of this turn didn't finish. */
+  unfinished?: readonly string[];
   /** Set only by dispatch: this call comes straight from his own chat turn, not
    *  from a delegated goal, a workflow step, A2A or a background job. Never trust
    *  a value a caller passes in. */

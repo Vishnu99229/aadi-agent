@@ -2155,6 +2155,7 @@ const UNDELIVERED_NOTES = {
   failed: "[Not delivered by Telegram: Vishnu has not seen this reply]\n",
   uncertain: "[Delivery by Telegram uncertain: Vishnu may not have seen this reply]\n",
   overtaken: "[Not said: Vishnu spoke again on the call before this reply, so he has not heard it]\n",
+  hung_up: "[Not said: the call was over before this reply, so Vishnu has not heard it]\n",
 } as const;
 type UndeliveredKind = keyof typeof UNDELIVERED_NOTES;
 
