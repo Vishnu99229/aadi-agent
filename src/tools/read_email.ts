@@ -30,7 +30,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       },
       whole_thread: {
         type: "boolean",
-        description: "True to open every message of each email's thread, oldest first, with older messages and his own replies.",
+        description: "True to open every message of each email's thread, in the order Gmail received them, with older messages and his own replies.",
       },
       account: {
         type: "string",
@@ -154,8 +154,10 @@ interface OpenedEmail {
   to: string;
   cc: string;
   subject: string;
-  date: string;
+  /** Sent, as the sender wrote it, and received: see emailTime. */
+  date?: string;
   original_date?: string;
+  gmail_received?: string;
   attachments: string[];
   body: string;
 }
@@ -217,8 +219,9 @@ function asText(email: OpenedEmail): string {
     `To: ${email.to}`,
     ...(email.cc ? [`Cc: ${email.cc}`] : []),
     `Subject: ${email.subject}`,
-    `Date: ${email.date}`,
+    ...(email.date ? [`Date: ${email.date}`] : []),
     ...(email.original_date ? [`Original date: ${email.original_date}`] : []),
+    ...(email.gmail_received ? [`Gmail received: ${email.gmail_received}`] : []),
     ...(email.attachments.length > 0 ? [`Attachments, not read: ${email.attachments.join("; ")}`] : []),
     "",
     email.body,
@@ -238,8 +241,9 @@ function asRecord(email: OpenedEmail): Record<string, unknown> {
     to: email.to,
     ...(email.cc ? { cc: email.cc } : {}),
     subject: email.subject,
-    date: email.date,
+    ...(email.date ? { date: email.date } : {}),
     ...(email.original_date ? { original_date: email.original_date } : {}),
+    ...(email.gmail_received ? { gmail_received: email.gmail_received } : {}),
     ...(email.attachments.length > 0 ? { attachments_not_read: email.attachments } : {}),
     body: email.body,
   };
@@ -296,7 +300,7 @@ async function openSeveral(
     throw new Error(`None of these emails could be opened: ${notRead.map(({ id, reason }) => `${id} (${reason})`).join("; ")}.`);
   }
   return JSON.stringify({
-    ...(wholeThread ? { threads: "Whole threads, each oldest first." } : {}),
+    ...(wholeThread ? { threads: "Whole threads, each in the order Gmail received the emails." } : {}),
     emails: emails.map(asRecord),
     ...(notRead.length > 0 ? { not_read: notRead } : {}),
   });

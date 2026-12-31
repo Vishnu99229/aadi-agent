@@ -64,6 +64,7 @@ interface EmailRecord {
   account?: unknown;
   thread_id?: unknown;
   date?: unknown;
+  gmail_received?: unknown;
   attachments_not_read?: unknown;
 }
 
@@ -209,10 +210,11 @@ export class ResearchLog {
     }
     if (tool === "search_emails") {
       const value = json(content);
-      for (const { id, account, date } of emailRecords(value)) {
+      for (const { id, account, date, gmail_received: received } of emailRecords(value)) {
         if (typeof id !== "string" || typeof account !== "string") continue;
         this.seen.add(makeRef("email", id, { account }));
-        const at = Date.parse(text(date) ?? "");
+        // By receipt, as the oldest one is and as Gmail searches.
+        const at = Date.parse(text(received) ?? text(date) ?? "");
         if (at > Date.parse(this.newest.get(account) ?? "1970-01-01") && at < Date.now() + DAY_MS) this.newest.set(account, new Date(at).toISOString());
       }
       this.noteSearch(value, text((input as { next_page?: unknown } | null)?.next_page));

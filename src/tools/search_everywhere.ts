@@ -47,12 +47,15 @@ export interface EmailHit {
   to?: string;
   subject?: string;
   date?: string;
+  gmail_received?: string;
   snippet?: string;
 }
 
 interface Hit {
   title: string;
   date?: string;
+  /** An email's, when it was received at another time than it was sent. */
+  received?: string;
   who?: string;
   snippet?: string;
 }
@@ -325,6 +328,7 @@ async function gmailSource(query: string, person: string | undefined): Promise<S
       return {
         title: `${thread.subject}${thread.messages.length > 1 ? ` (${thread.messages.length} messages)` : ""}`,
         date: latest.date,
+        received: latest.gmail_received,
         who: latest.from,
         snippet: clip(latest.snippet ?? "", SNIPPET_CHARS),
       };
@@ -366,7 +370,7 @@ function render(
     const count = r.partial ? `0 full matches; closest partly match` : `${r.countText ?? r.count} match${r.count === 1 ? "" : "es"}`;
     lines.push("", `${name}: ${count}${r.note ? ` (${r.note})` : ""}`);
     for (const hit of r.hits) {
-      const meta = [hit.date ? clip(hit.date, 31) : "", hit.who ? clip(hit.who, 60) : ""].filter(Boolean).join(" · ");
+      const meta = [hit.date ? `${hit.received ? "sent " : ""}${clip(hit.date, 31)}` : "", hit.received ? `Gmail received ${clip(hit.received, 31)}` : "", hit.who ? clip(hit.who, 60) : ""].filter(Boolean).join(" · ");
       lines.push(`- ${clip(hit.title, 110)}${meta ? ` [${meta}]` : ""}`);
       if (hit.snippet) {
         lines.push(`  ${clip(hit.snippet, SNIPPET_CHARS)}`);
