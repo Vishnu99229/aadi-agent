@@ -9,6 +9,7 @@ import { gmailDraftApproval } from "../approval_state.js";
 import type { ToolTurn } from "./index.js";
 import { headerPeople, noteShownPeople } from "../conversation_people.js";
 import { redactEmailCodes } from "../otp_redaction.js";
+import { emailTime } from "../email_time.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -154,6 +155,7 @@ interface OpenedEmail {
   cc: string;
   subject: string;
   date: string;
+  original_date?: string;
   attachments: string[];
   body: string;
 }
@@ -196,7 +198,7 @@ async function openMessage(
     cc,
     // One-time codes never leave this tool.
     subject: redactEmailCodes(subject),
-    date: header(headers, "Date"),
+    ...emailTime(header(headers, "Date"), message.internalDate),
     attachments: collectAttachmentParts(payload).map((item) => item.filename),
     body: redactEmailCodes(removeQuotedReplies(rawBody), subject) || "(No plain-text body found.)",
   };
@@ -216,6 +218,7 @@ function asText(email: OpenedEmail): string {
     ...(email.cc ? [`Cc: ${email.cc}`] : []),
     `Subject: ${email.subject}`,
     `Date: ${email.date}`,
+    ...(email.original_date ? [`Original date: ${email.original_date}`] : []),
     ...(email.attachments.length > 0 ? [`Attachments, not read: ${email.attachments.join("; ")}`] : []),
     "",
     email.body,
@@ -236,6 +239,7 @@ function asRecord(email: OpenedEmail): Record<string, unknown> {
     ...(email.cc ? { cc: email.cc } : {}),
     subject: email.subject,
     date: email.date,
+    ...(email.original_date ? { original_date: email.original_date } : {}),
     ...(email.attachments.length > 0 ? { attachments_not_read: email.attachments } : {}),
     body: email.body,
   };

@@ -1,6 +1,6 @@
 import type { LlmTool } from "../llm.js";
 import { config } from "../config.js";
-import { redactAllSecrets } from "../chat_history.js";
+import { messageTime, redactAllSecrets } from "../chat_history.js";
 import { CONVERSATION_SUMMARY_UNTIL_KEY, getSetting, listDocuments, searchNotes, searchRelevantMessages } from "../db.js";
 import { scoreHistory, SEARCH_HISTORY_MIN_SCORE, type HistoryHit } from "../embeddings.js";
 import { searchDriveFiles, type DriveSearchHit } from "../google/drive.js";
@@ -175,16 +175,16 @@ async function historySource(query: string, words: readonly string[], ownQuestio
   }
   const keywordHits: Hit[] = ranked.partial
     ? []
-    : ranked.items.map((row) => ({ title: "chat", date: row.created_at, snippet: around(row.content, words) }));
+    : ranked.items.map((row) => ({ title: "chat", date: messageTime(row.created_at), snippet: around(row.content, words) }));
   const semanticHits: Hit[] = semantic
     .filter((hit) => !keywordHits.some((existing) => existing.snippet?.includes(hit.snippet.slice(0, 40))))
-    .map((hit) => ({ title: "chat", date: hit.createdAt, who: hit.role === "user" ? "you" : "Aadi", snippet: clip(hit.snippet, SNIPPET_CHARS) }));
+    .map((hit) => ({ title: "chat", date: messageTime(hit.createdAt), who: hit.role === "user" ? "you" : "Aadi", snippet: clip(hit.snippet, SNIPPET_CHARS) }));
   const hits = [...keywordHits, ...semanticHits];
   if (hits.length === 0 && ranked.partial) {
     return {
       count: 0,
       partial: true,
-      hits: ranked.items.map((row) => ({ title: "chat", date: row.created_at, snippet: around(row.content, words) })),
+      hits: ranked.items.map((row) => ({ title: "chat", date: messageTime(row.created_at), snippet: around(row.content, words) })),
       ...(note ? { note } : {}),
     };
   }

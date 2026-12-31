@@ -278,7 +278,9 @@ export class ResearchLog {
       for (const { id, account } of emailRecords(value)) {
         if (account === mailbox && typeof id === "string") search.ids.add(id);
       }
-      const oldest = scope.oldest_returned?.[mailbox];
+      // Kept in one form, so two of them compare as text.
+      const oldestAt = Date.parse(scope.oldest_returned?.[mailbox] ?? "");
+      const oldest = Number.isFinite(oldestAt) ? new Date(oldestAt).toISOString() : undefined;
       if (oldest && (!search.oldest || oldest < search.oldest)) search.oldest = oldest;
       if (marker) search.markers.add(marker);
       // The furthest page decides how far this run got. Reading an earlier page of it again,

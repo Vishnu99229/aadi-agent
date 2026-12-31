@@ -16,6 +16,7 @@ import type { ToolTurn } from "./index.js";
 import { headerPeople, noteShownPeople } from "../conversation_people.js";
 import { fromClause, senderCheck, withoutPlainName, withSender, type SenderFilter } from "../gmail_query.js";
 import { redactEmailCodes } from "../otp_redaction.js";
+import { emailTime, indiaTime } from "../email_time.js";
 import { checkStopped } from "../turn_stop.js";
 
 /** How many emails a search returns from each mailbox when the call doesn't say. An agent's task goes
@@ -119,6 +120,7 @@ interface MailFound {
   cc: string;
   subject: string;
   date: string;
+  original_date?: string;
   snippet: string;
   draft_id?: string;
   approval?: string;
@@ -170,7 +172,7 @@ async function searchAccount(
       cc: header(headers, "Cc"),
       // One-time codes never leave this tool: not to the model, the saved result or a log.
       subject: redactEmailCodes(subject),
-      date: header(headers, "Date"),
+      ...emailTime(header(headers, "Date"), response.data.internalDate),
       snippet: redactEmailCodes(response.data.snippet ?? "", subject),
     };
   };
@@ -185,7 +187,7 @@ async function searchAccount(
   const draftMessages = found.flatMap((email) => (email.draft && email.id ? [email.id] : []));
   const rest = {
     ...(pageToken ? { next: pageToken } : {}),
-    ...(Number.isFinite(oldestAt) ? { oldest: new Date(oldestAt).toISOString() } : {}),
+    ...(Number.isFinite(oldestAt) ? { oldest: indiaTime(oldestAt) } : {}),
   };
   if (draftMessages.length === 0) return { emails: found, ...rest };
   const draftIds = await gmailDraftIds(gmail, draftMessages, query);
@@ -379,7 +381,7 @@ async function candidateSenders(accounts: LoadedGoogleAccount[], name: string, c
             metadataHeaders: ["From", "Date"],
           });
           const from = header(data.payload?.headers, "From");
-          const latest = header(data.payload?.headers, "Date");
+          const { date: latest } = emailTime(header(data.payload?.headers, "Date"), data.internalDate);
           const at = Number(data.internalDate) || Date.parse(latest) || 0;
           const key = `${account.id} ${headerPeople(from)[0]?.email ?? from.toLowerCase()}`;
           const sender = senders.get(key) ?? { from, account: account.id, matched_words: [], emails_seen: 0, latest, ids: new Set<string>(), at };
