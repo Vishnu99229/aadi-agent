@@ -86,7 +86,10 @@ npm run report:performance -- ~/aadi/shared/aadi.db --since 2026-12-20
 npm run report:performance -- ~/aadi/shared/aadi.db --turn 661
 ```
 
-It reads the records Aadi already keeps, read-only: time per turn, time to the first answer, model
+The log line "context prepared" says how long the history and the memory lookup took before the
+first model request. They run side by side, so the longer one is what the answer waits for.
+
+The report reads the records Aadi already keeps, read-only: time per turn, time to the first answer, model
 calls, new, reused and written tokens and cost, by model and by agent. A second table shows how much
 of a turn's first request was reused after a short or a long pause. `--turn` lists one turn's calls,
 for the checks on how long a job took. Prices can be given for the report alone (`--prices`).

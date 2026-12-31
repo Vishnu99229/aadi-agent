@@ -1011,6 +1011,9 @@ async function runAgentLoop(
   // the query embedding overlaps loading history and never fails the turn. Only the active
   // conversation steers the search: nothing from before the history boundary.
   const shared = options.delegation?.shared;
+  const preparing = Date.now();
+  const took = (): number => Date.now() - preparing;
+  let memoriesMs: number | undefined;
   const memoriesPending = shared ? Promise.resolve(shared.memories) : memoryContextBlock(
     userText,
     getActiveRecentMessages(6).filter((message) => !message.tool_name),
@@ -1018,6 +1021,8 @@ async function runAgentLoop(
   ).catch((error: unknown) => {
     console.error(`memory-retrieval: failed (${error instanceof Error ? error.name : "UnknownError"}).`);
     return MEMORY_SEARCH_FAILED;
+  }).finally(() => {
+    memoriesMs = took();
   });
   // A specialist's own turn gets the same bounded recent window whatever the request
   // says, with earlier tool output as references. Aadi keeps its full folded window.
@@ -1055,7 +1060,10 @@ async function runAgentLoop(
         }),
       });
   }
+  const historyMs = took();
   const memories = await memoriesPending;
+  // Side by side: the answer waits for the longer of the two.
+  console.log(`context prepared: agent=${options.agentId ?? "aadi"} history_ms=${historyMs} memories_ms=${memoriesMs ?? "given"} total_ms=${took()}`);
   saveTurnOpening(userText, saveUserMessage, saveAssistantMessage);
   // records: what ran in each turn of the window (turnRecordsContext), for Aadi with the full
   // call log (toolRecordsContext). A specialist has references instead of that log.
