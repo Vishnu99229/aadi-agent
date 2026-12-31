@@ -59,13 +59,27 @@ function storedTime(createdAt: string): Date | undefined {
   return Number.isFinite(parsed.getTime()) ? parsed : undefined;
 }
 
+// Made once: making one costs far more than using it, and a window's times are written several times a turn.
+const DAY = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", year: "numeric" });
+const DAY_AND_TIME = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Asia/Kolkata",
+  weekday: "short",
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+  hour12: true,
+});
+const TIME = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", hour: "numeric", minute: "2-digit", hour12: true });
+
 /** The Asia/Kolkata day a stored message was written ("8 Dec 2026"), or "" when unreadable. */
 function messageDay(createdAt: string): string {
   const parsed = storedTime(createdAt);
   if (!parsed) {
     return "";
   }
-  return new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", year: "numeric" }).format(parsed);
+  return DAY.format(parsed);
 }
 
 /** When a stored row was written, in Asia/Kolkata ("Wed, 9 Dec 2026, 2:05 pm"), or "". */
@@ -74,16 +88,7 @@ export function messageTime(createdAt: string): string {
   if (!parsed) {
     return "";
   }
-  return new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Asia/Kolkata",
-    weekday: "short",
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-    hour12: true,
-  }).format(parsed);
+  return DAY_AND_TIME.format(parsed);
 }
 
 /**
@@ -258,7 +263,22 @@ interface CallEntry {
 
 const DRAFT_FIELDS: ReadonlySet<string> = new Set(["To", "Cc", "subject", "body"]);
 
+/**
+ * What was read in a tool row, kept for as long as that row object is: every list made of one
+ * window goes over the same rows, and results are long. Read again if the row's text changed.
+ */
+const readRows = new WeakMap<StoredMessage, { content: string; entry: Omit<CallEntry, "after"> }>();
+
 function callEntry(message: StoredMessage, after: string): CallEntry {
+  let read = readRows.get(message);
+  if (read?.content !== message.content) {
+    read = { content: message.content, entry: readRow(message) };
+    readRows.set(message, read);
+  }
+  return { ...read.entry, after };
+}
+
+function readRow(message: StoredMessage): Omit<CallEntry, "after"> {
   const tool = (message.tool_name ?? "tool").replace(/[^\w.-]/g, "");
   const record = CALL_RECORD.exec(message.content);
   const result = record ? message.content.slice(0, record.index) : message.content;
@@ -287,7 +307,6 @@ function callEntry(message: StoredMessage, after: string): CallEntry {
     messageId: message.id,
     tool,
     createdAt: message.created_at,
-    after,
     ending: record?.[1] && record[1] in CALL_ENDINGS ? record[1] : undefined,
     refs,
     ...(draftId && DRAFT_TOOLS.has(tool) ? { draftId } : {}),
@@ -345,7 +364,7 @@ function eventTime(createdAt: string, previous: string | undefined): string {
   if (previous !== undefined && day && day === messageDay(previous)) {
     const parsed = storedTime(createdAt);
     return parsed
-      ? new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", hour: "numeric", minute: "2-digit", hour12: true }).format(parsed)
+      ? TIME.format(parsed)
       : "";
   }
   return messageTime(createdAt);

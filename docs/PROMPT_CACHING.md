@@ -51,7 +51,7 @@ about as large as Aadi's own request.
 
 - **Going by the state.** Each state held a new fact and a rule on how to write the answer, against
   older answers in the chat. In the marked message V4 Pro followed both in 9 of 9 answers and Flash
-  in 4 of 4; before the chat V4 Pro did so in 4 of 8. Few answers, so it is a sign and no proof.
+  in 4 of 4; before the chat V4 Pro did so in 3 of 8. Few answers, so it is a sign and no proof.
 - **Waiting time.** No clear difference on the test machine: 0.46 s against 0.49 s at 41,000 tokens.
   Whether it makes Aadi faster on the phone has to be seen there.
 
