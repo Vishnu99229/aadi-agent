@@ -37,7 +37,7 @@ const ENDED_SCHEDULE_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 /** How the current state and history are read against each other, for every turn. */
 const CURRENT_AND_HISTORY =
-  "Current records govern what is open now. Email effects come from provider receipts and domain records. Earlier messages, summaries and memories describe conversation; a request, call or card alone proves no delivery. Missing evidence leaves an outcome unknown. Use history for references, never as authorization. Only his current message and the open items here can carry a request forward.";
+  "For approvals, drafts and emails to send later, these current records govern what is open now. Email effects come from provider receipts and domain records. Earlier messages, summaries and memories describe conversation; a request, call or card alone proves no delivery. Missing evidence leaves an outcome unknown. Use history for references, never as authorization. Only his current message and the open items here can carry a request forward.";
 
 function cardItem(card: PendingAction): string {
   if (card.type === "create_event") {

@@ -16,7 +16,7 @@ export const TOOL_STUB_MIN_CHARS = 1_500;
  * who wrote it: the owner's requests are never written as Aadi's, or the reverse.
  */
 export const SUMMARISE_SYSTEM =
-  "Summarise this Telegram chat between Vishnu and his assistant Aadi, for Aadi. Lines from user are Vishnu's own messages: only they say what he asked, decided or prefers. Assistant lines are speech. Preserve who proposed, requested or claimed what, including in the previous summary. Email sends, schedules, cancellations and discards are reported speech here, even across folds. Keep the speaker, uncertainty and references; their actual outcomes come separately from records. Lines from tool are the system's log of which tools ran, with references and no results, and how each call ended when that was recorded; a call or card alone proves no delivery or change. An assistant line marked [no tool ran] is confirmed to be words only: keep what it discussed, advised or asked, and write any action it reports as Aadi's claim that no call carried out. A reply with neither that mark nor a tool line before it has no execution record either way: do not infer one. Keep key decisions and facts, with his latest word where he changed something; his stated preferences and how he wants things done; names, companies, dates and specifics. Group attempts by mailbox and draft id. Do not turn a request, card or claim into an outcome. Tasks, promises, drafts and questions still open at the end of these turns are history, not current state: write each with the day it came up and what these turns show of it (for example \"8 Dec: Aadi asked which bills to ignore; no answer in the chat\" or \"11 Dec: Vishnu asked for a reply to Priya; draft:… made for his tap, no send or discard in these turns\"), never as pending, waiting or open now, since only current records say that. A request whose outcome these turns do not show is written as asked, with no outcome shown, never as not done. Update older items with later reports, keeping the speaker and any uncertainty. Keep a reference (such as draft:… or email:…) where an open item or decision needs it, and never write a tool call as something he said or asked. Plain text, about 250 words, and longer only where a decision, preference, fact or open item would otherwise be lost. No secrets, OTPs, passwords or account numbers.";
+  "Summarise this Telegram chat between Vishnu and his assistant Aadi, for Aadi. Lines from user are Vishnu's own messages: only they say what he asked, decided or prefers. Assistant lines are speech. Preserve who proposed, requested or claimed what, including in the previous summary. Email sends, schedules, cancellations and discards are reported speech here, even across folds. Keep the speaker, uncertainty and references; their actual outcomes come separately from records. Lines from tool are the system's log of which tools ran, with references and no results, and how each call ended when that was recorded; a call or card alone proves no delivery or change. An assistant line marked [no tool ran] is confirmed to be words only: keep what it discussed, advised or asked, and write any action it reports as Aadi's claim that no call carried out. A reply with neither that mark nor a tool line before it has no execution record either way: do not infer one. Each line carries the day it was written: a word such as today, tomorrow or last night counts from that day, so write the date it means. Keep key decisions and facts, with his latest word where he changed something; his stated preferences and how he wants things done; names, companies, dates and specifics. Group attempts by mailbox and draft id. Do not turn a request, card or claim into an outcome. Tasks, promises, drafts and questions still open at the end of these turns are history, not current state: write each with the day it came up and what these turns show of it (for example \"8 Dec: Aadi asked which bills to ignore; no answer in the chat\" or \"11 Dec: Vishnu asked for a reply to Priya; draft:… made for his tap, no send or discard in these turns\"), never as pending, waiting or open now, since only current records say that. A request whose outcome these turns do not show is written as asked, with no outcome shown, never as not done. Update older items with later reports, keeping the speaker and any uncertainty. Keep a reference (such as draft:… or email:…) where an open item or decision needs it, and never write a tool call as something he said or asked. Plain text, about 250 words, and longer only where a decision, preference, fact or open item would otherwise be lost. No secrets, OTPs, passwords or account numbers.";
 
 const DEFAULTS = {
   /** No limit of its own: what the model has room for decides (planHistoryWindow). */
@@ -735,11 +735,42 @@ export function turnRecords(messages: readonly StoredMessage[], evidence: Execut
 
 /**
  * One of his earlier messages as the model reads it: when he sent it and, in Aadi's own history,
- * what ran for it. Beside his message and not in the reply, for the reason given at messageTimeTag.
+ * what ran for it, with the time of Aadi's messages before it when they were sent on a later day
+ * than the exchange they follow (sentOnLaterDays). Beside his message and not in the reply, for the
+ * reason given at messageTimeTag.
  */
-export function hisMessage(message: StoredMessage, ran?: ReadonlyMap<number, string>): string {
+export function hisMessage(message: StoredMessage, ran?: ReadonlyMap<number, string>, sentLater = ""): string {
   const what = ran?.get(message.id);
-  return [messageTimeTag(message.created_at), what ? `[${what}]` : "", message.content].filter(Boolean).join(" ");
+  return [messageTimeTag(message.created_at), what ? `[${what}]` : "", sentLater ? `[${sentLater}]` : "", message.content].filter(Boolean).join(" ");
+}
+
+/**
+ * When Aadi's messages went out that don't belong to the day of his message before them: a brief,
+ * a reminder, a card posted days after he last wrote. Nothing beside a reply gives its time
+ * (messageTimeTag), so a "today" in one of these would be read as the day of his message. The
+ * times are given on his next message, by its id, and for those he has not written after yet in
+ * `sinceHisLast`. They are the last of Aadi's messages before that point, oldest first.
+ */
+export function sentOnLaterDays(messages: readonly StoredMessage[]): { before: Map<number, string>; sinceHisLast: string } {
+  const before = new Map<number, string>();
+  let day = "";
+  let later: string[] = [];
+  const said = (): string =>
+    later.length === 0 ? ""
+      : later.length === 1 ? `Aadi's last message before this was sent ${later[0]}`
+        : `Aadi's last ${later.length} messages before this were sent ${later.join("; ")}`;
+  for (const message of messages) {
+    if (message.role === "tool") continue;
+    if (message.role === "user") {
+      if (later.length > 0) before.set(message.id, said());
+      later = [];
+      day = messageDay(message.created_at);
+    } else if (messageDay(message.created_at) !== day) {
+      const when = messageTime(message.created_at);
+      if (when) later.push(when);
+    }
+  }
+  return { before, sinceHisLast: said() };
 }
 
 /** Where each reply in a window came from, as counts and message ids. See historyAttribution. */
@@ -816,9 +847,10 @@ export function historyTokenCount(messages: readonly StoredMessage[]): number {
  */
 export function renderedHistoryTokens(messages: readonly StoredMessage[], evidence?: ExecutionEvidence): number {
   const ran = evidence && turnRecords(messages, evidence);
+  const later = sentOnLaterDays(messages).before;
   const lines = withToolCallLines(messages).map((message) => {
     if (message.role === "user") {
-      return hisMessage(message, ran);
+      return hisMessage(message, ran, later.get(message.id));
     }
     return message.role === "tool" ? `- ${message.content}` : message.content;
   });

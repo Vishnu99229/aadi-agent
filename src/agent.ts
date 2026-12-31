@@ -82,6 +82,7 @@ import {
   buildSummarizerInput,
   historyAttribution,
   hisMessage,
+  sentOnLaterDays,
   planHistoryWindow,
   redactAllSecrets,
   stubLongToolOutputs,
@@ -646,6 +647,7 @@ function storedToLlmMessages(
   stored: StoredMessage[], earlier: EarlierCalls = NO_EARLIER_CALLS, forSpecialist = false, ran?: ReadonlyMap<number, string>,
 ): LlmMessage[] {
   const out: LlmMessage[] = [];
+  const later = sentOnLaterDays(stored).before;
   for (const message of stored) {
     // A stored tool result is the system's record of a call, not Aadi's words. It is never a
     // reply turn; the system context lists the call (toolRecordsContext), without its result.
@@ -653,7 +655,7 @@ function storedToLlmMessages(
       continue;
     }
     if (message.role === "user") {
-      out.push({ role: "user", content: hisMessage(message, ran) });
+      out.push({ role: "user", content: hisMessage(message, ran, later.get(message.id)) });
       out.push(...(earlier.byMessage.get(message.id) ?? []));
       continue;
     }
@@ -1065,10 +1067,12 @@ async function runAgentLoop(
   // Side by side: the answer waits for the longer of the two.
   console.log(`context prepared: agent=${options.agentId ?? "aadi"} history_ms=${historyMs} memories_ms=${memoriesMs ?? "given"} total_ms=${took()}`);
   saveTurnOpening(userText, saveUserMessage, saveAssistantMessage);
+  const { sinceHisLast } = sentOnLaterDays(history.messages);
   // records: what ran in each turn of the window (turnRecordsContext), for Aadi with the full
   // call log (toolRecordsContext). A specialist has references instead of that log.
   const dynamicContext = (summary: string, refs: readonly string[], records = ""): string => [
       `Current date and time in ${TIME_ZONE}: ${formatCurrentTime()}`,
+      sinceHisLast ? `About the current message: ${sinceHisLast}.` : "",
       // The instructions are in the part providers cache (prompts.ts); only what changes from
       // turn to turn is here.
       options.extraContext ?? "",
@@ -1087,7 +1091,7 @@ async function runAgentLoop(
       recentUpload,
       memories,
       summary
-        ? `Older conversation (reported speech, including any action claims). Preserve who said what. Use records for email outcomes, current state for open items, and recent messages for corrections:\n${summary}`
+        ? `Older conversation (reported speech, including any action claims). Preserve who said what. Use records for email outcomes, the current state for the items it lists, and recent messages for corrections:\n${summary}`
         : "",
       records,
       refs.length > 0

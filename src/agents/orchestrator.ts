@@ -850,7 +850,7 @@ function openQuestionsNote(chatId: number | undefined, listed: readonly string[]
   if (chatId === undefined || listed.some(Boolean) || listPausedTasks(chatId).length > 0) {
     return "";
   }
-  return "From records: no contact question, no ignore question and no paused task is waiting on his answer. One that appears only in earlier messages or the summary was answered or has lapsed: don't raise it again unless he does.";
+  return "From records: no contact question, no ignore question and no paused job of the agents is waiting on his answer. One that appears only in earlier messages or the summary was answered or has lapsed: don't raise it again unless he does. This says nothing about his own tasks.";
 }
 
 function pausedContext(chatId: number | undefined): string {

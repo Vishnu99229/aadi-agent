@@ -16,6 +16,7 @@ import type { ToolTurn } from "./index.js";
 import { headerPeople, noteShownPeople } from "../conversation_people.js";
 import { fromClause, senderCheck, withoutPlainName, withSender, type SenderFilter } from "../gmail_query.js";
 import { redactEmailCodes } from "../otp_redaction.js";
+import { emailTime, indiaTime } from "../email_time.js";
 import { checkStopped } from "../turn_stop.js";
 
 /** How many emails a search returns from each mailbox when the call doesn't say. An agent's task goes
@@ -54,7 +55,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       max_results: {
         type: "number",
         description:
-          `How many emails to return from each mailbox, newest first. ${PAGE_IN_CHAT} when left out; ask for as many as the question needs.`,
+          `How many emails to return from each mailbox, the last received first. ${PAGE_IN_CHAT} when left out; ask for as many as the question needs.`,
       },
       next_page: {
         type: "string",
@@ -87,7 +88,7 @@ export const taskDefinition: Extract<LlmTool, { type: "function" }> = {
       max_results: {
         type: "number",
         description:
-          `How many emails to return from each mailbox, newest first. ${PAGE_IN_TASK} when left out. For a whole period or client ask for 100 or more at once: one large page is quicker than several small ones, and there is no limit.`,
+          `How many emails to return from each mailbox, the last received first. ${PAGE_IN_TASK} when left out. For a whole period or client ask for 100 or more at once: one large page is quicker than several small ones, and there is no limit.`,
       },
     },
   },
@@ -118,7 +119,10 @@ interface MailFound {
   to: string;
   cc: string;
   subject: string;
-  date: string;
+  /** Sent, as the sender wrote it, and received: see emailTime. */
+  date?: string;
+  original_date?: string;
+  gmail_received?: string;
   snippet: string;
   draft_id?: string;
   approval?: string;
@@ -170,7 +174,7 @@ async function searchAccount(
       cc: header(headers, "Cc"),
       // One-time codes never leave this tool: not to the model, the saved result or a log.
       subject: redactEmailCodes(subject),
-      date: header(headers, "Date"),
+      ...emailTime(header(headers, "Date"), response.data.internalDate),
       snippet: redactEmailCodes(response.data.snippet ?? "", subject),
     };
   };
@@ -185,7 +189,7 @@ async function searchAccount(
   const draftMessages = found.flatMap((email) => (email.draft && email.id ? [email.id] : []));
   const rest = {
     ...(pageToken ? { next: pageToken } : {}),
-    ...(Number.isFinite(oldestAt) ? { oldest: new Date(oldestAt).toISOString() } : {}),
+    ...(Number.isFinite(oldestAt) ? { oldest: indiaTime(oldestAt) } : {}),
   };
   if (draftMessages.length === 0) return { emails: found, ...rest };
   const draftIds = await gmailDraftIds(gmail, draftMessages, query);
@@ -270,7 +274,7 @@ export interface SearchScope {
   page?: number;
   /** Emails returned by this search so far, its earlier pages included. */
   returned?: number;
-  /** When the oldest email of this page arrived, by mailbox. */
+  /** When Gmail received the oldest email of this page, by mailbox. */
   oldest_returned?: Record<string, string>;
   /** Mailboxes that hold more matching emails than were returned. */
   more_matching?: string[];
@@ -289,7 +293,8 @@ export interface CandidateSender {
   /** The words of the name this sender carries. */
   matched_words: string[];
   emails_seen: number;
-  latest: string;
+  /** When Gmail received the newest of them. */
+  latest_received: string;
 }
 
 /** What a bounded look for candidate senders read. Always a sample: it can suggest who an
@@ -376,16 +381,16 @@ async function candidateSenders(accounts: LoadedGoogleAccount[], name: string, c
             userId: "me",
             id: message.id!,
             format: "metadata",
-            metadataHeaders: ["From", "Date"],
+            metadataHeaders: ["From"],
           });
           const from = header(data.payload?.headers, "From");
-          const latest = header(data.payload?.headers, "Date");
-          const at = Number(data.internalDate) || Date.parse(latest) || 0;
+          const at = Number(data.internalDate) || 0;
+          const latest_received = at > 0 ? indiaTime(at) : "";
           const key = `${account.id} ${headerPeople(from)[0]?.email ?? from.toLowerCase()}`;
-          const sender = senders.get(key) ?? { from, account: account.id, matched_words: [], emails_seen: 0, latest, ids: new Set<string>(), at };
+          const sender = senders.get(key) ?? { from, account: account.id, matched_words: [], emails_seen: 0, latest_received, ids: new Set<string>(), at };
           if (!sender.matched_words.includes(word)) sender.matched_words.push(word);
           sender.ids.add(String(message.id));
-          if (at > sender.at) Object.assign(sender, { from, latest, at });
+          if (at > sender.at) Object.assign(sender, { from, latest_received, at });
           senders.set(key, sender);
         }));
       }));
