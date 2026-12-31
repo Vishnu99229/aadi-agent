@@ -560,6 +560,25 @@ function offerState(offer: VoiceApproval): string {
   }
 }
 
+/** The part of voiceApprovalContext that stays the same while a call lasts, or "" when nothing can be approved on it. */
+export function voiceApprovalRules(call: VoiceCallTurn): string {
+  const mode = call.readOnly ? undefined : approvalMode(call);
+  if (!mode) return "";
+  return [
+    "Approvals on this call: available. To send, create, move, delete or place a call, use propose_voice_action, which reads it out to him; when he then agrees, confirm_voice_action does it. Nothing else approves anything here.",
+    "He needs no Telegram for an email or a call to a lead: never send him to a card for one. The card that is made as well is only a copy; approving here uses it up.",
+    `For an email he wants written or sent, to anyone he names: draft it (draft_new_email, draft_reply, draft_mom), then propose it in the same turn, so that he hears it. send_email doesn't work on a call. What he wants changed: update_draft, then propose it again. When he only wanted the draft, or decides against sending, leave it unsent and say so. His own addresses, for one to himself: ${ownEmails().join(", ")}.`,
+    voiceCallsOn() ? "For a call to a lead: find_crm_leads, then propose_voice_action. request_lead_call, and what it says about cards and taps, is for Telegram only." : "",
+    "Whether he agrees is yours to judge from what he means; he needs no particular words. A yes with a change in it is a change, and banter is no yes.",
+    mode === "unverified"
+      ? "This call's history can't show whether he heard a readback to its end. When his words don't clearly answer it, or seem to have been said over it, ask him in a few words whether to go ahead, and act on his answer to that. Not when it is clear: don't ask twice."
+      : "",
+    mode === "unverified"
+      ? `Events: ${voiceTestOpen() ? "for now he can approve only a new one with no attendees at all here (not even his own addresses)" : "for now none can be approved here"}. The rest you can propose with propose_calendar_event, and it waits on its card in Telegram; moving and deleting he has to ask for there.`
+      : "",
+  ].filter(Boolean).join("\n");
+}
+
 /** The state of approvals on this call, from their records, for Aadi's context. */
 export function voiceApprovalContext(call: VoiceCallTurn): string {
   if (call.readOnly) {
@@ -573,17 +592,7 @@ export function voiceApprovalContext(call: VoiceCallTurn): string {
   const events = cardsAwaitingApproval().filter((action) => action.type === "create_event").slice(0, 5)
     .map((action) => `approval_id ${action.id}: ${JSON.stringify(action.event_title ?? "")}, ${action.event_start ?? ""}`);
   return [
-    "Approvals on this call: available. To send, create, move, delete or place a call, use propose_voice_action, which reads it out to him; when he then agrees, confirm_voice_action does it. Nothing else approves anything here.",
-    "He needs no Telegram for an email or a call to a lead: never send him to a card for one. The card that is made as well is only a copy; approving here uses it up.",
-    `For an email he wants written or sent, to anyone he names: draft it (draft_new_email, draft_reply, draft_mom), then propose it in the same turn, so that he hears it. send_email doesn't work on a call. What he wants changed: update_draft, then propose it again. When he only wanted the draft, or decides against sending, leave it unsent and say so. His own addresses, for one to himself: ${ownEmails().join(", ")}.`,
-    voiceCallsOn() ? "For a call to a lead: find_crm_leads, then propose_voice_action. request_lead_call, and what it says about cards and taps, is for Telegram only." : "",
-    "Whether he agrees is yours to judge from what he means; he needs no particular words. A yes with a change in it is a change, and banter is no yes.",
-    mode === "unverified"
-      ? "This call's history can't show whether he heard a readback to its end. When his words don't clearly answer it, or seem to have been said over it, ask him in a few words whether to go ahead, and act on his answer to that. Not when it is clear: don't ask twice."
-      : "",
-    mode === "unverified"
-      ? `Events: ${voiceTestOpen() ? "for now he can approve only a new one with no attendees at all here (not even his own addresses)" : "for now none can be approved here"}. The rest you can propose with propose_calendar_event, and it waits on its card in Telegram; moving and deleting he has to ask for there.`
-      : "",
+    voiceApprovalRules(call),
     offer
       ? `The last action proposed on this call is offer_id ${offer.id} (${offer.kind}): ${offerState(offer)} Its readback, as data: ${JSON.stringify(offer.readback)}`
       : "Nothing has been read out for approval on this call yet, so nothing he says now approves an action, also when he asks for it to be done right away.",

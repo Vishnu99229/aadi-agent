@@ -24,7 +24,7 @@ import { postRecordedNotice } from "./telegram_notice.js";
 import { showTurnProgress } from "./turn_progress.js";
 import { newTurnControl, stoppable } from "./turn_stop.js";
 import { beginTurn, closeTurn, formatTurnFailure, garbledReplyNotice, gmailQuotaNotice, settleChatWork, turnFailureDetail } from "./turns.js";
-import { leftUnapproved, voiceApprovalContext, voiceApprovalTools } from "./voice_approvals.js";
+import { leftUnapproved, voiceApprovalContext, voiceApprovalRules, voiceApprovalTools } from "./voice_approvals.js";
 import { stripForSpeech } from "./voice_reply.js";
 import {
   answerOnCall, callerTurnCount, callerTurnsBefore, callerWords, END_CALL, finishRequest, listenOn, sayMeanwhile, STOP_WORK,
@@ -208,6 +208,7 @@ async function answerRequest(api: Api, row: InboxRow): Promise<void> {
       voiceCall: { ...call },
       voiceAnswer: "phone",
       extraContext: callContext(call, doneEarlier, answerCameAfter),
+      standingRules: standingRules(call),
       ...(call.live ? { onWorking: (text, tools) => sayWhileWorking(call.callUuid, text, tools) } : {}),
       ...(listening ? { hearing } : {}),
       // Last, so that the tools before it are the same as on a request without it.
@@ -431,6 +432,11 @@ const LIVE_CALL = [
 /** Only where the platform lets Aadi hang up. */
 const HANGING_UP =
   "When Vishnu is done with the call, don't keep him talking: end it with end_call, which says your goodbye and hangs up. That he wants a task cancelled, stopped or left for later is about the task: the call goes on. A goodbye approves nothing that was read out to him.";
+
+/** The rules in callContext that stay the same while the call lasts. */
+function standingRules(call: VoiceCallTurn): string[] {
+  return [call.live ? LIVE_CALL : "", voiceApprovalRules(call), call.live && call.hangUp ? HANGING_UP : ""].filter(Boolean);
+}
 
 /** What the call adds to the turn's context, all of it data. */
 function callContext(call: VoiceCallTurn, cutOffNote: string, answerCameAfter: boolean): string {
