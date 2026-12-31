@@ -577,6 +577,8 @@ export interface RunAgentOptions {
   report?: RunReport;
   /** Extra lines for the part of the system prompt that changes each turn. */
   extraContext?: string;
+  /** Passages of extraContext, word for word, that are rules and stay the same while a call lasts (LlmSystemPrompt). */
+  standingRules?: readonly string[];
   /** Set by a caller that wants an answer in so many model calls. A turn or a task has no limit. */
   maxIterations?: number;
   /**
@@ -1089,6 +1091,7 @@ async function runAgentLoop(
   const system = {
     cacheable: instructions,
     dynamic: dynamicContext(history.summary, historyRefs, history.records ?? ""),
+    ...(options.voiceAnswer === "phone" ? { standing: [PHONE_ANSWER_NOTE, ...(options.standingRules ?? [])] } : {}),
   };
 
   const messages: LlmMessage[] = storedToLlmMessages(history.messages, history.earlier, specialist !== undefined, history.ran);
