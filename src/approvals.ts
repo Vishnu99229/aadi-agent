@@ -1291,10 +1291,13 @@ async function performEventInsert(
     const attendees = parseEventAttendees(action.event_attendees).map(
       (email) => ({ email }),
     );
+    // Where meetings with people are made on this card, they get a Meet link as they do without it.
+    const meetLink = config.askBeforeInviting && attendees.length > 0;
     const refused = refusal?.(attendees.map(({ email }) => email));
     if (refused) return { ok: false, reason: "refused", detail: refused };
     const created = await calendar.events.insert({
       calendarId: "primary",
+      ...(meetLink ? { conferenceDataVersion: 1 } : {}),
       requestBody: {
         id: eventIdFor(action),
         summary: action.event_title,
@@ -1302,6 +1305,9 @@ async function performEventInsert(
         start: { dateTime: action.event_start, timeZone: "Asia/Kolkata" },
         end: { dateTime: action.event_end, timeZone: "Asia/Kolkata" },
         attendees: attendees.length ? attendees : undefined,
+        ...(meetLink
+          ? { conferenceData: { createRequest: { requestId: eventIdFor(action), conferenceSolutionKey: { type: "hangoutsMeet" } } } }
+          : {}),
       },
       sendUpdates: attendees.length ? "all" : "none",
     }).catch(async (error: unknown) => {

@@ -34,6 +34,10 @@ All of it is in `src/customer_mode.ts` and, for booking, `askBeforeBooking` in `
   the tap on "Book it" sends the calendar invite and no other email. `AUTO_BOOK=true` in the customer's `.env`
   chooses automatic booking, as the owner's Aadi has it. `.env.example` is the owner's and has it on: never make a
   customer's `.env` from it.
+- **A meeting asked for in the chat leaves a card too**, as an email does. The event, its Meet link and the invite come
+  with the tap on "Create Event". A guest is added to an existing event only when the customer named them or confirmed
+  them as a contact. `SEND_ON_COMMAND_ENABLED=true` chooses sending and booking on their word alone, without a card;
+  then the same check of who was named applies. Moving, changing or deleting an event they have needs no card.
 - **Follow-up sequences** are off until `SEQUENCES_ENABLED=true`, and need what is listed above.
 - **One Google account**, the work one (`google-token-work.json`). A token for a second one is never opened, and no
   tool or instruction speaks of two mailboxes. Tasks and the like keep their work and personal tags.

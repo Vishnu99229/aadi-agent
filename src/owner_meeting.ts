@@ -363,6 +363,18 @@ export async function createOwnerMeeting(
     return `Not created: that time clashes with an existing event. ${offerSlots(now, weekBusy, duration)}`;
   }
 
+  if (config.askBeforeInviting) {
+    const { queueEventApproval } = await import("./approvals.js");
+    const actionId = await queueEventApproval({
+      title,
+      startIso: start.toISOString(),
+      endIso: end.toISOString(),
+      attendees: [mailbox.email],
+      googleAccount: "work",
+    });
+    return `Not created yet: ${title} with ${formatMailboxOption(mailbox)}, ${formatWhen(start.toISOString(), end.toISOString())}, is waiting for ${OWNER_NAME}'s Create Event tap (approval #${actionId}). Nobody has been invited.`;
+  }
+
   const insert: OwnerMeetingInsert = {
     title,
     startIso: start.toISOString(),

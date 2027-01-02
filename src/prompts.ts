@@ -39,6 +39,7 @@ const MODES: Readonly<Record<string, boolean>> = {
   "one-mailbox": ONE_MAILBOX,
   "owner-tools": OWNER_TOOLS_OFFERED,
   "ask-before-booking": config.askBeforeBooking,
+  "ask-before-inviting": config.askBeforeInviting,
 };
 
 /** Whether a block is for this reader: "aadi", "agent", "changes", a mode, or a tool it is offered. */

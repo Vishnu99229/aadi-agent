@@ -8,7 +8,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "create_meeting",
   description:
-    `Create an event with someone on the work calendar, at ${OWNER_NAME}'s own request: finds the person's email in work Gmail, adds a Google Meet link and emails the invite. With no start_time it offers 3 free slots and creates nothing. If several addresses match, it asks which; if none, it asks for the email. It creates the event itself: nothing waits for a tap.`,
+    `Create an event with someone on the work calendar, at ${OWNER_NAME}'s own request: finds the person's email in work Gmail, ${config.askBeforeInviting ? "and posts a card with Create Event / Cancel" : "adds a Google Meet link and emails the invite"}. With no start_time it offers 3 free slots and creates nothing. If several addresses match, it asks which; if none, it asks for the email. ${config.askBeforeInviting ? "The event, its Meet link and the invite come only with his tap on the card." : "It creates the event itself: nothing waits for a tap."}`,
   inputSchema: {
     type: "object",
     properties: {

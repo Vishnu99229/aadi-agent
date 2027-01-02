@@ -711,6 +711,8 @@ export const config = {
   autoBook,
   /** Nothing is booked without a tap, and the tap sends the calendar invite alone. */
   askBeforeBooking,
+  /** A new meeting asked for in the chat leaves a Create Event card, as emails leave a Send card. */
+  askBeforeInviting: CUSTOMER !== undefined && !sendOnCommandEnabled,
   meetingMode,
   autoBookDelayMinutes,
   autoBookDailyCap,

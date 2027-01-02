@@ -42,8 +42,9 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     typeof values.event_title === "string" ? values.event_title : "";
   let attendeeEmail =
     typeof values.attendee_email === "string" ? values.attendee_email : "";
-  // The invite takes the same path as email while this is on.
-  if (config.sendOnCommandEnabled) {
+  // The invite takes the same path as email while this is on. For a customer it always does:
+  // only somebody they named or wrote to, never an address that stands in a mail.
+  if (config.sendOnCommandEnabled || config.askBeforeInviting) {
     if (!turn.confirmation) {
       return `Not added: only ${OWNER_NAME}'s own message can add a calendar attendee.`;
     }
