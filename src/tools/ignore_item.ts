@@ -11,6 +11,7 @@ import { chooseFromPendingIgnore, savePendingIgnoreQuestion } from "../ignore_pe
 import type { ToolTurn } from "./index.js";
 import { toolOutcome } from "../receipt.js";
 import { OWNER_NAME } from "../profile.js";
+import { OWNER_TOOLS_OFFERED } from "../customer_mode.js";
 
 const ENTITY_TYPES = [
   "bill",
@@ -28,7 +29,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "ignore_item",
   description:
-    `Stop tracking a bill source, task, reminder, email alert, account follow-up, calendar notification or build alert until ${OWNER_NAME} asks to resume. It stays on record: nothing is paid, completed, deleted or removed. Name the target one way: query (its name), candidate_numbers (answering your open which-one question), or presented_items (items a list tool just showed him). If several things could match, ask which.`,
+    `Stop tracking a bill source, task, reminder, email alert, account follow-up, calendar notification${OWNER_TOOLS_OFFERED ? " or build alert" : ""} until ${OWNER_NAME} asks to resume. It stays on record: nothing is paid, completed, deleted or removed. Name the target one way: query (its name), candidate_numbers (answering your open which-one question), or presented_items (items a list tool just showed him). If several things could match, ask which.`,
   inputSchema: {
     type: "object",
     properties: {
@@ -38,7 +39,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       },
       entity_type: {
         type: "string",
-        enum: [...ENTITY_TYPES],
+        enum: ENTITY_TYPES.filter((type) => type !== "build" || OWNER_TOOLS_OFFERED),
         description: "The kind of thing he means, when the conversation shows it. Omit when unclear.",
       },
       expires_at: {

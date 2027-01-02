@@ -57,6 +57,7 @@ import { knownRecipients } from "./known_recipients.js";
 import { loadFollowupSelfAddresses } from "./mail_helpers.js";
 import { isSelfEmail } from "./mom_logic.js";
 import { OWNER_NAME } from "./profile.js";
+import { ONE_MAILBOX } from "./customer_mode.js";
 
 const SENT_SEARCH_RESULTS = 25;
 const SENT_SEARCH_TIMEOUT_MS = 5_000;
@@ -266,7 +267,7 @@ async function sentPeople(tokens: readonly string[]): Promise<Map<string, KnownP
   const found = new Map<string, KnownPerson>();
   if (tokens.length === 0) return found;
   const wanted = tokens.map((token) => `(to:${token} OR cc:${token})`).join(" ");
-  for (const accountId of ["work", "personal"] as GoogleAccountId[]) {
+  for (const accountId of (ONE_MAILBOX ? ["work"] : ["work", "personal"]) as GoogleAccountId[]) {
     try {
       await withTimeout((async () => {
         const gmail: gmail_v1.Gmail = gmailClient(await getGoogleAccount(accountId));

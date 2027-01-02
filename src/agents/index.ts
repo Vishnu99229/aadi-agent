@@ -7,6 +7,7 @@ import { emailAgent } from "./specialists/email.js";
 import { knowledgeAgent } from "./specialists/knowledge.js";
 import { operationsAgent } from "./specialists/operations.js";
 import { salesAgent } from "./specialists/sales.js";
+import { OWNER_TOOLS_OFFERED } from "../customer_mode.js";
 
 /**
  * The agents that run in this process. Adding one is a new definition file and
@@ -18,7 +19,7 @@ export const SPECIALISTS: readonly SpecialistDefinition[] = [
   salesAgent,
   knowledgeAgent,
   operationsAgent,
-  buildAgent,
+  ...(OWNER_TOOLS_OFFERED ? [buildAgent] : []),
 ];
 
 /** Registers one specialist that runs in this process. */

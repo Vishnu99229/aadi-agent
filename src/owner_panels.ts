@@ -3,6 +3,7 @@ import type { CardButton } from "./agents/helpers.js";
 import { splitForTelegram } from "./telegram_io.js";
 import { sendPresented, type Presentation } from "./receipt_delivery.js";
 import { assertTestSeam } from "./test_seam.js";
+import { OWNER_TOOLS_OFFERED } from "./customer_mode.js";
 
 /**
  * Aadi's own panels, reports and settings, reached by what the owner asks for in his own
@@ -11,7 +12,7 @@ import { assertTestSeam } from "./test_seam.js";
  * so the tools need no import of bot.ts. Each one posts into the owner chat of the turn
  * being answered (owner_chat.ts) and only there.
  */
-export const PANELS = [
+const ALL_PANELS = [
   "menu",
   "settings",
   "model_settings",
@@ -37,7 +38,14 @@ export const PANELS = [
   "greeting",
 ] as const;
 
-export type PanelName = (typeof PANELS)[number];
+export type PanelName = (typeof ALL_PANELS)[number];
+
+/** Models, builds and what the providers cost. */
+const OWNER_PANELS: ReadonlySet<PanelName> = new Set<PanelName>([
+  "model_settings", "recent_builds", "agent_report_day", "agent_report_week", "agent_recommendations", "cost",
+]);
+
+export const PANELS: readonly PanelName[] = ALL_PANELS.filter((panel) => OWNER_TOOLS_OFFERED || !OWNER_PANELS.has(panel));
 
 export interface OwnerSurface {
   panels: Record<PanelName, (ctx: Context) => Promise<void>>;

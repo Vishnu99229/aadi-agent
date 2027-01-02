@@ -3,6 +3,7 @@ import { formatIst, istDate } from "../helpers.js";
 import type { CapabilityContext, SpecialistDefinition } from "../specialist.js";
 import { InputRequiredSignal } from "../types.js";
 import { OWNER_NAME } from "../../profile.js";
+import { byMailboxes } from "../../customer_mode.js";
 
 interface ListedEvent {
   tag: string;
@@ -54,7 +55,7 @@ export const calendarAgent: SpecialistDefinition = {
   id: "calendar",
   name: "Calendar Agent",
   description:
-    "Reads the work and personal calendars, checks availability and conflicts, and creates, moves and deletes events and meetings.",
+    `Reads the ${byMailboxes("work and personal calendars", "calendar")}, checks availability and conflicts, and creates, moves and deletes events and meetings.`,
   version: "1.0.0",
   promptFile: "calendar.md",
   area: "calendar",
@@ -80,7 +81,7 @@ export const calendarAgent: SpecialistDefinition = {
   capabilities: [
     {
       name: "next_meeting",
-      description: "The next meeting on either calendar, from now.",
+      description: `The next meeting on ${byMailboxes("either", "the")} calendar, from now.`,
       kind: "workflow",
       effect: "read",
       retry: "safe",
@@ -110,7 +111,7 @@ export const calendarAgent: SpecialistDefinition = {
     },
     {
       name: "check_conflicts",
-      description: "Whether a time slot is free on both calendars, and what is in the way if it isn't.",
+      description: `Whether a time slot is free on ${byMailboxes("both calendars", "the calendar")}, and what is in the way if it isn't.`,
       kind: "workflow",
       effect: "read",
       retry: "safe",

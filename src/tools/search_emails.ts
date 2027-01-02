@@ -19,6 +19,7 @@ import { redactEmailCodes } from "../otp_redaction.js";
 import { emailTime, indiaTime } from "../email_time.js";
 import { checkStopped } from "../turn_stop.js";
 import { OWNER_NAME } from "../profile.js";
+import { byMailboxes } from "../customer_mode.js";
 
 /** How many emails a search returns from each mailbox when the call doesn't say. An agent's task goes
  *  through more of his mail than a question in the chat, and each page costs it another step. */
@@ -29,7 +30,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "search_emails",
   description:
-    `Search personal and work Gmail. Returns metadata and snippets, not full bodies. One-time and sign-in codes come back as [redacted]. Who an email is from goes in sender. What it says or is about, its dates, labels and recipients go in query, in Gmail query syntax, e.g. "is:unread newer_than:1d": a name there matches every email that mentions it, whoever sent it. A person in sender, or a name in from: or to: (to:rahul, to:"rahul sharma"), is resolved to that one person's address, and if several people share it ${OWNER_NAME} is asked which one. The result starts with what was really searched, and names any argument that had no effect. If a name was narrowed to a contact he did not mean, search again with it as an organization. When more emails match than were returned, more_matching names the mailboxes and next_page continues exactly this search from where it stopped. An empty result says only that nothing matched that search.`,
+    `Search ${byMailboxes("personal and work", "his")} Gmail. Returns metadata and snippets, not full bodies. One-time and sign-in codes come back as [redacted]. Who an email is from goes in sender. What it says or is about, its dates, labels and recipients go in query, in Gmail query syntax, e.g. "is:unread newer_than:1d": a name there matches every email that mentions it, whoever sent it. A person in sender, or a name in from: or to: (to:rahul, to:"rahul sharma"), is resolved to that one person's address, and if several people share it ${OWNER_NAME} is asked which one. The result starts with what was really searched, and names any argument that had no effect. If a name was narrowed to a contact he did not mean, search again with it as an organization. When more emails match than were returned, more_matching names the mailboxes and next_page continues exactly this search from where it stopped. An empty result says only that nothing matched that search.`,
   inputSchema: {
     type: "object",
     properties: {
@@ -61,7 +62,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       next_page: {
         type: "string",
         description:
-          "Go on with an earlier search: the next_page its result gave, copied exactly. It keeps that search's query, sender, names and number of emails, so leave those out. account can limit it to one mailbox.",
+          `Go on with an earlier search: the next_page its result gave, copied exactly. It keeps that search's query, sender, names and number of emails, so leave those out.${byMailboxes(" account can limit it to one mailbox.", "")}`,
       },
       account: {
         type: "string",

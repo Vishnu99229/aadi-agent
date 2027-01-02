@@ -198,6 +198,7 @@ import {
   type TurnGate,
 } from "./turns.js";
 import { OWNER_NAME } from "./profile.js";
+import { OWNER_TOOLS_OFFERED } from "./customer_mode.js";
 
 const TYPING_REFRESH_MS = 4_000;
 
@@ -555,9 +556,9 @@ function replyKeyboard(): Keyboard {
 }
 
 function menuKeyboard(): InlineKeyboard {
-  return new InlineKeyboard()
-    .text("Agent models", "menu:model")
-    .row()
+  const keyboard = new InlineKeyboard();
+  if (OWNER_TOOLS_OFFERED) keyboard.text("Agent models", "menu:model").row();
+  return keyboard
     .text("Morning brief", "menu:brief")
     .row()
     .text("Sequences", "menu:sequences")
@@ -576,6 +577,7 @@ function menuKeyboard(): InlineKeyboard {
 }
 
 function menuCaption(): string {
+  if (!OWNER_TOOLS_OFFERED) return "Aadi";
   // Aadi talks to the owner on the model set for Aadi in Settings → Models.
   const now = resolveAgentModel("aadi").models[0];
   return `Aadi — talks on ${modelLabel(now)}.`;
@@ -657,9 +659,9 @@ async function replyFromAgent(
 }
 
 function settingsKeyboard(): InlineKeyboard {
-  return new InlineKeyboard()
-    .text("Models", "settings:models")
-    .row()
+  const keyboard = new InlineKeyboard();
+  if (OWNER_TOOLS_OFFERED) keyboard.text("Models", "settings:models").row();
+  return keyboard
     .text("Ignored items", "settings:ignored")
     .row()
     .text(`Voice replies: ${voiceRepliesEnabled() ? "on" : "off"}`, "settings:voice")
@@ -693,9 +695,9 @@ function unifiedJobsText(): string {
     "Big jobs",
     jobsListText(),
     "",
-    "Code builds",
-    isBuildConfigured(config.cursorApiKey, config.githubToken) ? formatRecentBuilds() : "Build isn't set up.",
-    "",
+    ...(OWNER_TOOLS_OFFERED
+      ? ["Code builds", isBuildConfigured(config.cursorApiKey, config.githubToken) ? formatRecentBuilds() : "Build isn't set up.", ""]
+      : []),
     "Agent workflows",
     agentLines,
   ].join("\n");
@@ -781,6 +783,13 @@ registerOwnerSurface({
     });
   },
 });
+
+if (!OWNER_TOOLS_OFFERED) {
+  // Before the handlers below. No card here has these buttons, but a tap is only data.
+  bot.callbackQuery(/^(?:mset|md|am|rec|build|leadcall):|^settings:(?:agents|models?)$|^menu:model$/, async (ctx) => {
+    await ctx.answerCallbackQuery("That isn't available.").catch(() => undefined);
+  });
+}
 
 /** Only his tap clears the conversation history. */
 bot.callbackQuery(/^history:(clear|keep)$/, async (ctx) => {

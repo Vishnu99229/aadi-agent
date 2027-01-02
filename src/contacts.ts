@@ -37,6 +37,7 @@ import { gmailClient } from "./google/mail.js";
 import { companyFromEmail, parseAddressList } from "./mail_helpers.js";
 import { isSelfEmail } from "./mom_logic.js";
 import { assertTestSeam } from "./test_seam.js";
+import { ONE_MAILBOX } from "./customer_mode.js";
 
 /**
  * Who the owner means by a name. One service for the Email, Calendar and Sales
@@ -60,7 +61,7 @@ const CALENDAR_AHEAD_DAYS = 90;
 const MEMORY_RESULTS = 8;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const ADDRESS_TEXT = "[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}";
-const ACCOUNT_IDS: readonly GoogleAccountId[] = ["work", "personal"];
+const ACCOUNT_IDS: readonly GoogleAccountId[] = ONE_MAILBOX ? ["work"] : ["work", "personal"];
 
 let fakeCalendar: ((account: LoadedGoogleAccount) => calendar_v3.Calendar) | undefined;
 const lookedUp = new Map<string, { at: number; sightings: Sighting[] }>();

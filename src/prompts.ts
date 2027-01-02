@@ -1,6 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { tools as customTools } from "./tools/index.js";
 import { fillPrompt } from "./profile.js";
+import { config } from "./config.js";
+import { ONE_MAILBOX, OWNER_TOOLS_OFFERED } from "./customer_mode.js";
 
 /**
  * What a model is told before anything about the turn, put together from prompts/. Each rule
@@ -32,13 +34,21 @@ export interface PromptReader {
 const OPEN = "<!-- if ";
 const CLOSE = "<!-- end -->";
 
-/** Whether a block is for this reader: "aadi", "agent", "changes", or a tool it is offered. */
+/** What a block can depend on besides its reader. Fixed for the process. */
+const MODES: Readonly<Record<string, boolean>> = {
+  "one-mailbox": ONE_MAILBOX,
+  "owner-tools": OWNER_TOOLS_OFFERED,
+  "ask-before-booking": config.askBeforeBooking,
+};
+
+/** Whether a block is for this reader: "aadi", "agent", "changes", a mode, or a tool it is offered. */
 function applies(condition: string, reader: PromptReader, file: string): boolean {
   return condition.split(" and ").every((part) => {
     const negated = part.startsWith("not ");
     const name = negated ? part.slice(4) : part;
     if (name === "aadi" || name === "agent") return ((name === "agent") === (reader.agent !== undefined)) !== negated;
     if (name === "changes") return reader.changes !== negated;
+    if (Object.hasOwn(MODES, name)) return MODES[name] !== negated;
     if (!customTools[name]) throw new Error(`prompts/${file}: no tool or reader is called "${name}".`);
     return reader.tools.includes(name) !== negated;
   });
@@ -67,7 +77,7 @@ function filesFor({ agent, changes }: PromptReader): string[] {
   const reading = (area: Area): string => `areas/${area}.read.md`;
   const changing = (area: Area): string => `areas/${area}.change.md`;
   if (!agent) {
-    return ["system.md", "core.md", ...AREAS.flatMap((area) => [reading(area), changing(area)])];
+    return ["system.md", "core.md", ...AREAS.filter((area) => area !== "build" || OWNER_TOOLS_OFFERED).flatMap((area) => [reading(area), changing(area)])];
   }
   return [
     "agents/_role.md",

@@ -285,13 +285,15 @@ const meetingHoldsOnPropose = parseBool(
   process.env.MEETING_HOLDS_ON_PROPOSE,
   false,
 );
-const autoBook = parseBool(process.env.AUTO_BOOK, true);
+// A customer's Aadi books and writes to people by itself only once AUTO_BOOK=true was chosen for them.
+const autoBook = parseBool(process.env.AUTO_BOOK, CUSTOMER === undefined);
 const meetingModeRaw = (process.env.MEETING_MODE?.trim().toLowerCase() || "auto");
 if (meetingModeRaw !== "auto" && meetingModeRaw !== "assist") {
   console.error("MEETING_MODE must be auto or assist.");
   process.exit(1);
 }
-const meetingMode = meetingModeRaw as "auto" | "assist";
+const askBeforeBooking = CUSTOMER !== undefined && !autoBook;
+const meetingMode = askBeforeBooking ? "assist" : meetingModeRaw as "auto" | "assist";
 const autoSendDailyCap = parsePositiveNumber(
   process.env.AUTO_SEND_DAILY_CAP,
   15,
@@ -707,6 +709,8 @@ export const config = {
   meetingHorizonDays,
   meetingHoldsOnPropose,
   autoBook,
+  /** Nothing is booked without a tap, and the tap sends the calendar invite alone. */
+  askBeforeBooking,
   meetingMode,
   autoBookDelayMinutes,
   autoBookDailyCap,

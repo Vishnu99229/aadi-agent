@@ -2,12 +2,13 @@ import type { LlmTool } from "../llm.js";
 import { deleteOwnerCalendarEvent } from "../owner_calendar.js";
 import type { ToolTurn } from "./index.js";
 import { OWNER_NAME } from "../profile.js";
+import { byMailboxes } from "../customer_mode.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "delete_calendar_event",
   description:
-    `Delete a calendar event, at ${OWNER_NAME}'s own request. Searches work and personal calendars by title (and date). One match: deletes it. Several: lists them and asks which. None: says so. It was deleted only when it returns Deleted event.`,
+    `Delete a calendar event, at ${OWNER_NAME}'s own request. Searches ${byMailboxes("work and personal calendars", "his calendar")} by title (and date). One match: deletes it. Several: lists them and asks which. None: says so. It was deleted only when it returns Deleted event.`,
   inputSchema: {
     type: "object",
     properties: {

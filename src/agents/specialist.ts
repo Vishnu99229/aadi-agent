@@ -49,6 +49,7 @@ import {
   type TaskState,
 } from "./types.js";
 import { OWNER_NAME } from "../profile.js";
+import { byMailboxes } from "../customer_mode.js";
 
 /** What a capability hands back when it finishes. */
 export interface CapabilityReturn {
@@ -628,7 +629,7 @@ function reportResultTool(into: ReportDraft): MetaTool {
                   description:
                     "What it rests on. read: you opened the source in this task. preview: you only saw it in a list or search result. record: Aadi's saved records or current state. earlier_step: another agent's result in this job. earlier_chat: only something said earlier in the chat. inferred: your own conclusion.",
                 },
-                ref: { type: "string", description: "The source, like email:work:<id>, email:personal:<id>, account:<name> or document:<id>. For an email the one the words are in, not another of its thread, with the mailbox it is in." },
+                ref: { type: "string", description: `The source, like email:work:<id>, ${byMailboxes("email:personal:<id>, ", "")}account:<name> or document:<id>. For an email the one the words are in, not another of its thread, with the mailbox it is in.` },
                 date: { type: "string", description: "The source's date." },
                 said_by: { type: "string", description: "Who said or wrote it." },
                 due: { type: "string", description: "When it is due or happens, when that is known." },

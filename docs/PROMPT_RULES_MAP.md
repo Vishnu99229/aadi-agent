@@ -27,6 +27,9 @@ is `aadi`, `agent`, `changes` (this reader may change things) or the name of a t
 is neither a condition nor a tool stops the run with an error, so a renamed tool cannot leave its
 rule behind unnoticed.
 
+A condition can also be a mode of the whole process (`MODES` in `src/prompts.ts`): `one-mailbox`, `owner-tools` and
+`ask-before-booking` are how a customer's Aadi differs (docs/CUSTOMER_PROFILE.md).
+
 The text depends on the reader, the release and its settings, never on the message, so it is the
 same from turn to turn and providers can reuse it.
 
