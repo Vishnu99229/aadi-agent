@@ -3,12 +3,13 @@ import { messageHeader } from "./gmail_attachments.js";
 import { getGoogleAccount, type GoogleAccountId } from "./google/auth.js";
 import { gmailClient } from "./google/mail.js";
 import { parseAddressList } from "./mail_helpers.js";
+import { ONE_MAILBOX } from "./customer_mode.js";
 
 /** One Gmail lookup per account; past this it counts as "couldn't check": new. */
 const CHECK_TIMEOUT_MS = 5_000;
 /** Enough Sent hits to find the exact address among Gmail's looser matches. */
 const MAX_HITS = 5;
-const ACCOUNTS: readonly GoogleAccountId[] = ["work", "personal"];
+const ACCOUNTS: readonly GoogleAccountId[] = ONE_MAILBOX ? ["work"] : ["work", "personal"];
 
 export function normalizeAddress(email: string): string {
   return email.trim().toLowerCase();

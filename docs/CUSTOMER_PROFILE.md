@@ -26,6 +26,22 @@ There is no default. Aadi does not start when:
 - **Follow-up sequences** stay off without a company domain, a legal name and a postal address: they need the
   first to tell colleagues from prospects and the other two for the footer.
 
+## What is different in a customer's Aadi
+
+All of it is in `src/customer_mode.ts` and, for booking, `askBeforeBooking` in `src/config.ts`.
+
+- **Nothing is booked or offered by itself.** Meeting requests come as a card. When a time is settled, Aadi asks, and
+  the tap on "Book it" sends the calendar invite and no other email. `AUTO_BOOK=true` in the customer's `.env`
+  chooses automatic booking, as the owner's Aadi has it. `.env.example` is the owner's and has it on: never make a
+  customer's `.env` from it.
+- **Follow-up sequences** are off until `SEQUENCES_ENABLED=true`, and need what is listed above.
+- **One Google account**, the work one (`google-token-work.json`). A token for a second one is never opened, and no
+  tool or instruction speaks of two mailboxes. Tasks and the like keep their work and personal tags.
+- **Not there:** the Build Agent and its tools, model settings, model recommendations, agent and cost reports, and
+  the providers' state in the health report. A tap on such a button is refused.
+- **Jobs run up to five minutes after their time**, by an amount fixed per customer and job, so that many customers
+  on one server don't all ask Google and the models at once. Jobs that run each minute stay within their minute.
+
 ## Fields
 
 Required: `name`, `fullName`, `pronouns` (`he`, `she`, `they`), `timeZone` (only `Asia/Kolkata` so far),

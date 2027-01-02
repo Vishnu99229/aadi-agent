@@ -4,6 +4,7 @@ import { toolOutcome } from "../receipt.js";
 import { ownerChat } from "../owner_chat.js";
 import { ownerSurface, PANELS, type PanelName } from "../owner_panels.js";
 import { OWNER_NAME } from "../profile.js";
+import { OWNER_TOOLS_OFFERED } from "../customer_mode.js";
 
 /**
  * The tools that replaced the Telegram slash commands. Which one he wants, and with
@@ -24,7 +25,7 @@ export const showPanel = {
     type: "function",
     name: "show_panel",
     description:
-      "Post one of Aadi's own panels or reports, with its buttons, when he asks to see one. Panels whose name says less than they hold: model_settings (which model each agent uses), outbox (scheduled emails and follow-up sequences), jobs (big jobs, builds and agent workflows), agent_recommendations (model suggestions he can accept), accounts (sales pipeline), greeting (what Aadi can do). After it, reply in one short line at most; the panel is already in the chat.",
+      `Post one of Aadi's own panels or reports, with its buttons, when he asks to see one. Panels whose name says less than they hold: ${OWNER_TOOLS_OFFERED ? "model_settings (which model each agent uses), " : ""}outbox (scheduled emails and follow-up sequences), jobs (big jobs${OWNER_TOOLS_OFFERED ? ", builds" : ""} and agent workflows), ${OWNER_TOOLS_OFFERED ? "agent_recommendations (model suggestions he can accept), " : ""}accounts (sales pipeline), greeting (what Aadi can do). After it, reply in one short line at most; the panel is already in the chat.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -53,7 +54,7 @@ export const changeSetting = {
     type: "function",
     name: "change_setting",
     description:
-      "Turn one of Aadi's chat settings on or off: voice_replies (spoken answers after his voice notes) or quick_keyboard (the Menu / Brief / Sequences / Tasks keyboard). Agent models are chosen with buttons: show_panel model_settings.",
+      `Turn one of Aadi's chat settings on or off: voice_replies (spoken answers after his voice notes) or quick_keyboard (the Menu / Brief / Sequences / Tasks keyboard).${OWNER_TOOLS_OFFERED ? " Agent models are chosen with buttons: show_panel model_settings." : ""}`,
     inputSchema: {
       type: "object",
       properties: {

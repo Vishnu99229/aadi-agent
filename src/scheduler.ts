@@ -22,6 +22,7 @@ import { formatVersionLine, readDeployVersion, readLocalGitHash } from "./versio
 import { formatTurnsHealthLine } from "./turns.js";
 import { formatCreditHealthLine } from "./llm_fallback.js";
 import { formatLocalModelHealthLine } from "./local_model.js";
+import { jobOffsetMs, OWNER_TOOLS_OFFERED } from "./customer_mode.js";
 
 export const GOOGLE_API_TIMEOUT_MS = 30_000;
 const JOB_TIMEOUT_MS = 5 * 60 * 1000;
@@ -455,7 +456,7 @@ export function everyMs(
     }
   };
 
-  arm(options.runImmediately ? 0 : intervalMs);
+  arm((options.runImmediately ? 0 : intervalMs) + jobOffsetMs(name, intervalMs));
 
   return {
     name,
@@ -512,7 +513,10 @@ export function everyClock(
   let timer: NodeJS.Timeout | undefined;
   const timeoutMs = options.jobTimeoutMs ?? JOB_TIMEOUT_MS;
   const kind = options.kind ?? (options.weekdays ? "weekly" : "daily");
-  const nowFn = options.now ?? (() => new Date());
+  const clock = options.now ?? (() => new Date());
+  // The job lives this much behind the clock, so its time, its catch-up and "already ran" agree.
+  const offsetMs = jobOffsetMs(name);
+  const nowFn = offsetMs === 0 ? clock : () => new Date(clock().getTime() - offsetMs);
   const enabled = options.enabled ?? (() => true);
 
   const clearTimer = () => {
@@ -546,7 +550,7 @@ export function everyClock(
       return;
     }
     if (options.preferDeepSeekOffPeak && config.deepseekApiKey) {
-      const deferMs = msUntilDeepSeekOffPeak(now);
+      const deferMs = msUntilDeepSeekOffPeak(new Date(now.getTime() + offsetMs));
       if (deferMs > 0 && deferMs <= CATCH_UP_MS) {
         recordJobRun(name, "deferred");
         console.log(`Job ${name}: skip=peak`);
@@ -679,9 +683,9 @@ export function formatHealthReport(now = new Date(), versionDir = appRoot(), run
     "Aadi health",
     formatVersionLine(readDeployVersion(versionDir), readLocalGitHash(versionDir)),
     formatTurnsHealthLine(now),
-    formatCreditHealthLine(now.getTime()),
-    formatLocalModelHealthLine(now),
-    ...formatAgentHealthLines(),
+    ...(OWNER_TOOLS_OFFERED
+      ? [formatCreditHealthLine(now.getTime()), formatLocalModelHealthLine(now), ...formatAgentHealthLines()]
+      : []),
   ];
   const beatPath = heartbeatPath(runtimeDir);
   if (existsSync(beatPath)) {
@@ -701,6 +705,7 @@ export function formatHealthReport(now = new Date(), versionDir = appRoot(), run
     lines.push(`heartbeat: never (${HEARTBEAT_FILE} missing)`);
   }
   for (const name of HEALTH_JOBS) {
+    if (name === "build-poll" && !OWNER_TOOLS_OFFERED) continue;
     if (name === "morning-brief" && !isMorningBriefEnabled()) {
       lines.push(`${name}: off`);
       continue;

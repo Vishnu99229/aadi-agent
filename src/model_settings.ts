@@ -1,5 +1,6 @@
 import { db, deleteSetting, getSetting, setSetting } from "./db.js";
 import { assertTestSeam } from "./test_seam.js";
+import { OWNER_TOOLS_OFFERED } from "./customer_mode.js";
 
 /**
  * Which model does what: the one source of truth. Every model Aadi calls comes
@@ -174,7 +175,9 @@ export function roleLabel(role: string): string {
 
 /** The fixed reply when a role has no model. Never replaced by another model. */
 export function noModelMessage(role: string): string {
-  return `No model set for ${roleLabel(role)}. Open Settings → Models.`;
+  return OWNER_TOOLS_OFFERED
+    ? `No model set for ${roleLabel(role)}. Open Settings → Models.`
+    : `Aadi isn't fully set up yet: nothing is chosen for ${roleLabel(role)}.`;
 }
 
 export class NoModelError extends Error {

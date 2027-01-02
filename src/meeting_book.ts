@@ -21,6 +21,7 @@ import {
   getMeetingDraftIntent,
   getMeetingPendingBooking,
   getMeetingProposal,
+  getPendingBookingForProposal,
   getLatestMeetingProposalByThread,
   getMeetingThread,
   getOpenMeetingProposalByThread,
@@ -1142,7 +1143,7 @@ async function notifyBooked(
   const company = companyFromEmail(proposal.recipient_email);
   await sendOwner(
     api,
-    `📅 Booked: ${proposal.recipient_name} (${company}), ${when}. Invite + confirmation go out at ${sendTime}.`,
+    `📅 Booked: ${proposal.recipient_name} (${company}), ${when}. ${config.askBeforeBooking ? "The invite goes" : "Invite + confirmation go"} out at ${sendTime}.`,
     bookedKeyboard(bookingId, proposal.thread_id),
   );
 }
@@ -1168,7 +1169,8 @@ export async function bookSelectedSlot(input: {
     eventId,
     slotIndex: input.slotIndex,
     sendAt: sendAt.toISOString(),
-    skipConfirm: input.skipConfirm,
+    // Without automatic booking the gate refuses the confirmation email, after the invite went out.
+    skipConfirm: input.skipConfirm || config.askBeforeBooking,
   });
   setMeetingProposalStatus(input.proposal.id, "booked");
   const thread = getMeetingThread(input.proposal.thread_id);
@@ -1273,6 +1275,8 @@ async function processReplyOnProposal(input: {
     const stillFree = slot ? await slotIsFree(slot) : false;
     const decision = evaluateAutoBookChecks({
       ...gateFromProposal(input.proposal, input.fromEmail, toCc, input.now),
+      // Nothing is booked on this: it decides which question is asked below.
+      ...(config.askBeforeBooking ? { autoBook: true } : {}),
       slotIndex: mapping.slot_index,
       verdict: mapping.verdict,
       confidence: mapping.confidence,
@@ -1289,6 +1293,10 @@ async function processReplyOnProposal(input: {
         `${input.proposal.recipient_name} replied to your proposed slots, but I'm not sure which one they picked.`,
         askKeyboard(input.proposal.id, slots.length),
       );
+      return;
+    }
+    if (config.askBeforeBooking) {
+      await askToBook(input.api, input.proposal, slots[decision.slotIndex]!, decision.slotIndex, `${input.proposal.recipient_name} picked`);
       return;
     }
     await bookSelectedSlot({
@@ -1492,6 +1500,24 @@ async function clashTitleFor(slot: TimeSlot): Promise<string> {
   }
 }
 
+/** A time is settled, in either side's email. The person's tap books it. */
+async function askToBook(
+  api: Api,
+  proposal: MeetingProposalRecord,
+  slot: TimeSlot,
+  slotIndex: number,
+  settled = `You told ${proposal.recipient_name} you'd take`,
+): Promise<void> {
+  await sendOwner(
+    api,
+    `${settled} ${formatOfferSlot(slot, proposal.sender_timezone)}. Shall I book it and send the invite?`,
+    new InlineKeyboard()
+      // With the time it shows: the proposal's slots can change after this card.
+      .text("Book it", `meet:book:${proposal.id}:${slotIndex}:${slot.start.getTime()}`)
+      .text("Ignore", `meet:pignore:${proposal.id}`),
+  );
+}
+
 async function processOwnerSentReply(input: {
   api: Api;
   proposal: MeetingProposalRecord;
@@ -1507,6 +1533,10 @@ async function processOwnerSentReply(input: {
   if (mapping.reply_kind === "pick_one" && mapping.slot_index !== null) {
     const slot = slots[mapping.slot_index];
     if (slot && (await slotIsFree(slot))) {
+      if (config.askBeforeBooking) {
+        await askToBook(input.api, input.proposal, slot, mapping.slot_index);
+        return;
+      }
       await bookSelectedSlot({
         proposal: input.proposal,
         slotIndex: mapping.slot_index,
@@ -1529,6 +1559,10 @@ async function processOwnerSentReply(input: {
     ) {
       setMeetingProposalSlots(input.proposal.id, toSlotJson([custom]));
       const updated = getMeetingProposal(input.proposal.id) ?? input.proposal;
+      if (config.askBeforeBooking) {
+        await askToBook(input.api, updated, custom, 0);
+        return;
+      }
       await bookSelectedSlot({
         proposal: updated,
         slotIndex: 0,
@@ -2250,18 +2284,38 @@ export async function handleMeetingBookCallback(
     await ctx.answerCallbackQuery("Draft ready.");
     return true;
   }
-  const book = /^meet:book:(\d+):(\d+)$/.exec(data);
+  const book = /^meet:book:(\d+):(\d+)(?::(\d+))?$/.exec(data);
   if (book) {
     const proposal = getMeetingProposal(Number(book[1]));
     if (!proposal) {
       await ctx.answerCallbackQuery("Proposal gone.");
       return true;
     }
-    await bookSelectedSlot({
-      proposal,
-      slotIndex: Number(book[2]),
-      api: ctx.api,
-    });
+    if (config.askBeforeBooking) {
+      // Taps are how a customer books. Taken before the first await, so a second tap books nothing.
+      if (getMeetingProposal(proposal.id)?.status === "booked") {
+        await ctx.answerCallbackQuery("Already booked.");
+        return true;
+      }
+      if (book[3] && parseSlots(proposal.slots)[Number(book[2])]?.start.getTime() !== Number(book[3])) {
+        await ctx.answerCallbackQuery("The time has changed since. Nothing was booked.");
+        return true;
+      }
+      setMeetingProposalStatus(proposal.id, "booked");
+    }
+    let booked: number | undefined;
+    try {
+      booked = await bookSelectedSlot({
+        proposal,
+        slotIndex: Number(book[2]),
+        api: ctx.api,
+      });
+    } finally {
+      // A booking on record stands, even when telling the person about it failed.
+      if (config.askBeforeBooking && booked === undefined && !getPendingBookingForProposal(proposal.id)) {
+        setMeetingProposalStatus(proposal.id, "open");
+      }
+    }
     await ctx.answerCallbackQuery("Booking.");
     return true;
   }

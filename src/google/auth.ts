@@ -8,6 +8,7 @@ import { noteIncompleteRead } from "../receipt.js";
 import { assertTestSeam } from "../test_seam.js";
 import { currentTurnControl, noteMailRefused, type GmailQuota } from "../turn_stop.js";
 import { COMPANY } from "../profile.js";
+import { ONE_MAILBOX } from "../customer_mode.js";
 
 export const GOOGLE_API_TIMEOUT_MS = 30_000;
 google.options({ timeout: GOOGLE_API_TIMEOUT_MS });
@@ -43,7 +44,7 @@ export interface GoogleAccountConfig {
   tokenFile: string;
 }
 
-export const GOOGLE_ACCOUNT_CONFIGS: GoogleAccountConfig[] = [
+const ACCOUNT_CONFIGS: GoogleAccountConfig[] = [
   {
     id: "personal",
     tag: "personal",
@@ -59,6 +60,21 @@ export const GOOGLE_ACCOUNT_CONFIGS: GoogleAccountConfig[] = [
     tokenFile: "google-token-work.json",
   },
 ];
+
+/** With one mailbox a token file for another is never opened. */
+export const GOOGLE_ACCOUNT_CONFIGS: GoogleAccountConfig[] =
+  ACCOUNT_CONFIGS.filter((account) => account.id === "work" || !ONE_MAILBOX);
+
+function notConnected(accountId: GoogleAccountId): Error {
+  if (ONE_MAILBOX) {
+    return new Error(accountId === "work" ? "Google isn't connected." : "There is only one mailbox and calendar here: work.");
+  }
+  return new Error(
+    accountId === "work"
+      ? "Google work account is not connected. Run npm run google:auth:work."
+      : "Google authorization is missing. Run npm run google:auth first.",
+  );
+}
 
 export interface LoadedGoogleAccount extends GoogleAccountConfig {
   client: Auth.OAuth2Client;
@@ -335,9 +351,7 @@ async function loadClientFromTokenFile(
     savedTokens = await readJsonFile<Auth.Credentials>(tokenPath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      throw new Error(
-        "Google authorization is missing. Run npm run google:auth first.",
-      );
+      throw notConnected(ONE_MAILBOX ? "work" : "personal");
     }
     throw error;
   }
@@ -383,7 +397,7 @@ export async function logGoogleAccounts(): Promise<void> {
 }
 
 export async function getGoogleClient(): Promise<Auth.OAuth2Client> {
-  return getGoogleClientFor("personal");
+  return getGoogleClientFor(ONE_MAILBOX ? "work" : "personal");
 }
 
 export async function getGoogleClientFor(
@@ -395,14 +409,7 @@ export async function getGoogleClientFor(
   if (account) {
     return account.client;
   }
-  if (accountId === "work") {
-    throw new Error(
-      "Google work account is not connected. Run npm run google:auth:work.",
-    );
-  }
-  throw new Error(
-    "Google authorization is missing. Run npm run google:auth first.",
-  );
+  throw notConnected(accountId);
 }
 
 let testAccountHook:
@@ -435,14 +442,7 @@ export async function getGoogleAccount(
   if (account) {
     return account;
   }
-  if (accountId === "work") {
-    throw new Error(
-      "Google work account is not connected. Run npm run google:auth:work.",
-    );
-  }
-  throw new Error(
-    "Google authorization is missing. Run npm run google:auth first.",
-  );
+  throw notConnected(accountId);
 }
 
 export function parseGoogleAccountFilter(
@@ -472,14 +472,7 @@ export async function accountsForFilter(
   }
   const match = loaded.find((account) => account.id === filter);
   if (!match) {
-    if (filter === "work") {
-      throw new Error(
-        "Google work account is not connected. Run npm run google:auth:work.",
-      );
-    }
-    throw new Error(
-      "Google authorization is missing. Run npm run google:auth first.",
-    );
+    throw notConnected(filter);
   }
   return [match];
 }

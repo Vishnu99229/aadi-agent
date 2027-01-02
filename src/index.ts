@@ -25,6 +25,7 @@ import { runMwfAudit } from "./mwf_audit.js";
 import { appRoot, dataDir, isReleaseFolder, releaseSha } from "./paths.js";
 import { activeJobWork, everyMs, registerMwfAuditJob } from "./scheduler.js";
 import { logStartup } from "./startup_timing.js";
+import { OWNER_TOOLS_OFFERED } from "./customer_mode.js";
 
 // The database opened (and migrated) while the modules above loaded.
 const stopTrace = startTrace(db);
@@ -177,7 +178,7 @@ jobs.push(
 a2aServer = config.a2aServerEnabled
   ? await (await import("./agents/a2a/server.js")).startA2aServer()
   : undefined;
-await applyPendingDeployResult();
+if (OWNER_TOOLS_OFFERED) await applyPendingDeployResult();
 
 await logGoogleAccounts();
 logStartup("google_auth");

@@ -90,6 +90,7 @@ import * as manageBigJob from "./manage_big_job.js";
 import * as proposeMeetingSlots from "./propose_meeting_slots.js";
 import { changeSetting, fileMeetingNotes, runMaintenance, showPanel } from "./owner_surface_tools.js";
 import type { VoiceCallTurn } from "../voice_session.js";
+import { ONE_MAILBOX, OWNER_TOOLS_OFFERED } from "../customer_mode.js";
 
 export interface ToolTurn {
   /** 1 = the model's first step, decided from the owner's message alone. */
@@ -370,11 +371,39 @@ function withRetryOfOption(name: string, tool: RegisteredTool): RegisteredTool {
   };
 }
 
+/** With one mailbox there is none to choose: the parameters that name one are not offered. */
+function withOneMailbox(tool: RegisteredTool): RegisteredTool {
+  type Definition = RegisteredTool["definition"];
+  const without = (definition: Definition): Definition => {
+    const schema = definition.inputSchema;
+    const properties = Object.fromEntries(
+      Object.entries(schema.properties ?? {}).filter(([name, property]) => !(MAILBOX_PARAMETERS.has(name) && choosesMailbox(property))),
+    );
+    return { ...definition, inputSchema: { ...schema, properties } };
+  };
+  return {
+    ...tool,
+    definition: without(tool.definition),
+    ...(tool.taskDefinition ? { taskDefinition: without(tool.taskDefinition) } : {}),
+  };
+}
+
+const MAILBOX_PARAMETERS: ReadonlySet<string> = new Set(["account", "google_account", "calendar"]);
+
+/** "account" is also a client's sales account, which stays. */
+function choosesMailbox(property: unknown): boolean {
+  const choices = (property as { enum?: unknown }).enum;
+  return Array.isArray(choices) && choices.includes("work") && choices.includes("personal");
+}
+
+/** Aadi's own code: only the owner's Aadi has these. */
+const BUILD_TOOLS: ReadonlySet<string> = new Set(["get_build", "list_recent_builds", "get_build_checks", "get_repo_state", "prepare_build"]);
+
 export const tools: Record<string, RegisteredTool> = Object.fromEntries(
-  TOOL_ORDER.map((name) => [
-    name,
-    withRetryOfOption(name, withFreshOption(name, modules[name])),
-  ]),
+  TOOL_ORDER.filter((name) => OWNER_TOOLS_OFFERED || !BUILD_TOOLS.has(name)).map((name) => {
+    const tool = withRetryOfOption(name, withFreshOption(name, modules[name]));
+    return [name, ONE_MAILBOX ? withOneMailbox(tool) : tool];
+  }),
 );
 
 /** Read and draft tools a forwarded message may use. Nothing here sends, books, or writes. */

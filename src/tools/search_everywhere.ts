@@ -9,6 +9,7 @@ import { assertTestSeam } from "../test_seam.js";
 import { findEmails } from "./search_emails.js";
 import type { ToolTurn } from "./index.js";
 import { OWNER_NAME } from "../profile.js";
+import { byMailboxes } from "../customer_mode.js";
 
 /**
  * One lookup across everything the owner keeps: saved notes, past chat, long-term
@@ -21,7 +22,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "search_everywhere",
   description:
-    "Look something up everywhere at once: saved notes, past chat, long-term memories, uploaded documents, Google Drive file names and Gmail (both accounts). Returns, per source, how many matched and the hits themselves, then which sources were checked and which failed.",
+    `Look something up everywhere at once: saved notes, past chat, long-term memories, uploaded documents, Google Drive file names and Gmail${byMailboxes(" (both accounts)", "")}. Returns, per source, how many matched and the hits themselves, then which sources were checked and which failed.`,
   inputSchema: {
     type: "object",
     properties: {

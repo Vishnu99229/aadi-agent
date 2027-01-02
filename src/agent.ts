@@ -126,7 +126,8 @@ export function defaultToolNames(
   sendOnCommand: boolean, crmLeads = config.crmLeadsEnabled, leadCalls = config.voiceCallsEnabled && crmLeads,
 ): string[] {
   return TOOL_ORDER.filter((name) =>
-    name === "find_crm_leads" ? crmLeads
+    !customTools[name] ? false
+    : name === "find_crm_leads" ? crmLeads
     : name === "request_lead_call" || name === "lead_call_status" ? leadCalls
     : sendOnCommand ? name !== "create_meeting" : !COMMAND_ONLY_TOOLS.has(name),
   );

@@ -2,12 +2,13 @@ import { config } from "../config.js";
 import type { LlmTool } from "../llm.js";
 import { moveOwnerCalendarEvent } from "../owner_calendar.js";
 import type { ToolTurn } from "./index.js";
+import { byMailboxes } from "../customer_mode.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "move_event",
   description:
-    "Move a calendar event to a new time now, with no card. Searches both calendars by title. One match moves it, keeping its length unless he gave an end, and tells any attendees. Several matches are listed so you can ask him.",
+    `Move a calendar event to a new time now, with no card. Searches ${byMailboxes("both calendars", "his calendar")} by title. One match moves it, keeping its length unless he gave an end, and tells any attendees. Several matches are listed so you can ask him.`,
   inputSchema: {
     type: "object",
     properties: {

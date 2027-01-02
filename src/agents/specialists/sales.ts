@@ -1,5 +1,6 @@
 import type { SpecialistDefinition } from "../specialist.js";
 import { COMPANY } from "../../profile.js";
+import { OWNER_TOOLS_OFFERED } from "../../customer_mode.js";
 
 /**
  * The Sales Agent: the company's accounts and sales records, the CRM and calls to its leads. It
@@ -10,7 +11,7 @@ export const salesAgent: SpecialistDefinition = {
   id: "sales",
   name: "Sales Agent",
   description:
-    `Keeps the ${COMPANY} accounts and sales records: stage, next step, who is waiting on whom, account status and sales facts, and, where switched on, the CRM leads and the calls to them. Decides which accounts need a follow-up.`,
+    `Keeps the ${COMPANY} accounts and sales records: stage, next step, who is waiting on whom, account status and sales facts${OWNER_TOOLS_OFFERED ? ", and, where switched on, the CRM leads and the calls to them" : ""}. Decides which accounts need a follow-up.`,
   version: "1.0.0",
   promptFile: "sales.md",
   area: "sales",
@@ -133,6 +134,7 @@ export const salesAgent: SpecialistDefinition = {
     },
   ],
   jobs: async (api) => {
+    if (!OWNER_TOOLS_OFFERED) return [];
     const { everyMs } = await import("../../scheduler.js");
     const { showMissingCheckCards } = await import("../../voice_calls.js");
     // Unsettled calls whose card isn't in the chat yet: right after a start, then each minute.
