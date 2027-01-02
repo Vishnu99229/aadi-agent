@@ -624,7 +624,7 @@ export const config = {
   a2aPushAllowedOrigins: readPushOrigins(),
   /** Where a remote agent can push updates for Aadi's own long tasks. Unset: no push requested. */
   a2aPushCallbackUrl: readA2aUrl("A2A_PUSH_CALLBACK_URL"),
-  a2aRemoteAgents: readRemoteAgents(),
+  a2aRemoteAgents: CUSTOMER ? [] : readRemoteAgents(),
   telegramBotToken: process.env.TELEGRAM_BOT_TOKEN!,
   ownerTelegramId,
   googleSheetId,
@@ -648,7 +648,7 @@ export const config = {
   /** Default for spoken replies after owner voice notes; change_setting voice_replies overrides. */
   voiceRepliesEnabled: parseBool(process.env.VOICE_REPLIES_ENABLED, false),
   /** Shadow-only Ollama fold summaries, on the local role's model. Never used for replies or tools. */
-  localModelEnabled: parseBool(process.env.LOCAL_MODEL_ENABLED, false),
+  localModelEnabled: !CUSTOMER && parseBool(process.env.LOCAL_MODEL_ENABLED, false),
   /**
    * Models that get what changes from turn to turn after the earlier chat instead of before it
    * (toOpenRouterMessages in llm.ts). None by default: whether it lets a model reuse more of a
@@ -657,8 +657,8 @@ export const config = {
   contextAfterHistoryModels,
   /** Earlier turns keep their real memory-tool calls in Aadi's history (tool_history.ts). Off by default. */
   compactToolHistoryEnabled: parseBool(process.env.COMPACT_TOOL_HISTORY_ENABLED, false),
-  localModelUrl:
-    process.env.LOCAL_MODEL_URL?.trim() || LOCAL_MODEL_URL,
+  /** Empty for a customer, whatever their .env says: no model there is offered or called. */
+  localModelUrl: CUSTOMER ? "" : process.env.LOCAL_MODEL_URL?.trim() || LOCAL_MODEL_URL,
   /** Read-only lead lookup in the company CRM (crm/leads.ts). Off by default. */
   crmLeadsEnabled: !CUSTOMER && parseBool(process.env.CRM_LEADS_ENABLED, false),
   /** The Zoho MCP server's address. It is a credential: whoever holds it can use the server. */

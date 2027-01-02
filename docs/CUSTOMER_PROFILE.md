@@ -21,8 +21,8 @@ There is no default. Aadi does not start when:
 
 - **Settings and keys.** Everything in the environment it was started with is dropped, except the system's own
   variables and the paths of its data. Every setting comes from the `.env` in its own data folder.
-- **The owner's integrations.** Builds and their repository, the CRM, calls to leads, calls to Aadi, the A2A server
-  and the local model stay off, whatever its `.env` says.
+- **The owner's integrations.** Builds and their repository, the CRM, calls to leads, calls to Aadi, the A2A server, other
+  A2A agents and the local model stay off, whatever its `.env` says.
 - **Follow-up sequences** stay off without a company domain, a legal name and a postal address: they need the
   first to tell colleagues from prospects and the other two for the footer.
 
