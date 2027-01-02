@@ -2,7 +2,7 @@ import { parseAddressList } from "./address_list.js";
 
 /**
  * Gmail query text, built and read without touching mail, contacts or a model. These rules
- * are about Gmail's syntax only; nothing here looks at what Vishnu wrote.
+ * are about Gmail's syntax only; nothing here looks at what the owner wrote.
  */
 
 /**

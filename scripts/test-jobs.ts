@@ -60,7 +60,7 @@ function testDetectAndSanitize(): void {
         {
           id: "2",
           type: "draft",
-          input_ref: { to: "vishnu.rajan@epicode.in" },
+          input_ref: { to: "vishnu.test@epicode.in" },
           depends_on: ["1"],
           done_condition: { kind: "draft_ready" },
         },

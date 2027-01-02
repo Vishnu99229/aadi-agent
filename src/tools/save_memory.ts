@@ -2,12 +2,13 @@ import type { LlmTool } from "../llm.js";
 import { isMemoryCategory } from "../memory_logic.js";
 import { ownMessage, OWN_MESSAGE_ONLY, saveMemoryFromTool } from "../memory.js";
 import type { ToolTurn } from "./index.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "save_memory",
   description:
-    "Save one long-term fact Vishnu asks you, in his own message, to remember, note or keep in mind. It is saved as new and never merged by itself: the result lists the closest saved memories with their ids, and if one is this same fact, changed, you call update_memory for it. The identical text already saved is not saved twice. A fact holding a code, password, account or card number is refused.",
+    `Save one long-term fact ${OWNER_NAME} asks you, in his own message, to remember, note or keep in mind. It is saved as new and never merged by itself: the result lists the closest saved memories with their ids, and if one is this same fact, changed, you call update_memory for it. The identical text already saved is not saved twice. A fact holding a code, password, account or card number is refused.`,
   inputSchema: {
     type: "object",
     properties: {
@@ -19,7 +20,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
         type: "string",
         enum: ["deal", "plan", "event", "person", "preference", "other"],
         description:
-          "deal: a deal and where it stands. plan: something planned. event: a dated meeting, demo or deadline. person: who someone is or how they like to work. preference: how Vishnu likes things done. other: anything else.",
+          `deal: a deal and where it stands. plan: something planned. event: a dated meeting, demo or deadline. person: who someone is or how they like to work. preference: how ${OWNER_NAME} likes things done. other: anything else.`,
       },
       tag: {
         type: "string",

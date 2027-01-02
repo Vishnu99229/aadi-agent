@@ -1,23 +1,24 @@
 import type { CardButton } from "../helpers.js";
 import type { SpecialistDefinition } from "../specialist.js";
+import { OWNER_NAME } from "../../profile.js";
 
 /**
  * The Build Agent: changes to Aadi's own code through a Cursor cloud agent. It
  * wraps the existing build state machine (builds.ts), which already survives
  * restarts through the builds table and the build poll. Nothing here starts,
- * merges or deploys on its own: a build starts on Vishnu's Start tap, and a pull
+ * merges or deploys on its own: a build starts on the owner's Start tap, and a pull
  * request that touches protected areas waits for his Deploy tap.
  */
 export const buildAgent: SpecialistDefinition = {
   id: "build",
   name: "Build Agent",
   description:
-    "Reasons about changes to Aadi's own code: reads builds, pull requests, CI results and the repository, explains failures, judges whether a build looks ready, and prepares a Cursor build request for Vishnu's Start tap.",
+    `Reasons about changes to Aadi's own code: reads builds, pull requests, CI results and the repository, explains failures, judges whether a build looks ready, and prepares a Cursor build request for ${OWNER_NAME}'s Start tap.`,
   version: "2.0.0",
   promptFile: "build.md",
   area: "build",
   // Reads, plus one tool that only prepares a card. Nothing here can start,
-  // merge or deploy: those stay behind Vishnu's Start and Deploy taps.
+  // merge or deploy: those stay behind the owner's Start and Deploy taps.
   tools: [
     { name: "get_build", effect: "read", retry: "safe" },
     { name: "list_recent_builds", effect: "read", retry: "safe" },
@@ -30,7 +31,7 @@ export const buildAgent: SpecialistDefinition = {
     {
       name: "request_build",
       description:
-        "Prepare a code change for Aadi. Returns a card with Start and Cancel: the Cursor agent only starts when Vishnu taps Start.",
+        `Prepare a code change for Aadi. Returns a card with Start and Cancel: the Cursor agent only starts when ${OWNER_NAME} taps Start.`,
       kind: "workflow",
       effect: "draft",
       retry: "never",
@@ -65,7 +66,7 @@ export const buildAgent: SpecialistDefinition = {
         return {
           text: confirmBuildText(task),
           output: { ready: true, build_id: build.id, status: build.status, buttons },
-          nextAction: "Await Vishnu's Start tap.",
+          nextAction: `Await ${OWNER_NAME}'s Start tap.`,
         };
       },
     },

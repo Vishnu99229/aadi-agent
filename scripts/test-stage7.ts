@@ -67,7 +67,7 @@ function assert(condition: boolean, message: string): void {
   }
 }
 
-const SELF = "vishnu.rajan@epicode.in";
+const SELF = "vishnu.test@epicode.in";
 const NOW = new Date("2026-10-14T12:00:00+05:30");
 
 function timedEvent(overrides: {

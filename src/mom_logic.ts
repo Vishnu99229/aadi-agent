@@ -1,9 +1,9 @@
+import { NOTES_KEY, OWNER_NAME, PROFILE_EMAILS } from "./profile.js";
+
 const TIME_ZONE = "Asia/Kolkata";
 
-export const SELF_EMAILS = new Set([
-  "vishnu.rajan@epicode.in",
-  "vishnu.rajan294@gmail.com",
-]);
+/** His own addresses, from the profile. */
+export const SELF_EMAILS: ReadonlySet<string> = new Set(PROFILE_EMAILS);
 
 export interface MomAttendee {
   name: string;
@@ -12,7 +12,8 @@ export interface MomAttendee {
 
 export interface MomActionItem {
   text: string;
-  owner: "vishnu" | "other";
+  /** NOTES_KEY when it is his own, otherwise "other". */
+  owner: string;
   owner_email: string | null;
   due_at: string | null;
 }
@@ -108,12 +109,12 @@ export function formatMomDate(value: string): string {
 }
 
 export function momOwnerLabel(item: MomActionItem): string {
-  if (item.owner === "vishnu") {
-    return "Vishnu";
+  if (item.owner === NOTES_KEY) {
+    return OWNER_NAME;
   }
   const email = item.owner_email?.trim() ?? "";
   if (email && isSelfEmail(email)) {
-    return "Vishnu";
+    return OWNER_NAME;
   }
   if (email) {
     return email;
@@ -274,7 +275,7 @@ export function buildMomDraft(input: MomInput): MomDraft {
     numbered(input.nextSteps),
     "",
     "Regards,",
-    "Vishnu",
+    OWNER_NAME,
   ].join("\n");
 
   return {

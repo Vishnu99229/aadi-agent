@@ -333,7 +333,7 @@ export function inboundFactOf(message: gmail_v1.Schema$Message, body = ""): Inbo
 }
 
 /** Stop rules only look after his email, so a prospect who has already written
- *  to Vishnu on another thread since then has to be caught here. Their company's
+ *  to the owner on another thread since then has to be caught here. Their company's
  *  newsletters and automatic replies are not them writing. */
 async function hasWrittenSince(
   gmail: gmail_v1.Gmail,

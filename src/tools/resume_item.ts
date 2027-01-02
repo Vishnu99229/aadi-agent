@@ -9,12 +9,13 @@ import {
 } from "../ignore.js";
 import type { ToolTurn } from "./index.js";
 import { toolOutcome } from "../receipt.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "resume_item",
   description:
-    "Stop ignoring something Vishnu asked to ignore, and track it again, without a burst of old reminders or duplicate tasks. Give id when known, else query; set all only when he means every match, or with no query every ignored item.",
+    `Stop ignoring something ${OWNER_NAME} asked to ignore, and track it again, without a burst of old reminders or duplicate tasks. Give id when known, else query; set all only when he means every match, or with no query every ignored item.`,
   inputSchema: {
     type: "object",
     properties: {
@@ -37,7 +38,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 
 export function handler(input: unknown, turn: ToolTurn): string {
   if (!ownerMayChangeIgnore(turn)) {
-    return "Ignore preferences can only be changed from Vishnu's own chat or voice message.";
+    return `Ignore preferences can only be changed from ${OWNER_NAME}'s own chat or voice message.`;
   }
   const values = input as { query?: unknown; id?: unknown; all?: unknown };
   const authRef = turn.confirmation

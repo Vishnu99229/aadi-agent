@@ -2,6 +2,7 @@ import type { LlmTool } from "../llm.js";
 import { resendDraftCard } from "../approvals.js";
 import type { ToolTurn } from "./index.js";
 import { toolOutcome } from "../receipt.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -23,7 +24,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   if (!turn.confirmation) {
-    return toolOutcome("refused", "No card posted: only Vishnu's own chat message can request the card.");
+    return toolOutcome("refused", `No card posted: only ${OWNER_NAME}'s own chat message can request the card.`);
   }
   const draftId =
     typeof input === "object" &&

@@ -2,12 +2,13 @@ import { config } from "../config.js";
 import type { LlmTool } from "../llm.js";
 import { createOwnerMeeting } from "../owner_meeting.js";
 import type { ToolTurn } from "./index.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "create_meeting",
   description:
-    "Create an event with someone on the work calendar, at Vishnu's own request: finds the person's email in work Gmail, adds a Google Meet link and emails the invite. With no start_time it offers 3 free slots and creates nothing. If several addresses match, it asks which; if none, it asks for the email. It creates the event itself: nothing waits for a tap.",
+    `Create an event with someone on the work calendar, at ${OWNER_NAME}'s own request: finds the person's email in work Gmail, adds a Google Meet link and emails the invite. With no start_time it offers 3 free slots and creates nothing. If several addresses match, it asks which; if none, it asks for the email. It creates the event itself: nothing waits for a tap.`,
   inputSchema: {
     type: "object",
     properties: {
@@ -19,7 +20,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       title: {
         type: "string",
         description:
-          "Event title, exactly as Vishnu said it. Omit to use 'Vishnu <> {name}'.",
+          `Event title, exactly as ${OWNER_NAME} said it. Omit to use '${OWNER_NAME} <> {name}'.`,
       },
       start_time: {
         type: "string",

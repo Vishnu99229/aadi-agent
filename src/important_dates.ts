@@ -9,6 +9,7 @@ import {
   type ImportantDateRecord,
 } from "./db.js";
 import { dateIsIgnored } from "./ignore.js";
+import { OWNER_NAME } from "./profile.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 const REMINDER_HOUR = 9;
@@ -141,7 +142,7 @@ export async function draftWishMessage(
     tools: [],
     system: {
       cacheable:
-        "Write a short, warm wish Vishnu can copy into WhatsApp. Plain text, 2-3 sentences. Do not claim to send it.",
+        `Write a short, warm wish ${OWNER_NAME} can copy into WhatsApp. Plain text, 2-3 sentences. Do not claim to send it.`,
     },
     messages: [
       {

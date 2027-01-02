@@ -7,6 +7,7 @@ import {
 } from "./llm.js";
 import { getRoleModel, isLlmProvider, JOB } from "./model_settings.js";
 import { specFor } from "./models/registry.js";
+import { OWNER_NAME } from "./profile.js";
 
 const MAX_PDF_PAGES = 50;
 /** Pages per call and characters per text chunk: the same for every model. */
@@ -75,14 +76,14 @@ const analysisSchema = {
   additionalProperties: false,
 };
 
-const analysisPrompt = `Analyze this document for Vishnu. Tag it work or personal.
+const analysisPrompt = `Analyze this document for ${OWNER_NAME}. Tag it work or personal.
 Give exactly up to 5 short summary bullets, every key date or deadline (include the event date if this is a brochure or invitation), amounts mentioned, and risks or obligations.
 If the source contains a date or an amount, dates and money must not be empty arrays — copy them as written.
 List concrete action items with work/personal tags and ISO8601 due_at with offset, or null due_at when unclear.
 If there are no action items, return []. Never punctuation, placeholders, or filler (for example ";;;;").
 Do not dump the full document. Keep each string short. Never invent figures or dates not present.`;
 
-const fallbackPrompt = `Summarize this document for Vishnu in short plain-text bullets: what it is, key dates, amounts, and anything needing his action. Plain text only, no JSON. Never invent figures or dates not present.`;
+const fallbackPrompt = `Summarize this document for ${OWNER_NAME} in short plain-text bullets: what it is, key dates, amounts, and anything needing his action. Plain text only, no JSON. Never invent figures or dates not present.`;
 
 
 export function sanitizeActionItems(raw: unknown): DocumentActionItem[] {
@@ -224,7 +225,7 @@ function documentComplete(params: {
     jsonSchema: params.jsonSchema,
     system: {
       cacheable:
-        "Extract facts from this document for Vishnu. Reply with JSON only when a schema is given.",
+        `Extract facts from this document for ${OWNER_NAME}. Reply with JSON only when a schema is given.`,
     },
     messages: [{ role: "user", content: params.content }],
   });
@@ -420,7 +421,7 @@ async function transcribePdfChunk(
     maxTokens: SUMMARY_MAX_TOKENS,
     tools: [],
     system: {
-      cacheable: "Transcribe PDF text for Vishnu. Plain text only. No JSON.",
+      cacheable: `Transcribe PDF text for ${OWNER_NAME}. Plain text only. No JSON.`,
     },
     messages: [
       {
@@ -588,7 +589,7 @@ export async function analyzeImage(
     task: "document",
     system: {
       cacheable:
-        "Extract facts from this image for Vishnu. Reply with JSON only.",
+        `Extract facts from this image for ${OWNER_NAME}. Reply with JSON only.`,
     },
     messages: [{ role: "user", content: userContent }],
     jsonSchema: analysisSchema,

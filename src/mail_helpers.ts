@@ -5,6 +5,7 @@ import { loadGoogleAccounts, type LoadedGoogleAccount } from "./google/auth.js";
 import { gmailClient } from "./google/mail.js";
 import { isSelfEmail } from "./mom_logic.js";
 import { parseAddressList, type ParsedMailbox } from "./address_list.js";
+import { COMPANY_DOMAIN } from "./profile.js";
 
 export { parseAddressList, type ParsedMailbox } from "./address_list.js";
 
@@ -62,9 +63,9 @@ export function isSelfSentRecipient(recipientHeader: string): boolean {
 }
 
 /** Threads whose To+Cc land entirely on these domains are team-internal and
- *  don't need a client/partner follow-up (e.g. Epicode-only chatter). */
-const INTERNAL_FOLLOWUP_DOMAINS = ["epicode.in"];
-/** Recipient domains Vishnu never wants nudged about: food delivery, big
+ *  don't need a client/partner follow-up (chatter inside the company). */
+const INTERNAL_FOLLOWUP_DOMAINS: readonly string[] = [COMPANY_DOMAIN];
+/** Recipient domains the owner never wants nudged about: food delivery, big
  *  consumer platforms, dev-ops notifications. Any sent email whose To ends
  *  on one of these is dropped before touching the LLM. */
 const IGNORED_DOMAINS = new Set<string>([

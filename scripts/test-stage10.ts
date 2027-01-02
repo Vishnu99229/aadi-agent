@@ -65,8 +65,8 @@ function testMomDraft(): void {
     title: "Pinnacle weekly",
     dateValue: "2026-10-14",
     attendees: [
-      { name: "Vishnu Rajan", email: "vishnu.rajan@epicode.in" },
-      { name: "Vishnu", email: "vishnu.rajan294@gmail.com" },
+      { name: "Vishnu Rajan", email: "vishnu.test@epicode.in" },
+      { name: "Vishnu", email: "vishnu.test000@gmail.com" },
       { name: "Priya", email: "priya@pinnacle.in" },
       { name: "Amit", email: "amit@epicode.in" },
     ],
@@ -94,7 +94,7 @@ function testMomDraft(): void {
   const previousSelf = process.env.SELF_EMAIL_ADDRESSES;
   process.env.SELF_EMAIL_ADDRESSES = "rajan.vish294@gmail.com";
   assert(isSelfEmail("rajan.vish294@gmail.com"), "a configured address is an owner identity");
-  assert(isSelfEmail("vishnu.rajan@epicode.in"), "the existing work address stays an owner identity");
+  assert(isSelfEmail("vishnu.test@epicode.in"), "the existing work address stays an owner identity");
   assert(!isSelfEmail("qa-prospect@example.com"), "a prospect is not an owner identity");
   if (previousSelf === undefined) {
     delete process.env.SELF_EMAIL_ADDRESSES;
@@ -108,7 +108,7 @@ function testMomDraft(): void {
   assert(draft.body.includes("Due: TBD"), "missing due is TBD");
   assert(draft.tbdWarnings.length === 2, `tbd warnings: ${draft.tbdWarnings.length}`);
   assert(
-    !hasMomRecipients([{ name: "Vishnu", email: "vishnu.rajan@epicode.in" }]),
+    !hasMomRecipients([{ name: "Vishnu", email: "vishnu.test@epicode.in" }]),
     "self-only meeting has no MoM recipients",
   );
   assert(recipientsExcludingSelf([{ name: "X", email: "  PRIYA@pinnacle.in " }])[0]?.email === "priya@pinnacle.in", "email normalised");

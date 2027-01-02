@@ -2,6 +2,7 @@ import { config } from "../../config.js";
 import { formatIst, istDate } from "../helpers.js";
 import type { CapabilityContext, SpecialistDefinition } from "../specialist.js";
 import { InputRequiredSignal } from "../types.js";
+import { OWNER_NAME } from "../../profile.js";
 
 interface ListedEvent {
   tag: string;
@@ -156,7 +157,7 @@ export const calendarAgent: SpecialistDefinition = {
           attendees: {
             type: "array",
             items: { type: "string" },
-            description: "Who to invite, as Vishnu named them.",
+            description: `Who to invite, as ${OWNER_NAME} named them.`,
           },
           start_time: { type: "string", description: "ISO 8601 with offset. Omit to use an earlier step's confirmed time." },
           title: { type: "string" },
@@ -212,7 +213,7 @@ export const calendarAgent: SpecialistDefinition = {
             });
           }
         }
-        // Both tools resolve the attendee themselves and refuse a turn that isn't Vishnu's.
+        // Both tools resolve the attendee themselves and refuse a turn that isn't the owner's.
         const result = config.sendOnCommandEnabled
           ? await ctx.runTool("book_meeting", {
               attendees,

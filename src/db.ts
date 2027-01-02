@@ -9,6 +9,8 @@ import { isNameFromAddress, parseAddressList } from "./address_list.js";
 import { appRoot, defaultDbPath } from "./paths.js";
 import { markStartup } from "./startup_timing.js";
 import { PROVENANCE_VERSION, restoreSpans, spansLength, wholeSpan, type ExecutionRef, type ReplySpan } from "./provenance.js";
+import { CUSTOMER, RECORD_NAME } from "./profile.js";
+import { assertDatabaseOwner } from "./db_owner.js";
 
 export type MessageRole = "user" | "assistant" | "tool";
 
@@ -226,6 +228,7 @@ export function recordSchemaVersion(handle: typeof db, schema: ReleaseSchema): n
 }
 
 const RELEASE_SCHEMA = releaseSchema();
+assertDatabaseOwner(db, CUSTOMER);
 assertSchemaSupported(db, RELEASE_SCHEMA);
 
 export async function backupDatabaseTo(destPath: string): Promise<void> {
@@ -2152,10 +2155,10 @@ export function latestMessageId(): number {
 }
 
 const UNDELIVERED_NOTES = {
-  failed: "[Not delivered by Telegram: Vishnu has not seen this reply]\n",
-  uncertain: "[Delivery by Telegram uncertain: Vishnu may not have seen this reply]\n",
-  overtaken: "[Not said: Vishnu spoke again on the call before this reply, so he has not heard it]\n",
-  hung_up: "[Not said: the call was over before this reply, so Vishnu has not heard it]\n",
+  failed: `[Not delivered by Telegram: ${RECORD_NAME} has not seen this reply]\n`,
+  uncertain: `[Delivery by Telegram uncertain: ${RECORD_NAME} may not have seen this reply]\n`,
+  overtaken: `[Not said: ${RECORD_NAME} spoke again on the call before this reply, so he has not heard it]\n`,
+  hung_up: `[Not said: the call was over before this reply, so ${RECORD_NAME} has not heard it]\n`,
 } as const;
 type UndeliveredKind = keyof typeof UNDELIVERED_NOTES;
 
@@ -2232,7 +2235,7 @@ export function latestShownDraftCard(draftId: string): { text: string } | "forgo
     `SELECT content FROM messages
      WHERE role = 'assistant' AND (substr(content, 1, ?) = ? OR content = ?)
      ORDER BY id DESC LIMIT 1`,
-  ).get(`${header} ·`.length, `${header} ·`, `${header}: content forgotten at Vishnu's request]`) as { content: string } | undefined;
+  ).get(`${header} ·`.length, `${header} ·`, `${header}: content forgotten at ${RECORD_NAME}'s request]`) as { content: string } | undefined;
   if (!row) return undefined;
   return row.content.startsWith(`${header} ·`) ? { text: row.content } : "forgotten";
 }
@@ -2259,8 +2262,8 @@ export function forgetShownDraftContent(draftId: string): { rows: number; summar
     for (const row of rows) {
       stub.run(
         row.role === "tool"
-          ? `[Tool output about draft ${draftId}: content forgotten at Vishnu's request]`
-          : `${header}: content forgotten at Vishnu's request]`,
+          ? `[Tool output about draft ${draftId}: content forgotten at ${RECORD_NAME}'s request]`
+          : `${header}: content forgotten at ${RECORD_NAME}'s request]`,
         row.id,
       );
       dropVector.run(row.id);
@@ -2813,7 +2816,7 @@ export function listApprovalCardsSince(since: string): PendingAction[] {
 }
 
 /** Pending email drafts whose approval card was posted before `messageId`.
- *  Telegram message ids in a chat only grow, so a lower card id means Vishnu
+ *  Telegram message ids in a chat only grow, so a lower card id means the owner
  *  saw the card before he sent that message. Newest card first. */
 export function listDraftsShownBefore(messageId: number): PendingAction[] {
   return db
@@ -2830,7 +2833,7 @@ export function listDraftsShownBefore(messageId: number): PendingAction[] {
     .all(messageId).map((row) => row as PendingAction);
 }
 
-/** Vishnu's own message ids in `chatId` that came before `messageId`, newest
+/** The owner's own message ids in `chatId` that came before `messageId`, newest
  *  first (from the dedupe log, kept for 24 hours). */
 export function ownerMessageIdsBefore(
   chatId: number,
@@ -3657,7 +3660,8 @@ export interface DocumentRecord {
 
 export interface NoteActionItem {
   text: string;
-  owner: "vishnu" | "other";
+  /** NOTES_KEY when it is his own, otherwise "other". */
+  owner: string;
   owner_email: string | null;
   tag: ItemTag;
   due_at: string | null;
@@ -6037,7 +6041,7 @@ export function claimTelegramMessage(chatId: number, messageId: number): boolean
 }
 
 /** Keep 24 hours of ids (the draft-approval lifetime): send confirmation uses
- *  them to tell which drafts came from Vishnu's last couple of turns. */
+ *  them to tell which drafts came from the owner's last couple of turns. */
 export function pruneProcessedMessages(): number {
   return db
     .prepare(
@@ -6666,7 +6670,7 @@ export function reproposeDeclinedSalesSequence(
 }
 
 /** The only way a sequence becomes active, and only ever from a proposed row
- *  when Vishnu taps Start. It activates the revision he approved or nothing: settings
+ *  when the owner taps Start. It activates the revision he approved or nothing: settings
  *  changed while the thread was being checked leave the row as it is. */
 export function activateSalesSequence(
   id: number,
@@ -7196,7 +7200,7 @@ export interface AddedSalesFact {
   created_at: string;
 }
 
-/** Facts Vishnu adds by chat. They sit beside docs/sales_facts.md, never in it. */
+/** Facts the owner adds by chat. They sit beside docs/sales_facts.md, never in it. */
 export function addSalesFact(fact: string, section: string | null): AddedSalesFact {
   const result = db
     .prepare(`INSERT INTO sales_facts_added (section, fact) VALUES (?, ?)`)
@@ -7331,7 +7335,7 @@ export function lastSalesSendAt(): string | undefined {
   return row.last ?? undefined;
 }
 
-// ---- Emails sent on Vishnu's command (send_email) ----
+// ---- Emails sent on the owner's command (send_email) ----
 
 export interface CommandChoiceRecord {
   id: number;
@@ -7603,7 +7607,7 @@ export function closeCommandChoice(id: number, status: "used" | "cancelled"): bo
 export interface ContactQuestionRecord {
   id: number;
   chat_id: number;
-  /** Vishnu's own message that needed the person, re-run once he answers. */
+  /** The owner's own message that needed the person, re-run once he answers. */
   request: string;
   /** The name as it was asked for. */
   query: string;
@@ -7666,7 +7670,7 @@ export function closeContactQuestion(id: number, status: "answered" | "dropped")
   );
 }
 
-/** Who Vishnu said he meant by a name. Only his own answer or tap writes this. */
+/** Who the owner said he meant by a name. Only his own answer or tap writes this. */
 export function saveContactChoice(nameKey: string, contact: string, chosenAt: string): void {
   db.prepare(
     `INSERT INTO contact_choices (name_key, contact, chosen_at) VALUES (?, ?, ?)
@@ -8052,7 +8056,7 @@ export function listSequenceProspects(): Array<{ name: string; email: string; co
     .all() as Array<{ name: string; email: string; company: string; seen_at: string }>;
 }
 
-// ---- Emails to send later on Vishnu's command ----
+// ---- Emails to send later on the owner's command ----
 
 export type ScheduledSendStatus = "scheduled" | "held" | "sending" | "sent" | "cancelled" | "failed";
 

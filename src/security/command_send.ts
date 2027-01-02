@@ -138,7 +138,7 @@ export interface SendCommandEmailParams {
   decision: SendDecision;
 }
 
-/** The only way an email sent on Vishnu's command reaches Gmail. */
+/** The only way an email sent on the owner's command reaches Gmail. */
 export async function sendCommandEmail(
   params: SendCommandEmailParams,
 ): Promise<{ messageId: string }> {

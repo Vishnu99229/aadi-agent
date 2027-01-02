@@ -13,11 +13,11 @@ import {
 
 /**
  * Continuous evaluation from real use: every agent and model pair, measured
- * from the turns and goal runs it actually served, plus Vishnu's corrections,
+ * from the turns and goal runs it actually served, plus the owner's corrections,
  * retries and dissatisfaction.
  *
  * It never changes an agent's model. It writes recommendations, and a model
- * changes only when Vishnu taps Accept on one in Telegram.
+ * changes only when the owner taps Accept on one in Telegram.
  */
 const RECOMMENDATIONS_COLUMNS = `
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -374,7 +374,7 @@ export function listRecommendations(status?: string): Recommendation[] {
 }
 
 /**
- * Vishnu's tap. Accept makes the suggested model the agent's main model and
+ * The owner's tap. Accept makes the suggested model the agent's main model and
  * keeps the old one as its backup, saved only through setRoleModel after the
  * same check as the panel and set-model: if either id fails it, nothing changes
  * and he is told why. A recommendation from before the Settings → Models

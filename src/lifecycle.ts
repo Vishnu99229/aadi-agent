@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { writeDurableFile } from "./heartbeat.js";
 import { dataDir, releaseSha } from "./paths.js";
+import { OWNER_NAME } from "./profile.js";
 
 /**
  * Graceful shutdown. Once it begins:
@@ -94,7 +95,7 @@ export class ExternalWritesClosedError extends Error {
   readonly response = { status: 423 };
 
   constructor(target: string) {
-    super(`Not sent: ${turnStopped() ? "Vishnu pressed Stop" : "Aadi is restarting"}, so ${target} was not started. Nothing went out.`);
+    super(`Not sent: ${turnStopped() ? `${OWNER_NAME} pressed Stop` : "Aadi is restarting"}, so ${target} was not started. Nothing went out.`);
     this.name = "ExternalWritesClosedError";
   }
 }

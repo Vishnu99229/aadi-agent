@@ -21,10 +21,11 @@ import {
   type ContactQuestionRecord,
 } from "./db.js";
 import { companyFromEmail } from "./mail_helpers.js";
+import { OWNER_NAME } from "./profile.js";
 
 /**
  * "Which Hardik are you referring to?" as a question that survives the turn.
- * A tool that can't tell who Vishnu means opens one here; the turn ends with
+ * A tool that can't tell who the owner means opens one here; the turn ends with
  * the question. On his next turn the question and its numbered options reach the
  * model as state (contactQuestionContext); the model reads whether his message
  * answers it and calls answer_contact_question with the option number, an address
@@ -105,7 +106,7 @@ function present(row: ContactQuestionRecord): AskedQuestion {
 }
 
 /**
- * For a tool that can't tell who Vishnu means. On his own turn this opens the
+ * For a tool that can't tell who the owner means. On his own turn this opens the
  * question for him; either way it returns the text for the tool result, which
  * starts with "Not" so nothing counts it as a successful lookup.
  */
@@ -121,7 +122,7 @@ export function askWhichContact(turn: AskingTurn, query: string, resolution: Unr
   const chatId = turn.confirmation?.chatId;
   const request = turn.userText?.trim();
   if (chatId === undefined || !request) {
-    return `Not looked up: ${why}. Don't pick one and don't guess an address. Ask Vishnu:\n${question}`;
+    return `Not looked up: ${why}. Don't pick one and don't guess an address. Ask ${OWNER_NAME}:\n${question}`;
   }
   const options: StoredOptions =
     resolution.kind === "many" ? { options: resolution.options } : { options: [], knownAs: resolution.knownAs };
@@ -132,7 +133,7 @@ export function askWhichContact(turn: AskingTurn, query: string, resolution: Unr
     options: JSON.stringify(options),
     createdAt: new Date().toISOString(),
   });
-  return `Not looked up: ${why}. Vishnu is being asked now, and his request is carried out when he answers. Stop here: don't search another way and don't guess.\n\n${question}`;
+  return `Not looked up: ${why}. ${OWNER_NAME} is being asked now, and his request is carried out when he answers. Stop here: don't search another way and don't guess.\n\n${question}`;
 }
 
 /** Marks where a turn starts, to tell later whether it asked a question. */
@@ -158,7 +159,7 @@ function chosen(row: ContactQuestionRecord, contact: Contact): ContactAnswer {
   return {
     kind: "resume",
     request: row.request,
-    note: `[Aadi asked which ${displayQuery(row.query)} he meant. Vishnu chose: ${describeContact(contact)}. Carry out the request above for that person without asking again.]`,
+    note: `[Aadi asked which ${displayQuery(row.query)} he meant. ${OWNER_NAME} chose: ${describeContact(contact)}. Carry out the request above for that person without asking again.]`,
   };
 }
 
@@ -239,7 +240,7 @@ export async function answerContactQuestion(chatId: number, choice: ContactChoic
     const typed = email !== undefined && ownText.toLowerCase().includes(email);
     if (!email || !typed) {
       askAgain(row);
-      return { kind: "reply", text: "Not chosen: an address is accepted only when Vishnu typed it in this message.", buttons: [] };
+      return { kind: "reply", text: `Not chosen: an address is accepted only when ${OWNER_NAME} typed it in this message.`, buttons: [] };
     }
     const index = options.findIndex((option) => option.emails.includes(email));
     return chosen(row, index >= 0 ? options[index]! : typedAddress(row, email));
@@ -248,7 +249,7 @@ export async function answerContactQuestion(chatId: number, choice: ContactChoic
   if (!name) {
     return { kind: "reply", text: "Give option, email, name or drop.", buttons: [] };
   }
-  // What he gave may stand alone ("Meera Iyer") or add to the name ("Pinnacle").
+  // What he gave may stand alone ("Meera Iyer") or add to the name ("Acme").
   let fuller = name;
   let resolution = await resolveContact(fuller);
   if (resolution.kind === "none") {

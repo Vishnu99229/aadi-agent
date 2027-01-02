@@ -25,6 +25,7 @@ import {
   type MemoryRecord,
   type SearchableMemory,
 } from "./db.js";
+import { OWNER_NAME } from "./profile.js";
 
 /** Shown to Aadi each turn without being asked for: a stricter floor. */
 export const MEMORY_CONTEXT_MIN_SCORE = 0.65;
@@ -137,8 +138,8 @@ export function memoryQueries(userText: string, recent: readonly ConversationTur
   const context = recent
     .filter((turn) => (turn.role === "user" || turn.role === "assistant") && turn.content.trim())
     .slice(-4)
-    .map((turn) => `${turn.role === "user" ? "Vishnu" : "Aadi"}: ${turn.content.trim().slice(0, 400)}`);
-  return context.length === 0 ? [message] : [message, `${context.join("\n")}\nVishnu: ${message}`];
+    .map((turn) => `${turn.role === "user" ? OWNER_NAME : "Aadi"}: ${turn.content.trim().slice(0, 400)}`);
+  return context.length === 0 ? [message] : [message, `${context.join("\n")}\n${OWNER_NAME}: ${message}`];
 }
 
 /** Memory lines for a writer prompt: semantic matches, or a plain statement that none were searched. */

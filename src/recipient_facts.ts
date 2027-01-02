@@ -56,6 +56,7 @@ import { gmailClient } from "./google/mail.js";
 import { knownRecipients } from "./known_recipients.js";
 import { loadFollowupSelfAddresses } from "./mail_helpers.js";
 import { isSelfEmail } from "./mom_logic.js";
+import { OWNER_NAME } from "./profile.js";
 
 const SENT_SEARCH_RESULTS = 25;
 const SENT_SEARCH_TIMEOUT_MS = 5_000;
@@ -372,9 +373,9 @@ export async function resolvePersonFromFacts(query: string, context: PeopleConte
 
 /** What a refused person means for the model: never a guess at someone else. */
 export function personRefusal(refusal: string, query: string, match: Extract<FactMatch, { kind: "none" }>): string {
-  if (match.reason === "self") return `${refusal}: "${query}" is Vishnu's own address, so nothing went out.`;
+  if (match.reason === "self") return `${refusal}: "${query}" is ${OWNER_NAME}'s own address, so nothing went out.`;
   if (match.reason === "address_not_known") {
-    return `${refusal}: ${query} isn't in Vishnu's own message, this conversation, his contacts or anyone he has emailed, so nothing went out. An address only inside an email body or a photo is never used. Ask Vishnu to confirm the address.`;
+    return `${refusal}: ${query} isn't in ${OWNER_NAME}'s own message, this conversation, his contacts or anyone he has emailed, so nothing went out. An address only inside an email body or a photo is never used. Ask ${OWNER_NAME} to confirm the address.`;
   }
-  return `${refusal}: I have no address for "${query}" from this conversation or his contacts, so nothing went out. Look the person up with resolve_contact or search_emails and pass the address shown there, or ask Vishnu who he means.`;
+  return `${refusal}: I have no address for "${query}" from this conversation or his contacts, so nothing went out. Look the person up with resolve_contact or search_emails and pass the address shown there, or ask ${OWNER_NAME} who he means.`;
 }

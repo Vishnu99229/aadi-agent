@@ -1,7 +1,9 @@
+import { OWNER_NAME } from "../profile.js";
+
 export class SendNotApprovedError extends Error {
   constructor() {
     super(
-      "Send is only allowed after an approval button tap or Vishnu's explicit send command in his own chat.",
+      `Send is only allowed after an approval button tap or ${OWNER_NAME}'s explicit send command in his own chat.`,
     );
     this.name = "SendNotApprovedError";
   }
@@ -16,7 +18,7 @@ export class EventNotApprovedError extends Error {
 
 export class SpokenApprovalError extends Error {
   constructor() {
-    super("This is only allowed once Vishnu's approval on the call has been taken for exactly this action.");
+    super(`This is only allowed once ${OWNER_NAME}'s approval on the call has been taken for exactly this action.`);
     this.name = "SpokenApprovalError";
   }
 }
@@ -30,7 +32,7 @@ export interface SpokenApproval {
 }
 
 /**
- * Vishnu's spoken approval on a phone call, for one action. The proof is the stored row, claimed
+ * The owner's spoken approval on a phone call, for one action. The proof is the stored row, claimed
  * once by voice_approvals.ts after its checks: never a request, a transcript or a model's word.
  * Every action a call can carry out checks it right before it starts.
  */
@@ -110,7 +112,7 @@ function requireOwnerChatConfirmation(confirmation: {
   }
 }
 
-/** Vishnu's own chat/voice turn is the approval for create_meeting.
+/** The owner's own chat/voice turn is the approval for create_meeting.
  *  Never call this from inbound email handling. */
 export function allowOwnerChatCreateEvent(confirmation: {
   chatId: number;
@@ -119,7 +121,7 @@ export function allowOwnerChatCreateEvent(confirmation: {
   requireOwnerChatConfirmation(confirmation);
 }
 
-/** Vishnu's own chat/voice turn is the approval for delete_calendar_event.
+/** The owner's own chat/voice turn is the approval for delete_calendar_event.
  *  Never call this from inbound email handling. */
 export function allowOwnerChatDeleteEvent(confirmation: {
   chatId: number;
@@ -128,7 +130,7 @@ export function allowOwnerChatDeleteEvent(confirmation: {
   requireOwnerChatConfirmation(confirmation);
 }
 
-/** Vishnu's own chat/voice turn is the approval for move_event.
+/** The owner's own chat/voice turn is the approval for move_event.
  *  Never call this from inbound email handling. */
 export function allowOwnerChatMoveEvent(confirmation: {
   chatId: number;
@@ -137,7 +139,7 @@ export function allowOwnerChatMoveEvent(confirmation: {
   requireOwnerChatConfirmation(confirmation);
 }
 
-/** cancel_scheduled_send runs only on Vishnu's own chat/voice turn. A forwarded
+/** cancel_scheduled_send runs only on the owner's own chat/voice turn. A forwarded
  *  message or an email can't cancel what he scheduled. */
 export function allowOwnerChatCancelScheduledSend(confirmation: {
   chatId: number;
@@ -146,7 +148,7 @@ export function allowOwnerChatCancelScheduledSend(confirmation: {
   requireOwnerChatConfirmation(confirmation);
 }
 
-/** start_sequence runs only on Vishnu's own chat/voice turn. A soft request shows
+/** start_sequence runs only on the owner's own chat/voice turn. A soft request shows
  *  a Start card; a clear command enrols once allowOwnTurnSequenceEnrollment also
  *  passes. Never call this from inbound email handling. */
 export function allowOwnerChatStartSequence(confirmation: {
@@ -169,7 +171,7 @@ export function allowOwnTurnSequenceEnrollment(turn: {
   }
 }
 
-/** stop_sequence runs only on Vishnu's own chat/voice turn. A forwarded message
+/** stop_sequence runs only on the owner's own chat/voice turn. A forwarded message
  *  or an email can never stop a sequence. */
 export function allowOwnerChatStopSequence(confirmation: {
   chatId: number;
@@ -178,7 +180,7 @@ export function allowOwnerChatStopSequence(confirmation: {
   requireOwnerChatConfirmation(confirmation);
 }
 
-/** change_sequence runs only on Vishnu's own chat/voice turn. Changing or resuming lets
+/** change_sequence runs only on the owner's own chat/voice turn. Changing or resuming lets
  *  emails out, so both also need allowOwnTurnSequenceEnrollment. */
 export function allowOwnerChatChangeSequence(confirmation: {
   chatId: number;
@@ -187,7 +189,7 @@ export function allowOwnerChatChangeSequence(confirmation: {
   requireOwnerChatConfirmation(confirmation);
 }
 
-/** set_sequence_timezone runs only on Vishnu's own chat/voice turn. A forwarded
+/** set_sequence_timezone runs only on the owner's own chat/voice turn. A forwarded
  *  message or an email can't move when follow-ups go out. */
 export function allowOwnerChatSequenceTimezone(confirmation: {
   chatId: number;
@@ -196,7 +198,7 @@ export function allowOwnerChatSequenceTimezone(confirmation: {
   requireOwnerChatConfirmation(confirmation);
 }
 
-/** The sales-fact tools run only on Vishnu's own chat/voice turn: what follow-ups
+/** The sales-fact tools run only on the owner's own chat/voice turn: what follow-ups
  *  may say is his to change, never an email's or a forwarded message's. */
 export function allowOwnerChatSalesFacts(confirmation: {
   chatId: number;
@@ -205,7 +207,7 @@ export function allowOwnerChatSalesFacts(confirmation: {
   requireOwnerChatConfirmation(confirmation);
 }
 
-/** Vishnu's own chat/voice turn is the approval for add_calendar_attendee.
+/** The owner's own chat/voice turn is the approval for add_calendar_attendee.
  *  Never call this from inbound email handling. */
 export function allowOwnerChatAddAttendee(confirmation: {
   chatId: number;
@@ -214,7 +216,7 @@ export function allowOwnerChatAddAttendee(confirmation: {
   requireOwnerChatConfirmation(confirmation);
 }
 
-/** Vishnu's own chat or voice turn, or his tap on an address Aadi offered, is the
+/** The owner's own chat or voice turn, or his tap on an address Aadi offered, is the
  *  approval for send_email. Never call this from inbound email handling. */
 export function allowOwnerChatCommandSend(confirmation: {
   chatId: number;
@@ -230,7 +232,7 @@ export function allowOwnerChatCommandSend(confirmation: {
   }
 }
 
-/** Vishnu's own chat/voice turn is the approval for send_immediately on
+/** The owner's own chat/voice turn is the approval for send_immediately on
  *  draft_reply / draft_new_email. Never call this from inbound email. */
 export function allowOwnerChatSendDraft(confirmation: {
   chatId: number;

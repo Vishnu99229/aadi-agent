@@ -16,6 +16,7 @@ import {
 import { routeMiss, type PreRouteResult } from "./pre_route.js";
 import { assertTestSeam } from "./test_seam.js";
 import { confirmAction, toolOutcome } from "./receipt.js";
+import { OWNER_NAME } from "./profile.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 
@@ -754,7 +755,7 @@ async function tryUpdateEventAttendees(input: AttendeeUpdate): Promise<PreRouteR
   try {
     allowOwnerChatAddAttendee(input.confirmation);
   } catch {
-    return { kind: "refusal", text: "Not changed: only Vishnu's own chat message can change a meeting's attendees." };
+    return { kind: "refusal", text: `Not changed: only ${OWNER_NAME}'s own chat message can change a meeting's attendees.` };
   }
   const next = input.attendees.map((person) => ({
     email: person.email.toLowerCase(),
@@ -983,7 +984,7 @@ export async function deleteOwnerCalendarEvent(input: {
   try {
     allowOwnerChatDeleteEvent(input.confirmation);
   } catch {
-    return "Not deleted: only Vishnu's own chat message can delete a calendar event.";
+    return `Not deleted: only ${OWNER_NAME}'s own chat message can delete a calendar event.`;
   }
 
   const event = await planDelete(input);
@@ -1155,7 +1156,7 @@ export async function addOwnerCalendarAttendee(input: {
   try {
     allowOwnerChatAddAttendee(input.confirmation);
   } catch {
-    return "Not added: only Vishnu's own chat message can add a calendar attendee.";
+    return `Not added: only ${OWNER_NAME}'s own chat message can add a calendar attendee.`;
   }
 
   const title = input.eventTitle.trim();
@@ -1278,7 +1279,7 @@ async function planMove(input: {
   const lengthMs = new Date(event.end ?? "").getTime() - new Date(event.start).getTime();
   const newEnd = input.newEnd ? new Date(input.newEnd) : new Date(newStart.getTime() + lengthMs);
   if (!Number.isFinite(newEnd.getTime()) || newEnd.getTime() <= newStart.getTime()) {
-    return "Not moved: I couldn't work out when it should end. Ask Vishnu for the end time.";
+    return `Not moved: I couldn't work out when it should end. Ask ${OWNER_NAME} for the end time.`;
   }
   return { event, newStart, newEnd };
 }
@@ -1295,7 +1296,7 @@ export async function moveOwnerCalendarEvent(input: {
   try {
     allowOwnerChatMoveEvent(input.confirmation);
   } catch {
-    return "Not moved: only Vishnu's own message can move a calendar event.";
+    return `Not moved: only ${OWNER_NAME}'s own message can move a calendar event.`;
   }
   const plan = await planMove(input);
   if (typeof plan === "string") {

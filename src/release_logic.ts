@@ -405,7 +405,7 @@ export function releaseSearchNote(urls: readonly string[]): string {
 }
 
 export interface ReleaseReport {
-  /** The project as Vishnu named it. */
+  /** The project as the owner named it. */
   project: string;
   repo: RepoInfo;
   /** The repository that was asked for, when it has since moved. */

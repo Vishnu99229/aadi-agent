@@ -263,7 +263,7 @@ assert(
 );
 assert(
   inboundSkipReason({
-    fromEmail: "vishnu.rajan294@gmail.com",
+    fromEmail: "vishnu.test000@gmail.com",
     headers: [],
     subject: "call next week",
   }) === "internal",
@@ -271,19 +271,19 @@ assert(
 );
 assert(
   inboundSkipReason({
-    fromEmail: "vishnu.rajan294@gmail.com",
+    fromEmail: "vishnu.test000@gmail.com",
     headers: [],
     subject: "call next week",
-    testSenders: ["vishnu.rajan294@gmail.com"],
+    testSenders: ["vishnu.test000@gmail.com"],
   }) === undefined,
   "listed MEETING_TEST_SENDERS are treated as external prospects",
 );
 assert(
   inboundSkipReason({
-    fromEmail: "vishnu.rajan@epicode.in",
+    fromEmail: "vishnu.test@epicode.in",
     headers: [],
     subject: "call next week",
-    testSenders: ["vishnu.rajan@epicode.in", "vishnu.rajan294@gmail.com"],
+    testSenders: ["vishnu.test@epicode.in", "vishnu.test000@gmail.com"],
   }) === "internal",
   "work address is still skipped even if listed as a test sender",
 );
@@ -533,7 +533,7 @@ function fakeInbound(input: {
       mimeType: "text/plain",
       headers: [
         { name: "From", value: input.from },
-        { name: "To", value: "vishnu.rajan@epicode.in" },
+        { name: "To", value: "vishnu.test@epicode.in" },
         { name: "Subject", value: input.subject },
         { name: "Message-ID", value: `<${input.messageId}@mail>` },
       ],
@@ -939,7 +939,7 @@ await processInboundMeetingMessage(
   fakeInbound({
     messageId: "owner-sent-1",
     threadId: "thread-owner-sent",
-    from: "Vishnu <vishnu.rajan@epicode.in>",
+    from: "Vishnu <vishnu.test@epicode.in>",
     subject: "Re: call",
     body: "Tuesday 11am works",
     labels: ["SENT"],
@@ -1002,7 +1002,7 @@ await processInboundMeetingMessage(
   fakeInbound({
     messageId: "owner-clash-1",
     threadId: "thread-owner-clash",
-    from: "Vishnu <vishnu.rajan@epicode.in>",
+    from: "Vishnu <vishnu.test@epicode.in>",
     subject: "Re: call",
     body: "Tuesday 11am works",
     labels: ["SENT"],
@@ -1047,7 +1047,7 @@ await processInboundMeetingMessage(
   fakeInbound({
     messageId: "owner-sent-2",
     threadId: "thread-owner-sent",
-    from: "Vishnu <vishnu.rajan@epicode.in>",
+    from: "Vishnu <vishnu.test@epicode.in>",
     subject: "Re: call",
     body: "actually Thursday instead",
     labels: ["SENT"],

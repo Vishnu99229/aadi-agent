@@ -3,7 +3,7 @@ import { assertTestSeam } from "./test_seam.js";
 
 /**
  * Which model does what: the one source of truth. Every model Aadi calls comes
- * from a role here, set by Vishnu in Telegram (Settings → Models). The code holds
+ * from a role here, set by the owner in Telegram (Settings → Models). The code holds
  * no model id and no default: a role that is not set is not used, and the code
  * says so instead of picking something else.
  */
@@ -418,7 +418,7 @@ export function setModelEffort(provider: string, modelId: string, effort: ModelE
 
 /**
  * The old .env named models through slots. Read once, on first start, so the
- * roles Vishnu already set keep their model; after that .env model values are
+ * roles the owner already set keep their model; after that .env model values are
  * ignored. Slot names are only the old format's keys, never a default.
  */
 const OLD_SLOT_ENV: Record<string, { provider: LlmProviderId; env: string; pricePrefix: string }> = {

@@ -17,6 +17,7 @@ import {
   hasMomRecipients,
   type NoteMeeting,
 } from "./mom_logic.js";
+import { NOTES_KEY, OWNER_NAME } from "./profile.js";
 
 export interface WrapUpAnalysis {
   title: string;
@@ -31,7 +32,7 @@ export interface WrapUpAnalysis {
   content: string;
 }
 
-const wrapUpPrompt = `Turn Vishnu's raw call/meeting notes into structured notes. Return ONLY JSON:
+const wrapUpPrompt = `Turn ${OWNER_NAME}'s raw call/meeting notes into structured notes. Return ONLY JSON:
 {
   "title": "short title",
   "people": "comma-separated names",
@@ -40,7 +41,7 @@ const wrapUpPrompt = `Turn Vishnu's raw call/meeting notes into structured notes
   "key_points": ["..."],
   "decisions": ["only explicit decisions"],
   "open_questions": ["..."],
-  "action_items": [{"text":"...","owner":"vishnu"|"other","owner_email":null or email,"tag":"work"|"personal","due_at":null or ISO8601}],
+  "action_items": [{"text":"...","owner":"${NOTES_KEY}"|"other","owner_email":null or email,"tag":"work"|"personal","due_at":null or ISO8601}],
   "deal_stage": null or ${DEAL_STAGES.map((stage) => JSON.stringify(stage)).join(" | ")}
 }
 deal_stage is the stage the deal discussed is now at, only when the notes say so; otherwise null.
@@ -78,7 +79,7 @@ function formatNoteContent(analysis: WrapUpAnalysis): string {
     "Action items:",
     ...analysis.action_items.map(
       (item) =>
-        `• ${item.text} (${item.owner === "vishnu" ? "Vishnu" : "Other"})`,
+        `• ${item.text} (${item.owner === NOTES_KEY ? OWNER_NAME : "Other"})`,
     ),
   ].join("\n");
 }
@@ -182,7 +183,7 @@ export async function handleNoteCallback(
       return;
     }
     const items = JSON.parse(note.pending_action_items) as NoteActionItem[];
-    const mine = items.filter((item) => item.owner === "vishnu");
+    const mine = items.filter((item) => item.owner === NOTES_KEY);
     const created: number[] = [];
     for (const item of mine) {
       const task = createTask(item.text, item.tag, item.due_at);
@@ -199,7 +200,7 @@ export async function handleNoteCallback(
     return;
   }
 
-  const instruction = `Draft a follow-up email recap from Vishnu's meeting notes below. Use search_emails to find the latest thread with the other person mentioned in the notes. If you cannot find a thread or email address, ask Vishnu for the email address instead of guessing. Never invent decisions or dates not in the notes. Create one draft_reply only; do not send.
+  const instruction = `Draft a follow-up email recap from ${OWNER_NAME}'s meeting notes below. Use search_emails to find the latest thread with the other person mentioned in the notes. If you cannot find a thread or email address, ask ${OWNER_NAME} for the email address instead of guessing. Never invent decisions or dates not in the notes. Create one draft_reply only; do not send.
 
 <meeting_notes>
 ${note.content}

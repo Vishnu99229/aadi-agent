@@ -73,7 +73,7 @@ let gmail: (query: string) => EmailHit[] = (query) => {
     ];
   }
   if (q === "to:munil") {
-    return Array.from({ length: 5 }, (_, index) => email(index === 0 ? MUNIL_THREAD : `Re: ${MUNIL_THREAD}`, "Vishnu Rajan <vishnu.rajan@epicode.in>", "Following up on the partnership."));
+    return Array.from({ length: 5 }, (_, index) => email(index === 0 ? MUNIL_THREAD : `Re: ${MUNIL_THREAD}`, "Vishnu Rajan <vishnu.test@epicode.in>", "Following up on the partnership."));
   }
   return [];
 };
@@ -153,7 +153,7 @@ gmail = (query) => {
     return [email(`Re: ${SHRIRAM_THREAD}`, "Sumeet Monga <sumeet.monga@pinnacle.in>", "Attaching the BRD for the SLIC KYC flows.")];
   }
   return q === "to:munil"
-    ? Array.from({ length: 5 }, () => email(`Re: ${MUNIL_THREAD}`, "Vishnu Rajan <vishnu.rajan@epicode.in>", "Following up."))
+    ? Array.from({ length: 5 }, () => email(`Re: ${MUNIL_THREAD}`, "Vishnu Rajan <vishnu.test@epicode.in>", "Following up."))
     : [];
 };
 let cloudPlay: ((params: CompleteParams) => CompleteResult | undefined) | undefined;

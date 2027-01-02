@@ -12,6 +12,7 @@ import {
 } from "./email_outcomes.js";
 import type { ToolTurn } from "./tools/index.js";
 import { failureLine } from "./turn_outcomes.js";
+import { OWNER_NAME } from "./profile.js";
 
 /** @deprecated Prefer EmailExecutionTarget. */
 export type EmailExecutionRecord = EmailExecutionTarget;
@@ -347,7 +348,7 @@ function commandRecord(account: GoogleAccountId, turn: ToolTurn) {
 /** Reads the fixed wording of tools that still return plain replies, never the owner's words. */
 function legacyFailure(message: string): EmailFailureReason | undefined {
   if (/^(?:\{|Sent (?:to|the draft)|Draft created|Draft saved|Scheduled:|Start card sent|Started |Enrolled )/i.test(message)) return undefined;
-  if (/only Vishnu|only your own|didn't come straight|forwarded|can't confirm a send|only allowed after.*approval/i.test(message)) return "not_authorized";
+  if (message.toLowerCase().includes(`only ${OWNER_NAME}`.toLowerCase()) || /only your own|didn't come straight|forwarded|can't confirm a send|only allowed after.*approval/i.test(message)) return "not_authorized";
   if (/not confirmed|didn't confirm|already being (?:sent|processed)|may or may not|(?:still|already) going out/i.test(message)) return "write_unconfirmed";
   if (/^(?:New address:|Ready to schedule)|waiting on your Confirm|Tap Send|Tap Confirm/i.test(message)) return "approval_required";
   if (/already (?:handled|started|sent)|not (?:sent|scheduled) again/i.test(message)) return "already_handled";
@@ -402,7 +403,7 @@ export function emailRecoveryFor(
   // A refused grant must not disclose records for identifiers guessed by a caller.
   if (reason === "not_authorized") return {
     reason, state: { status: "not_authorized", tool }, terminal: true, read_only: false,
-    next: { owner_input: "A fresh instruction in Vishnu's own chat is required." }, userMessage,
+    next: { owner_input: `A fresh instruction in ${OWNER_NAME}'s own chat is required.` }, userMessage,
   };
 
   const evidence = failure?.evidence;
@@ -485,8 +486,8 @@ export function emailRecoveryFor(
   }
   let next: NextAction;
   if (readOnly) next = draftId && tool === "update_draft" && !uncertainty ? readDraft : search;
-  else if (reason === "approval_required") next = { owner_input: tool === "start_sequence" ? "Wait for Vishnu to tap Start." : "Wait for Vishnu to tap Send or Confirm on the shown card." };
-  else if (reason === "choice_required" && choice) next = { owner_input: "Wait for Vishnu to choose the intended address on the posted card." };
+  else if (reason === "approval_required") next = { owner_input: tool === "start_sequence" ? `Wait for ${OWNER_NAME} to tap Start.` : `Wait for ${OWNER_NAME} to tap Send or Confirm on the shown card.` };
+  else if (reason === "choice_required" && choice) next = { owner_input: `Wait for ${OWNER_NAME} to choose the intended address on the posted card.` };
   else if (reason === "choice_required" || reason === "input_needed") next = { owner_input: detail.replace(/\bTry again\./gi, "").trim() };
   else if (reason === "card_not_shown" && draftId) next = draft?.telegram_message_id
     ? { tool: "resend_draft_card", arguments: { draft_id: draftId } }
@@ -494,7 +495,7 @@ export function emailRecoveryFor(
   else if (reason === "provider_read_failed" && (tool === "draft_reply" || tool === "start_sequence") && sourceMessageId) next = { tool: "read_email", arguments: { id: sourceMessageId, account } };
   else if ((reason === "provider_read_failed" || reason === "provider_rejected" || reason === "body_not_read") && draftId && status !== "superseded" && status !== "discarded") next = readDraft;
   else if (reason === "refused" || reason === "excluded" || reason === "already_handled") {
-    next = { owner_input: reason === "excluded" ? "Give Vishnu this reason. Only he names another person or email: never suggest or try one yourself. If he asks again later, call the tool again: this can change."
+    next = { owner_input: reason === "excluded" ? `Give ${OWNER_NAME} this reason. Only he names another person or email: never suggest or try one yourself. If he asks again later, call the tool again: this can change.`
       : reason === "already_handled" ? "No further confirmation is needed for this command." : detail };
   } else next = search;
   return {
@@ -574,7 +575,7 @@ function ownerTargetLabel(recovery: EmailRecovery, withMailbox: boolean): string
 }
 
 /**
- * What Vishnu reads for this turn's unresolved operations: one line per operation, in
+ * What the owner reads for this turn's unresolved operations: one line per operation, in
  * order, carrying only its own message. Two operations with the same message stay two
  * lines, told apart by recipient, subject and (across mailboxes) mailbox from their
  * records, and by their order when those match too. Execution ids, tool names and draft ids never reach him here;

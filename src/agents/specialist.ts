@@ -48,6 +48,7 @@ import {
   type RetryPolicy,
   type TaskState,
 } from "./types.js";
+import { OWNER_NAME } from "../profile.js";
 
 /** What a capability hands back when it finishes. */
 export interface CapabilityReturn {
@@ -165,7 +166,7 @@ function changesBefore(taskId: string): string {
   return [
     done ? `Already done in this task before it paused. Go on from there and don't do it again:\n${done}` : "",
     not ? `Tried in this task before it paused, and nothing was changed by it:\n${not}` : "",
-    open ? `Started in this task before it paused, and not on record as done. This job doesn't try any of it again. Look at what is there now and report it; Aadi can do it if Vishnu asks for it:\n${open}` : "",
+    open ? `Started in this task before it paused, and not on record as done. This job doesn't try any of it again. Look at what is there now and report it; Aadi can do it if ${OWNER_NAME} asks for it:\n${open}` : "",
     // Its calls' records may be missing one.
     taskChanges(taskId) === "unsure" ? "Not everything this task did before it paused is certain. Before you change anything, look whether it is already done." : "",
   ].filter(Boolean).join("\n\n");
@@ -254,7 +255,7 @@ async function runGoal(
   }
   const asked = dialogue
     .filter((turn) => turn.answer !== undefined)
-    .map((turn) => `You asked: ${turn.question}\nVishnu answered: ${turn.answer}`)
+    .map((turn) => `You asked: ${turn.question}\n${OWNER_NAME} answered: ${turn.answer}`)
     .join("\n");
   const report = newRunReport();
   // The task itself: the typed message with the results of earlier steps, and what Aadi told its
@@ -298,7 +299,7 @@ async function runGoal(
       saveAssistantMessage: false,
       skipHistory: true,
       sendConfirmation: confirmation,
-      // Only Vishnu's own words count as his words. The goal text never does.
+      // Only the owner's own words count as his words. The goal text never does.
       guardText: ctx.grant?.ownerText ?? "",
       ctx: ctx.grant?.ctx,
       extraContext: [
@@ -468,7 +469,7 @@ const requestInputTool: MetaTool = {
     type: "function",
     name: "request_input",
     description:
-      "Ask Vishnu one short question when the task can't go on without his answer. The task pauses and resumes with what he says.",
+      `Ask ${OWNER_NAME} one short question when the task can't go on without his answer. The task pauses and resumes with what he says.`,
     inputSchema: {
       type: "object",
       properties: { question: { type: "string", description: "The one thing you need to know." } },
@@ -478,7 +479,7 @@ const requestInputTool: MetaTool = {
   handler: (raw) => {
     const question = String((raw as { question?: unknown }).question ?? "").trim();
     return question
-      ? { content: "Paused until Vishnu answers.", stop: question }
+      ? { content: `Paused until ${OWNER_NAME} answers.`, stop: question }
       : { content: "A question is required.", isError: true };
   },
 };
@@ -755,7 +756,7 @@ function failureResult(request: DelegationRequest, error: unknown, effect: Capab
       contextId: request.contextId,
       state: "auth-required",
       text: error.prompt,
-      nextAction: "Await Vishnu's approval.",
+      nextAction: `Await ${OWNER_NAME}'s approval.`,
     };
   }
   if (error instanceof AgentTaskError) {

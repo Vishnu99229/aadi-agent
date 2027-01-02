@@ -9,6 +9,7 @@ import { recordDraftSendForSequence } from "../command_email.js";
 import { repliedMessageForTurn } from "../email_references.js";
 import type { ToolTurn } from "./index.js";
 import { EmailOperationError, noteEmailFailure } from "../email_outcomes.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -62,7 +63,7 @@ const DRAFTING_TOOLS = new Set([
 
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   if (!turn.confirmation || turn.ownTurn !== true || turn.confirmation.chatId !== config.ownerTelegramId) {
-    return "Not sent: only Vishnu's own message in the approval chat can confirm a send.";
+    return `Not sent: only ${OWNER_NAME}'s own message in the approval chat can confirm a send.`;
   }
   const closed = sentEmailBoundary(turn);
   if (closed) return closed;
@@ -72,10 +73,10 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
       : "";
   // A later step only for "edit it and send it": the same draft he just had changed.
   if (turn.iteration !== 1 && editedThisTurn.get(turnKey(turn.confirmation))?.draftId !== draftId) {
-    return "Not sent: a send must be confirmed by Vishnu's message before anything else is read. Ask him to confirm again.";
+    return `Not sent: a send must be confirmed by ${OWNER_NAME}'s message before anything else is read. Ask him to confirm again.`;
   }
   if (turn.calledTools.some((name) => DRAFTING_TOOLS.has(name))) {
-    return "Not sent: a draft is being written or changed in this same step. Show it to Vishnu and let him confirm.";
+    return `Not sent: a draft is being written or changed in this same step. Show it to ${OWNER_NAME} and let him confirm.`;
   }
   const replyToMessageId = repliedMessageForTurn(turn.confirmation.chatId, turn.confirmation.messageId);
   if (!draftId) {

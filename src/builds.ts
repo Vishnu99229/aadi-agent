@@ -148,7 +148,7 @@ async function notifyBuild(
 
 /**
  * Prepares a build and posts its Start / Cancel card to
- * Vishnu. Nothing starts here: the Cursor agent only runs after his Start tap,
+ * the owner. Nothing starts here: the Cursor agent only runs after his Start tap,
  * handled by the existing build:go callback.
  */
 export async function prepareBuildCard(task: string): Promise<{ buildId: number; posted: boolean }> {

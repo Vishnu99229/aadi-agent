@@ -1,6 +1,7 @@
 import type { BuildRecord, BuildStatus } from "./db.js";
+import { REPOSITORY } from "./profile.js";
 
-export const BUILD_REPO_URL = "https://github.com/Vishnu99229/aadi-agent";
+export const BUILD_REPO_URL = REPOSITORY ? `https://github.com/${REPOSITORY.owner}/${REPOSITORY.name}` : "";
 
 const FOLLOW_UP_RULES = `Follow .cursor/rules/aadi.mdc. Never read, create or modify .env, tokens, credentials, *.db or backups. Add or update tests. Open a pull request; do not merge.`;
 

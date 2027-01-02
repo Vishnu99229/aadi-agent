@@ -1,7 +1,8 @@
 import type { SpecialistDefinition } from "../specialist.js";
+import { COMPANY } from "../../profile.js";
 
 /**
- * The Sales Agent: the Epicode accounts and sales records, the CRM and calls to its leads. It
+ * The Sales Agent: the company's accounts and sales records, the CRM and calls to its leads. It
  * decides which accounts need attention, and can read the work mail behind them. Research into
  * his inbox, drafts and sending are the Email Agent's.
  */
@@ -9,7 +10,7 @@ export const salesAgent: SpecialistDefinition = {
   id: "sales",
   name: "Sales Agent",
   description:
-    "Keeps the Epicode accounts and sales records: stage, next step, who is waiting on whom, account status and sales facts, and, where switched on, the CRM leads and the calls to them. Decides which accounts need a follow-up.",
+    `Keeps the ${COMPANY} accounts and sales records: stage, next step, who is waiting on whom, account status and sales facts, and, where switched on, the CRM leads and the calls to them. Decides which accounts need a follow-up.`,
   version: "1.0.0",
   promptFile: "sales.md",
   area: "sales",
@@ -29,7 +30,7 @@ export const salesAgent: SpecialistDefinition = {
     { name: "add_sales_fact", effect: "write", retry: "never" },
     { name: "remove_sales_fact", effect: "write", retry: "never" },
   ],
-  // Epicode's deals are in the work mailbox; his personal mail is not this agent's to read.
+  // The company's deals are in the work mailbox; his personal mail is not this agent's to read.
   mailbox: "work",
   sharedTools: [
     "search_emails",
@@ -59,7 +60,7 @@ export const salesAgent: SpecialistDefinition = {
     {
       name: "accounts_needing_followup",
       description:
-        "A plain check, without judgment: of the accounts where Epicode is waiting on the other side, which had no work mail, meeting or note for a while, as things are now. Returns each one's stage, next step, days of silence and next meeting, and apart from them the recently active ones and the ones that couldn't be checked. When who deserves a follow-up has to be weighed, give this agent a goal instead: it looks into the accounts and says why.",
+        `A plain check, without judgment: of the accounts where ${COMPANY} is waiting on the other side, which had no work mail, meeting or note for a while, as things are now. Returns each one's stage, next step, days of silence and next meeting, and apart from them the recently active ones and the ones that couldn't be checked. When who deserves a follow-up has to be weighed, give this agent a goal instead: it looks into the accounts and says why.`,
       kind: "workflow",
       effect: "read",
       retry: "safe",

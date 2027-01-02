@@ -70,7 +70,7 @@ function isoFromClock(
 }
 
 /**
- * Turns a short time phrase in Vishnu's own words into an Asia/Kolkata ISO
+ * Turns a short time phrase in the owner's own words into an Asia/Kolkata ISO
  * timestamp. Returns undefined unless the whole message is a time fill.
  */
 export function parseOwnerTime(text: string, now = new Date()): string | undefined {

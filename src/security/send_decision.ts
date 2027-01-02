@@ -1,5 +1,5 @@
 /**
- * The one decision for every email Aadi sends on Vishnu's word (not sequence
+ * The one decision for every email Aadi sends on the owner's word (not sequence
  * follow-ups or meeting auto-booking, which keep their own gates). Code decides,
  * from facts code gathered: anything uncertain is a card, never a send.
  */

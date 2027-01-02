@@ -3,6 +3,7 @@ import type { ToolTurn } from "./index.js";
 import { toolOutcome } from "../receipt.js";
 import { ownerChat } from "../owner_chat.js";
 import { ownerSurface, PANELS, type PanelName } from "../owner_panels.js";
+import { OWNER_NAME } from "../profile.js";
 
 /**
  * The tools that replaced the Telegram slash commands. Which one he wants, and with
@@ -16,7 +17,7 @@ function ownChat(turn: ToolTurn) {
   return ownerChat();
 }
 
-const NOT_HERE = "Not shown: this works only in Vishnu's own chat turn.";
+const NOT_HERE = `Not shown: this works only in ${OWNER_NAME}'s own chat turn.`;
 
 export const showPanel = {
   definition: {
@@ -89,7 +90,7 @@ export const fileMeetingNotes = {
     type: "function",
     name: "file_meeting_notes",
     description:
-      "File Vishnu's notes after a meeting he had (a wrap-up): saves them against the meeting and offers the follow-ups. Not when he asks about a meeting, quotes one or forwards someone else's notes.",
+      `File ${OWNER_NAME}'s notes after a meeting he had (a wrap-up): saves them against the meeting and offers the follow-ups. Not when he asks about a meeting, quotes one or forwards someone else's notes.`,
     inputSchema: {
       type: "object",
       properties: {

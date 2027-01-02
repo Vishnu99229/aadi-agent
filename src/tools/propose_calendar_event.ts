@@ -9,6 +9,7 @@ import {
   type BusyInterval,
   type SchedulingConstraints,
 } from "../scheduling_csp.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -132,7 +133,7 @@ export async function handler(input: unknown): Promise<string> {
   const suffix = bumped
     ? ` CSP solver bumped the slot to ${finalStartIso} - ${finalEndIso} to clear a conflict.`
     : "";
-  return `Event ${title} is waiting for Vishnu's Create Event tap (approval #${actionId}).${suffix}`;
+  return `Event ${title} is waiting for ${OWNER_NAME}'s Create Event tap (approval #${actionId}).${suffix}`;
 }
 
 async function freebusyFor(

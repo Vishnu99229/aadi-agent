@@ -40,6 +40,7 @@ import {
   OCR_MIN_CHARS,
 } from "./vision_ocr.js";
 import { extractSpreadsheetText } from "./xlsx_text.js";
+import { OWNER_NAME } from "./profile.js";
 
 const UNSUPPORTED_FILE =
   "That file type isn't supported. I can read PDF, DOCX, XLSX/XLS, and images.";
@@ -597,8 +598,8 @@ async function analyzeExtractedImageText(
     task: "document",
     system: {
       cacheable: userPrompt?.trim()
-        ? "You read OCR text from a photo Vishnu sent on Telegram. Answer only his question. Plain text only. Be concise."
-        : "You read OCR text from a photo Vishnu sent on Telegram. Plain text only. Be concise.",
+        ? `You read OCR text from a photo ${OWNER_NAME} sent on Telegram. Answer only his question. Plain text only. Be concise.`
+        : `You read OCR text from a photo ${OWNER_NAME} sent on Telegram. Plain text only. Be concise.`,
     },
     messages: [{ role: "user", content: ocrPrompt(extractedText, userPrompt) }],
   });

@@ -1,6 +1,6 @@
 /**
  * Central ignore registry. One SQLite table, deterministic matching, no LLM
- * on the suppression path. Vishnu's own chat or a Telegram tap may write;
+ * on the suppression path. The owner's own chat or a Telegram tap may write;
  * emails, forwards, A2A and background jobs may only read.
  */
 import { canonicalBiller, normalizeBillerKey } from "./bill_aliases.js";

@@ -43,6 +43,7 @@ import {
   SqliteTaskStore,
   sweepServerTasks,
 } from "./task_store.js";
+import { OWNER_NAME } from "../../profile.js";
 
 /**
  * Aadi's A2A endpoint (A2A 1.0, HTTP+JSON with SSE, official SDK). Off unless
@@ -50,9 +51,9 @@ import {
  * bearer credential. Each calling agent has its own credential, so the log and
  * the task store know which agent is which.
  *
- * A caller is another agent, never Vishnu: it can reach only the skills listed
+ * A caller is another agent, never the owner: it can reach only the skills listed
  * on the card (reads with nothing private in them, and the system test skill),
- * nothing it says is an approval, and no grant of Vishnu's ever applies to it.
+ * nothing it says is an approval, and no grant of the owner's ever applies to it.
  *
  * Tasks are kept in SQLite and the executor saves every change itself, so a
  * caller whose stream dropped, or who comes back after a restart, can read or
@@ -105,7 +106,7 @@ export function buildAgentCard(port: number, options: CardOptions = {}): AgentCa
   return {
     name: "Aadi",
     description:
-      "Vishnu's personal assistant. Other agents can call the skills listed here. Send a data part { skill, input }, optionally with task: { goal, constraints, relevant_input, expected_output, correlation_id, deadline }.",
+      `${OWNER_NAME}'s personal assistant. Other agents can call the skills listed here. Send a data part { skill, input }, optionally with task: { goal, constraints, relevant_input, expected_output, correlation_id, deadline }.`,
     supportedInterfaces: [{ url, protocolBinding: "HTTP+JSON", tenant: "", protocolVersion: A2A_PROTOCOL_VERSION }],
     provider: undefined,
     version: "1.1.0",
@@ -292,7 +293,7 @@ function isFinal(state: WireState | undefined): boolean {
 class AadiExecutor implements AgentExecutor {
   private readonly running = new Map<string, AbortController>();
 
-  /** Another agent's request: its own place in the global scheduler, below Vishnu's turns. */
+  /** Another agent's request: its own place in the global scheduler, below the owner's turns. */
   async execute(requestContext: RequestContext, eventBus: ExecutionEventBus): Promise<void> {
     await runWithPriority("a2a", () => withSlot("a2a", () => this.run(requestContext, eventBus)));
   }

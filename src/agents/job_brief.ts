@@ -13,6 +13,7 @@ import { withoutStoredCodes } from "../reply_context.js";
 import { EARLIER_SUMMARY, historyForSpecialist, type EarlierReplies, type SpecialistHistory } from "./context.js";
 import { extractRefs, inMailbox, parseRef } from "./refs.js";
 import type { Mailbox } from "./registry.js";
+import { OWNER_NAME } from "../profile.js";
 
 /** Where something Aadi tells its agents comes from. */
 export const FACT_SOURCES = ["his_words", "memory", "record", "read_now", "personal_mail", "agent_result"] as const;
@@ -103,7 +104,7 @@ function windowEnd(brief: JobBrief, resumed: boolean): number | undefined {
 export function openEarlierReply(brief: JobBrief, resumed: boolean, which: string, mailbox?: Mailbox): string | undefined {
   const summary = (getSetting(CONVERSATION_SUMMARY_KEY) ?? "").trim();
   if (which === EARLIER_SUMMARY) {
-    return summary ? `What was said before the messages you see, as summed up then. It reports speech, by Vishnu and by Aadi, and proves nothing by itself:\n${summary}` : undefined;
+    return summary ? `What was said before the messages you see, as summed up then. It reports speech, by ${OWNER_NAME} and by Aadi, and proves nothing by itself:\n${summary}` : undefined;
   }
   const rows = conversationRows(windowEnd(brief, resumed));
   const at = rows.findIndex((message) => message.role === "assistant" && String(message.id) === which);
@@ -115,7 +116,7 @@ export function openEarlierReply(brief: JobBrief, resumed: boolean, which: strin
     return !parsed || inMailbox(parsed, mailbox);
   });
   return [
-    `What Aadi told Vishnu then (${messageTime(rows[at]!.created_at) || "time not recorded"}). It is what was said, not evidence:`,
+    `What Aadi told ${OWNER_NAME} then (${messageTime(rows[at]!.created_at) || "time not recorded"}). It is what was said, not evidence:`,
     rows[at]!.content,
     ...(open.length > 0 ? [`Its turn had looked at: ${open.join(", ")}`] : []),
   ].join("\n");

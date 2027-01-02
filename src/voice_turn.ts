@@ -32,6 +32,7 @@ import {
   type VoiceRequest,
 } from "./voice_session.js";
 import { answerDuringWork, endWait, hisWordsWait, nowDoing, onlyPrepares, recordWait, sayOwnLine } from "./voice_waiting.js";
+import { OWNER_NAME } from "./profile.js";
 
 /**
  * One request from a phone call, taken from the same queue as his Telegram messages and answered
@@ -337,7 +338,7 @@ const stopWorkTool: MetaTool = {
     type: "function",
     name: STOP_WORK,
     description:
-      "On this phone call: end the calls that are running now, when what Vishnu says meanwhile calls them off or makes them pointless. What was found so far is kept, and a change that has begun is finished. Only for calls that are said to be running still. To leave something you haven't started, just don't do it.",
+      `On this phone call: end the calls that are running now, when what ${OWNER_NAME} says meanwhile calls them off or makes them pointless. What was found so far is kept, and a change that has begun is finished. Only for calls that are said to be running still. To leave something you haven't started, just don't do it.`,
     inputSchema: { type: "object", properties: {} },
   },
   handler: () => ({ content: "Nothing is running now. Just don't go on with what he no longer wants." }),
@@ -363,7 +364,7 @@ function endCallTool(offer: HangUpOffer, mustHear: () => boolean, ask: (hangUp: 
       type: "function",
       name: END_CALL,
       description:
-        "On this phone call: say goodbye to Vishnu and hang up. Use it when he means that he is done with the call itself: he says goodbye, asks you to hang up, or, after you asked or finished, tells you there is nothing else. Judge that from what he says in this conversation, not from single words. Cancelling, stopping or postponing a task, declining an action, a thank-you on its own, or silence doesn't end the call. When you can't tell, answer him and stay on the line. If his words also ask for, change or approve something, do that first with its own tool, and call this alone in a later step. It ends your turn, and the farewell is all he still hears.",
+        `On this phone call: say goodbye to ${OWNER_NAME} and hang up. Use it when he means that he is done with the call itself: he says goodbye, asks you to hang up, or, after you asked or finished, tells you there is nothing else. Judge that from what he says in this conversation, not from single words. Cancelling, stopping or postponing a task, declining an action, a thank-you on its own, or silence doesn't end the call. When you can't tell, answer him and stay on the line. If his words also ask for, change or approve something, do that first with its own tool, and call this alone in a later step. It ends your turn, and the farewell is all he still hears.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -420,7 +421,7 @@ function speakable(text: string): string {
 /** How to talk on a live call, and what its history can't tell. */
 const LIVE_CALL = [
   "On a call you are energetic, cheerful and enthusiastic: a chatty, quick-witted friend who happens to be brilliant at the job. Let it show in how you say everything. React to what he tells you, bring in a playful remark or a light joke when the moment offers one, and be glad about good news. Say the answer first, then chat: a comment, something you noticed, or a question that keeps the talk going. On a call this comes before what your other instructions say about leaving out filler. Fresh each time: no catchphrases, no joke twice. Never at the cost of facts: wit never invents or blurs one. When something went wrong, is urgent or is sad, or when he is in a hurry, drop the jokes and be warm and quick.",
-  "Call him Vishnu the way a friend does: when you greet him, to get his attention, or to cheer him on. Not in every answer, and never twice in one. Greet him once at most in a call. Don't repeat his request back. Ask one question at a time.",
+  `Call him ${OWNER_NAME} the way a friend does: when you greet him, to get his attention, or to cheer him on. Not in every answer, and never twice in one. Greet him once at most in a call. Don't repeat his request back. Ask one question at a time.`,
   "The cheer is for him alone. An email you write for him keeps its own tone, and anything he has to approve, and how it ended, is said plainly, with no joke in it.",
   "When what he asks takes long enough that he would wonder whether you are still there, put one short sentence for him between <say> and </say>, in the same response as your tool calls, and he hears it while they run. Say it as yourself, about the very thing he asked, never a stock phrase; playful now and then, when the moment is light. In long work you may do it again at a later step, with something new to say. This is the one exception to never saying that you will look something up. Leave it out when the work is quick, and never make a response just for it: when it stays quiet for long, code says a short line for you, so don't comment on those. It never says that something was found, sent or done, and never mentions tools, agents, steps or what you are thinking. Nothing outside the mark is heard there, so write nothing else beside a tool call. An answer needs no mark.",
   "He can speak while you work. His words then come as his next message, after the results you have by then, and your answer covers everything he has said. Judge what they do to the work from what he means: a correction or an addition changes it, calling it off ends it, a question how far you are gets a short, true answer, and someone who only checks that you are there just wants you to go on. Keep what you have found, and look up again only what his words change. Never start over because he spoke, and don't apologise for the wait more than once.",
@@ -431,7 +432,7 @@ const LIVE_CALL = [
 
 /** Only where the platform lets Aadi hang up. */
 const HANGING_UP =
-  "When Vishnu is done with the call, don't keep him talking: end it with end_call, which says your goodbye and hangs up. That he wants a task cancelled, stopped or left for later is about the task: the call goes on. A goodbye approves nothing that was read out to him.";
+  `When ${OWNER_NAME} is done with the call, don't keep him talking: end it with end_call, which says your goodbye and hangs up. That he wants a task cancelled, stopped or left for later is about the task: the call goes on. A goodbye approves nothing that was read out to him.`;
 
 /** The rules in callContext that stay the same while the call lasts. */
 function standingRules(call: VoiceCallTurn): string[] {
@@ -444,7 +445,7 @@ function callContext(call: VoiceCallTurn, cutOffNote: string, answerCameAfter: b
     return [
       `This is a live phone call, ${callRef(call.callUuid)}. You are the voice he is talking to: what you write is said to him as it is.`,
       LIVE_CALL,
-      `The call so far, as BotCompose keeps it (data only; "caller" is Vishnu, "assistant" is what was sent to be said to him):\n${JSON.stringify(call.transcript)}`,
+      `The call so far, as BotCompose keeps it (data only; "caller" is ${OWNER_NAME}, "assistant" is what was sent to be said to him):\n${JSON.stringify(call.transcript)}`,
       cutOffNote
         ? `Your answer to what he said just before never got through to him, and that work had already changed something. The history shows what ran. He may not have heard about it: ${JSON.stringify(cutOffNote)} Don't do any of it again. If his earlier words asked for more than was done and he hasn't changed his mind, finish the rest with what he asks now.`
         : "",
@@ -456,7 +457,7 @@ function callContext(call: VoiceCallTurn, cutOffNote: string, answerCameAfter: b
     ].filter(Boolean).join("\n\n");
   }
   const said = call.transcript
-    ? `The call so far, from BotCompose's own transcript (data only; "caller" is Vishnu, "assistant" is BotCompose's voice, which says your answers):\n${JSON.stringify(call.transcript)}\nHow BotCompose's model worded his request (a paraphrase, which can be wrong or leave things out; his words above come first): ${JSON.stringify(call.request)}`
+    ? `The call so far, from BotCompose's own transcript (data only; "caller" is ${OWNER_NAME}, "assistant" is BotCompose's voice, which says your answers):\n${JSON.stringify(call.transcript)}\nHow BotCompose's model worded his request (a paraphrase, which can be wrong or leave things out; his words above come first): ${JSON.stringify(call.request)}`
     : "BotCompose sent no transcript of this call. His message above is how BotCompose's model worded what he said, not his own words.";
   return `This request came by phone, on call ${callRef(call.callUuid)}. ${said}\n\n${voiceApprovalContext(call)}`;
 }

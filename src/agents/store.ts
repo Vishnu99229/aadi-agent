@@ -296,7 +296,7 @@ export interface NewTask {
   deadline?: string;
   /** Continue an existing agent conversation instead of opening a new one. */
   contextId?: string;
-  /** What Vishnu fixed for the job (task_scope.ts). Omitted: nothing. */
+  /** What the owner fixed for the job (task_scope.ts). Omitted: nothing. */
   rules?: TaskRules;
   /** For a goal of a job he asked for: what the agent is told besides its own goal (job_brief.ts). */
   brief?: JobBrief;

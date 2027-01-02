@@ -52,6 +52,13 @@ Set these in `~/aadi/settings.env` (shell syntax), or in the environment:
 The supervisor passes these to Aadi, so Aadi's own shutdown cap is the same
 `SHUTDOWN_TIMEOUT_S`.
 
+## Whose Aadi it is
+
+`shared/profile.json` says who the phone's Aadi works for: names, addresses, company, signature, sales wording
+(docs/CUSTOMER_PROFILE.md). It is personal, so it is in no commit and no release, and has to be on the phone before
+the first release that reads it. A deploy checks it after the build and before anything is stopped, and refuses when
+it is missing or incomplete. Releases from before it don't read it, so a rollback to one works as it did.
+
 ## Deploy
 
 On the Mac, from the repository:

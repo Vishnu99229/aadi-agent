@@ -197,7 +197,7 @@ export function cacheBypassed(tool: string, agent?: string): void {
 
 /**
  * Data a write can change. Public research, releases, stored documents and
- * emails by id don't change because Vishnu changed something, so a write
+ * emails by id don't change because the owner changed something, so a write
  * doesn't throw those away.
  */
 const MUTABLE: ReadonlySet<string> = new Set(["gmail", "calendar", "account", "contact"]);

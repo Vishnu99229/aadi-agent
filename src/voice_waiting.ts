@@ -5,7 +5,7 @@ import { callRef } from "./telegram_inbox.js";
 import { sayMeanwhile, STOP_WORK } from "./voice_session.js";
 
 /**
- * Keeps Vishnu company on a live call until his answer is ready, so that the line never sounds dead.
+ * Keeps the owner company on a live call until his answer is ready, so that the line never sounds dead.
  *
  * The best line is the model's own, written beside its tool calls (voice_turn.ts). When there is
  * none and it has been quiet for a while, code says one about the step that is really running.

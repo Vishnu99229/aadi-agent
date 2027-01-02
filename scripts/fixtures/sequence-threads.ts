@@ -1,7 +1,7 @@
 // Invented threads for sequence tests. No real people, companies or mail.
 import type { gmail_v1 } from "googleapis";
 
-export const FIXTURE_ME = "vishnu.rajan@epicode.in";
+export const FIXTURE_ME = "vishnu.test@epicode.in";
 
 export interface FixtureMessage {
   id: string;

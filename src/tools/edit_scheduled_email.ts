@@ -3,6 +3,7 @@ import { config } from "../config.js";
 import { editScheduledSendFromTool } from "../scheduled_sends.js";
 import { greetingField, parseRecipientNameClaims, recipientNamesField, requestedGreetingField } from "../email_grounding.js";
 import type { ToolTurn } from "./index.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -41,7 +42,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     return "Not changed: send-on-command is switched off, so there are no scheduled emails to change.";
   }
   if (!turn.confirmation) {
-    return "Not changed: only Vishnu's own message can change a scheduled email.";
+    return `Not changed: only ${OWNER_NAME}'s own message can change a scheduled email.`;
   }
   const values = (input ?? {}) as Record<string, unknown>;
   return editScheduledSendFromTool(

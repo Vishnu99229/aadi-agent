@@ -40,7 +40,7 @@ export interface ModelSpec {
   /** provider:modelId. */
   key: string;
   provider: ProviderId;
-  /** The exact id sent to the provider's API, as Vishnu set it. */
+  /** The exact id sent to the provider's API, as the owner set it. */
   modelId: string;
   displayName: string;
   supportsTools: boolean;

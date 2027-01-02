@@ -23,6 +23,7 @@ import {
 } from "./db.js";
 import { parseAddressList } from "./mail_helpers.js";
 import { messageTime } from "./chat_history.js";
+import { OWNER_NAME } from "./profile.js";
 
 /** How long an unfinished draft or meeting stays resumable. */
 export const TASK_TTL_MS = 12 * 60 * 60 * 1000;
@@ -46,7 +47,7 @@ export interface PendingMeetingState {
   resolutionAttempts: Record<string, string[]>;
 }
 
-/** An address Vishnu himself typed. Gmail and memory never write this. */
+/** An address the owner himself typed. Gmail and memory never write this. */
 export interface OwnerSuppliedContact {
   email: string;
   name: string;
@@ -65,7 +66,7 @@ export interface PendingEmailState {
   account: "work" | "personal";
   scheduledSendId?: number;
   draftId?: string;
-  /** A recipient change waiting until Vishnu picks one confirmed person. */
+  /** A recipient change waiting until the owner picks one confirmed person. */
   pendingRedirect?: string;
   /** The recipient was filled in after a failed schedule. The old permission does not carry over. */
   needsFreshAuthorization?: boolean;
@@ -359,7 +360,7 @@ export function unauthorizedScheduleChange(
   const authorized = turn?.scheduledChanges;
   const row = authorized && rows.find((item) => !authorized.includes(item.id));
   return row
-    ? `that would change scheduled email #${row.id} (${row.item_text}), and Vishnu has not authorized this task to change or cancel that one. If the task needs it, ask him with request_input, naming the email and the change, or report the change it needs.`
+    ? `that would change scheduled email #${row.id} (${row.item_text}), and ${OWNER_NAME} has not authorized this task to change or cancel that one. If the task needs it, ask him with request_input, naming the email and the change, or report the change it needs.`
     : undefined;
 }
 
@@ -370,7 +371,7 @@ export function tooLateText(locked: LockedSchedule): string {
     : `Too late: that scheduled email is already being sent with the previous version, so I didn't change anything. (${locked.itemText})`;
 }
 
-/** What Vishnu must be told after an edit. Empty when the scheduled copy simply matches. */
+/** What the owner must be told after an edit. Empty when the scheduled copy simply matches. */
 export function scheduleSyncNotice(sync: ScheduleSync): string {
   if (sync.kind === "stopped") {
     return `I couldn't copy this change into the scheduled email, so I cancelled it. Nothing will go out at the scheduled time. (${sync.itemText})`;
@@ -462,7 +463,7 @@ export function attendeesIn(header: string | undefined): ResolvedAttendee[] {
 }
 
 /**
- * Vishnu tapped Edit on this draft's card. From now on the chat's open email is this
+ * The owner tapped Edit on this draft's card. From now on the chat's open email is this
  * draft, whatever was drafted after it, together with the schedule it was scheduled as.
  */
 export function focusSelectedDraft(
@@ -856,7 +857,7 @@ export type OwnerReference =
   | { kind: "one"; contact: OwnerSuppliedContact }
   | { kind: "many"; contacts: OwnerSuppliedContact[] };
 
-/** An address Vishnu typed in this chat. Never an address Aadi only read. */
+/** An address the owner typed in this chat. Never an address Aadi only read. */
 export function matchOwnerSupplied(chatId: number | undefined, query: string, now = new Date()): OwnerReference {
   if (chatId === undefined) {
     return { kind: "none" };
@@ -919,7 +920,7 @@ export function activeEditableEmail(pending: PendingAction | undefined): Pending
 }
 
 /**
- * Records the addresses and phone number Vishnu himself typed in this message as his own
+ * Records the addresses and phone number the owner himself typed in this message as his own
  * (identity only: it never authorizes a send), so a later tool can bind a recipient to an
  * address he gave. Recognising an address or a phone number is data parsing. What he wants
  * done with them, and every change to an open draft, meeting or reminder, is the model's
@@ -1064,7 +1065,7 @@ export function formatPendingAction(action: PendingAction): string {
     .map((item) => `${item.name} <${item.email}>${item.phone ? ` phone ${item.phone}` : ""}`)
     .join("; ");
   const knownLine = known
-    ? ` Vishnu already typed these addresses (identity only, not a send): ${known}.`
+    ? ` ${OWNER_NAME} already typed these addresses (identity only, not a send): ${known}.`
     : "";
   if (action.status === "cancelled" && action.email) {
     return `The previous email was cancelled and must not be sent or restored.${knownLine}`;

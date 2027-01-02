@@ -152,7 +152,7 @@ check_release() {
     rm -f "$_copy"
     fail "could not copy the database for the release check"
   fi
-  _out="$(clean_env AADI_DB_PATH="$_copy" node "$1/dist/release_check.js" 2>&1)"
+  _out="$(clean_env AADI_DB_PATH="$_copy" AADI_PROFILE_FILE="$AADI_DATA/profile.json" node "$1/dist/release_check.js" 2>&1)"
   _status=$?
   rm -f "$_copy" "$_copy-journal"
   case "$_status" in
@@ -166,6 +166,17 @@ check_release() {
   else
     say "Release check: $UNRESOLVED unresolved external write(s), kept in the database and refused by this release (never retried): $_out"
   fi
+}
+
+# Whose Aadi this is stands in profile.json in the data folder (src/profile.ts). A release that
+# reads it must be able to before the running Aadi is stopped. Older releases don't read one.
+check_profile() {
+  # $1 release dir
+  [ -f "$1/dist/profile.js" ] || return 0
+  if ! _out="$(clean_env AADI_PROFILE_FILE="$AADI_DATA/profile.json" node "$1/dist/profile.js" 2>&1)"; then
+    fail "release $(basename "$1") can't use $AADI_DATA/profile.json: $(printf '%s\n' "$_out" | sed -n 's/^Error: //p' | head -n 1)"
+  fi
+  say "Profile: $AADI_DATA/profile.json is there and complete"
 }
 
 # Readiness within READY_TIMEOUT_S: the heartbeat names exactly $SHA and the supervisor's

@@ -2,6 +2,7 @@ import { google } from "googleapis";
 import type { LoadedGoogleAccount } from "../google/auth.js";
 import { encodeMimeHeader } from "../google/mime.js";
 import { SELF_EMAILS } from "../mom_logic.js";
+import { JOB_LINE, OWNER_FULL_NAME } from "../profile.js";
 
 export class AutoBookRefusedError extends Error {
   constructor(readonly reason: string) {
@@ -12,9 +13,9 @@ export class AutoBookRefusedError extends Error {
 
 export const FALLBACK_OPENING =
   "Thanks for getting in touch. I'd be glad to set up a call.";
-export const PLAIN_SIGNATURE = "Vishnu Rajan\nGTM, Epicode";
+export const PLAIN_SIGNATURE = `${OWNER_FULL_NAME}\n${JOB_LINE}`;
 export const DEFAULT_SIGNATURE_HTML =
-  "<div>Vishnu Rajan<br>GTM, Epicode</div>";
+  `<div>${escapeHtml(OWNER_FULL_NAME)}<br>${escapeHtml(JOB_LINE)}</div>`;
 export const TELEGRAM_ONLY_LABELS = [
   "Meeting proposal — Send stores the offered slots",
 ] as const;
@@ -224,7 +225,7 @@ function encodeBody(body: string): string {
     .join("\r\n");
 }
 
-function escapeHtml(value: string): string {
+export function escapeHtml(value: string): string {
   return value
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")

@@ -1,5 +1,6 @@
 import type { LlmTool } from "../llm.js";
 import { searchNotes } from "../db.js";
+import { OWNER_NAME } from "../profile.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 
@@ -19,7 +20,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       since_days: {
         type: "number",
         description:
-          "Only if Vishnu asked for a recency window. Days back from today.",
+          `Only if ${OWNER_NAME} asked for a recency window. Days back from today.`,
       },
     },
     required: [],

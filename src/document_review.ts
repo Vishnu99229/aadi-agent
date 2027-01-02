@@ -19,6 +19,7 @@ import {
 } from "./document_review_logic.js";
 import type { DocumentKind } from "./document_types.js";
 import { complete } from "./llm.js";
+import { COMPANY, OWNER_NAME } from "./profile.js";
 
 function parseJsonObject(text: string): Record<string, unknown> {
   const start = text.indexOf("{");
@@ -127,15 +128,15 @@ function questionnaireFromJson(
   return review;
 }
 
-const CONTRACT_SYSTEM = `You extract MSA/NDA/SOW/agreement clauses for Vishnu (Epicode). Return JSON only.
+const CONTRACT_SYSTEM = `You extract MSA/NDA/SOW/agreement clauses for ${OWNER_NAME} (${COMPANY}). Return JSON only.
 Never invent clauses. If a clause is not in THIS chunk, found must be false and text must be "".
 Quote a short excerpt or page label from the chunk. Flag one-sided or unusual terms with pushback true.
 JSON shape:
 {"summary":["..."],"clauses":{${CONTRACT_CLAUSES.map((c) => `"${c.key}":{"found":false,"text":"","page":"","pushback":false}`).join(",")}},"pushback":["..."]}`;
 
-const RFP_SYSTEM = `You extract RFP/RFQ/tender facts for Vishnu (Epicode). Return JSON only.
+const RFP_SYSTEM = `You extract RFP/RFQ/tender facts for ${OWNER_NAME} (${COMPANY}). Return JSON only.
 Never invent. If something is not in THIS chunk, use "not found" or [].
-Flag requirements Epicode may not meet in check_with_team (eligibility, certifications, turnover, geography, mandatory tools).
+Flag requirements ${COMPANY} may not meet in check_with_team (eligibility, certifications, turnover, geography, mandatory tools).
 JSON shape:
 {"summary":["..."],"want":"","deadlines":{"submission":"not found","pre_bid_queries":"not found","validity":"not found"},"eligibility":[],"evaluation":[],"deliverables":[],"questions_to_answer":[],"check_with_team":[]}`;
 

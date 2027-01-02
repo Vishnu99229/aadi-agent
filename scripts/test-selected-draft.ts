@@ -54,8 +54,8 @@ function store(id: string, rawBase64: string): void {
 }
 const gmail = {
   users: {
-    getProfile: async () => ({ data: { emailAddress: "vishnu.rajan@epicode.in" } }),
-    settings: { sendAs: { list: async () => ({ data: { sendAs: [{ sendAsEmail: "vishnu.rajan@epicode.in", isDefault: true, signature: "" }] } }) } },
+    getProfile: async () => ({ data: { emailAddress: "vishnu.test@epicode.in" } }),
+    settings: { sendAs: { list: async () => ({ data: { sendAs: [{ sendAsEmail: "vishnu.test@epicode.in", isDefault: true, signature: "" }] } }) } },
     drafts: {
       create: async ({ requestBody }: { requestBody: { message: { raw: string; threadId?: string } } }) => {
         counter += 1;
@@ -107,7 +107,7 @@ const gmail = {
             mimeType: "text/plain",
             headers: [
               { name: "From", value: `Fahim <${fahimMailbox}>` },
-              { name: "To", value: "vishnu.rajan@epicode.in" },
+              { name: "To", value: "vishnu.test@epicode.in" },
               { name: "Subject", value: "Reseller partnership" },
               { name: "Message-ID", value: "<fahim-inbound@example.com>" },
             ],

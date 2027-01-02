@@ -21,6 +21,7 @@ import { allowOwnerChatCreateEvent } from "./security/send_approval.js";
 import { assertTestSeam } from "./test_seam.js";
 import { confirmAction, toolOutcome } from "./receipt.js";
 import { beforeWriting, writeDidNotHappen } from "./lifecycle.js";
+import { OWNER_NAME } from "./profile.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 const WORK_SEARCH = "-in:chats";
@@ -177,7 +178,7 @@ function defaultTitle(person: string, mailbox: ParsedMailbox): string {
     name && !name.includes("@")
       ? name
       : person.trim() || mailbox.email.split("@")[0] || mailbox.email;
-  return `Vishnu <> ${display}`;
+  return `${OWNER_NAME} <> ${display}`;
 }
 
 function slotClash(
@@ -301,7 +302,7 @@ export async function createOwnerMeeting(
   try {
     allowOwnerChatCreateEvent(input.confirmation);
   } catch {
-    return "Not created: only Vishnu's own chat message can create a meeting.";
+    return `Not created: only ${OWNER_NAME}'s own chat message can create a meeting.`;
   }
 
   const person = input.person.trim();
@@ -406,7 +407,7 @@ export interface CommandEventInsert {
 const PAST_GRACE_MS = 5 * 60 * 1000;
 
 /** Delivery safety only: the toggle, and an invite can reach only addresses resolved
- *  from what Vishnu named. */
+ *  from what the owner named. */
 export function evaluateCommandEventGate(input: {
   enabled: boolean;
   attendees: readonly ParsedMailbox[];
@@ -555,7 +556,7 @@ export async function createCommandEvent(input: {
   try {
     allowOwnerChatCreateEvent(input.confirmation);
   } catch {
-    return { ok: false, text: "only Vishnu's own message can do that." };
+    return { ok: false, text: `only ${OWNER_NAME}'s own message can do that.` };
   }
   const gate = evaluateCommandEventGate({
     enabled: config.sendOnCommandEnabled,
@@ -623,7 +624,7 @@ export async function createOwnerCalendarEvent(input: {
     when = `${date}, all day`;
   } else {
     if (!input.startTime?.trim()) {
-      return "Not created: I need a time. Ask Vishnu when.";
+      return `Not created: I need a time. Ask ${OWNER_NAME} when.`;
     }
     const times = parseCommandTimes({ ...input, now: input.now });
     if ("problem" in times) {

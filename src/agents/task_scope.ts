@@ -3,7 +3,7 @@ import { isSilentTool } from "../turn_outcomes.js";
 import { GOAL_CAPABILITY, type CapabilityDescriptor, type CapabilityEffect } from "./types.js";
 
 /**
- * What Vishnu himself fixed for a job, and nothing else. An agent otherwise chooses its own
+ * What the owner himself fixed for a job, and nothing else. An agent otherwise chooses its own
  * tools and acts in its domain, under the grant and each tool's own checks and cards.
  */
 export interface TaskRules {
@@ -57,6 +57,6 @@ export function canOnlyRead(capability: Pick<CapabilityDescriptor, "name" | "eff
 }
 
 /** What the model is told when it reaches for a change in read-only mode. Aadi chose that mode
- *  (no_changes), so it isn't put to Vishnu's words. */
+ *  (no_changes), so it isn't put to the owner's words. */
 export const NO_CHANGES_MESSAGE =
   "Not done: Aadi set this to read only (no_changes), so nothing can be changed here. Say what you found, and name anything that should be changed.";

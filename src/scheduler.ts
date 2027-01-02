@@ -361,7 +361,7 @@ export function alreadySucceededThisSlot(
 /**
  * Where a scheduled job sits in the global scheduler. Sends and meeting
  * replies that are due run as urgent; recovery and big jobs as delegated work;
- * scans, indexing and digests as background, which yields to Vishnu's turns.
+ * scans, indexing and digests as background, which yields to the owner's turns.
  */
 const URGENT_JOBS = new Set(["reminders", "scheduled-send", "sequence-send", "meeting-pending", "meeting-prebrief", "meeting-poll", "meeting-inbox"]);
 const DELEGATED_JOBS = new Set(["agent-recovery", "job-queue", "build-poll"]);

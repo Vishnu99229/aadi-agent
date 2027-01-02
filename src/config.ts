@@ -4,6 +4,7 @@ import {
   failIfMissingEnv,
   requireOwnerTelegramId,
 } from "./security/env_guard.js";
+import { CUSTOMER, LOCAL_MODEL_URL, PARTNER_DOMAINS, REPOSITORY, SEQUENCES_POSSIBLE } from "./profile.js";
 
 export type LlmProvider = "claude";
 
@@ -308,7 +309,7 @@ const contextAfterHistoryModels: ReadonlySet<string> = new Set(
 );
 const sendOnCommandEnabled =
   process.env.SEND_ON_COMMAND_ENABLED?.trim().toLowerCase() === "true";
-const sequencesEnabled = process.env.SEQUENCES_ENABLED?.trim().toLowerCase() === "true";
+const sequencesEnabled = SEQUENCES_POSSIBLE && process.env.SEQUENCES_ENABLED?.trim().toLowerCase() === "true";
 const sequenceDetectionEnabled =
   process.env.SEQUENCE_DETECTION_ENABLED?.trim().toLowerCase() === "true";
 const sequenceStepDays = parsePositiveNumber(
@@ -335,16 +336,10 @@ const selfEmailAddresses = (process.env.SELF_EMAIL_ADDRESSES ?? "")
   .split(",")
   .map((item) => item.trim().toLowerCase())
   .filter((item) => item.includes("@"));
-const DEFAULT_PARTNER_DOMAINS = [
-  "supertroninfotech.com",
-  "supertronindia.com",
-  "pinnacle.in",
-  "shriramlife.com",
-];
 const partnerDomains = (
   process.env.PARTNER_DOMAINS?.trim()
     ? process.env.PARTNER_DOMAINS
-    : DEFAULT_PARTNER_DOMAINS.join(",")
+    : PARTNER_DOMAINS.join(",")
 )
   .split(",")
   .map((item) => item.trim().toLowerCase())
@@ -607,7 +602,7 @@ function readPushOrigins(): string[] {
     .map((item) => new URL(checkA2aUrl("A2A_PUSH_ALLOWED_ORIGINS", item)).origin);
 }
 
-const a2aServerEnabled = parseBool(process.env.A2A_SERVER_ENABLED, false);
+const a2aServerEnabled = !CUSTOMER && parseBool(process.env.A2A_SERVER_ENABLED, false);
 const a2aServerClients = readA2aClients();
 const a2aServerToken = process.env.A2A_SERVER_TOKEN?.trim() ?? "";
 if (a2aServerEnabled && (a2aServerClients.length === 0 || a2aServerClients.some((client) => client.token.length < 24))) {
@@ -663,19 +658,19 @@ export const config = {
   /** Earlier turns keep their real memory-tool calls in Aadi's history (tool_history.ts). Off by default. */
   compactToolHistoryEnabled: parseBool(process.env.COMPACT_TOOL_HISTORY_ENABLED, false),
   localModelUrl:
-    process.env.LOCAL_MODEL_URL?.trim() || "http://100.107.110.118:11434",
+    process.env.LOCAL_MODEL_URL?.trim() || LOCAL_MODEL_URL,
   /** Read-only lead lookup in the company CRM (crm/leads.ts). Off by default. */
-  crmLeadsEnabled: parseBool(process.env.CRM_LEADS_ENABLED, false),
+  crmLeadsEnabled: !CUSTOMER && parseBool(process.env.CRM_LEADS_ENABLED, false),
   /** The Zoho MCP server's address. It is a credential: whoever holds it can use the server. */
   zohoMcpUrl: process.env.ZOHO_MCP_URL?.trim() ?? "",
   /** Calls to CRM leads, each on his tap (voice_calls.ts). Off by default; needs crmLeadsEnabled. */
-  voiceCallsEnabled: parseBool(process.env.VOICE_CALLS_ENABLED, false),
+  voiceCallsEnabled: !CUSTOMER && parseBool(process.env.VOICE_CALLS_ENABLED, false),
   /** Where a call is started. It asks for no authentication, so treat it as a credential. */
   voiceCallUrl: process.env.VOICE_CALL_URL?.trim() ?? "",
   /** The only leads that may be called. */
   voiceCallTestLeadIds: parseLeadIds(process.env.VOICE_CALL_TEST_LEAD_IDS),
-  /** Vishnu's own calls to Aadi through BotCompose (voice_webhook.ts, docs/VOICE_ASK.md). Off by default. */
-  voiceAskEnabled: parseBool(process.env.VOICE_ASK_ENABLED, false),
+  /** The owner's own calls to Aadi through BotCompose (voice_webhook.ts, docs/VOICE_ASK.md). Off by default. */
+  voiceAskEnabled: !CUSTOMER && parseBool(process.env.VOICE_ASK_ENABLED, false),
   /** The bearer token BotCompose sends. It is a credential: whoever holds it can speak as a call. */
   voiceAskToken: process.env.VOICE_ASK_TOKEN?.trim() ?? "",
   voiceAskPort: readVoiceNumber("VOICE_ASK_PORT", 41242, 1024, 65535),
@@ -693,12 +688,13 @@ export const config = {
   voiceApprovalTestUntil: readVoiceTestEnd("VOICE_APPROVAL_TEST_UNTIL"),
   backupPassword: process.env.BACKUP_PASSWORD?.trim() ?? "",
   googleVisionApiKey: process.env.GOOGLE_VISION_API_KEY?.trim() ?? "",
-  cursorApiKey: process.env.CURSOR_API_KEY?.trim() ?? "",
-  githubToken: process.env.GITHUB_TOKEN?.trim() ?? "",
-  githubOwner: "Vishnu99229",
-  githubRepo: "aadi-agent",
+  /** Builds change Aadi itself, so only the Aadi with a repository of its own has them. */
+  cursorApiKey: (REPOSITORY && process.env.CURSOR_API_KEY?.trim()) || "",
+  githubToken: (REPOSITORY && process.env.GITHUB_TOKEN?.trim()) || "",
+  githubOwner: REPOSITORY?.owner ?? "",
+  githubRepo: REPOSITORY?.name ?? "",
   cursorApiBase: "https://api.cursor.com",
-  autoDeploy: ["true", "1", "yes"].includes(
+  autoDeploy: REPOSITORY !== undefined && ["true", "1", "yes"].includes(
     (process.env.AUTO_DEPLOY?.trim().toLowerCase() ?? ""),
   ),
   meetingTimezone,

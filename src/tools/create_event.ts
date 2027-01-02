@@ -2,12 +2,13 @@ import { config } from "../config.js";
 import type { LlmTool } from "../llm.js";
 import { createOwnerCalendarEvent } from "../owner_meeting.js";
 import type { ToolTurn } from "./index.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "create_event",
   description:
-    "Put an event on Vishnu's work calendar now, with no card: an event or blocked time. Nobody is invited or emailed; to meet with someone he names, use book_meeting.",
+    `Put an event on ${OWNER_NAME}'s work calendar now, with no card: an event or blocked time. Nobody is invited or emailed; to meet with someone he names, use book_meeting.`,
   inputSchema: {
     type: "object",
     properties: {

@@ -1,11 +1,12 @@
 import { readFile } from "node:fs/promises";
 import { tools as customTools } from "./tools/index.js";
+import { fillPrompt } from "./profile.js";
 
 /**
  * What a model is told before anything about the turn, put together from prompts/. Each rule
  * stands in one file: core.md is read by Aadi and every agent, areas/ holds what reading and
  * changing take in each area, system.md is Aadi's own part and agents/ the agents'
- * (docs/PROMPT_RULES_MAP.md). The text depends on the release, its settings and what the reader
+ * (docs/PROMPT_RULES_MAP.md). The text depends on the release, its settings, the profile (profile.ts) and what the reader
  * is offered, never on the turn, so it stays word for word the same and providers can reuse it.
  */
 const PROMPTS = new URL("../prompts/", import.meta.url);
@@ -85,7 +86,7 @@ export function promptFor(reader: PromptReader): Promise<string> {
   const known = composed.get(key);
   if (known) return known;
   const text = Promise.all(
-    filesFor(reader).map(async (file) => forReader(await readFile(new URL(file, PROMPTS), "utf8"), file, reader)),
+    filesFor(reader).map(async (file) => fillPrompt(forReader(await readFile(new URL(file, PROMPTS), "utf8"), file, reader), file)),
   ).then((parts) => parts.filter(Boolean).join("\n\n"));
   composed.set(key, text);
   text.catch(() => composed.delete(key));

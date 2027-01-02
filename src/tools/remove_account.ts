@@ -3,12 +3,13 @@ import { confirmAction, toolOutcome } from "../receipt.js";
 import { getAccount, removeAccount } from "../db.js";
 import { findAccountByName, formatAccountListLine } from "../account_logic.js";
 import { decodedAccounts } from "../accounts.js";
+import { COMPANY } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "remove_account",
   description:
-    "Remove a tracked Epicode account. Prefer a name query; numeric id from list_accounts also works. If several match, nothing is deleted and the matches are returned.",
+    `Remove a tracked ${COMPANY} account. Prefer a name query; numeric id from list_accounts also works. If several match, nothing is deleted and the matches are returned.`,
   inputSchema: {
     type: "object",
     properties: {

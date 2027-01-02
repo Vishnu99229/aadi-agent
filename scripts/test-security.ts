@@ -1161,7 +1161,7 @@ function fakeInbound(input: {
       mimeType: "text/plain",
       headers: [
         { name: "From", value: input.from },
-        { name: "To", value: input.to ?? "vishnu.rajan@epicode.in" },
+        { name: "To", value: input.to ?? "vishnu.test@epicode.in" },
         ...(input.cc ? [{ name: "Cc", value: input.cc }] : []),
         { name: "Subject", value: input.subject },
         { name: "Message-ID", value: `<${input.messageId}@mail>` },
@@ -1329,7 +1329,7 @@ await processInboundMeetingMessage(
   fakeInbound({
     messageId: "forged-work-from",
     threadId: "thread-forged-owner",
-    from: "Vishnu <vishnu.rajan@epicode.in>",
+    from: "Vishnu <vishnu.test@epicode.in>",
     subject: "Re: call",
     body: "Tuesday 11am confirmed",
     internalDate: String(Date.now() + 60_000),

@@ -10,7 +10,7 @@ import { assertTestSeam } from "./test_seam.js";
  * request takes a slot from a shared pool; when a pool is full the work waits
  * in a queue (it does not fail), and the queue serves higher priority first:
  *
- *   1 foreground    Vishnu's active Telegram request (and work it started)
+ *   1 foreground    the owner's active Telegram request (and work it started)
  *   2 continuation  his taps on approvals and cards
  *   3 urgent        reminders and scheduled sends
  *   4 a2a           requests from other agents
@@ -22,7 +22,7 @@ import { assertTestSeam } from "./test_seam.js";
  * reply slow. Time spent queued is recorded apart from time spent running.
  *
  * The priority travels with the work through AsyncLocalStorage, so a workflow
- * started inside Vishnu's turn keeps his priority all the way down.
+ * started inside the owner's turn keeps his priority all the way down.
  */
 export const PRIORITIES = ["foreground", "continuation", "urgent", "a2a", "delegated", "background"] as const;
 export type Priority = (typeof PRIORITIES)[number];
@@ -140,7 +140,7 @@ function poolOf(name: string): Pool {
   return pool;
 }
 
-/** Background model work is held back while Vishnu is mid-turn. */
+/** Background model work is held back while the owner is mid-turn. */
 function blocked(pool: Pool, priority: Priority): boolean {
   if (pool.active >= limitFor(pool.name)) {
     return true;
@@ -284,10 +284,10 @@ export async function withSlot<T>(name: PoolName, fn: () => Promise<T>, priority
   }
 }
 
-/** Runs fn (and everything it starts) at a priority. Foreground runs are counted as Vishnu being active. */
+/** Runs fn (and everything it starts) at a priority. Foreground runs are counted as the owner being active. */
 export async function runWithPriority<T>(priority: Priority, fn: () => Promise<T>): Promise<T> {
   const parent = context.getStore();
-  // Work already running for Vishnu keeps his priority when it calls into something lower.
+  // Work already running for the owner keeps his priority when it calls into something lower.
   const effective = parent && RANK[parent.priority] < RANK[priority] ? parent.priority : priority;
   if (priority === "foreground") {
     foregroundActive += 1;

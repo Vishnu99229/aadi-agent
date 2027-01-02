@@ -65,7 +65,7 @@ console.log = () => undefined;
 console.error = () => undefined;
 console.warn = () => undefined;
 
-const ME = "vishnu.rajan@epicode.in";
+const ME = "vishnu.test@epicode.in";
 const settings = config as unknown as Record<string, unknown>;
 settings.sendOnCommandEnabled = true;
 settings.sequencesEnabled = true;

@@ -95,12 +95,13 @@ import {
   emailCardAcknowledgement, emailProviderRead, emailProviderWrite, EmailOperationError, noteEmailFailure,
   noteEmailTarget, outcomeRecipient, recordEmailOutcome, requireWritableEmailTurn, scheduleResultLine, trackEmailProviderWrite,
 } from "./email_outcomes.js";
+import { OWNER_NAME } from "./profile.js";
 
 const CHOICE_TTL_MS = 6 * 60 * 60 * 1000;
 const TELEGRAM_BODY_CHARS = 3400;
 const MAX_BUTTONS = 8;
 
-/** What happened, in words for Vishnu. The hint is only for the chat model. */
+/** What happened, in words for the owner. The hint is only for the chat model. */
 export interface Outcome {
   text: string;
   hint?: string;
@@ -340,7 +341,7 @@ function gateRefusal(reason: string): Outcome {
   if (reason === "refers_to_attachment") {
     return {
       text: "Not sent: the email it wrote mentions an attachment and I can't attach anything, so nothing went out.",
-      hint: "Ask Vishnu how he wants to handle the file.",
+      hint: `Ask ${OWNER_NAME} how he wants to handle the file.`,
       result: "not_sent",
     };
   }
@@ -570,7 +571,7 @@ export async function writeAndSend(
     if (!thread) {
       return {
         text: "Not sent: I couldn't read that thread, so nothing went out.",
-        hint: "Ask Vishnu which thread he means.",
+        hint: `Ask ${OWNER_NAME} which thread he means.`,
         result: "not_sent",
         recoverable: true,
       };
@@ -579,7 +580,7 @@ export async function writeAndSend(
     if (!to.some((item) => onThread.has(item.email))) {
       return {
         text: `Not sent: ${formatMailboxList(to)} isn't on that thread, so nothing went out.`,
-        hint: "Ask Vishnu whether this is the right thread.",
+        hint: `Ask ${OWNER_NAME} whether this is the right thread.`,
         result: "not_sent",
       };
     }
@@ -735,7 +736,7 @@ export async function writeAndSend(
       unconfirmed = false;
       return {
         text: "Not sent: Aadi is restarting, so nothing went out.",
-        hint: "Tell Vishnu to ask again once Aadi is back.",
+        hint: `Tell ${OWNER_NAME} to ask again once Aadi is back.`,
         result: "postponed",
         recoverable: true,
       };
@@ -803,7 +804,7 @@ export async function writeAndSend(
     }
     return {
       text: summary,
-      hint: "Vishnu has already been shown the full email. Answer in one short line and don't repeat it.",
+      hint: `${OWNER_NAME} has already been shown the full email. Answer in one short line and don't repeat it.`,
       shown: true,
       result: "sent",
       messageId,
@@ -894,7 +895,7 @@ async function scheduleRequest(
   confirmation: { chatId: number; messageId: number } | undefined,
 ): Promise<Outcome> {
   if (!confirmation) {
-    return { text: "Not scheduled: only Vishnu's own message can do that." };
+    return { text: `Not scheduled: only ${OWNER_NAME}'s own message can do that.` };
   }
   const domainRefusal = await mailDomainRefusal(
     [...request.to, ...request.cc].flatMap((slot) => (slot.mailbox ? [slot.mailbox.email] : [])),
@@ -907,7 +908,7 @@ async function scheduleRequest(
   if (request.draftId) {
     const checked = await draftForSchedule(request);
     if (typeof checked === "string") {
-      return { text: checked, hint: "Tell Vishnu as it is. Nothing was scheduled." };
+      return { text: checked, hint: `Tell ${OWNER_NAME} as it is. Nothing was scheduled.` };
     }
     draft = checked;
     request = { ...request, threadId: checked.threadId, subject: checked.subject || request.subject };
@@ -920,14 +921,14 @@ async function scheduleRequest(
     if (!thread) {
       return {
         text: "Not scheduled: I couldn't read that thread.",
-        hint: "Ask Vishnu which thread he means.",
+        hint: `Ask ${OWNER_NAME} which thread he means.`,
       };
     }
     const onThread = new Set(thread.mailboxes.map((item) => item.email));
     if (!to.some((item) => onThread.has(item.email))) {
       return {
         text: `Not scheduled: ${formatMailboxList(to)} isn't on that thread.`,
-        hint: "Ask Vishnu whether this is the right thread.",
+        hint: `Ask ${OWNER_NAME} whether this is the right thread.`,
       };
     }
     // A reply keeps the thread's "Re:" subject unless the draft he named carries a subject
@@ -1184,7 +1185,7 @@ async function resolveAndContinue(
     if (options.length > MAX_BUTTONS) {
       return {
         text: `${notDone(request)}: "${slot.query}" matches ${options.length} addresses, so nothing went out.`,
-        hint: "Ask Vishnu for the person's full name or address.",
+        hint: `Ask ${OWNER_NAME} for the person's full name or address.`,
       };
     }
     ambiguous.push({ slot, options });
@@ -1223,7 +1224,7 @@ async function resolveAndContinue(
   if (missing.length > 0) {
     return {
       text: `${notDone(request)}: I found no address for ${missing.map((name) => `"${name}"`).join(", ")}, so nothing went out.`,
-      hint: "Ask Vishnu for the address.",
+      hint: `Ask ${OWNER_NAME} for the address.`,
     };
   }
   return finishRequest(request, base, confirmation, now);
@@ -1306,10 +1307,10 @@ export function istSendTime(date: string, time: string, now: Date): string | { r
     return { refused: "send_on must be YYYY-MM-DD and send_time HH:MM in IST." };
   }
   if (at.getTime() <= now.getTime()) {
-    return { refused: "that time has already passed. Ask Vishnu when he means." };
+    return { refused: `that time has already passed. Ask ${OWNER_NAME} when he means.` };
   }
   if (at.getTime() > now.getTime() + MAX_SCHEDULE_DAYS * 24 * 60 * 60 * 1000) {
-    return { refused: "that's over a year away. Ask Vishnu to confirm the date." };
+    return { refused: `that's over a year away. Ask ${OWNER_NAME} to confirm the date.` };
   }
   return at.toISOString();
 }
@@ -1355,7 +1356,7 @@ export async function sendEmailFromTool(
   }
   const confirmation = turn.confirmation;
   if (!confirmation) {
-    return "Not sent: only Vishnu's own message can send an email.";
+    return `Not sent: only ${OWNER_NAME}'s own message can send an email.`;
   }
   const ownWords = turn.userText ?? "";
   const values = (input ?? {}) as {
@@ -1378,7 +1379,7 @@ export async function sendEmailFromTool(
   const closed = sentEmailBoundary(turn);
   if (closed) return closed;
   if (values.attachment_requested === true) {
-    return "Not sent: I can't attach a file here. Ask whether to send without it or draft the email so Vishnu can add it.";
+    return `Not sent: I can't attach a file here. Ask whether to send without it or draft the email so ${OWNER_NAME} can add it.`;
   }
   const pending = getPendingAction(confirmation.chatId, now);
   const pendingEmail = pending?.email;
@@ -1424,7 +1425,7 @@ export async function sendEmailFromTool(
       return "Not scheduled: a new email with exact_body needs its subject too. Pass the one he gave, or a short one that fits.";
     }
     if (referencesAttachment(`${subject}\n${finalBody}`)) {
-      return "Not scheduled: the body he dictated mentions an attachment, and a scheduled email can't carry one. Ask Vishnu how he wants to handle the file.";
+      return `Not scheduled: the body he dictated mentions an attachment, and a scheduled email can't carry one. Ask ${OWNER_NAME} how he wants to handle the file.`;
     }
   }
   // Only a photo-only recipient needs a Send card because of its source.
@@ -1558,7 +1559,7 @@ export async function bookMeetingFromTool(
   }
   const confirmation = turn.confirmation;
   if (!confirmation) {
-    return "Not booked: only Vishnu's own message can book a meeting.";
+    return `Not booked: only ${OWNER_NAME}'s own message can book a meeting.`;
   }
   const ownWords = turn.userText?.trim() ?? "";
   // Whether he wants it booked now is the model's reading; with no attendees named, the
@@ -1728,7 +1729,7 @@ export async function resolveCommandAttendee(
       return { email: typed };
     }
     return {
-      refused: `Not added: ${typed} isn't in Vishnu's own message or one of his confirmed contacts. An address from a photo, an email or a lookup is never invited; ask him to type it.`,
+      refused: `Not added: ${typed} isn't in ${OWNER_NAME}'s own message or one of his confirmed contacts. An address from a photo, an email or a lookup is never invited; ask him to type it.`,
     };
   }
   const tokens = nameTokens(query);
@@ -1739,10 +1740,10 @@ export async function resolveCommandAttendee(
     return { email: matches[0]!.email };
   }
   if (matches.length > 1) {
-    return { refused: `Not added: "${query}" matches ${matches.map(formatMailbox).join(", ")}. Ask Vishnu which one.` };
+    return { refused: `Not added: "${query}" matches ${matches.map(formatMailbox).join(", ")}. Ask ${OWNER_NAME} which one.` };
   }
   return {
-    refused: `Not added: "${query}" isn't one of Vishnu's confirmed contacts. Ask him for the address and add it once he has typed it.`,
+    refused: `Not added: "${query}" isn't one of ${OWNER_NAME}'s confirmed contacts. Ask him for the address and add it once he has typed it.`,
   };
 }
 

@@ -31,7 +31,7 @@ function hasEol(item: unknown): boolean {
   );
 }
 
-/** PDF parsing is the heaviest local CPU work: one at a time, behind Vishnu's turns. */
+/** PDF parsing is the heaviest local CPU work: one at a time, behind the owner's turns. */
 export async function extractPdfText(
   bytes: Uint8Array,
   maxPages?: number,

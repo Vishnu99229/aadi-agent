@@ -19,13 +19,16 @@ import { getGoogleAccount } from "./google/auth.js";
 import { gmailClient, plainTextBody } from "./google/mail.js";
 import { complete, completeBackground } from "./llm.js";
 import { freeSlotsForOffer } from "./meeting_book.js";
-import { htmlFromSchedulingBody } from "./security/auto_book.js";
+import { escapeHtml, htmlFromSchedulingBody } from "./security/auto_book.js";
 import { formatOfferSlot } from "./meeting_slots.js";
 import { salesFactsText } from "./sales_facts.js";
 import { SEQUENCE_STEPS } from "./sequence_logic.js";
 import { slotInProspectHours } from "./sequence_rules.js";
 import { slotDisplayZone } from "./sequence_timezone.js";
 import { redactEmailCodes } from "./otp_redaction.js";
+import {
+  COMPANY, COMPANY_AND_SITE, JOB_LINE, LEGAL_NAME, OWNER_FULL_NAME, OWNER_NAME, POSTAL_ADDRESS, SALES_POSITIONING,
+} from "./profile.js";
 
 export const SLOTS_TOKEN = "{{SLOTS}}";
 const OFFER_MINUTES = 20;
@@ -96,7 +99,7 @@ export function stepBrief(
 ): string {
   const { short, offer } = askPhrase(ask);
   if (own) {
-    return `Write about what Vishnu asked for in this one: ${own}. Take facts only from SALES FACTS, the ORIGINAL THREAD and his words here. Unless he asked for something else, end with one clear ask${cta ? `: ${cta}` : ` for ${short}`}. Never write a date or time he didn't give.${total > 1 && stepNo === total ? " This is the last follow-up." : ""}`;
+    return `Write about what ${OWNER_NAME} asked for in this one: ${own}. Take facts only from SALES FACTS, the ORIGINAL THREAD and his words here. Unless he asked for something else, end with one clear ask${cta ? `: ${cta}` : ` for ${short}`}. Never write a date or time he didn't give.${total > 1 && stepNo === total ? " This is the last follow-up." : ""}`;
   }
   const angle = stepAngle(stepNo, total);
   const timesHere = stepNo === slotStep(total) && offersTimes(cta);
@@ -129,34 +132,14 @@ export function stepBrief(
     : `Meeting conversion. Make a concise, confident final case for exploring the opportunity together. Invite them to ${offer}.${times} Say this is your last note on it, and leave the door open for ${short} whenever it suits them. ${NO_LENGTH}`;
 }
 
-export const WRITER_SYSTEM = `You are an expert B2B sales strategist representing Epicode (epicode.in), writing as Vishnu Rajan. Your goal is to generate highly personalised follow-up emails that create curiosity, communicate business value and convert prospects into qualified meetings. The recipient has not replied. The body is sent exactly as you write it, with no review.
+export const WRITER_SYSTEM = `You are an expert B2B sales strategist representing ${COMPANY_AND_SITE}, writing as ${OWNER_FULL_NAME}. Your goal is to generate highly personalised follow-up emails that create curiosity, communicate business value and convert prospects into qualified meetings. The recipient has not replied. The body is sent exactly as you write it, with no review.
 
 ## 1. Identify the Prospect's Positioning
-Classify the prospect into one of two categories:
-A. Infrastructure Partners
-Telecom companies, CPaaS providers, contact centre platforms, system integrators and technology businesses that could leverage Epicode's underlying infrastructure.
-Position Epicode as their technology and infrastructure partner, offering:
-- Enterprise telephony and SIP infrastructure.
-- Inbound and outbound dialers.
-- Voice AI infrastructure and orchestration.
-- Call routing, recording and monitoring.
-- Scalable APIs and communication infrastructure.
-Core message: Expand your product capabilities and launch or scale communication services without independently building and maintaining the underlying infrastructure.
-
-B. Voice AI Companies and Builders
-Voice AI startups, conversational AI platforms, AI agent developers and SaaS companies building voice-enabled products.
-Position IraVoice as the programmable telephony and voice infrastructure powering their AI applications.
-Relevant capabilities include:
-- Programmable voice APIs and SIP connectivity.
-- Inbound and outbound calling.
-- Real-time audio streaming and call control.
-- Call recording, CDRs and dialer infrastructure.
-- Scalable telephony for Voice AI deployments.
-Core message: Focus on building better AI agents and customer experiences. Let IraVoice handle the underlying telephony infrastructure.
+${SALES_POSITIONING}
 
 ## 2. Generate Strategic Follow-ups
 Each email must introduce a new reason for the prospect to engage. Use SEQUENCE STEP and THIS FOLLOW-UP in the user prompt to determine the angle:
-- Step 1 (Curiosity): Introduce a relevant opportunity or challenge that makes the prospect curious about a conversation with Epicode.
+- Step 1 (Curiosity): Introduce a relevant opportunity or challenge that makes the prospect curious about a conversation with ${COMPANY}.
 - Step 2 (Business Value): Highlight potential revenue opportunities, cost efficiencies, faster deployment or competitive advantages relevant to their business.
 - Step 3 (Technical Differentiation): Introduce a relevant technical capability or integration possibility and explain why it matters to their business. If THIS FOLLOW-UP includes the exact token ${SLOTS_TOKEN}, put that token on its own line where times should go, and never write a date or time yourself.
 - Step 4 (Meeting Conversion): Make a concise, confident final case for exploring the opportunity together. Invite them to a 15 to 20-minute discussion.
@@ -194,7 +177,7 @@ const WRITER_SCHEMA = {
   additionalProperties: false,
 } as const;
 
-export const ASK_SYSTEM = `Read the thread and work out what Vishnu asked the recipient for in his original email.
+export const ASK_SYSTEM = `Read the thread and work out what ${OWNER_NAME} asked the recipient for in his original email.
 - "demo": he offered to show or demo the product
 - "partnership_call": he proposed exploring a technology, reseller or integration partnership
 - "meeting": he asked for a meeting or call on anything else
@@ -219,28 +202,40 @@ const ASK_SCHEMA = {
  */
 export function resolveOriginalAsk(
   modelAnswer: string,
-  vishnuText: string,
+  ownerText: string,
 ): SalesOriginalAsk {
   const parsed = /"ask"\s*:\s*"(demo|partnership_call|meeting)"/.exec(modelAnswer)?.[1] as
     | SalesOriginalAsk
     | undefined;
   const ask = parsed ?? "meeting";
-  if (ask === "demo" && !/\bdemo\b/i.test(vishnuText)) {
+  if (ask === "demo" && !/\bdemo\b/i.test(ownerText)) {
     return "meeting";
   }
   return ask;
 }
 
-const SIGN_OFF_LINE =
-  /^(?:(?:best|best regards|regards|kind regards|warm regards|thanks|thank you|many thanks|cheers|sincerely)[,.!]?\s*vishnu(?: rajan)?[,.]?|(?:best|best regards|regards|kind regards|warm regards|thanks|thank you|many thanks|cheers|sincerely)[,.!]?|vishnu(?: rajan)?[,.]?|gtm,? epicode.*)$/i;
+const CLOSINGS = "best|best regards|regards|kind regards|warm regards|thanks|thank you|many thanks|cheers|sincerely";
+
+const literally = (text: string): string => text.replace(/[.*+?^${}()|[\]\\/-]/g, "\\$&");
+
+/** His name as a sign-off has it: the short one, or in full. */
+const SIGNED_NAME = OWNER_FULL_NAME.startsWith(`${OWNER_NAME} `)
+  ? `${literally(OWNER_NAME)}(?:${literally(OWNER_FULL_NAME.slice(OWNER_NAME.length))})?`
+  : `(?:${literally(OWNER_FULL_NAME)}|${literally(OWNER_NAME)})`;
+
+/** A line that only signs off: a closing, his name, or his job line with its comma or without. */
+const SIGN_OFF_LINE = new RegExp(
+  `^(?:(?:${CLOSINGS})[,.!]?\\s*${SIGNED_NAME}[,.]?|(?:${CLOSINGS})[,.!]?|${SIGNED_NAME}[,.]?|${literally(JOB_LINE).replace(", ", ",? ")}.*)$`,
+  "i",
+);
 
 /** CAN-SPAM opt-out and physical address. Appended after the model body, before
  *  the Gmail signature. Sales sequence steps only. */
 export const SEQUENCE_FOOTER =
-  "If you'd prefer not to hear from me, just reply 'no thanks' and I'll close the loop.\n\nEpicode Pvt Ltd\n37(S), UNNATI, Vijayanagar, Bengaluru – 560040";
+  `If you'd prefer not to hear from me, just reply 'no thanks' and I'll close the loop.\n\n${LEGAL_NAME}\n${POSTAL_ADDRESS}`;
 
 export const SEQUENCE_FOOTER_HTML =
-  '<p>If you\'d prefer not to hear from me, just reply \'no thanks\' and I\'ll close the loop.</p><p><span style="font-size:12px;color:#666">Epicode Pvt Ltd<br>37(S), UNNATI, Vijayanagar, Bengaluru – 560040</span></p>';
+  `<p>If you'd prefer not to hear from me, just reply 'no thanks' and I'll close the loop.</p><p><span style="font-size:12px;color:#666">${escapeHtml(LEGAL_NAME)}<br>${escapeHtml(POSTAL_ADDRESS)}</span></p>`;
 
 export function withSequenceFooter(body: string): string {
   const trimmed = body.trimEnd();
@@ -319,7 +314,7 @@ function bodyOf(message: gmail_v1.Schema$Message): string {
 export interface StepContext {
   threadBlock: string;
   /** His own words only, used to tell what the original email asked for. */
-  vishnuText: string;
+  ownerText: string;
   background: string;
   earlierSteps: string;
   /** Someone else wrote on the thread before his latest email. */
@@ -374,14 +369,14 @@ export async function gatherStepContext(
     (message) =>
       `From: ${messageHeader(message, "From")}\nSubject: ${subjectOf(message)}\n${clip(bodyOf(message), THREAD_MESSAGE_CHARS)}`,
   );
-  const vishnuText = messages
+  const ownerText = messages
     .filter((message) => message.labelIds?.includes("SENT"))
     .map(bodyOf)
     .join("\n");
 
   const sections: string[] = [];
   try {
-    sections.push(`Their other emails with Vishnu:\n${await otherEmailLines(gmail, sequence)}`);
+    sections.push(`Their other emails with ${OWNER_NAME}:\n${await otherEmailLines(gmail, sequence)}`);
   } catch (error) {
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.log(`Sequence ${sequence.id}: other mail failed (${errorType})`);
@@ -409,7 +404,7 @@ export async function gatherStepContext(
 
   return {
     threadBlock: blocks.join("\n---\n").slice(-THREAD_TOTAL_CHARS),
-    vishnuText,
+    ownerText,
     background: sections.join("\n\n"),
     earlierSteps: earlierSteps || "(none)",
     repliedBefore: messages.some((message) => !message.labelIds?.includes("SENT")),
@@ -439,7 +434,7 @@ async function ensureOriginalAsk(
     maxTokens: 60,
     cacheTtl: "5m",
   });
-  const ask = resolveOriginalAsk(result.textParts.join(""), context.vishnuText);
+  const ask = resolveOriginalAsk(result.textParts.join(""), context.ownerText);
   setSalesSequenceOriginalAsk(sequence.id, ask);
   return ask;
 }
@@ -461,8 +456,8 @@ export function writerInput(input: {
     `SEQUENCE STEP: ${input.stepNo} of ${total}`,
     `THIS FOLLOW-UP: ${stepBrief(input.stepNo, input.ask, input.hasSlots, total, cta, input.brief)}`,
     `THE ASK: ${cta ?? short}`,
-    ...(input.sequence.objective ? [`CAMPAIGN OBJECTIVE (Vishnu's aim; serve it, don't state it): ${input.sequence.objective}`] : []),
-    ...(input.context.repliedBefore ? ["CONVERSATION SO FAR: they wrote earlier in this thread, and haven't answered Vishnu's latest email. Build on what was said; never write as if they had never replied."] : []),
+    ...(input.sequence.objective ? [`CAMPAIGN OBJECTIVE (${OWNER_NAME}'s aim; serve it, don't state it): ${input.sequence.objective}`] : []),
+    ...(input.context.repliedBefore ? [`CONVERSATION SO FAR: they wrote earlier in this thread, and haven't answered ${OWNER_NAME}'s latest email. Build on what was said; never write as if they had never replied.`] : []),
     `ORIGINAL SUBJECT: ${input.sequence.subject}`,
     `RECIPIENT: ${input.sequence.prospect_name || input.sequence.prospect_email}${input.sequence.prospect_company ? `, ${input.sequence.prospect_company}` : ""}`,
     `SALES FACTS:\n${input.facts || "(none)"}`,

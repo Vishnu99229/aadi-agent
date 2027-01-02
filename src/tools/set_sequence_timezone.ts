@@ -1,12 +1,13 @@
 import type { LlmTool } from "../llm.js";
 import { setSequenceTimezoneFromTool } from "../sequence_runner.js";
 import type { ToolTurn } from "./index.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "set_sequence_timezone",
   description:
-    "Correct where a prospect in an automatic follow-up sequence is, which sets when their follow-ups go out (Mon-Fri 9am-5pm their time), when Vishnu himself says so (\"Rahul is in New York\", \"set Jeff's timezone to Pacific\"). If more than one matches, ask him which.",
+    `Correct where a prospect in an automatic follow-up sequence is, which sets when their follow-ups go out (Mon-Fri 9am-5pm their time), when ${OWNER_NAME} himself says so ("Rahul is in New York", "set Jeff's timezone to Pacific"). If more than one matches, ask him which.`,
   inputSchema: {
     type: "object",
     properties: {

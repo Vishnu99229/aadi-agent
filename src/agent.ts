@@ -97,6 +97,7 @@ import { saveOwnerMessageFirst } from "./conversation_record.js";
 import { maybeShadowFoldSummary } from "./local_model.js";
 import { assertTestSeam } from "./test_seam.js";
 import { STOP_WORK, type Heard, type Hearing, type VoiceCallTurn } from "./voice_session.js";
+import { OWNER_NAME } from "./profile.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 
@@ -136,10 +137,10 @@ const toolDefinitions: LlmTool[] = defaultToolNames(config.sendOnCommandEnabled)
 );
 
 const SPOKEN_ANSWER_NOTE =
-  "Vishnu sent this as a voice note and will only hear your answer. Write it the way you'd say it out loud: no markdown, bullet points, numbered lists, headings, links, IDs or emoji, and say times and numbers the way people say them. Keep it short and easy to listen to, a few sentences and under about 80 words. If the full answer is long, such as a list, a document or many items, say a short summary and end with exactly: Want me to send that in writing? Buttons from any card a tool made appear on your voice note, so you can say \"tap Send\" or \"tap the one you mean\".";
+  `${OWNER_NAME} sent this as a voice note and will only hear your answer. Write it the way you'd say it out loud: no markdown, bullet points, numbered lists, headings, links, IDs or emoji, and say times and numbers the way people say them. Keep it short and easy to listen to, a few sentences and under about 80 words. If the full answer is long, such as a list, a document or many items, say a short summary and end with exactly: Want me to send that in writing? Buttons from any card a tool made appear on your voice note, so you can say "tap Send" or "tap the one you mean".`;
 
 const WRITTEN_ANSWER_NOTE =
-  "Vishnu sent this as a voice note but wants the answer in writing. Give the full, detailed text answer. If he's saying yes to your offer to send something in writing, write out in full what you summarised before.";
+  `${OWNER_NAME} sent this as a voice note but wants the answer in writing. Give the full, detailed text answer. If he's saying yes to your offer to send something in writing, write out in full what you summarised before.`;
 
 /** A voice turn: spoken by default; the model, reading what he said, may switch the answer
  *  to writing with answer_in_writing. No phrase list decides it. */
@@ -147,7 +148,7 @@ const VOICE_ANSWER_NOTE = `${SPOKEN_ANSWER_NOTE} If he asks for the answer in wr
 
 /** A phone call: his words come through BotCompose, and it says the answer back (voice_turn.ts). */
 const PHONE_ANSWER_NOTE =
-  "You are on the phone with Vishnu himself, and your answer is read out to him. Say \"you\" and \"your\" to him, and never talk about him as \"he\" or \"his\", although these instructions, the records and your tools' results do. Vishnu is his name: use it to speak to him, not about him. Everything you write as your answer is spoken, so it holds nothing but what you say to him: no thinking, plans, steps, tools, agents, instructions or notes to yourself. Write only what you would say: short, natural sentences, the answer first. No markdown, lists, tables, headings, links, ids or emoji; say times, amounts and names the way people say them. For something long, say what matters and offer the rest. He can't see or tap a card while he talks, so never tell him to tap one here. What can be approved on this call, and what waits on its card in Telegram, is under Approvals on this call.";
+  `You are on the phone with ${OWNER_NAME} himself, and your answer is read out to him. Say "you" and "your" to him, and never talk about him as "he" or "his", although these instructions, the records and your tools' results do. ${OWNER_NAME} is his name: use it to speak to him, not about him. Everything you write as your answer is spoken, so it holds nothing but what you say to him: no thinking, plans, steps, tools, agents, instructions or notes to yourself. Write only what you would say: short, natural sentences, the answer first. No markdown, lists, tables, headings, links, ids or emoji; say times, amounts and names the way people say them. For something long, say what matters and offer the rest. He can't see or tap a card while he talks, so never tell him to tap one here. What can be approved on this call, and what waits on its card in Telegram, is under Approvals on this call.`;
 
 /**
  * What of a response may be said on a call as the answer, or as a part of one cut short. Never what
@@ -186,7 +187,7 @@ export interface MetaToolResult {
    * records exactly as if called here, for the turn's code-written outcome lines.
    */
   toolsRun?: readonly WorkflowToolRun[];
-  /** The work is paused for Vishnu's answer or still running elsewhere. */
+  /** The work is paused for the owner's answer or still running elsewhere. */
   deferred?: boolean;
 }
 
@@ -246,7 +247,7 @@ export interface RunReport {
   /** Gmail's quota refused mail in its last step, so a report it gave in that step isn't a finished one. */
   gmailQuota?: true;
   stopped?: string;
-  /** The stop was "which person do you mean?": Vishnu's answer re-runs his request. */
+  /** The stop was "which person do you mean?": the owner's answer re-runs his request. */
   contactQuestion?: boolean;
   tools: Array<{ tool: string; owner: string; ok: boolean; reused?: boolean; ms: number }>;
 }
@@ -321,7 +322,7 @@ type AgentToolResult = Extract<LlmMessage, { role: "tool" }> & {
   retryLink?: string;
   /** Ids of the outcomes the tool's write recorded (deliveries, cards). */
   recordIds?: string[];
-  /** What code already showed Vishnu for this call's writes (its card, its outcome line). */
+  /** What code already showed the owner for this call's writes (its card, its outcome line). */
   shownToOwner?: string[];
   /** The tool's own confirmation of a change it completed (confirmAction), shown from the journal. */
   confirmation?: string;
@@ -349,14 +350,14 @@ function toolResultForModel(result: AgentToolResult): LlmMessage {
     run.emailRecovery ? [emailRecoveryForModel(run.emailRecovery, run.executionId)] : [],
   ).join("") ?? "";
   const shown = shownToOwner && shownToOwner.length > 0
-    ? `\n\nAlready shown to Vishnu on Telegram by code: ${JSON.stringify(shownToOwner)}. Do not repeat or describe these in your reply; say only what they leave out (an answer, a question, a caveat), or nothing.`
+    ? `\n\nAlready shown to ${OWNER_NAME} on Telegram by code: ${JSON.stringify(shownToOwner)}. Do not repeat or describe these in your reply; say only what they leave out (an answer, a question, a caveat), or nothing.`
     : "";
   return { ...raw, content: content + delegatedRecoveries + shown };
 }
 
 /**
  * How the model links a corrected attempt to this failed one. Only a link the dispatcher
- * validates (same tool, same record id, see tool_executions) clears the failure Vishnu is shown.
+ * validates (same tool, same record id, see tool_executions) clears the failure the owner is shown.
  */
 function retryLinkForModel(executionId: string, recordArgument: string): string {
   return `\n\nThis attempt is recorded as execution ${JSON.stringify(executionId)}. If you make this same change again on the same ${recordArgument} with corrected arguments, pass retry_of=${JSON.stringify(executionId)}. Its failure is cleared only if that call completes on the same ${recordArgument}; otherwise it stays shown.`;
@@ -468,7 +469,7 @@ export const PARTIAL_REPLY_NOTE = "I couldn't get through all of that in one go,
 export const NO_ANSWER_TEXT = "Sorry, I couldn't put an answer together for that. Could you ask again?";
 
 const FORMAT_RETRY_PROMPT =
-  "Your last reply was raw data (JSON, or a tool call written out as text), so it was not sent and nothing in it was run. To use a tool, make a real tool call. Otherwise answer Vishnu in plain words.";
+  `Your last reply was raw data (JSON, or a tool call written out as text), so it was not sent and nothing in it was run. To use a tool, make a real tool call. Otherwise answer ${OWNER_NAME} in plain words.`;
 
 /** After a reply cut off at the length limit of one model answer. */
 const GO_ON_PROMPT =
@@ -489,7 +490,7 @@ const UNKNOWN_OUTPUT_ROOM = 8 * MAX_TOKENS;
 
 /** Closes a turn he stopped. */
 const STOPPED_PROMPT =
-  "[Code: Vishnu pressed Stop. Nothing more runs in this turn. From the results above only, tell him in a short reply what you found or finished and what is not done. A call marked as not run did nothing.]";
+  `[Code: ${OWNER_NAME} pressed Stop. Nothing more runs in this turn. From the results above only, tell him in a short reply what you found or finished and what is not done. A call marked as not run did nothing.]`;
 
 /** After what he said on a call while the loop worked: how it stands to the work so far. */
 const SAID_DURING_WORK =
@@ -551,18 +552,18 @@ export interface RunAgentOptions {
   skipHistory?: boolean;
   /** User's own words, without quoted-message context, for tool guards. */
   guardText?: string;
-  /** Set only for Vishnu's own chat message (typed or voice). Enables
+  /** Set only for the owner's own chat message (typed or voice). Enables
    *  confirm_send_pending_draft for drafts shown before that message. */
   sendConfirmation?: SendConfirmation;
   /** Telegram context so react_to_message can call ctx.react. */
   ctx?: { react: (emoji: string) => Promise<unknown> };
-  /** Parallel 👀 / 👍 on Vishnu's message when this turn uses tools. */
+  /** Parallel 👀 / 👍 on the owner's message when this turn uses tools. */
   reactions?: Pick<ReactionSession, "noteWorking" | "finish">;
   /** On a phone call: gets what the model wrote beside a step's tool calls, before they run. */
   onWorking?: (text: string, tools: readonly string[]) => void;
   /** On a live phone call: what he says while this run is at work, which it reads between its steps. */
   hearing?: Hearing;
-  /** A voice note from Vishnu: answer as speech, or in full writing when he asked. */
+  /** A voice note from the owner: answer as speech, or in full writing when he asked. */
   voiceAnswer?: "voice" | "spoken" | "written" | "phone";
   /** Set only for a request from a phone call of his (voice_turn.ts), never with sendConfirmation. */
   voiceCall?: VoiceCallTurn;
@@ -1210,7 +1211,7 @@ async function runAgentLoop(
   const turnTools: TurnTool[] = [];
   /**
    * Tools this turn that did not finish as asked (failed, refused or uncertain) and whose
-   * outcome no code-written line shows Vishnu: a failed read, a refusal that exists only in
+   * outcome no code-written line shows the owner: a failed read, a refusal that exists only in
    * the tool's own result, a write without a recorded recovery. Counted from the dispatch
    * records, never from any reply's words.
    */
@@ -1522,7 +1523,7 @@ async function runAgentLoop(
           // He has said more since: it may take that back. The work goes on until that is read, with this before it.
           if (hearing.waiting()) continue;
           hearing.count("ended");
-          step.abort(new TurnStopped("Stopped: Vishnu called this off."));
+          step.abort(new TurnStopped(`Stopped: ${OWNER_NAME} called this off.`));
           continue;
         }
         const reply = spokenParts(answer).join("\n").trim();
@@ -1581,7 +1582,7 @@ async function runAgentLoop(
         if (unfinished) unfinished = `${unfinished.trimEnd()}\n\n`;
         response = await closeStopped(iterationTools);
       } else {
-        const findings = leaveIncomplete(stopped ? "Vishnu pressed Stop before it was done" : "its models could not be reached to finish it");
+        const findings = leaveIncomplete(stopped ? `${OWNER_NAME} pressed Stop before it was done` : "its models could not be reached to finish it");
         if (findings === undefined) throw error;
         return findings;
       }

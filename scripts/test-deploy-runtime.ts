@@ -579,7 +579,7 @@ for (let i = 0; i < 500; i += 1) {
     for (const delayMs of [0, 7, 23, 61, 150]) {
       const child = spawn(process.execPath, ["--import", "tsx", saver, tokenPath], {
         cwd: ROOT,
-        env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? dir, AADI_DATA_DIR: dir },
+        env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? dir, AADI_DATA_DIR: dir, AADI_PROFILE_FILE: join(ROOT, "scripts/fixtures/profile.json") },
         stdio: ["ignore", "pipe", "pipe"],
       });
       let out = "";
@@ -700,7 +700,7 @@ await section("the app starts from dist/ with AADI_DATA_DIR, logs startup timing
       writeFileSync(copy, image);
       const run = spawnSync(process.execPath, [join(ROOT, "dist/release_check.js")], {
         cwd: dir,
-        env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? dir, AADI_DB_PATH: copy },
+        env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? dir, AADI_DB_PATH: copy, AADI_PROFILE_FILE: join(ROOT, "scripts/fixtures/profile.json") },
         encoding: "utf8",
       });
       const result = JSON.parse(run.stdout.trim().split("\n")[0] || "{}") as { unresolved?: number; unprotected?: unknown[] };

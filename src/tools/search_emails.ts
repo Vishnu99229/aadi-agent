@@ -18,6 +18,7 @@ import { fromClause, senderCheck, withoutPlainName, withSender, type SenderFilte
 import { redactEmailCodes } from "../otp_redaction.js";
 import { emailTime, indiaTime } from "../email_time.js";
 import { checkStopped } from "../turn_stop.js";
+import { OWNER_NAME } from "../profile.js";
 
 /** How many emails a search returns from each mailbox when the call doesn't say. An agent's task goes
  *  through more of his mail than a question in the chat, and each page costs it another step. */
@@ -28,7 +29,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "search_emails",
   description:
-    "Search personal and work Gmail. Returns metadata and snippets, not full bodies. One-time and sign-in codes come back as [redacted]. Who an email is from goes in sender. What it says or is about, its dates, labels and recipients go in query, in Gmail query syntax, e.g. \"is:unread newer_than:1d\": a name there matches every email that mentions it, whoever sent it. A person in sender, or a name in from: or to: (to:rahul, to:\"rahul sharma\"), is resolved to that one person's address, and if several people share it Vishnu is asked which one. The result starts with what was really searched, and names any argument that had no effect. If a name was narrowed to a contact he did not mean, search again with it as an organization. When more emails match than were returned, more_matching names the mailboxes and next_page continues exactly this search from where it stopped. An empty result says only that nothing matched that search.",
+    `Search personal and work Gmail. Returns metadata and snippets, not full bodies. One-time and sign-in codes come back as [redacted]. Who an email is from goes in sender. What it says or is about, its dates, labels and recipients go in query, in Gmail query syntax, e.g. "is:unread newer_than:1d": a name there matches every email that mentions it, whoever sent it. A person in sender, or a name in from: or to: (to:rahul, to:"rahul sharma"), is resolved to that one person's address, and if several people share it ${OWNER_NAME} is asked which one. The result starts with what was really searched, and names any argument that had no effect. If a name was narrowed to a contact he did not mean, search again with it as an organization. When more emails match than were returned, more_matching names the mailboxes and next_page continues exactly this search from where it stopped. An empty result says only that nothing matched that search.`,
   inputSchema: {
     type: "object",
     properties: {
@@ -491,7 +492,7 @@ async function nextPage(
 }
 
 /** The search itself, for the tool and for search_everywhere: the mail and its scope, or the
- *  question Vishnu has to answer first. */
+ *  question the owner has to answer first. */
 export async function findEmails(
   input: unknown,
   turn?: ToolTurn,
@@ -520,7 +521,7 @@ export async function findEmails(
 
   // A name in from:/to:/cc: means one person. Gmail would match everyone who
   // shares it, so the name is resolved first: one person becomes their address,
-  // and several are Vishnu's to choose between on his own turn. A company or brand is
+  // and several are the owner's to choose between on his own turn. A company or brand is
   // nobody's address: it stays as written, whether the model says so or the match shows it.
   const ownTurn = turn?.confirmation !== undefined && Boolean(turn.userText?.trim());
   const inSender: Array<{ named: NamedInQuery; contact: Contact }> = [];

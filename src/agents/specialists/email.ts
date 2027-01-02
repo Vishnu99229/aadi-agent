@@ -7,6 +7,7 @@ import { senderCheck } from "../../gmail_query.js";
 import type { SearchedName, SearchScope } from "../../tools/search_emails.js";
 import type { CapabilityContext, SpecialistDefinition, Stoppable } from "../specialist.js";
 import { AgentTaskError, InputRequiredSignal } from "../types.js";
+import { OWNER_NAME } from "../../profile.js";
 
 interface FoundEmail {
   id?: string;
@@ -64,7 +65,7 @@ const WHO_CHECKPOINT = "who_options";
 
 /**
  * Whose mail a name means, as a Gmail from: value. One person becomes their
- * address. Several people by that name is Vishnu's call: the task pauses with
+ * address. Several people by that name is the owner's call: the task pauses with
  * the choices and resumes with his choice, which Aadi passes as structured fields
  * (option, the number on the list, or email, an address he typed). It never takes
  * the first found, and nothing reads his reply's wording here. `narrowed` records that the
@@ -284,7 +285,7 @@ export const emailAgent: SpecialistDefinition = {
     {
       name: "prepare_followups",
       description:
-        "Offer a follow-up sequence for each prospect named, or for each account an earlier step found. Each one is a Start card: nothing is sent or enrolled until Vishnu taps it.",
+        `Offer a follow-up sequence for each prospect named, or for each account an earlier step found. Each one is a Start card: nothing is sent or enrolled until ${OWNER_NAME} taps it.`,
       kind: "workflow",
       effect: "draft",
       retry: "never",
@@ -335,7 +336,7 @@ export const emailAgent: SpecialistDefinition = {
             .map((item) => `${item.prospect}: ${item.result}${meetings.has(item.prospect) ? ` They have a meeting ahead: ${meetings.get(item.prospect)}.` : ""}`)
             .join("\n"),
           output: { offered },
-          nextAction: "Await Vishnu's Start tap on each card.",
+          nextAction: `Await ${OWNER_NAME}'s Start tap on each card.`,
         };
       },
     },

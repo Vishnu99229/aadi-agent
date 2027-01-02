@@ -90,6 +90,7 @@ import {
   type SchedulingSendGateInput,
 } from "./security/auto_book.js";
 import { REDACTED_CODE, redactEmailCodes } from "./otp_redaction.js";
+import { COMPANY_DOMAIN, OWNER_NAME, WORK_EMAIL } from "./profile.js";
 
 export interface MeetingTestHooks {
   detect?: (input: {
@@ -125,7 +126,6 @@ export function resetMeetingTestHooks(): void {
 
 const TIME_ZONE = "Asia/Kolkata";
 const INBOX_QUERY = "in:inbox newer_than:1d -category:promotions -category:social";
-const WORK_EMAIL = "vishnu.rajan@epicode.in";
 export const PERSONAL_DOMAINS = new Set([
   "gmail.com",
   "googlemail.com",
@@ -221,7 +221,7 @@ export function inboundSkipReason(input: {
   if (from === WORK_EMAIL) {
     return "internal";
   }
-  if (from.endsWith("@epicode.in") && !testSenders.has(from)) {
+  if (from.endsWith(`@${COMPANY_DOMAIN}`) && !testSenders.has(from)) {
     return "internal";
   }
   if (isSelfEmail(from) && !testSenders.has(from)) {
@@ -276,18 +276,16 @@ function companyFromEmail(email: string): string {
   return base.charAt(0).toUpperCase() + base.slice(1);
 }
 
-const OWN_AUTO_SEND_DOMAIN = "epicode.in";
-
 function emailDomain(email: string): string {
   const normalized = email.trim().toLowerCase();
   const at = normalized.lastIndexOf("@");
   return at >= 0 ? normalized.slice(at + 1) : "";
 }
 
-/** Partner and end-client account domains, PARTNER_DOMAINS, and epicode.in.
- *  Vishnu's own address on a calendar invite is ignored by the caller. */
+/** Partner and end-client account domains, PARTNER_DOMAINS, and his own company.
+ *  The owner's own address on a calendar invite is ignored by the caller. */
 export function blockedAutoSendDomains(): Set<string> {
-  const domains = new Set<string>([OWN_AUTO_SEND_DOMAIN, ...config.partnerDomains]);
+  const domains = new Set<string>([COMPANY_DOMAIN, ...config.partnerDomains]);
   for (const account of decodedAccounts()) {
     if (account.relationship !== "partner" && account.relationship !== "end_client") {
       continue;
@@ -303,7 +301,7 @@ export function blockedAutoSendDomains(): Set<string> {
 }
 
 /** True when this address must not receive an automatic scheduling email.
- *  Vishnu's own mailbox is not a reason to block: it is always on the invite. */
+ *  The owner's own mailbox is not a reason to block: it is always on the invite. */
 export function autoSendBlockedParty(email: string): boolean {
   const normalized = email.trim().toLowerCase();
   if (!normalized.includes("@") || isSelfEmail(normalized)) {
@@ -328,7 +326,7 @@ function sanitizeLabel(value: string): string {
 function eventTitle(name: string, email: string): string {
   const who = sanitizeLabel(name) || sanitizeLabel(email.split("@")[0] ?? "guest");
   const company = sanitizeLabel(companyFromEmail(email));
-  return `Vishnu <> ${who} (${company})`;
+  return `${OWNER_NAME} <> ${who} (${company})`;
 }
 
 function finderOptions(now: Date, busy: BusyInterval[], extra: {
@@ -502,7 +500,7 @@ function proposalDraftBody(card: CardPayload, slots: TimeSlot[]): string {
     "",
     "Happy to find another time if none of these suit.",
     "",
-    "Vishnu",
+    OWNER_NAME,
   ].join("\n");
 }
 
@@ -513,7 +511,7 @@ function acceptDraftBody(card: CardPayload, slot: TimeSlot): string {
     "",
     `${formatSlotIst(slot, card.senderTimezone)} works. I'll send an invite.`,
     "",
-    "Vishnu",
+    OWNER_NAME,
   ].join("\n");
 }
 
@@ -2372,7 +2370,7 @@ async function cancelSentBooking(ctx: Context, bookingId: number): Promise<void>
 }
 
 /**
- * Posts a meeting card offering time slots to one person, for Vishnu to send with its
+ * Posts a meeting card offering time slots to one person, for the owner to send with its
  * buttons (propose_meeting_slots). The model decided he wants this; the address is
  * checked by the tool, and nothing is emailed until he taps.
  */

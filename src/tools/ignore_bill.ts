@@ -21,6 +21,7 @@ import {
 import { addOneMonthYmd } from "../bill_cycle.js";
 import type { ToolTurn } from "./index.js";
 import { confirmAction, toolOutcome } from "../receipt.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -90,7 +91,7 @@ export function handler(input: unknown, turn: ToolTurn = { iteration: 1, calledT
     const query = values.query.trim();
     const userText = turn.userText?.trim() ?? "";
     if (!ownerMayChangeIgnore(turn)) {
-      return "Ignore preferences can only be changed from Vishnu's own chat or voice message.";
+      return `Ignore preferences can only be changed from ${OWNER_NAME}'s own chat or voice message.`;
     }
     // Whether he wants it at all, and for one cycle or for good, is the model's reading
     // of his message, passed as skip_cycle; nothing here reads his wording.

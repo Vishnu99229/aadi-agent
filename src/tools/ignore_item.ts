@@ -10,6 +10,7 @@ import { presentedByRef, type ReferentEntity } from "../referents.js";
 import { chooseFromPendingIgnore, savePendingIgnoreQuestion } from "../ignore_pending.js";
 import type { ToolTurn } from "./index.js";
 import { toolOutcome } from "../receipt.js";
+import { OWNER_NAME } from "../profile.js";
 
 const ENTITY_TYPES = [
   "bill",
@@ -27,7 +28,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "ignore_item",
   description:
-    "Stop tracking a bill source, task, reminder, email alert, account follow-up, calendar notification or build alert until Vishnu asks to resume. It stays on record: nothing is paid, completed, deleted or removed. Name the target one way: query (its name), candidate_numbers (answering your open which-one question), or presented_items (items a list tool just showed him). If several things could match, ask which.",
+    `Stop tracking a bill source, task, reminder, email alert, account follow-up, calendar notification or build alert until ${OWNER_NAME} asks to resume. It stays on record: nothing is paid, completed, deleted or removed. Name the target one way: query (its name), candidate_numbers (answering your open which-one question), or presented_items (items a list tool just showed him). If several things could match, ask which.`,
   inputSchema: {
     type: "object",
     properties: {
@@ -87,7 +88,7 @@ function expiryOf(value: unknown, now = Date.now()): string | null {
 
 export function handler(input: unknown, turn: ToolTurn): string {
   if (!ownerMayChangeIgnore(turn)) {
-    return "Ignore preferences can only be changed from Vishnu's own chat or voice message.";
+    return `Ignore preferences can only be changed from ${OWNER_NAME}'s own chat or voice message.`;
   }
   const values = input as {
     query?: unknown;
