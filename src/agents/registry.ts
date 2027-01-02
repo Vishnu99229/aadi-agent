@@ -38,7 +38,7 @@ const toolOwners = new Map<string, ToolOwnership>();
 const CORE_TOOLS: Record<string, { effect: CapabilityEffect; retry: RetryPolicy }> = {
   get_current_time: { effect: "read", retry: "safe" },
   react_to_message: { effect: "write", retry: "never" },
-  // Who Vishnu means by a name: the same lookup for every agent that works with people.
+  // Who the owner means by a name: the same lookup for every agent that works with people.
   resolve_contact: { effect: "read", retry: "safe" },
   list_ignored: { effect: "read", retry: "safe" },
   ignore_item: { effect: "write", retry: "never" },

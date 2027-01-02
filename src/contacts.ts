@@ -39,7 +39,7 @@ import { isSelfEmail } from "./mom_logic.js";
 import { assertTestSeam } from "./test_seam.js";
 
 /**
- * Who Vishnu means by a name. One service for the Email, Calendar and Sales
+ * Who the owner means by a name. One service for the Email, Calendar and Sales
  * agents: it looks in known contacts (prospects and what he told Aadi), Gmail
  * correspondence, calendar attendees and account records, and answers one
  * person, several people or nobody. It never picks between several.
@@ -256,7 +256,7 @@ async function googleSightings(
   return sightings;
 }
 
-/** Prospects from follow-up sequences, and addresses Vishnu told Aadi himself. */
+/** Prospects from follow-up sequences, and addresses the owner told Aadi himself. */
 function knownSightings(tokens: readonly string[]): Sighting[] {
   const sightings: Sighting[] = [];
   for (const prospect of listSequenceProspects()) {
@@ -447,7 +447,7 @@ export function rememberContactChoice(query: string, contact: Contact): void {
 }
 
 /**
- * Keeps an address Vishnu typed or pasted himself, named by its local part ("priya.sharma@…"
+ * Keeps an address the owner typed or pasted himself, named by its local part ("priya.sharma@…"
  * as "priya sharma"), so a later turn still finds it as an address he gave. That name is not a
  * record of who the address is, and the address is not his answer to "which one?": no contact
  * choice is saved, and a stored contact is never changed. When a contact already holds this
@@ -498,7 +498,7 @@ function uniqueFuzzyCorrection(query: string): string | undefined {
 /**
  * Resolves a name or address to a person. An address is taken as it is. A name
  * is matched on first name or full name, whatever the capitals and spacing.
- * Exactly one match is "one"; more than one is "many", for Vishnu to choose.
+ * Exactly one match is "one"; more than one is "many", for the owner to choose.
  * One match is saved as a contact unless `remember` is false, which a mail search and
  * resolve_contact pass: looking someone up is not a reason to keep, or rewrite, a contact.
  */
@@ -564,7 +564,7 @@ export async function resolveContact(
   return resolution;
 }
 
-/** Vishnu tied this name to one of these addresses himself: whom he picked or sent to by
+/** The owner tied this name to one of these addresses himself: whom he picked or sent to by
  *  exactly this name, at any time, or something he told Aadi. A saved contact's aliases don't
  *  count: a lookup can add a near spelling to them. */
 function tiedByOwner(query: string, contact: Contact): boolean {
@@ -583,7 +583,7 @@ export type SearchResolution = ContactResolution | { kind: "as_written"; closest
 /**
  * Whose mail a name in a search means. Narrowing a search to one contact's addresses hides
  * all other mail under that name, so the one match has to be that person: tied to the name
- * by Vishnu, or carrying the name as written and a prospect, someone he meets, or a mailbox
+ * by the owner, or carrying the name as written and a prospect, someone he meets, or a mailbox
  * with their own name. A display name alone is not enough, as with a company's billing
  * mailbox, and neither is a similar spelling: a company nobody has written from yet can be
  * two letters away from a person. Saves nothing.

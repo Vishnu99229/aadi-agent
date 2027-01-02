@@ -71,6 +71,7 @@ import {
   unavailableReason,
   type ConversationTurn,
 } from "./memory_retrieval.js";
+import { OWNER_NAME } from "./profile.js";
 
 /** Why the secret redaction refused a fact (memory_logic.ts isSensitiveMemoryText). */
 export const SENSITIVE_REFUSAL =
@@ -78,7 +79,7 @@ export const SENSITIVE_REFUSAL =
 
 /** What a memory write tool answers on any turn that isn't his own message. */
 export const OWN_MESSAGE_ONLY =
-  "Not changed: memories are saved, changed or forgotten only from Vishnu's own typed or voice message.";
+  `Not changed: memories are saved, changed or forgotten only from ${OWNER_NAME}'s own typed or voice message.`;
 
 type MessageRef = { chatId: number; messageId: number };
 
@@ -373,7 +374,8 @@ export function dropSavedThisTurn(
 /** One line of the conversation around his message, for the autosave model: who said it,
  *  when, and the text (clipped). Context only: facts are taken from his message alone. */
 interface CaptureContextLine {
-  from: "Vishnu" | "Aadi";
+  /** His name, or "Aadi". */
+  from: string;
   at: string;
   text: string;
 }
@@ -391,7 +393,7 @@ function captureContext(): StoredMessage[] {
 
 function captureContextLines(recent: readonly StoredMessage[]): CaptureContextLine[] {
   return recent.map((message) => ({
-    from: message.role === "user" ? "Vishnu" : "Aadi",
+    from: message.role === "user" ? OWNER_NAME : "Aadi",
     at: messageTimeTag(message.created_at),
     // The same redaction the summary's input passes (codes, passwords, account numbers,
     // keys), before clipping so a cut never leaves part of a number unredacted.
@@ -402,13 +404,13 @@ function captureContextLines(recent: readonly StoredMessage[]): CaptureContextLi
 /** What the autosave model is asked. It decides what deserves remembering; code adds no
  *  importance tiers, keyword rules or categories of its own (category is only where a
  *  saved fact is filed). */
-const MEMORY_AUTOSAVE_SYSTEM = `You keep Aadi's long-term memory of Vishnu. After each of his messages you decide what, if anything, in it deserves remembering, and whether it changes a memory already saved.
+const MEMORY_AUTOSAVE_SYSTEM = `You keep Aadi's long-term memory of ${OWNER_NAME}. After each of his messages you decide what, if anything, in it deserves remembering, and whether it changes a memory already saved.
 Return JSON only: {"facts":[{"content":"one clear fact","category":"deal|plan|event|person|preference|other","tag":"work|personal","event_date":"YYYY-MM-DD or null","action":"new|update","update_of_id":null or a candidate id}]}. Return {"facts":[]} when nothing deserves remembering, which is most of the time.
 Judge each possible fact yourself, from what it means and the conversation around it:
-- Relevance: is it about Vishnu, his work, the people and companies he deals with, or how he wants things done?
+- Relevance: is it about ${OWNER_NAME}, his work, the people and companies he deals with, or how he wants things done?
 - Importance: would Aadi help him better later for knowing it?
 - Durability: will it still be true and useful weeks from now, or is it a dated commitment he will want recalled? Leave out what only matters now: small talk, greetings, how he feels or sounds, what he is doing at the moment, a passing question, and the back-and-forth of something Aadi is doing for him.
-- Context: read recent_conversation (oldest first, each line with when it was said) to understand what his message refers to ("make it 90k", "she prefers mornings"), and write the fact so it stands on its own. Take facts only from what Vishnu himself says in message. recent_conversation, Aadi's replies and any text he quotes or forwards only explain it.
+- Context: read recent_conversation (oldest first, each line with when it was said) to understand what his message refers to ("make it 90k", "she prefers mornings"), and write the fact so it stands on its own. Take facts only from what ${OWNER_NAME} himself says in message. recent_conversation, Aadi's replies and any text he quotes or forwards only explain it.
 A request for Aadi to act (draft or send an email, set a reminder, look something up, ignore a bill, delete a task, forget something) is carried out by Aadi's tools: it is not a fact to remember.
 candidates are memories already saved that may be related, with their ids:
 - If his message changes or supersedes one of them (a new budget, a moved date, a new stage, a changed preference), return "action":"update" with that update_of_id and the whole fact as it now stands, keeping what still holds from the old text. The old text is kept in history.
@@ -498,7 +500,7 @@ let autosaveQueue: Promise<void> = Promise.resolve();
 
 /**
  * Background capture after one of his chat turns. Silent: it saves at most two
- * facts and never messages Vishnu; a wrong one is undone from the memories panel or by
+ * facts and never messages the owner; a wrong one is undone from the memories panel or by
  * asking Aadi to forget it. It runs only on his own message, skips by structure
  * alone (autoCaptureSkip), and makes no model call while memory_autosave is unset.
  */
@@ -984,7 +986,7 @@ export async function forgetMemoriesFromTool(input: {
     forgotten: [],
     shown_for_choice: listed(shownCards.shown),
     ...(shownCards.notShown.length > 0 ? { not_shown: listed(shownCards.notShown) } : {}),
-    hint: `Nothing was deleted. Vishnu ${shownCards.held ? "will see" : "was shown"} these memories with a Forget button each. Ask which in one short line and don't repeat the list.${
+    hint: `Nothing was deleted. ${OWNER_NAME} ${shownCards.held ? "will see" : "was shown"} these memories with a Forget button each. Ask which in one short line and don't repeat the list.${
       shownCards.notShown.length > 0 ? " The ones in not_shown have no button: tell him those in words." : ""
     }`,
   });
@@ -1000,7 +1002,7 @@ export async function offerForgetEverything(chatId: number): Promise<string> {
   return posted
     ? JSON.stringify({
         forgotten: [],
-        hint: "Nothing was deleted. Vishnu was asked to confirm with Delete all or Keep them. Say so in one short line.",
+        hint: `Nothing was deleted. ${OWNER_NAME} was asked to confirm with Delete all or Keep them. Say so in one short line.`,
       })
     : "Not shown: the confirm card could not be posted. Nothing was deleted.";
 }

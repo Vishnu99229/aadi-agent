@@ -59,6 +59,7 @@ import { addressIn } from "./command_logic.js";
 const TYPED_ADDRESS = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
 import { sameConversation } from "./subject_logic.js";
 import { composeGreeting, greetingNames, threadIdentityNames, type RecipientNameClaim } from "./email_grounding.js";
+import { OWNER_NAME } from "./profile.js";
 
 const TICK_INTERVAL_MS = 60 * 1000;
 const TICK_TIMEOUT_MS = 5 * 60 * 1000;
@@ -475,7 +476,7 @@ export function cancelScheduledSendFromTool(
       : `Nothing cancelled: no scheduled email matches "${target}". Scheduled:\n${listOpen(rows)}`);
   }
   if (matched.length > 1 && !everything) {
-    return toolOutcome("refused", `Nothing cancelled yet: "${target}" matches more than one. Ask Vishnu which:\n${listOpen(matched)}`);
+    return toolOutcome("refused", `Nothing cancelled yet: "${target}" matches more than one. Ask ${OWNER_NAME} which:\n${listOpen(matched)}`);
   }
   const unauthorized = unauthorizedScheduleChange(matched, turn);
   if (unauthorized) return toolOutcome("refused", `Nothing cancelled: ${unauthorized}`);
@@ -612,7 +613,7 @@ function editScheduledSend(
       : `Nothing changed: no scheduled email ${words.length > 0 ? `matches "${input.target}"` : "is open in this chat"}. Scheduled:\n${list(rows)}`);
   }
   if (matched.length > 1) {
-    return toolOutcome("refused", `Nothing changed yet: "${input.target}" matches more than one. Ask Vishnu which:\n${list(matched)}`);
+    return toolOutcome("refused", `Nothing changed yet: "${input.target}" matches more than one. Ask ${OWNER_NAME} which:\n${list(matched)}`);
   }
   const row = matched[0]!;
   const unauthorized = unauthorizedScheduleChange([row], turn);
@@ -657,7 +658,7 @@ function editScheduledSend(
     for (const value of values) {
       const email = addressIn(value);
       if (!email || !own.has(email)) {
-        return `Nothing changed: ${value} is not an address Vishnu typed in this message. Ask him for it.`;
+        return `Nothing changed: ${value} is not an address ${OWNER_NAME} typed in this message. Ask him for it.`;
       }
       out.push({ name: email, email });
     }

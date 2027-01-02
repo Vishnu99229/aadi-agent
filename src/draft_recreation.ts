@@ -26,7 +26,7 @@
  * partly recorded, different people or content) creates nothing and says why. Each refusal
  * carries an explicit terminal reason, so the same write is not retried this turn with
  * other evidence (the dispatcher's existing rule for grounding evidence). That reason is
- * written for the model and stays its tool result; Vishnu reads a short line of his own
+ * written for the model and stays its tool result; the owner reads a short line of his own
  * (the error's owner text): what did not happen and, when the records say, why.
  */
 import { parseAddressList } from "./address_list.js";

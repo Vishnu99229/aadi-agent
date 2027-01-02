@@ -4,6 +4,7 @@
  */
 
 import { assertTestSeam } from "./test_seam.js";
+import { OWNER_NAME } from "./profile.js";
 
 /** Four hours: long enough for a realistic same-session follow-up. */
 export const RECENT_UPLOAD_WINDOW_MS = 4 * 60 * 60 * 1_000;
@@ -64,7 +65,7 @@ export function recentUploadLine(now = Date.now()): string | null {
   return [
     "Recent document uploads (read_document by id):",
     ...lines,
-    `When Vishnu says "the document", use id ${newest.documentId} ("${newest.fileName}") without asking for an id.`,
+    `When ${OWNER_NAME} says "the document", use id ${newest.documentId} ("${newest.fileName}") without asking for an id.`,
     'For "both docs", "the two docs", or a named file (e.g. "the pricing doc"), use the matching id(s) from this list.',
   ].join("\n");
 }

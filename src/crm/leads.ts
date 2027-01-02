@@ -2,7 +2,7 @@ import { config } from "../config.js";
 
 /**
  * Lead lookup in the company CRM, whichever CRM that is. Read-only: this interface has no
- * way to change a record. Aadi's own Epicode accounts (accounts.ts) are separate records and
+ * way to change a record. Aadi's own accounts (accounts.ts) are separate records and
  * are never read or written here.
  *
  * A provider says which of three things happened, and they are never merged: it found leads

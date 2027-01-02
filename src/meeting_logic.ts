@@ -1,3 +1,4 @@
+import { COMPANY_DOMAIN } from "./profile.js";
 const CONSUMER_DOMAINS = new Set([
   "gmail.com",
   "googlemail.com",
@@ -155,7 +156,7 @@ export function isInternalOnly(
   if (emails.length === 0) {
     return false;
   }
-  return emails.every((email) => email.endsWith("@epicode.in"));
+  return emails.every((email) => email.endsWith(`@${COMPANY_DOMAIN}`));
 }
 
 export function skipReason(

@@ -8,9 +8,10 @@ import { MEMORY_SEARCH_MIN_SCORE, retrieveMemories, unavailableReason } from "..
 import { assertTestSeam } from "../test_seam.js";
 import { findEmails } from "./search_emails.js";
 import type { ToolTurn } from "./index.js";
+import { OWNER_NAME } from "../profile.js";
 
 /**
- * One lookup across everything Vishnu keeps: saved notes, past chat, long-term
+ * One lookup across everything the owner keeps: saved notes, past chat, long-term
  * memories, uploaded documents, Drive file names and Gmail (both accounts).
  * Read-only. Every source runs in parallel with its own timeout, and a source
  * that fails is listed as failed rather than failing the lookup. Every string
@@ -30,7 +31,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       },
       person: {
         type: "string",
-        description: 'Optional: who it is from or about, as Vishnu named them: "Rahul".',
+        description: `Optional: who it is from or about, as ${OWNER_NAME} named them: "Rahul".`,
       },
     },
     required: ["query"],

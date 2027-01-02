@@ -101,8 +101,8 @@ function parse(rawBase64: string): StoredDraft {
 const normal = (text: string) => text.replace(/\r\n/g, "\n").trim();
 const gmail = {
   users: {
-    getProfile: async () => ({ data: { emailAddress: "vishnu.rajan@epicode.in" } }),
-    settings: { sendAs: { list: async () => ({ data: { sendAs: [{ sendAsEmail: "vishnu.rajan@epicode.in", isDefault: true, signature: "" }] } }) } },
+    getProfile: async () => ({ data: { emailAddress: "vishnu.test@epicode.in" } }),
+    settings: { sendAs: { list: async () => ({ data: { sendAs: [{ sendAsEmail: "vishnu.test@epicode.in", isDefault: true, signature: "" }] } }) } },
     drafts: {
       create: async ({ requestBody }: { requestBody: { message: { raw: string } } }) => {
         const parsed = parse(requestBody.message.raw);

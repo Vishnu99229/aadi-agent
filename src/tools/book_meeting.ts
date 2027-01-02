@@ -1,6 +1,7 @@
 import { bookMeetingFromTool } from "../command_email.js";
 import type { LlmTool } from "../llm.js";
 import type { ToolTurn } from "./index.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -15,7 +16,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
         items: { type: "string" },
         description: "Who to invite: each person's name, name and company, or address, as in his message or what a tool showed in this chat.",
       },
-      title: { type: "string", description: "Event title, as he said it. Omit for 'Vishnu <> name'." },
+      title: { type: "string", description: `Event title, as he said it. Omit for '${OWNER_NAME} <> name'.` },
       start_time: {
         type: "string",
         description: "Start as ISO 8601 with offset, for example 2026-10-28T16:00:00+05:30.",

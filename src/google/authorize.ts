@@ -14,19 +14,17 @@ import {
   loadDesktopCredentials,
   saveGoogleTokens,
 } from "./auth.js";
-
-const WORK_EMAIL = "vishnu.rajan@epicode.in";
-const PERSONAL_EMAIL = "vishnu.rajan294@gmail.com";
+import { COMPANY, OWNER_NAME, PERSONAL_EMAIL, WORK_EMAIL } from "../profile.js";
 
 const execFileAsync = promisify(execFile);
 
-const WORKSPACE_ADMIN_HELP = `Epicode Workspace admin needs to allow this OAuth app in Google Admin:
+const WORKSPACE_ADMIN_HELP = `${COMPANY} Workspace admin needs to allow this OAuth app in Google Admin:
 1. Security → Access and data control → API controls → Manage third-party app access
-2. Add this app as Trusted (or Allowed) for Vishnu's OU. Do not leave it blocked.
+2. Add this app as Trusted (or Allowed) for ${OWNER_NAME}'s OU. Do not leave it blocked.
 3. Grant Gmail (gmail.readonly, gmail.compose) and Calendar (calendar.readonly plus calendar.events for the work account only).
 4. If Google says the app is unverified or blocked: allow unverified third-party apps for that OU, or add this OAuth client ID to the allowlist.
 5. Confirm users can grant those scopes (App access control / internal apps).
-Then run npm run google:auth:work again and pick the Epicode email.`;
+Then run npm run google:auth:work again and pick the ${COMPANY} email.`;
 
 function formatOAuthError(error: string, description?: string): string {
   return description ? `${error}: ${description}` : error;
@@ -49,7 +47,7 @@ function looksLikeWorkspacePolicy(text: string): boolean {
 class WorkspacePolicyError extends Error {
   constructor(detail: string) {
     super(
-      `Google blocked the Epicode work login.\nExact error: ${detail}\n\n${WORKSPACE_ADMIN_HELP}`,
+      `Google blocked the ${COMPANY} work login.\nExact error: ${detail}\n\n${WORKSPACE_ADMIN_HELP}`,
     );
     this.name = "WorkspacePolicyError";
   }
@@ -133,7 +131,7 @@ async function authorizeWork(): Promise<void> {
 
   console.log("Browser step: a Google sign-in window will open now.");
   console.log(
-    "You MUST pick your Epicode work email, not personal Gmail.",
+    `You MUST pick your ${COMPANY} work email, not personal Gmail.`,
   );
   console.log(`If the window does not open, visit:\n${authUrl}`);
 

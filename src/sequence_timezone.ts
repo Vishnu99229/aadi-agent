@@ -148,7 +148,7 @@ const ALIASES: Array<[RegExp, string]> = [
   [/^(?:singapore|sgt)$/, "Asia/Singapore"],
 ];
 
-/** What Vishnu said ("Pacific", "New York", "America/Chicago", "UTC-5") as a
+/** What the owner said ("Pacific", "New York", "America/Chicago", "UTC-5") as a
  *  zone, or undefined when it isn't one. */
 export function zoneFromWords(raw: string): string | undefined {
   const words = raw
@@ -316,7 +316,7 @@ interface ProspectMessage {
   body: string;
 }
 
-/** Their newest emails to Vishnu, on any thread. Automatic replies are skipped:
+/** Their newest emails to the owner, on any thread. Automatic replies are skipped:
  *  their Date is the server's, not theirs. */
 async function prospectMessages(
   gmail: gmail_v1.Gmail,

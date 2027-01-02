@@ -5,7 +5,7 @@ import { sendPresented, type Presentation } from "./receipt_delivery.js";
 import { assertTestSeam } from "./test_seam.js";
 
 /**
- * Aadi's own panels, reports and settings, reached by what Vishnu asks for in his own
+ * Aadi's own panels, reports and settings, reached by what the owner asks for in his own
  * words (show_panel, change_setting and the other tools that replaced the Telegram
  * slash commands). bot.ts owns the Telegram rendering and registers it here at start,
  * so the tools need no import of bot.ts. Each one posts into the owner chat of the turn

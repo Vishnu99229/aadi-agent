@@ -265,7 +265,7 @@ export function outcomeShownByCard(outcome: EmailOutcome): boolean {
 }
 
 /**
- * The outcome lines Vishnu reads: one announcement per operation.
+ * The outcome lines the owner reads: one announcement per operation.
  * - A draft whose approval card Telegram confirmed this turn is announced by that card,
  *   so its "created" line and the card line are left out.
  * - A revision keeps its one "updated" line (the edited card may be far above); the card
@@ -301,7 +301,7 @@ function presentedOutcomes(outcomes: Iterable<EmailOutcome>): EmailOutcome[] {
 }
 
 /**
- * What Vishnu already sees for these outcomes, said for the model: a confirmed card as
+ * What the owner already sees for these outcomes, said for the model: a confirmed card as
  * the card, anything else as its line. Successful outcomes only; failures stay the
  * model's to explain.
  */
@@ -542,7 +542,7 @@ export class EmailOperationError extends Error {
       choiceId?: number;
       lookup?: "sent" | "drafts";
     } = {},
-    /** What Vishnu reads when `message` is written for the model; the tool result keeps
+    /** What the owner reads when `message` is written for the model; the tool result keeps
      *  `message`. Unset: he reads `message` as written. */
     readonly ownerText?: string,
   ) {

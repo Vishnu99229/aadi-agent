@@ -5,6 +5,7 @@ import {
   type TaskStatus,
 } from "../db.js";
 import { taskIsIgnored } from "../ignore.js";
+import { OWNER_NAME } from "../profile.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 
@@ -34,7 +35,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       include_ignored: {
         type: "boolean",
         description:
-          "Include tasks Vishnu asked to ignore. Default false. Use true only when he asked about an ignored item.",
+          `Include tasks ${OWNER_NAME} asked to ignore. Default false. Use true only when he asked about an ignored item.`,
       },
     },
     required: [],

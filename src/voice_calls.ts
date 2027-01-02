@@ -31,6 +31,7 @@ import { toolOutcome } from "./receipt.js";
 import { postRecordedNotice, postScheduledNotice } from "./telegram_notice.js";
 import type { ToolTurn } from "./tools/index.js";
 import { turnStopped } from "./turn_stop.js";
+import { OWNER_NAME } from "./profile.js";
 
 /**
  * Outbound calls to CRM leads through the calling service (BotCompose). A tool can only post
@@ -277,7 +278,7 @@ export async function requestLeadCall(input: { leadId: string; again: boolean },
     : undefined;
   const from = phone ?? own;
   if (!from) {
-    return refuse("A call can only be asked for in Vishnu's own chat turn, not in a forwarded message, a Retry tap, a delegated task or background work.");
+    return refuse(`A call can only be asked for in ${OWNER_NAME}'s own chat turn, not in a forwarded message, a Retry tap, a delegated task or background work.`);
   }
   const { api, asked } = from;
   if (!wasOnlyMatch(asked, input.leadId)) {
@@ -627,7 +628,7 @@ function attemptLine(call: LeadCall, onLiveCall = false): string {
 /** What he reported about an unconfirmed attempt, kept apart from what is verified. */
 function reportLine(call: LeadCall, onLiveCall: boolean): string {
   if (call.owner_report !== null) {
-    return `Vishnu reported${call.owner_reported_at ? ` at ${when(call.owner_reported_at)}` : ""} that it ${call.owner_report === "rang" ? "rang" : "did not ring"}. That is his report, not a verified outcome.`;
+    return `${OWNER_NAME} reported${call.owner_reported_at ? ` at ${when(call.owner_reported_at)}` : ""} that it ${call.owner_report === "rang" ? "rang" : "did not ring"}. That is his report, not a verified outcome.`;
   }
   if (onLiveCall) {
     return "Until he has said whether it rang, no other call can be placed from this phone call. He settles it here by answering the question that propose_voice_action reads out (kind lead_call_report); a tap on its card does the same.";
@@ -662,7 +663,7 @@ function recentCalls(chatId: number): LeadCall[] {
 
 /** What the model reads after his tap: an event, not his words. */
 export function leadCallTapText(call: LeadCall): string {
-  return `[Not a message from Vishnu: he tapped Call on the card for ${who(call)}, and this is what came of it.]\n${attemptLine(call)}\nTell him in your own words, briefly.`;
+  return `[Not a message from ${OWNER_NAME}: he tapped Call on the card for ${who(call)}, and this is what came of it.]\n${attemptLine(call)}\nTell him in your own words, briefly.`;
 }
 
 /** Whether a CRM call's start fits an attempt that may have rung. A refused one never did. */

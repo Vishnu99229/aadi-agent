@@ -1,7 +1,8 @@
 import type { ParsedMailbox } from "./mail_helpers.js";
 import { isSelfEmail } from "./mom_logic.js";
+import { COMPANY_DOMAIN, OWNER_FULL_NAME, OWNER_NAME, PITCHED, SALES_INTRO } from "./profile.js";
 
-export const OWN_DOMAIN = "epicode.in";
+export const OWN_DOMAIN = COMPANY_DOMAIN;
 export const SEQUENCE_STEPS = 4;
 
 export type PitchExclusion =
@@ -65,7 +66,7 @@ export interface PitchFacts {
   earlierTo: string[];
   /** Cc of every earlier sent message in the thread, self removed. */
   earlierCc: string[];
-  /** Vishnu's own bumps after the original pitch, from countManualFollowups. */
+  /** The owner's own bumps after the original pitch, from countManualFollowups. */
   manualFollowups: number;
   isCalendarOrAutomated: boolean;
   /** The follow-up tracker's no-reply and ignored-domain filter. */
@@ -139,7 +140,7 @@ export interface ThreadMessageFact {
   toProspect: boolean;
 }
 
-/** Vishnu's messages to the prospect after the original pitch, oldest first,
+/** The owner's messages to the prospect after the original pitch, oldest first,
  *  with no reply in between. A self-addressed note is not a follow-up. */
 export function countManualFollowups(messages: ThreadMessageFact[]): number {
   let seenPitch = false;
@@ -170,7 +171,7 @@ function isColleague(email: string, env: PitchEnvironment): boolean {
 
 const VALID_ADDRESS = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/;
 
-/** His own team: an epicode.in colleague or one of his own addresses. */
+/** His own team: a colleague or one of his own addresses. */
 function isOwnTeam(email: string, selfAddresses: ReadonlySet<string>): boolean {
   return (
     selfAddresses.has(email) ||
@@ -229,7 +230,7 @@ export function soleProspect(
 }
 
 /** Every guard that keeps an address out of a sequence, checked before any
- *  model call and again when Vishnu taps Start. Null means it may be offered. */
+ *  model call and again when the owner taps Start. Null means it may be offered. */
 export function evaluatePitchExclusion(
   facts: PitchFacts,
   env: PitchEnvironment,
@@ -307,19 +308,19 @@ export function evaluatePitchExclusion(
   return null;
 }
 
-export const PITCH_SYSTEM = `You classify ONE email thread from Vishnu Rajan's work mailbox. Vishnu does GTM at Epicode. Epicode's products are IraVoice, BotCompose and the dialer (also called Campaign Manager).
+export const PITCH_SYSTEM = `You classify ONE email thread from ${OWNER_FULL_NAME}'s work mailbox. ${SALES_INTRO}
 
-Decide whether Vishnu's LATEST message in the thread is an outbound sales pitch.
+Decide whether ${OWNER_NAME}'s LATEST message in the thread is an outbound sales pitch.
 
 is_sales_pitch is true only when BOTH hold:
-1. The message pitches Epicode, IraVoice, BotCompose or the dialer to the recipient as a potential buyer, or as a potential technology, reseller or integration partner.
+1. The message pitches ${PITCHED} to the recipient as a potential buyer, or as a potential technology, reseller or integration partner.
 2. It asks for a meeting, a call or a demo, or asks them to discuss adopting the product or exploring the partnership.
 
 is_sales_pitch is false for:
 - answering an enquiry the recipient started
 - scheduling or confirming a meeting already agreed
 - work with an existing customer, partner or reseller: contracts, invoices, onboarding, support, delivery
-- Vishnu buying from a vendor, or replying to someone else's pitch
+- ${OWNER_NAME} buying from a vendor, or replying to someone else's pitch
 - recruiting, personal mail, introductions with no product ask, or sending material someone asked for
 
 confidence is your probability from 0 to 1 that is_sales_pitch is correct as a yes/no answer to "is this a pitch". Use a low value when you are guessing.
@@ -402,7 +403,7 @@ function withoutQuotedLines(body: string): string {
 }
 
 /** Oldest first. When the budget runs out the oldest messages are dropped, so
- *  Vishnu's latest message always reaches the model. */
+ *  the owner's latest message always reaches the model. */
 export function pitchClassifierInput(lines: ThreadLine[]): string {
   const kept: string[] = [];
   let used = 0;

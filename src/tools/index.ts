@@ -92,15 +92,15 @@ import { changeSetting, fileMeetingNotes, runMaintenance, showPanel } from "./ow
 import type { VoiceCallTurn } from "../voice_session.js";
 
 export interface ToolTurn {
-  /** 1 = the model's first step, decided from Vishnu's message alone. */
+  /** 1 = the model's first step, decided from the owner's message alone. */
   iteration: number;
   /** Every tool the model called in this same step. */
   calledTools: readonly string[];
-  /** Present only when the turn is Vishnu's own chat message (typed or voice). */
+  /** Present only when the turn is the owner's own chat message (typed or voice). */
   confirmation?: SendConfirmation;
   /** Set only by code (the agent loop, dispatch), from the turn's grant: this answers a phone call. */
   voice?: VoiceCallTurn;
-  /** Vishnu's own words for this turn (no quoted-message wrapper). */
+  /** The owner's own words for this turn (no quoted-message wrapper). */
   userText?: string;
   /** What he added on a live call after the message the turn began with, as the conversation keeps it. */
   saidSince?: readonly string[];

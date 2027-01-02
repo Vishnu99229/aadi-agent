@@ -37,6 +37,7 @@ import {
   classifyBillMail,
   paymentStatusFyiLine,
 } from "./bill_status.js";
+import { OWNER_NAME } from "./profile.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 const SCAN_TERMS =
@@ -536,11 +537,11 @@ async function classifyBills(
   const response = await completeBackground({
     role: JOB.billScan,
     system: {
-      cacheable: `You classify Gmail messages for the owner's bill admin. The owner is Vishnu.
-For each message decide whether it asks Vishnu himself to pay. Read the parties (from, to, cc, delivered_to, and whether it came from the owner's own mailbox) together with the content. "date" is when the original email was sent; "content", when present, is the message's own text. The word "invoice" or "bill" does not decide it, and being the recipient or a Cc does not make him the payer.
+      cacheable: `You classify Gmail messages for the owner's bill admin. The owner is ${OWNER_NAME}.
+For each message decide whether it asks ${OWNER_NAME} himself to pay. Read the parties (from, to, cc, delivered_to, and whether it came from the owner's own mailbox) together with the content. "date" is when the original email was sent; "content", when present, is the message's own text. The word "invoice" or "bill" does not decide it, and being the recipient or a Cc does not make him the payer.
 - direction "payable": someone is asking the owner side to pay (a bill, invoice, statement, EMI, premium, renewal or auto-debit notice). "receivable": the owner or his organization is the one billing or being paid (an invoice or proforma his side sent to a customer or prospect, a payment request he or a colleague sent). "not_an_obligation": marketing, newsletters, receipts or confirmations of payments already made, ordinary purchase receipts, or anything that asks nobody to pay.
 - scope: "personal" for his own accounts (his card, phone, subscription, insurance, utilities); "company" for a bill of a business; "unclear" otherwise.
-- basis, for a payable message only: "personal_account" when it is a personal bill and he is the account holder, cardholder or subscriber; "explicitly_assigned" when it is a company bill and the message itself names Vishnu as the person who must pay or arrange payment; "approved_organization" when it is a bill of one of the approved organizations listed below; otherwise "none". A company bill that merely reached his mailbox, or has him on To or Cc, is "none".
+- basis, for a payable message only: "personal_account" when it is a personal bill and he is the account holder, cardholder or subscriber; "explicitly_assigned" when it is a company bill and the message itself names ${OWNER_NAME} as the person who must pay or arrange payment; "approved_organization" when it is a bill of one of the approved organizations listed below; otherwise "none". A company bill that merely reached his mailbox, or has him on To or Cc, is "none".
 - organization: the company a company bill is for, exactly as the message names it (its name or domain); "" if none. It is matched exactly against the owner's approved list, so do not shorten, expand or guess it.
 - needs_content: true only when the parties and snippet leave open whether he must pay and the message's full text could settle it; then leave basis "none". false when it is already settled or the text would not help. When "content" is given, answer false: the answer you give then is final.
 - reason: one short plain sentence saying what in the message makes him the payer. Use only what the message shows. Empty if basis is "none".

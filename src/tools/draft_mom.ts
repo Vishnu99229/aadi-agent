@@ -1,11 +1,12 @@
 import type { LlmTool } from "../llm.js";
 import { draftMomForNote, draftMomForQuery } from "../mom.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "draft_mom",
   description:
-    "Draft a new minutes-of-meeting email from work mail to the meeting's attendees (excluding Vishnu). Not a reply. It waits for his approval.",
+    `Draft a new minutes-of-meeting email from work mail to the meeting's attendees (excluding ${OWNER_NAME}). Not a reply. It waits for his approval.`,
   inputSchema: {
     type: "object",
     properties: {

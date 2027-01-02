@@ -11,12 +11,13 @@ import {
 } from "../account_logic.js";
 import { decodedAccounts } from "../accounts.js";
 import type { ToolTurn } from "./index.js";
+import { COMPANY, OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "add_account",
   description:
-    "Add an Epicode deal, when Vishnu asked or confirmed. Leave stage and next step out unless he gave them. When the name is already an account's name or other name, nothing is added and that account is returned.",
+    `Add an ${COMPANY} deal, when ${OWNER_NAME} asked or confirmed. Leave stage and next step out unless he gave them. When the name is already an account's name or other name, nothing is added and that account is returned.`,
   inputSchema: {
     type: "object",
     properties: {
@@ -24,7 +25,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       separate_deal: {
         type: "boolean",
         description:
-          "True only when Vishnu wants a separate record although this name already belongs to an account, such as a second, different deal with the same client. Give it a name that tells the two apart.",
+          `True only when ${OWNER_NAME} wants a separate record although this name already belongs to an account, such as a second, different deal with the same client. Give it a name that tells the two apart.`,
       },
       aliases: {
         type: "string",

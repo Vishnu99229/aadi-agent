@@ -24,12 +24,12 @@ assert(named[0]?.name === "Priya Sharma", "quoted display name");
 assert(named[0]?.email === "priya@pinnacle.in", "quoted email");
 
 assert(
-  isSelfSentRecipient("vishnu.rajan294@gmail.com"),
+  isSelfSentRecipient("vishnu.test000@gmail.com"),
   "personal Gmail is self-sent",
 );
 assert(
   isSelfSentRecipient(
-    "Vishnu <vishnu.rajan@epicode.in>, Vishnu <vishnu.rajan294@gmail.com>",
+    "Vishnu <vishnu.test@epicode.in>, Vishnu <vishnu.test000@gmail.com>",
   ),
   "work-to-personal test mail is self-sent",
 );

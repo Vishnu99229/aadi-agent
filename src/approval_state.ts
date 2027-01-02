@@ -1,5 +1,5 @@
 /**
- * What is waiting for Vishnu's approval right now, from Aadi's records, for every model
+ * What is waiting for the owner's approval right now, from Aadi's records, for every model
  * turn: Aadi's own (whatever started it: his message, a button tap, a retry, a forward)
  * and a specialist's, direct or delegated. The chat history keeps what was true when each
  * message was written ("Card's up — tap Send"); these records say what is true now, so a

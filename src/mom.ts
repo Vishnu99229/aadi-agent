@@ -21,6 +21,7 @@ import {
   type MomAttendee,
   type NoteMeeting,
 } from "./mom_logic.js";
+import { EXAMPLE_CLIENT } from "./profile.js";
 
 function parseAttendeesJson(raw: string): MomAttendee[] {
   try {
@@ -190,7 +191,7 @@ export async function draftMomForNote(
 export async function draftMomForQuery(query: string): Promise<string> {
   const needle = query.trim();
   if (!needle) {
-    throw new Error("Say who the call was with, for example: send MoM for my call with Pinnacle.");
+    throw new Error(`Say who the call was with, for example: send MoM for my call with ${EXAMPLE_CLIENT}.`);
   }
   const notes = searchNotes(needle);
   if (notes.length === 0) {

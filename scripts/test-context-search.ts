@@ -54,13 +54,13 @@ function mailbox(account: "work" | "personal"): gmail_v1.Gmail {
     users: {
       getProfile: async () => {
         note("getProfile");
-        return { data: { emailAddress: "vishnu.rajan@epicode.in" } };
+        return { data: { emailAddress: "vishnu.test@epicode.in" } };
       },
       settings: {
         sendAs: {
           list: async () => {
             note("sendAs.list");
-            return { data: { sendAs: [{ sendAsEmail: "vishnu.rajan@epicode.in", isDefault: true, signature: "" }] } };
+            return { data: { sendAs: [{ sendAsEmail: "vishnu.test@epicode.in", isDefault: true, signature: "" }] } };
           },
         },
       },

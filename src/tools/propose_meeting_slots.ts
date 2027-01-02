@@ -4,12 +4,13 @@ import { toolOutcome } from "../receipt.js";
 import { ownerChat } from "../owner_chat.js";
 import { postMeetingSlotsCard } from "../meeting_book.js";
 import { addressIn } from "../command_logic.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "propose_meeting_slots",
   description:
-    "Post a card offering free time slots to one person by email, for Vishnu to send with its buttons (nothing is emailed until he taps). For offering someone times to meet rather than booking a fixed time. The address must be one he typed in this message; for a name, use book_meeting.",
+    `Post a card offering free time slots to one person by email, for ${OWNER_NAME} to send with its buttons (nothing is emailed until he taps). For offering someone times to meet rather than booking a fixed time. The address must be one he typed in this message; for a name, use book_meeting.`,
   inputSchema: {
     type: "object",
     properties: {
@@ -25,12 +26,12 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   const values = input as { email?: unknown; duration_minutes?: unknown; window?: unknown };
   const chat = ownerChat();
   if (turn.ownTurn !== true || !chat) {
-    return toolOutcome("refused", "Not posted: only from Vishnu's own chat turn.");
+    return toolOutcome("refused", `Not posted: only from ${OWNER_NAME}'s own chat turn.`);
   }
   const email = typeof values.email === "string" ? addressIn(values.email) : undefined;
   // Provenance: an exact address he typed in this message, never one found elsewhere.
   if (!email || !(turn.userText ?? "").toLowerCase().includes(email)) {
-    return toolOutcome("refused", "Not posted: the address must be one Vishnu typed in this message. For a name, use book_meeting.");
+    return toolOutcome("refused", `Not posted: the address must be one ${OWNER_NAME} typed in this message. For a name, use book_meeting.`);
   }
   return postMeetingSlotsCard(chat.api, {
     email,

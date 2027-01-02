@@ -10,7 +10,7 @@ import { extractAmount } from "./bill_extract.js";
 export type BillMailKind = "invoice" | "actionable_status" | "noise_status";
 
 /**
- * Actionable status — Vishnu may need to fix payment / restore access.
+ * Actionable status — the owner may need to fix payment / restore access.
  * Easy to edit: add or remove patterns here.
  */
 export const ACTIONABLE_STATUS_PATTERNS: RegExp[] = [

@@ -1,12 +1,13 @@
 import type { LlmTool } from "../llm.js";
 import { changeSequenceFromTool, type ChangeArguments } from "../sequence_changes.js";
 import type { ToolTurn } from "./index.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "change_sequence",
   description:
-    "Change, pause or resume a follow-up sequence that already exists, at Vishnu's own request: one that is running, waiting for its draft, or on a Start card. Pass only what he wants different; everything else stays. A pause holds every follow-up until he resumes; to end or cancel a sequence, use stop_sequence. One that hasn't begun gets a new Start card, and new exact wording waits for his tap. If more than one matches, ask him which.",
+    `Change, pause or resume a follow-up sequence that already exists, at ${OWNER_NAME}'s own request: one that is running, waiting for its draft, or on a Start card. Pass only what he wants different; everything else stays. A pause holds every follow-up until he resumes; to end or cancel a sequence, use stop_sequence. One that hasn't begun gets a new Start card, and new exact wording waits for his tap. If more than one matches, ask him which.`,
   inputSchema: {
     type: "object",
     properties: {

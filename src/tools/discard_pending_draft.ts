@@ -4,6 +4,7 @@ import { discardPendingDraftByText } from "../approvals.js";
 import { forgetShownDraftContent } from "../db.js";
 import { openSchedulesForDraft, unauthorizedScheduleChange } from "../action_context.js";
 import type { ToolTurn } from "./index.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -31,7 +32,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   if (!turn.confirmation) {
     checkpointDiscard({ status: "refused" });
-    return "Not discarded: only Vishnu's own chat message can discard a draft.";
+    return `Not discarded: only ${OWNER_NAME}'s own chat message can discard a draft.`;
   }
   const values = typeof input === "object" && input !== null ? (input as Record<string, unknown>) : {};
   const draftId = typeof values.draft_id === "string" ? values.draft_id.trim() : "";

@@ -4,7 +4,7 @@ export function words(text: string): string[] {
 }
 
 /**
- * True when `passage` really is part of the message Vishnu just sent, so nothing starts on
+ * True when `passage` really is part of the message the owner just sent, so nothing starts on
  * words he never said. What the passage means, and whether it asks for the agents, is the
  * model's reading: no word is looked for here. A single word counts only when it is his whole
  * message ("yes", to an offer), because one word can be found in almost any message.

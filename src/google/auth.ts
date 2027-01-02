@@ -7,6 +7,7 @@ import { dataPath } from "../paths.js";
 import { noteIncompleteRead } from "../receipt.js";
 import { assertTestSeam } from "../test_seam.js";
 import { currentTurnControl, noteMailRefused, type GmailQuota } from "../turn_stop.js";
+import { COMPANY } from "../profile.js";
 
 export const GOOGLE_API_TIMEOUT_MS = 30_000;
 google.options({ timeout: GOOGLE_API_TIMEOUT_MS });
@@ -53,7 +54,7 @@ export const GOOGLE_ACCOUNT_CONFIGS: GoogleAccountConfig[] = [
   {
     id: "work",
     tag: "work",
-    label: "work (Epicode)",
+    label: `work (${COMPANY})`,
     tokenPath: GOOGLE_TOKEN_WORK_PATH,
     tokenFile: "google-token-work.json",
   },

@@ -2,7 +2,7 @@ import type { AccountRecord } from "./account_logic.js";
 import { addressIn, nameTokens } from "./command_logic.js";
 import { companyFromEmail } from "./mail_helpers.js";
 
-/** Where a person was seen. "known" is a prospect or something Vishnu told Aadi. */
+/** Where a person was seen. "known" is a prospect or something the owner told Aadi. */
 export type ContactSource = "known" | "relationship" | "gmail" | "calendar";
 
 export interface Contact {
@@ -59,7 +59,7 @@ function titleCase(words: readonly string[]): string {
   return words.map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
 }
 
-/** How a name is shown back to Vishnu: "hardik  SINGH" becomes "Hardik Singh". */
+/** How a name is shown back to the owner: "hardik  SINGH" becomes "Hardik Singh". */
 export function displayQuery(query: string): string {
   const address = addressIn(query);
   return address ?? (titleCase(nameTokens(query)) || query.trim());
@@ -88,7 +88,7 @@ function companyWords(email: string, accounts: readonly AccountRecord[]): Set<st
 /** Words that say which person: the display name and the part before the @. */
 function personWords(name: string, email: string, company: ReadonlySet<string>): Set<string> {
   const words = new Set(nameTokens(`${name} ${localPart(email)}`));
-  // "Pinnacle Support <support@pinnacle.com>" is the company's mailbox, not a person called Pinnacle.
+  // "Acme Support <support@acme.com>" is the company's mailbox, not a person called Acme.
   for (const word of company) {
     words.delete(word);
   }
@@ -98,7 +98,7 @@ function personWords(name: string, email: string, company: ReadonlySet<string>):
 /**
  * True when every word asked for fits this address and at least one of them is
  * the person's own name. A first name alone matches; so does a full name, or a
- * name with the company ("hardik pinnacle").
+ * name with the company ("hardik acme").
  */
 export function sightingMatches(
   sighting: Sighting,
@@ -385,7 +385,7 @@ function shownName(contact: Contact): string {
   return contact.name || titleCase(nameTokens(localPart(contact.emails[0] ?? ""))) || (contact.emails[0] ?? "");
 }
 
-/** "Hardik Singh, Pinnacle", or with the address when there is no company to tell by. */
+/** "Hardik Singh, Acme", or with the address when there is no company to tell by. */
 export function contactLabel(contact: Contact): string {
   const name = shownName(contact);
   return contact.company ? `${name}, ${contact.company}` : `${name} (${contact.emails[0] ?? ""})`;

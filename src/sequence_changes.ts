@@ -25,6 +25,7 @@ import { matchSequencesForStop } from "./sequence_rules.js";
 import { followupInFlight, inFlightNote, nextSendLabel, recordSequenceChange, sequenceList } from "./sequence_runner.js";
 import { postSequenceCard, reofferSequence } from "./sequences.js";
 import type { ToolTurn } from "./tools/index.js";
+import { OWNER_NAME } from "./profile.js";
 
 /**
  * His changes to a sequence that exists: other settings, a pause, a resume. Ending one is
@@ -61,7 +62,7 @@ export async function changeSequenceFromTool(values: ChangeArguments, turn: Chan
     return toolOutcome("no_op", `${LEAD}: no open sequence matches "${target}". Open sequences:\n${sequenceList(rows)}`);
   }
   if (match.kind === "ambiguous" || (action === "change" && match.rows.length > 1)) {
-    return toolOutcome("refused", `${LEAD} yet: "${target}" matches more than one sequence. Ask Vishnu which:\n${sequenceList(match.rows)}`);
+    return toolOutcome("refused", `${LEAD} yet: "${target}" matches more than one sequence. Ask ${OWNER_NAME} which:\n${sequenceList(match.rows)}`);
   }
   requireWritableEmailTurn();
   // A pause only holds emails back. The other two let them out, so they take his own turn.

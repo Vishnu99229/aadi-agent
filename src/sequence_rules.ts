@@ -69,7 +69,7 @@ export function istDayStart(at: Date): Date {
   );
 }
 
-/** The newest part of a reply: quoted text is Vishnu's own words coming back. */
+/** The newest part of a reply: quoted text is the owner's own words coming back. */
 export function topReplyText(body: string): string {
   const lines: string[] = [];
   for (const line of body.replace(/\r\n?/g, "\n").split("\n")) {
@@ -316,7 +316,7 @@ function hasWholeWords(haystack: string, needle: string): boolean {
 const ALL_TARGET =
   /^(?:all|everyone|everybody|every one|all of them|(?:all|every|all the)\s+(?:(?:follow[\s-]*ups?|sequences?|prospects?)\s*)+)$/i;
 
-/** Names a word at a time, so "Raj" doesn't stop Rajan. More than one match is
+/** Names a word at a time, so "Raj" doesn't stop Rajesh. More than one match is
  *  the caller's cue to ask, unless he said "all". */
 export function matchSequencesForStop<T extends StopTargetRow>(
   rows: T[],

@@ -81,6 +81,7 @@ import { assertTestSeam } from "./test_seam.js";
 import type { ToolTurn } from "./tools/index.js";
 import { recordEmailOutcome } from "./email_outcomes.js";
 import { NOT_SHOWN_TO_HIM, toolOutcome } from "./receipt.js";
+import { OWNER_NAME } from "./profile.js";
 
 const TICK_INTERVAL_MS = 5 * 60 * 1000;
 const TICK_TIMEOUT_MS = 10 * 60 * 1000;
@@ -500,7 +501,7 @@ export interface SequenceTickResult {
 }
 
 /** One tick: every stop rule on every active sequence, then at most one send.
- *  Nothing here messages Vishnu about a normal send. */
+ *  Nothing here messages the owner about a normal send. */
 export async function runSequenceTick(
   api: Api,
   options: { now?: Date; factsPath?: string } = {},
@@ -731,7 +732,7 @@ export async function stopSequenceFromTool(
     return toolOutcome("no_op", `Nothing stopped: no active sequence matches "${target}". Active sequences:\n${options(rows)}`);
   }
   if (match.kind === "ambiguous") {
-    return toolOutcome("refused", `Nothing stopped yet: "${target}" matches more than one sequence. Ask Vishnu which:\n${options(match.rows)}`);
+    return toolOutcome("refused", `Nothing stopped yet: "${target}" matches more than one sequence. Ask ${OWNER_NAME} which:\n${options(match.rows)}`);
   }
   const stopped: SalesSequenceRecord[] = [];
   const inFlight: SalesSequenceRecord[] = [];
@@ -846,7 +847,7 @@ export async function handleSequenceStopCallback(ctx: Context): Promise<void> {
   });
 }
 
-/** Vishnu's correction, typed or spoken: "Munil is in New York". Owner-set zones
+/** The owner's correction, typed or spoken: "Munil is in New York". Owner-set zones
  *  are never looked up again. */
 export function setSequenceTimezoneFromTool(
   input: { target: string; timezone: string },
@@ -855,7 +856,7 @@ export function setSequenceTimezoneFromTool(
   allowOwnerChatSequenceTimezone(turn.confirmation);
   const zone = zoneFromWords(input.timezone);
   if (!zone) {
-    return toolOutcome("refused", `Nothing changed: I don't know the time zone for "${input.timezone}". Ask Vishnu for a city or a zone such as Pacific, Eastern or IST.`);
+    return toolOutcome("refused", `Nothing changed: I don't know the time zone for "${input.timezone}". Ask ${OWNER_NAME} for a city or a zone such as Pacific, Eastern or IST.`);
   }
   const rows = listActiveSalesSequences();
   if (rows.length === 0) {
@@ -868,7 +869,7 @@ export function setSequenceTimezoneFromTool(
     return toolOutcome("no_op", `Nothing changed: no active sequence matches "${input.target}". Active sequences:\n${options(rows)}`);
   }
   if (match.kind !== "one") {
-    return toolOutcome("refused", `Nothing changed yet: "${input.target}" matches more than one sequence. Ask Vishnu which:\n${options(match.rows)}`);
+    return toolOutcome("refused", `Nothing changed yet: "${input.target}" matches more than one sequence. Ask ${OWNER_NAME} which:\n${options(match.rows)}`);
   }
   const row = match.rows[0]!;
   setSalesSequenceTimezone(row.id, zone, "owner");

@@ -59,6 +59,7 @@ import {
   type ToolExecution,
 } from "../tool_executions.js";
 import { isSilentTool } from "../turn_outcomes.js";
+import { OWNER_NAME } from "../profile.js";
 
 /**
  * The single route from a model's tool call to a tool handler. Whoever asks
@@ -75,7 +76,7 @@ export interface ToolOutcome {
   /** How the call ended, as the tool or this dispatcher recorded it (F05). Authoritative
    *  for de-duplication, caching, receipts and outcome lines; never read from content. */
   status: ToolStatus;
-  /** What Vishnu is shown for a change this call completed, recorded by the tool from its
+  /** What the owner is shown for a change this call completed, recorded by the tool from its
    *  own write (confirmAction). Only on an ok status: never for a card awaiting his tap. */
   confirmation?: string;
   /** Confirmations of earlier calls this turn that this call undid (withdrawConfirmation). Only on an ok status. */
@@ -362,7 +363,7 @@ const ALREADY_DONE_IN_JOB = "\n\nThis was already done in this job, so it was no
 
 /** What is left to do about a change that may have gone through, for the model to act on and put in its own words. */
 function lookAndReport(ctx: TurnContext): string {
-  return `Look with a read-only tool at what is there now, and say what you found. Whether to try again is Vishnu's to decide: ${ctx.parentTaskId
+  return `Look with a read-only tool at what is there now, and say what you found. Whether to try again is ${OWNER_NAME}'s to decide: ${ctx.parentTaskId
     ? "this job can't, but Aadi can once he asks for it after hearing that."
     : "ask him if it is still needed, and do it once he says so in a new message."}`;
 }
@@ -577,10 +578,10 @@ function withinMailbox(mailbox: Mailbox | undefined, tool: string, input: unknow
 }
 
 /** The answer to a call made after he pressed Stop. */
-export const STOPPED_BEFORE_START = "Not run: Vishnu pressed Stop before this started, so nothing was done.";
+export const STOPPED_BEFORE_START = `Not run: ${OWNER_NAME} pressed Stop before this started, so nothing was done.`;
 /** The answer to a change he spoke again before, on a live call. */
 export const HELD_FOR_HIS_WORDS =
-  "Not run yet: Vishnu has just said something more, and it comes after these results. Read it first. Then make this call again, if it is still what he wants.";
+  `Not run yet: ${OWNER_NAME} has just said something more, and it comes after these results. Read it first. Then make this call again, if it is still what he wants.`;
 
 function notRun(): ToolOutcome {
   return spokeFirst()
@@ -1028,7 +1029,7 @@ async function runCall(
       invalidateOwner(ownership.owner);
     }
   }
-  // A read that asked Vishnu "which one?" opened a question; its answer isn't a reusable result.
+  // A read that asked the owner "which one?" opened a question; its answer isn't a reusable result.
   // Neither is one that couldn't read all its sources: the next call may.
   if (ok && cacheable && !partial && !contactQuestionAsked(askChat, askMark)) {
     try {

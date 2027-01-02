@@ -1,0 +1,35 @@
+{
+  "name": "Vishnu",
+  "fullName": "Vishnu Rajan",
+  "pronouns": "he",
+  "timeZone": "Asia/Kolkata",
+  "about": ["Made-up details for the tests, which read this file in place of a real profile."],
+  "emails": { "work": "vishnu.test@epicode.in", "personal": "vishnu.test000@gmail.com" },
+  "company": {
+    "name": "Epicode",
+    "role": "GTM",
+    "domain": "epicode.in",
+    "legalName": "Epicode Pvt Ltd",
+    "address": "1 Test Road, Bengaluru – 560040"
+  },
+  "partnerDomains": ["supertroninfotech.com", "supertronindia.com", "pinnacle.in", "shriramlife.com"],
+  "sales": {
+    "intro": "Vishnu does GTM at Epicode. Epicode's products are IraVoice, BotCompose and the dialer.",
+    "products": ["IraVoice", "BotCompose", "the dialer"],
+    "positioning": [
+      "Classify the prospect into one of two categories:",
+      "A. Infrastructure Partners",
+      "Position Epicode as their technology and infrastructure partner.",
+      "",
+      "B. Voice AI Companies and Builders",
+      "Position IraVoice as the telephony and voice infrastructure powering their AI applications."
+    ]
+  },
+  "examples": { "client": "Pinnacle", "factSection": "BotCompose" },
+  "ownerOnly": {
+    "notesKey": "vishnu",
+    "recordName": "Vishnu",
+    "salesFactsFile": "docs/sales_facts.md",
+    "repository": { "owner": "Vishnu99229", "name": "aadi-agent" }
+  }
+}

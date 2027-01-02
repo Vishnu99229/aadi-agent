@@ -2,6 +2,7 @@ import { resolveCommandAttendee } from "../command_email.js";
 import type { LlmTool } from "../llm.js";
 import { changeMeetingAttendees, type AttendeeEdit } from "../owner_calendar.js";
 import type { ToolTurn } from "./index.js";
+import { OWNER_NAME } from "../profile.js";
 
 const ADDRESS = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
 
@@ -31,7 +32,7 @@ async function verifiedGuest(
 }
 
 /**
- * Adds, removes or replaces a guest on one meeting, when Vishnu asked for that in his own
+ * Adds, removes or replaces a guest on one meeting, when the owner asked for that in his own
  * message (F02). The model decides that his words are an attendee change and which person
  * and meeting they name; this tool binds the meeting (named by title or day, or else the
  * one the chat is working on now), resolves the person only from an address he typed or
@@ -100,7 +101,7 @@ function editFrom(values: Record<string, unknown>): AttendeeEdit | string {
 
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   if (!turn.confirmation) {
-    return "Not changed: only Vishnu's own chat message can change a meeting's guests.";
+    return `Not changed: only ${OWNER_NAME}'s own chat message can change a meeting's guests.`;
   }
   const values = (input ?? {}) as Record<string, unknown>;
   let edit = editFrom(values);

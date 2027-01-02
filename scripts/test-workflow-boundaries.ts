@@ -82,7 +82,7 @@ const gmailFor = (account: LoadedGoogleAccount | string): gmail_v1.Gmail => {
   const accountId = typeof account === "string" ? account : account.id;
   return {
   users: {
-    getProfile: async () => ({ data: { emailAddress: "vishnu.rajan@epicode.in" } }),
+    getProfile: async () => ({ data: { emailAddress: "vishnu.test@epicode.in" } }),
     settings: { sendAs: { list: async () => ({ data: { sendAs: [] } }) } },
     messages: {
       send: async ({ requestBody }: { requestBody: { raw: string } }) => {

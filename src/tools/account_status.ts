@@ -2,12 +2,13 @@ import type { LlmTool } from "../llm.js";
 import { findAccountByName, formatAccountListLine } from "../account_logic.js";
 import type { Timeframe } from "../account_activity.js";
 import { buildAccountStatus, decodedAccounts } from "../accounts.js";
+import { COMPANY } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "account_status",
   description:
-    "Status of one Epicode deal from work mail, work calendar meetings and notes, read now: every email thread, meeting and note in the timeframe you give, the last one before it when it holds none, all meetings ahead, and what is open. It names a source that couldn't be fully read: what else happened there is unknown, not nothing.",
+    `Status of one ${COMPANY} deal from work mail, work calendar meetings and notes, read now: every email thread, meeting and note in the timeframe you give, the last one before it when it holds none, all meetings ahead, and what is open. It names a source that couldn't be fully read: what else happened there is unknown, not nothing.`,
   inputSchema: {
     type: "object",
     properties: {

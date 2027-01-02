@@ -15,6 +15,7 @@
     "google:auth": "tsx src/google/authorize.ts",
     "google:auth:work": "tsx src/google/authorize.ts --work",
     "google:test": "tsx src/google/test.ts",
+    "check:owner-text": "node scripts/check-owner-text.mjs",
     "test:sent-reference": "AADI_DB_PATH=:memory: DOTENV_CONFIG_PATH=scripts/fixtures/test.env SEND_ON_COMMAND_ENABLED=true node --import tsx scripts/test-command-send.ts --sent-reference",
     "test:meeting-reminder": "AADI_DB_PATH=:memory: DOTENV_CONFIG_PATH=scripts/fixtures/test.env SEND_ON_COMMAND_ENABLED=true node --import tsx scripts/test-command-send.ts --meeting-reminder",
     "test:execution": "node scripts/test-execution-health.cjs && AADI_DB_PATH=:memory: DOTENV_CONFIG_PATH=scripts/fixtures/test.env TELEGRAM_DELIVERY_TIMEOUT_MS=125 node --import tsx scripts/test-execution-reliability.ts && AADI_DB_PATH=:memory: DOTENV_CONFIG_PATH=scripts/fixtures/test.env TELEGRAM_DELIVERY_TIMEOUT_MS=150 node --import tsx scripts/test-execution-boundaries.ts && node --import tsx scripts/test-execution-restart.ts && AADI_DB_PATH=:memory: DOTENV_CONFIG_PATH=scripts/fixtures/test.env SEND_ON_COMMAND_ENABLED=true node --import tsx scripts/test-execution-intent.ts && npm run test:sent-reference && npm run test:meeting-reminder",

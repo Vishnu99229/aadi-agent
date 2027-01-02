@@ -86,7 +86,7 @@ if (process.env.AADI_DB_PATH !== ":memory:") {
   throw new Error("test-sequences.ts must run with AADI_DB_PATH=:memory:");
 }
 
-const ME = "vishnu.rajan@epicode.in";
+const ME = "vishnu.test@epicode.in";
 const DAY = 24 * 60 * 60 * 1000;
 const settings = config as { sequenceDetectionEnabled: boolean; sequencesEnabled: boolean };
 

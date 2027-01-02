@@ -2,7 +2,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { SpokeAgain } from "./turn_stop.js";
 
 /**
- * One request from a phone call Vishnu makes to Aadi through BotCompose, and the callers still
+ * One request from a phone call the owner makes to Aadi through BotCompose, and the callers still
  * waiting on the line for its answer. Types and in-memory plumbing only: what may run, and what
  * already ran, is decided from the queue and the approvals in the database.
  */

@@ -10,12 +10,13 @@ import {
 } from "../account_logic.js";
 import { decodedAccounts } from "../accounts.js";
 import type { ToolTurn } from "./index.js";
+import { COMPANY, OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "update_account",
   description:
-    "Update a tracked Epicode account, when Vishnu asked.",
+    `Update a tracked ${COMPANY} account, when ${OWNER_NAME} asked.`,
   inputSchema: {
     type: "object",
     properties: {

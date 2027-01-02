@@ -6,6 +6,7 @@ import {
   SEARCH_HISTORY_NO_MATCH,
   searchHistory,
 } from "../embeddings.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -17,7 +18,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
     properties: {
       query: {
         type: "string",
-        description: "What to look for in past conversation, in Vishnu's words.",
+        description: `What to look for in past conversation, in ${OWNER_NAME}'s words.`,
       },
       limit: {
         type: "number",

@@ -202,7 +202,7 @@ function swallow(what: string, action: () => void): void {
   try {
     action();
   } catch (error) {
-    // Measuring must never cost Vishnu his answer.
+    // Measuring must never cost the owner his answer.
     const errorType = error instanceof Error ? error.name : "UnknownError";
     console.error(`metrics: ${what} failed (${errorType}).`);
   }

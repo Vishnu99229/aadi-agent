@@ -6,11 +6,10 @@ import {
 } from "./account_logic.js";
 import type { ParsedMailbox } from "./mail_helpers.js";
 import { isSelfEmail } from "./mom_logic.js";
+import { COMPANY_DOMAIN } from "./profile.js";
 
-const EPICODE_SUFFIX = "@epicode.in";
-
-export function isEpicodeEmail(email: string): boolean {
-  return email.trim().toLowerCase().endsWith(EPICODE_SUFFIX);
+function isColleagueEmail(email: string): boolean {
+  return email.trim().toLowerCase().endsWith(`@${COMPANY_DOMAIN}`);
 }
 
 export function formatMailbox(item: ParsedMailbox): string {
@@ -94,7 +93,7 @@ function pickProspect(
 }
 
 /** Default To/Cc for a meeting reminder or new mail to attendees.
- *  External (non-epicode.in) in To; epicode.in in Cc. When more than one
+ *  External in To; colleagues in Cc. When more than one
  *  external company is present, the prospect (matched account or a person
  *  named in `hint`) stays in To and other externals move to Cc. */
 export function splitDraftRecipients(
@@ -103,8 +102,8 @@ export function splitDraftRecipients(
   accounts: AccountRecord[],
 ): { to: ParsedMailbox[]; cc: ParsedMailbox[] } {
   const unique = dedupe(recipients);
-  const internal = unique.filter((item) => isEpicodeEmail(item.email));
-  const external = unique.filter((item) => !isEpicodeEmail(item.email));
+  const internal = unique.filter((item) => isColleagueEmail(item.email));
+  const external = unique.filter((item) => !isColleagueEmail(item.email));
   if (external.length === 0) {
     return { to: internal, cc: [] };
   }

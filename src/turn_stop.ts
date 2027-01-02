@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { OWNER_NAME } from "./profile.js";
 
 /**
- * Vishnu's Stop on the chat turn that is running. A turn has no overall time limit: it ends
+ * The owner's Stop on the chat turn that is running. A turn has no overall time limit: it ends
  * when its work does, or when he presses Stop (turn_progress.ts posts the button).
  *
  * After Stop no model call, tool or external write starts. A read under way is let go, a write
@@ -9,7 +10,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
  * (agent.ts). Only the turn's own work is stopped: a detached job is not part of it.
  */
 export class TurnStopped extends Error {
-  constructor(message = "Stopped: Vishnu pressed Stop.") {
+  constructor(message = `Stopped: ${OWNER_NAME} pressed Stop.`) {
     super(message);
     this.name = "TurnStopped";
   }
@@ -18,7 +19,7 @@ export class TurnStopped extends Error {
 /** He said something more on the live call. What hasn't begun waits until that has been read. */
 export class SpokeAgain extends TurnStopped {
   constructor() {
-    super("Stopped: Vishnu spoke again on the call.");
+    super(`Stopped: ${OWNER_NAME} spoke again on the call.`);
     this.name = "SpokeAgain";
   }
 }

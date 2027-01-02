@@ -20,12 +20,13 @@ import { dropSelf, namedRecipients, toAddressList } from "./draft_reply.js";
 import type { ToolTurn } from "./index.js";
 import { emailProviderRead, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget } from "../email_outcomes.js";
 import { composeGreeting, greetingField, parseRecipientNameClaims, recipientNamesField, requestedGreetingField } from "../email_grounding.js";
+import { COLLEAGUES, COMPANY, OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "draft_new_email",
   description:
-    "Create a new standalone Gmail draft (not a reply). Every call is a separate new draft with its own card: it never replaces, changes or closes another draft, even one to the same people. To change an existing draft, call update_draft; to recreate one he discarded, pass recreate_discarded_draft. By default external people go in To and epicode.in colleagues in Cc.",
+    `Create a new standalone Gmail draft (not a reply). Every call is a separate new draft with its own card: it never replaces, changes or closes another draft, even one to the same people. To change an existing draft, call update_draft; to recreate one he discarded, pass recreate_discarded_draft. By default external people go in To and ${COLLEAGUES} in Cc.`,
   inputSchema: {
     type: "object",
     properties: {
@@ -52,13 +53,13 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       body: {
         type: "string",
         description:
-          "The complete plain-text body after the greeting, written as Vishnu. No sign-off or name.",
+          `The complete plain-text body after the greeting, written as ${OWNER_NAME}. No sign-off or name.`,
       },
       account: {
         type: "string",
         enum: ["work", "personal"],
         description:
-          "Mailbox: work (Epicode, the default) or personal.",
+          `Mailbox: work (${COMPANY}, the default) or personal.`,
       },
       send_immediately: {
         type: "boolean",
@@ -140,7 +141,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   }
   if (parseAddressList(selectedTo).length === 0) {
     throw new Error(
-      "to has no email address. Find the address with search_emails or ask Vishnu.",
+      `to has no email address. Find the address with search_emails or ask ${OWNER_NAME}.`,
     );
   }
 
@@ -165,7 +166,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
     ccHeader = formatMailboxList(split.cc);
   }
   if (!toHeader) {
-    throw new Error("to has no remaining recipient after dropping Vishnu's own addresses.");
+    throw new Error(`to has no remaining recipient after dropping ${OWNER_NAME}'s own addresses.`);
   }
   // A recreation is the card he was shown, exactly; any other new email greets only
   // recipients verified for these addresses.

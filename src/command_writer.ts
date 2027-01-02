@@ -16,12 +16,13 @@ import { cleanDraftBody } from "./sequence_writer.js";
 import { isNameFromAddress } from "./address_list.js";
 import { stripSensitive } from "./sensitive.js";
 import { redactEmailCodes } from "./otp_redaction.js";
+import { OWNER_FULL_NAME } from "./profile.js";
 
 const THREAD_MESSAGE_CHARS = 4000;
 const THREAD_TOTAL_CHARS = 12000;
 const OWN_EMAIL_CHARS = 1500;
 
-export const COMMAND_WRITER_SYSTEM = `You write one email for Vishnu Rajan, in his voice. It goes out as soon as you finish, and nobody reads it first.
+export const COMMAND_WRITER_SYSTEM = `You write one email for ${OWNER_FULL_NAME}, in his voice. It goes out as soon as you finish, and nobody reads it first.
 
 Rules:
 - Follow THE INSTRUCTION for what the email should say.

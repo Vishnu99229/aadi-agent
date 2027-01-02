@@ -1,3 +1,4 @@
+import { NOTES_KEY } from "./profile.js";
 export type WaitingOn = "me" | "them" | "nobody";
 export type AccountRelationship = "partner" | "end_client";
 
@@ -348,7 +349,7 @@ export interface WrapUpBits {
   people: string;
   content: string;
   decisions: string[];
-  action_items: Array<{ text: string; owner: "vishnu" | "other" }>;
+  action_items: Array<{ text: string; owner: string }>;
   /** The stage the notes model read from the notes, when they state one; never inferred from words here. */
   deal_stage?: string | null;
 }
@@ -357,7 +358,7 @@ export function suggestedUpdateFromWrapUp(
   account: AccountFields,
   wrapUp: WrapUpBits,
 ): { stage: string; next_step: string; waiting_on: WaitingOn } | undefined {
-  const mine = wrapUp.action_items.find((item) => item.owner === "vishnu");
+  const mine = wrapUp.action_items.find((item) => item.owner === NOTES_KEY);
   const theirs = wrapUp.action_items.find((item) => item.owner === "other");
   const stage = parseDealStage(wrapUp.deal_stage) ?? account.stage;
   let next_step = account.next_step;

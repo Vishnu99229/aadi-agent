@@ -4,6 +4,7 @@ import { getMemory, listRecentMemories } from "../db.js";
 import { formatMemoryLine } from "../memory_logic.js";
 import { notePresentedMemories, turnMessage } from "../memory.js";
 import { MEMORY_SEARCH_MIN_SCORE, retrieveMemories, unavailableReason } from "../memory_retrieval.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -44,7 +45,7 @@ export async function handler(input: unknown, turn?: ToolTurn): Promise<string> 
     const recent = retrieval.recent.map((row) => formatMemoryLine(row));
     notePresentedMemories(turnMessage(turn), retrieval.recent.map((row) => row.id));
     return [
-      `Memory search by meaning is unavailable (${unavailableReason(retrieval.reason)}), so "${query}" was not searched. Tell Vishnu memory search is degraded; don't say nothing is saved.`,
+      `Memory search by meaning is unavailable (${unavailableReason(retrieval.reason)}), so "${query}" was not searched. Tell ${OWNER_NAME} memory search is degraded; don't say nothing is saved.`,
       recent.length > 0 ? `Most recent memories, not ranked for this query:\n${recent.join("\n")}` : "No memories saved.",
     ].join("\n");
   }

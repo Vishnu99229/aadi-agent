@@ -1,12 +1,13 @@
 import type { LlmTool } from "../llm.js";
 import { formatIgnoreRule } from "../ignore.js";
 import { listActiveIgnoreRules } from "../db.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "list_ignored",
   description:
-    "List what Vishnu has asked Aadi to ignore, for when he asks, or before resuming an item.",
+    `List what ${OWNER_NAME} has asked Aadi to ignore, for when he asks, or before resuming an item.`,
   inputSchema: {
     type: "object",
     properties: {},

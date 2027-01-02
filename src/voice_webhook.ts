@@ -10,7 +10,7 @@ import {
 } from "./voice_session.js";
 
 /**
- * Where BotCompose hands over what Vishnu says to Aadi on a phone call: one tool, ask_aadi, and
+ * Where BotCompose hands over what the owner says to Aadi on a phone call: one tool, ask_aadi, and
  * one answer to say back. Off unless VOICE_ASK_ENABLED is set, bound to loopback only, and every
  * request needs the bearer token before its body is even read.
  *

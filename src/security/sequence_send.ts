@@ -136,7 +136,7 @@ function sameAddresses(left: string[], right: string[]): boolean {
   return a.length === b.length && a.every((item, index) => item === b[index]);
 }
 
-/** Aadi's first follow-up may Cc exactly the own-team addresses stored for it: epicode.in
+/** Aadi's first follow-up may Cc exactly the own-team addresses stored for it:
  *  colleagues and his own addresses. Later steps require an explicit persisted
  *  setting and the same per-step stored addresses. */
 function ccAllowed(input: SequenceSendGateInput, enrolled: string): boolean {

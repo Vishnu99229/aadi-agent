@@ -12,7 +12,7 @@ import { circuitAllows } from "./models/circuit.js";
 /**
  * Provider health for the models the roles are set to. A credit or auth
  * failure pauses that provider; nothing here picks a model. A role's fallback
- * is the model Vishnu set for it, never one chosen here.
+ * is the model the owner set for it, never one chosen here.
  *
  * Only he can fix such a refusal, and nothing says when he has. So the pause is
  * short: when it is over, or after a restart, the first real request tries the

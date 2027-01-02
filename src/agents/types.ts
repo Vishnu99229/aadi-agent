@@ -74,7 +74,7 @@ export interface JsonSchema {
 export type CapabilityEffect =
   /** Only reads. */
   | "read"
-  /** Writes something that still needs Vishnu's tap (a draft, a proposal card). */
+  /** Writes something that still needs the owner's tap (a draft, a proposal card). */
   | "draft"
   /** Changes Aadi's own records (tasks, reminders, memories, accounts). */
   | "write"
@@ -181,7 +181,7 @@ export interface InputRequest {
   question: string;
   /** Named pieces of input the agent is missing. */
   fields?: string[];
-  /** Who can answer: Vishnu, or another agent by id. */
+  /** Who can answer: the owner, or another agent by id. */
   from?: "user" | AgentId;
 }
 
@@ -195,7 +195,7 @@ export interface AgentTaskResult {
   /** The structured result. */
   output?: Record<string, unknown>;
   artifacts?: Artifact[];
-  /** What should happen next, if anything ("Await Vishnu's Send tap"). */
+  /** What should happen next, if anything ("Await the owner's Send tap"). */
   nextAction?: string;
   inputRequired?: InputRequest;
   error?: TaskError;

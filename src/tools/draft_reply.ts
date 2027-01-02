@@ -20,6 +20,7 @@ import { isSelfEmail } from "../mom_logic.js";
 import { photoOnlyRecipients } from "../email_references.js";
 import { composeGreeting, greetingField, headerIdentityNames, parseRecipientNameClaims, recipientNamesField, requestedGreetingField } from "../email_grounding.js";
 import { emailProviderRead, EmailOperationError, noteEmailFailure, noteEmailNotice, noteEmailTarget } from "../email_outcomes.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -37,7 +38,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       body: {
         type: "string",
         description:
-          "The complete plain-text reply body after the greeting, written as Vishnu. No sign-off or name.",
+          `The complete plain-text reply body after the greeting, written as ${OWNER_NAME}. No sign-off or name.`,
       },
       account: {
         type: "string",
@@ -47,7 +48,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       },
       to: {
         description:
-          "Recipients: addresses or RFC headers. Required when the original's From is Vishnu himself (a thread he started); otherwise the original sender.",
+          `Recipients: addresses or RFC headers. Required when the original's From is ${OWNER_NAME} himself (a thread he started); otherwise the original sender.`,
         oneOf: [
           { type: "string" },
           { type: "array", items: { type: "string" } },
@@ -181,7 +182,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   );
 
   // Pick recipients: prefer the agent's explicit `to`; otherwise reply to the
-  // original sender. If the original is Vishnu-to-Vishnu and the agent did
+  // original sender. If the original is the owner-to-the owner and the agent did
   // not supply `to`, there's no safe default — refuse rather than send to
   // self or let Gmail quietly address the owner.
   let to = dropSelf(explicitTo || from);

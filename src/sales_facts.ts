@@ -1,5 +1,4 @@
 import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import {
   addSalesFact,
   deleteAddedSalesFact,
@@ -9,10 +8,9 @@ import {
 import { allowOwnerChatSalesFacts } from "./security/send_approval.js";
 import type { ToolTurn } from "./tools/index.js";
 import { confirmAction, toolOutcome } from "./receipt.js";
+import { OWNER_NAME, SALES_FACTS_FILE, SALES_FACTS_LABEL } from "./profile.js";
 
-export const SALES_FACTS_PATH = fileURLToPath(
-  new URL("../docs/sales_facts.md", import.meta.url),
-);
+export const SALES_FACTS_PATH = SALES_FACTS_FILE;
 
 const ADDED_HEADING = "Added facts";
 
@@ -77,7 +75,7 @@ export function mergeSalesFacts(
   return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
-/** Everything the writer draws on: the file plus what Vishnu has added. Read
+/** Everything the writer draws on: the file plus what the owner has added. Read
  *  fresh for every follow-up, so a new fact is used from the next one on. */
 export function salesFactsText(path: string = SALES_FACTS_PATH): string {
   return mergeSalesFacts(readSalesFactsFile(path), listAddedSalesFacts());
@@ -112,7 +110,7 @@ export function listSalesFactsFromTool(turn: Pick<ToolTurn, "confirmation">): st
   if (!merged) {
     return "There are no sales facts yet.";
   }
-  return `Show Vishnu this list as it is. Lines marked [added #N] are ones he added by chat and can remove; the rest come from docs/sales_facts.md.\n\n${merged}`;
+  return `Show ${OWNER_NAME} this list as it is. Lines marked [added #N] are ones he added by chat and can remove; the rest come from ${SALES_FACTS_LABEL}.\n\n${merged}`;
 }
 
 export function removeSalesFactFromTool(input: unknown, turn: Pick<ToolTurn, "confirmation">): string {
@@ -122,7 +120,7 @@ export function removeSalesFactFromTool(input: unknown, turn: Pick<ToolTurn, "co
   const listing = (rows: AddedSalesFact[]): string =>
     rows.map((row) => `- #${row.id}${row.section ? ` (${row.section})` : ""}: ${row.fact}`).join("\n");
   if (added.length === 0) {
-    return toolOutcome("no_op", "Nothing removed: there are no added sales facts. Facts in docs/sales_facts.md can only be changed by editing that file.");
+    return toolOutcome("no_op", `Nothing removed: there are no added sales facts. Facts in ${SALES_FACTS_LABEL} can only be changed by editing that file.`);
   }
   const id = /^#?(\d+)$/.exec(target)?.[1];
   const wanted = squash(target);
@@ -132,10 +130,10 @@ export function removeSalesFactFromTool(input: unknown, turn: Pick<ToolTurn, "co
       ? added.filter((row) => squash(row.fact).includes(wanted))
       : [];
   if (matches.length === 0) {
-    return toolOutcome("no_op", `Nothing removed: no added fact matches "${target}". Facts in docs/sales_facts.md can only be changed by editing that file. Added facts:\n${listing(added)}`);
+    return toolOutcome("no_op", `Nothing removed: no added fact matches "${target}". Facts in ${SALES_FACTS_LABEL} can only be changed by editing that file. Added facts:\n${listing(added)}`);
   }
   if (matches.length > 1) {
-    return toolOutcome("refused", `Nothing removed yet: "${target}" matches more than one added fact. Ask Vishnu which:\n${listing(matches)}`);
+    return toolOutcome("refused", `Nothing removed yet: "${target}" matches more than one added fact. Ask ${OWNER_NAME} which:\n${listing(matches)}`);
   }
   const row = matches[0]!;
   deleteAddedSalesFact(row.id);

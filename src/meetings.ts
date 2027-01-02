@@ -39,10 +39,10 @@ import {
   type CalendarEventLike,
   type MeetingAttendee,
 } from "./meeting_logic.js";
+import { COMPANY_DOMAIN, WORK_EMAIL } from "./profile.js";
 
 const TIME_ZONE = "Asia/Kolkata";
 const PENDING_WRAPUP_KEY = "pending_meeting_wrapup";
-const SELF_FALLBACK = "vishnu.rajan@epicode.in";
 const BRIEF_LOOKAHEAD_MS = 36 * 60 * 60 * 1000;
 
 let briefTimer: NodeJS.Timeout | undefined;
@@ -108,9 +108,9 @@ async function selfEmail(account: LoadedGoogleAccount): Promise<string> {
     const profile = await gmailClient(account).users.getProfile({
       userId: "me",
     });
-    return profile.data.emailAddress?.toLowerCase() || SELF_FALLBACK;
+    return profile.data.emailAddress?.toLowerCase() || WORK_EMAIL;
   } catch {
-    return SELF_FALLBACK;
+    return WORK_EMAIL;
   }
 }
 
@@ -364,7 +364,7 @@ async function refreshNudges(
     const attendees = parseAttendeesJson(brief.attendees_json);
     if (
       attendees.length > 0 &&
-      attendees.every((person) => person.email.toLowerCase().endsWith("@epicode.in"))
+      attendees.every((person) => person.email.toLowerCase().endsWith(`@${COMPANY_DOMAIN}`))
     ) {
       updateMeetingNudge(brief.id, "skipped");
       console.log(`Post-call nudge skipped: brief=${brief.id} reason=internal`);

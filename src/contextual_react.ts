@@ -6,6 +6,7 @@ import {
   isAllowedTelegramReaction,
   stripVariationSelectors,
 } from "./telegram_react.js";
+import { OWNER_NAME } from "./profile.js";
 
 /** Subset of Telegram ReactionTypeEmoji. Offensive/odd ones are omitted. */
 export const PICKER_EMOJIS = [
@@ -43,7 +44,7 @@ export const TASK_ACK_DONE = "👍";
 const MIN_CONFIDENCE = 0.7;
 const STRONG_CONFIDENCE = 0.9;
 
-export const PICKER_SYSTEM = `You pick one Telegram reaction emoji for Vishnu's message to Aadi, his personal assistant, or null.
+export const PICKER_SYSTEM = `You pick one Telegram reaction emoji for ${OWNER_NAME}'s message to Aadi, his personal assistant, or null.
 
 Return only JSON: {"emoji": <emoji or null>, "confidence": <0 to 1>}
 

@@ -36,7 +36,7 @@ import type { OneResult, OneRun, Scenario, Usage } from "./one.ts";
 
 const ROUNDS = 2;
 /** His Google sign-in isn't among them: a run is answered from the evidence. */
-const COPIED = ["aadi.db", ".env"];
+const COPIED = ["aadi.db", ".env", "profile.json"];
 const SCORED = ["facts", "reasoning", "tools", "missed", "natural"];
 /** How a page marks a call by what came of it. */
 const MARKS = { run: "", refused: " (not in the evidence, refused)", simulated: " (simulated, not carried out)" };

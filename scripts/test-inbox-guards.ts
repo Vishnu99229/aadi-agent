@@ -25,18 +25,18 @@ function assert(condition: boolean, message: string): void {
 
 {
   const self = mergeSelfAddresses(
-    ["Vishnu.Rajan294@gmail.com"],
+    ["Vishnu.Test000@gmail.com"],
     ["alias@gmail.com"],
     ["not-an-email"],
   );
-  assert(self.has("vishnu.rajan294@gmail.com"), "profile addresses are lowercased into the self set");
+  assert(self.has("vishnu.test000@gmail.com"), "profile addresses are lowercased into the self set");
   assert(self.has("alias@gmail.com"), "send-as aliases join the self set");
   assert(!self.has("rajan.vish294@gmail.com"), "rajan.vish294@gmail.com is not treated as self");
   assert(
     isAlgorithmicallyExcluded(
       "Alias <alias@gmail.com>",
       "",
-      "vishnu.rajan294@gmail.com",
+      "vishnu.test000@gmail.com",
       self,
     ),
     "a thread whose To addresses are all self is dropped",
@@ -45,7 +45,7 @@ function assert(condition: boolean, message: string): void {
     !isAlgorithmicallyExcluded(
       "Rajan Vish294 <rajan.vish294@gmail.com>",
       "",
-      "vishnu.rajan294@gmail.com",
+      "vishnu.test000@gmail.com",
       self,
     ),
     "a thread to rajan.vish294@gmail.com is kept",
@@ -54,7 +54,7 @@ function assert(condition: boolean, message: string): void {
     !isAlgorithmicallyExcluded(
       "alias@gmail.com, priya@acme.com",
       "",
-      "vishnu.rajan294@gmail.com",
+      "vishnu.test000@gmail.com",
       self,
     ),
     "a thread with any outside recipient is kept",

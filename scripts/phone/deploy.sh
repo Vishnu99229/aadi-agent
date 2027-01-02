@@ -283,6 +283,8 @@ switch_to() {
 # -> ready -> stable.
 cut_over() {
   # $1 sha, $2 release dir
+  # Before anything is held or stopped.
+  check_profile "$2"
   hold_starts
   # A supervisor started here runs the current release's script, the one known to work.
   start_supervisor "$(cd "$AADI_CURRENT" && pwd -P)" || fail "$WHY"

@@ -1,5 +1,6 @@
 import type { LlmTool } from "../llm.js";
 import { checkLatestRelease } from "../releases.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -11,7 +12,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
     properties: {
       project: {
         type: "string",
-        description: 'The software or protocol as Vishnu named it, e.g. "A2A protocol", "Kubernetes", "React".',
+        description: `The software or protocol as ${OWNER_NAME} named it, e.g. "A2A protocol", "Kubernetes", "React".`,
       },
       repo: {
         type: "string",

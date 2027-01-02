@@ -3,15 +3,16 @@ import type { SendConfirmation } from "../approvals.js";
 import { FORWARDED_TOOLS } from "../tools/index.js";
 import type { VoiceCallTurn } from "../voice_session.js";
 import type { CapabilityEffect } from "./types.js";
+import { OWNER_NAME } from "../profile.js";
 
 /**
  * Aadi is the only authority on what a task may do. It issues a grant for each
  * turn and passes agents the grant's ref. The grant itself stays in this
  * process's memory: it is never written to SQLite and never sent to a remote
- * agent, so a restart or a replayed message can't bring Vishnu's approval back.
+ * agent, so a restart or a replayed message can't bring the owner's approval back.
  */
 export type AuthSource =
-  /** Vishnu's own typed or spoken message. */
+  /** The owner's own typed or spoken message. */
   | "owner_chat"
   /** A phone call to Aadi (voice_turn.ts). It reads and prepares; what it approves goes through voice_approvals.ts. */
   | "voice_call"
@@ -29,7 +30,7 @@ export interface AuthGrant {
   confirmation?: SendConfirmation;
   /** Present only for voice_call: the request being answered. */
   voice?: VoiceCallTurn;
-  /** Vishnu's own words for the turn, which the send and booking gates read. */
+  /** The owner's own words for the turn, which the send and booking gates read. */
   ownerText?: string;
   /** Lets react_to_message reach the message. */
   ctx?: { react: (emoji: string) => Promise<unknown> };
@@ -146,7 +147,7 @@ export function authorize(
       : { ok: false, reason: "This capability isn't open to other agents." };
   }
   return capability.effect === "external"
-    ? { ok: false, reason: "This needs Vishnu's own message or tap." }
+    ? { ok: false, reason: `This needs ${OWNER_NAME}'s own message or tap.` }
     : { ok: true };
 }
 

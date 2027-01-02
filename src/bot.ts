@@ -197,6 +197,7 @@ import {
   type TurnFailureCause,
   type TurnGate,
 } from "./turns.js";
+import { OWNER_NAME } from "./profile.js";
 
 const TYPING_REFRESH_MS = 4_000;
 
@@ -223,7 +224,7 @@ bot.use(async (ctx, next) => {
 
 bot.use(ownerOnly(config.ownerTelegramId));
 
-// Vishnu's messages run first in the global scheduler; his taps on cards next.
+// The owner's messages run first in the global scheduler; his taps on cards next.
 // Everything a turn starts (model calls, tools, workflows) inherits it.
 bot.use((ctx, next) => runWithPriority(ctx.callbackQuery ? "continuation" : "foreground", () => next()));
 
@@ -511,7 +512,7 @@ async function handleForwardedContent(ctx: Context, content: string): Promise<vo
         sendConfirmation: undefined,
         // Forwarded text is someone else's words: none of it is his instruction or consent.
         guardText: "",
-        // Aadi reads it and talks to Vishnu about it, so Aadi's own model answers.
+        // Aadi reads it and talks to the owner about it, so Aadi's own model answers.
         modelAgent: "aadi",
       }),
     { forwarded: true, retryText: content },
@@ -575,7 +576,7 @@ function menuKeyboard(): InlineKeyboard {
 }
 
 function menuCaption(): string {
-  // Aadi talks to Vishnu on the model set for Aadi in Settings → Models.
+  // Aadi talks to the owner on the model set for Aadi in Settings → Models.
   const now = resolveAgentModel("aadi").models[0];
   return `Aadi — talks on ${modelLabel(now)}.`;
 }
@@ -857,7 +858,7 @@ bot.callbackQuery(/^retry:(\d+)$/, async (ctx) => {
   await handleUserText(ctx, ctx.from.id, retryText, { retried: true });
 });
 
-/** Carries out the request Vishnu made before he was asked "which one?". */
+/** Carries out the request the owner made before he was asked "which one?". */
 async function continueAfterContactAnswer(
   ctx: Context,
   userId: number,
@@ -871,7 +872,7 @@ async function continueAfterContactAnswer(
   await handleUserText(ctx, userId, answer.request, { ...options, contactNote: answer.note });
 }
 
-// A tap chooses who is looked up. It is not Vishnu's typed turn, so the re-run
+// A tap chooses who is looked up. It is not the owner's typed turn, so the re-run
 // reads and drafts freely but anything that sends still needs its own approval.
 bot.callbackQuery(/^contact:(pick|drop):(\d+)(?::(\d+))?$/, async (ctx) => {
   await ctx.answerCallbackQuery().catch(() => undefined);
@@ -1491,7 +1492,7 @@ async function answerDocumentCaption(
 ): Promise<void> {
   await completeChatReply(ctx, caption, () =>
     runAgent(
-      `Vishnu's question about the document just uploaded (id ${documentId}, file "${fileName}"): ${caption}\nUse read_document with id ${documentId} to answer from its saved text. Answer ONLY this question. Do not summarize the entire document unless he asked for a summary.`,
+      `${OWNER_NAME}'s question about the document just uploaded (id ${documentId}, file "${fileName}"): ${caption}\nUse read_document with id ${documentId} to answer from its saved text. Answer ONLY this question. Do not summarize the entire document unless he asked for a summary.`,
       { task: "documents", guardText: caption },
     ),
   );

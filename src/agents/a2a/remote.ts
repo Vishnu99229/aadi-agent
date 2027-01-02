@@ -27,12 +27,13 @@ import { dataPart, fromWireState, newMessage, partsText, readTask, textPart } fr
 import { expectPush, type PushExpectation } from "./push_receiver.js";
 import { chooseTransport, pollDelayMs, type TransportChoice } from "./transport.js";
 import { outsideStop, stopSignal, turnStopped } from "../../turn_stop.js";
+import { OWNER_NAME } from "../../profile.js";
 
 /**
  * A remote agent reached over A2A 1.0 (HTTP+JSON, official SDK). To the engine it
  * is just another AgentHandle.
  *
- * What it is trusted with: nothing of Vishnu's authority. Only endpoints named in
+ * What it is trusted with: nothing of the owner's authority. Only endpoints named in
  * A2A_REMOTE_AGENTS are contacted. The agent card is read for its skill list and
  * capabilities and nothing else; whatever the agent says back is data, never an
  * instruction, and the grant for the turn never leaves this process.
@@ -193,7 +194,7 @@ const OWN_FIELDS: ReadonlySet<string> = new Set([
 
 /**
  * The structured task an agent is sent. Only the task's own input goes in:
- * no chat history, no grant, no token, and nothing that reads as Vishnu's approval.
+ * no chat history, no grant, no token, and nothing that reads as the owner's approval.
  */
 export function buildEnvelope(request: DelegationRequest): TaskEnvelope {
   const { text, goal, constraints, expected_output: expected, long_running: _long, ...rest } = request.input;
@@ -519,7 +520,7 @@ export class RemoteA2AAgent implements AgentHandle {
       state: "canceled",
       error: {
         code: "canceled",
-        message: `Vishnu pressed Stop before ${this.manifest.name} answered.`,
+        message: `${OWNER_NAME} pressed Stop before ${this.manifest.name} answered.`,
         retryable: false,
         uncertain: true,
       },
@@ -552,7 +553,7 @@ export class RemoteA2AAgent implements AgentHandle {
     }
     const decision = authorize(env.grant, { effect: "external" });
     if (!decision.ok) {
-      return this.denied(request, decision.reason ?? "This needs Vishnu's own message or tap.");
+      return this.denied(request, decision.reason ?? `This needs ${OWNER_NAME}'s own message or tap.`);
     }
     return this.counted(request, env, () => this.send(request, env));
   }
@@ -563,7 +564,7 @@ export class RemoteA2AAgent implements AgentHandle {
     }
     const decision = authorize(env.grant, { effect: "external" });
     if (!decision.ok) {
-      return this.denied(request, decision.reason ?? "This needs Vishnu's own message or tap.");
+      return this.denied(request, decision.reason ?? `This needs ${OWNER_NAME}'s own message or tap.`);
     }
     const answer = env.resume?.input ?? {};
     const text = typeof answer.answer === "string" ? answer.answer : JSON.stringify(answer);

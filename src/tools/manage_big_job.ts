@@ -3,6 +3,7 @@ import type { ToolTurn } from "./index.js";
 import { toolOutcome } from "../receipt.js";
 import { ownerChat } from "../owner_chat.js";
 import { changeBigJob, startBigJob } from "../job_worker.js";
+import { OWNER_NAME } from "../profile.js";
 
 /**
  * Big multi-step jobs: start one, or cancel or continue one. Whether his message asks
@@ -28,7 +29,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   const values = input as { action?: unknown; request?: unknown; use_recent_upload?: unknown; job_id?: unknown };
   if (turn.ownTurn !== true || turn.confirmation === undefined) {
-    return toolOutcome("refused", "Big jobs are started or changed only from Vishnu's own chat turn.");
+    return toolOutcome("refused", `Big jobs are started or changed only from ${OWNER_NAME}'s own chat turn.`);
   }
   if (values.action === "cancel" || values.action === "continue") {
     const jobId = typeof values.job_id === "number" && Number.isInteger(values.job_id) ? values.job_id : undefined;

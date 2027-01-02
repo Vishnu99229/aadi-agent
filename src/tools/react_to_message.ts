@@ -1,12 +1,13 @@
 import type { LlmTool } from "../llm.js";
 import { applyTelegramReaction } from "../telegram_react.js";
 import type { ToolTurn } from "./index.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "react_to_message",
   description:
-    "Add an emoji reaction to Vishnu's current Telegram message, when he asks for a specific emoji: ordinary reactions are applied automatically. Never announce the reaction in chat.",
+    `Add an emoji reaction to ${OWNER_NAME}'s current Telegram message, when he asks for a specific emoji: ordinary reactions are applied automatically. Never announce the reaction in chat.`,
   inputSchema: {
     type: "object",
     properties: {

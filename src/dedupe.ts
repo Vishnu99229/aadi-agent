@@ -44,7 +44,7 @@ export interface DuplicateMatch<T> {
 /** Scan `candidates` for near-duplicates of `newText`. Returns the
  *  single best match whose similarity meets the threshold, or null if
  *  nothing crosses it. We DO NOT auto-drop — the caller must decide.
- *  Threshold default is 0.95 per Vishnu's spec. */
+ *  Threshold default is 0.95 per the owner's spec. */
 export function findNearDuplicate<T>(
   newText: string,
   candidates: ReadonlyArray<{ text: string; record: T }>,

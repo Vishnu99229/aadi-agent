@@ -45,6 +45,7 @@ import { everyMs, runDetachedJob, type IntervalJob } from "./scheduler.js";
 import { executionBudget } from "./execution_budget.js";
 import { isShuttingDown } from "./lifecycle.js";
 import { assertTestSeam } from "./test_seam.js";
+import { OWNER_NAME } from "./profile.js";
 
 const CHUNKS_PER_TICK = 3;
 const ANSWER_BATCH = 8;
@@ -218,7 +219,7 @@ async function executeAnswerQuestions(
       : "";
     const extracted = await jobComplete(
       job.job_id,
-      `Answer these questions. JSON: {"answers":[{"i":0,"text":"..."}]}\nUse the source notes. If unknown, say "needs Vishnu".\nQuestions: ${JSON.stringify(withBank)}\n\n<source>\n${context}\n</source>`,
+      `Answer these questions. JSON: {"answers":[{"i":0,"text":"..."}]}\nUse the source notes. If unknown, say "needs ${OWNER_NAME}".\nQuestions: ${JSON.stringify(withBank)}\n\n<source>\n${context}\n</source>`,
       2000,
     );
     if (Array.isArray(extracted.answers)) {
@@ -301,7 +302,7 @@ async function executeSummarise(
   }
   const extracted = await jobComplete(
     job.job_id,
-    `Summarise for Vishnu in under 200 words. JSON: {"summary":"..."}\n\n<source>\n${source}\n</source>`,
+    `Summarise for ${OWNER_NAME} in under 200 words. JSON: {"summary":"..."}\n\n<source>\n${source}\n</source>`,
     700,
   );
   const summary =
@@ -325,7 +326,7 @@ async function executeDraft(
   const prior = collectPriorNotes(job.job_id);
   const extracted = await jobComplete(
     job.job_id,
-    `Write a short email from Vishnu to ${to} based on the notes. JSON: {"subject":"","body":""}. Do not send.\n\n<notes>\n${prior || job.owner_text}\n</notes>`,
+    `Write a short email from ${OWNER_NAME} to ${to} based on the notes. JSON: {"subject":"","body":""}. Do not send.\n\n<notes>\n${prior || job.owner_text}\n</notes>`,
     800,
   );
   const subject =

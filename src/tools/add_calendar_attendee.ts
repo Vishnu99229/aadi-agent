@@ -4,12 +4,13 @@ import type { LlmTool } from "../llm.js";
 import { addOwnerCalendarAttendee } from "../owner_calendar.js";
 import type { ToolTurn } from "./index.js";
 import { toolOutcome } from "../receipt.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "add_calendar_attendee",
   description:
-    "Add a guest to an event that is already on the work calendar, at Vishnu's own request, and send them the invite. Searches the work calendar by event_title (and date). One match: adds them. Several: lists them and asks which. None: says so. It never creates or deletes a meeting. The guest was added only when it returns Added [email] to [event].",
+    `Add a guest to an event that is already on the work calendar, at ${OWNER_NAME}'s own request, and send them the invite. Searches the work calendar by event_title (and date). One match: adds them. Several: lists them and asks which. None: says so. It never creates or deletes a meeting. The guest was added only when it returns Added [email] to [event].`,
   inputSchema: {
     type: "object",
     properties: {
@@ -44,7 +45,7 @@ export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   // The invite takes the same path as email while this is on.
   if (config.sendOnCommandEnabled) {
     if (!turn.confirmation) {
-      return "Not added: only Vishnu's own message can add a calendar attendee.";
+      return `Not added: only ${OWNER_NAME}'s own message can add a calendar attendee.`;
     }
     const resolved = await resolveCommandAttendee(attendeeEmail, {
       chatId: turn.confirmation.chatId,

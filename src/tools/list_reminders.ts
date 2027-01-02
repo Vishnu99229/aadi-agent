@@ -6,6 +6,7 @@ import {
 } from "../db.js";
 import { billReminderContext } from "../bill_reminders.js";
 import { refreshIgnoreRules, reminderIsIgnored } from "../ignore.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
@@ -28,7 +29,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       include_ignored: {
         type: "boolean",
         description:
-          "Include reminders Vishnu asked to ignore. Default false.",
+          `Include reminders ${OWNER_NAME} asked to ignore. Default false.`,
       },
     },
     required: [],

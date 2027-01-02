@@ -24,6 +24,7 @@ import { asOneChange, endingWith, TurnStopped, turnStopped } from "./turn_stop.j
 import { leadCallForCall, leadTarget, placeLeadCallApprovedOnCall, reportOnCall, requestLeadCall, unsettledForCall, voiceCallsOn } from "./voice_calls.js";
 import { answeredReadback, callerTurnCount, readbackSaidLast, spokeAgainOn, takenInHere, type VoiceCallTurn } from "./voice_session.js";
 import { eventOutsideTest, UNVERIFIED, voiceTestOpen } from "./voice_test_mode.js";
+import { OWNER_NAME } from "./profile.js";
 
 /**
  * His approval, given in words on a phone call, for one exact action.
@@ -318,7 +319,7 @@ export function voiceApprovalTools(api: Api): MetaTool[] {
         type: "function",
         name: "propose_voice_action",
         description:
-          "On this phone call, ask Vishnu to approve one action that is ready: sending an email draft that waits for his approval, creating a proposed event, moving or deleting a calendar event, or an automated call to a CRM lead. Use it when he wants that action done, also when he asked for it to be done right away. It does nothing yet: code reads all of it out to him with the question, and that ends your turn. Prepare the email or the event first with your usual tools, and for a lead run find_crm_leads in this same turn, narrow enough to return only that lead. After any change to what was read out, propose it again. While it is unknown whether an earlier call to a lead rang, lead_call reads out that question instead, and record_call_report takes his answer. One action at a time; a new proposal replaces the one before.",
+          `On this phone call, ask ${OWNER_NAME} to approve one action that is ready: sending an email draft that waits for his approval, creating a proposed event, moving or deleting a calendar event, or an automated call to a CRM lead. Use it when he wants that action done, also when he asked for it to be done right away. It does nothing yet: code reads all of it out to him with the question, and that ends your turn. Prepare the email or the event first with your usual tools, and for a lead run find_crm_leads in this same turn, narrow enough to return only that lead. After any change to what was read out, propose it again. While it is unknown whether an earlier call to a lead rang, lead_call reads out that question instead, and record_call_report takes his answer. One action at a time; a new proposal replaces the one before.`,
         inputSchema: {
           type: "object",
           properties: {
@@ -385,7 +386,7 @@ export function voiceApprovalTools(api: Api): MetaTool[] {
         type: "function",
         name: "confirm_voice_action",
         description:
-          "Carry out the action that was read out to Vishnu on this phone call, once what he says now approves it. Judge that as you would on Telegram, from his own words in the call transcript and what they answer: any natural yes to it counts, and no particular phrase is needed. A question, a change he wants, a yes to something else, or a readback that the transcript shows he didn't hear is not approval. BotCompose's paraphrase alone never is. Code carries out exactly what was read out, once, and tells him how it ended.",
+          `Carry out the action that was read out to ${OWNER_NAME} on this phone call, once what he says now approves it. Judge that as you would on Telegram, from his own words in the call transcript and what they answer: any natural yes to it counts, and no particular phrase is needed. A question, a change he wants, a yes to something else, or a readback that the transcript shows he didn't hear is not approval. BotCompose's paraphrase alone never is. Code carries out exactly what was read out, once, and tells him how it ended.`,
         inputSchema: {
           type: "object",
           properties: { offer_id: { type: "integer", description: "The offer's id, from your context." } },
@@ -399,7 +400,7 @@ export function voiceApprovalTools(api: Api): MetaTool[] {
         type: "function",
         name: "record_call_report",
         description:
-          "Record what Vishnu answers, now, to the question read out on this phone call whether an earlier call to a lead rang. Judge it from his own words. Leave it open when he doesn't know or answers something else. It places no call: when he still wants one, propose it in the same turn.",
+          `Record what ${OWNER_NAME} answers, now, to the question read out on this phone call whether an earlier call to a lead rang. Judge it from his own words. Leave it open when he doesn't know or answers something else. It places no call: when he still wants one, propose it in the same turn.`,
         inputSchema: {
           type: "object",
           properties: {

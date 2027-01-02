@@ -10,7 +10,7 @@ import {
 import { hisWordsWait } from "./voice_waiting.js";
 
 /**
- * Aadi as the model of a phone call. BotCompose sends the call so far each time Vishnu has said
+ * Aadi as the model of a phone call. BotCompose sends the call so far each time the owner has said
  * something, in the form of an OpenAI chat completion, and says whatever comes back.
  *
  * Nothing runs here either: what he said joins the same queue as his Telegram messages, and

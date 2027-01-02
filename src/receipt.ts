@@ -63,7 +63,7 @@ export function noteIncompleteRead(): void {
 }
 
 /**
- * Records, for the tool call running now, the line Vishnu is shown for what it just did:
+ * Records, for the tool call running now, the line the owner is shown for what it just did:
  * called by the tool right after its write is on record, in plain words, from that record
  * (never from the model's arguments alone). Only a completed change records one; a card
  * waiting on his tap, a no-op, a refusal or a failure records none. Outside a dispatched

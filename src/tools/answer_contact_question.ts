@@ -2,12 +2,13 @@ import type { LlmTool } from "../llm.js";
 import { answerContactQuestion } from "../contact_questions.js";
 import type { ToolTurn } from "./index.js";
 import { toolOutcome } from "../receipt.js";
+import { OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "answer_contact_question",
   description:
-    "Answer your own open question about which person Vishnu meant (it is in the context), when his message answers it. Give one of: option (the number on the list), email (an address he typed in this message), name (a fuller name or company he gave), or drop (he said to leave it). Then carry out his earlier request for that person, unless his message now asks for something else.",
+    `Answer your own open question about which person ${OWNER_NAME} meant (it is in the context), when his message answers it. Give one of: option (the number on the list), email (an address he typed in this message), name (a fuller name or company he gave), or drop (he said to leave it). Then carry out his earlier request for that person, unless his message now asks for something else.`,
   inputSchema: {
     type: "object",
     properties: {
@@ -23,7 +24,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
 export async function handler(input: unknown, turn: ToolTurn): Promise<string> {
   const chatId = turn.confirmation?.chatId;
   if (chatId === undefined || turn.ownTurn !== true) {
-    return toolOutcome("refused", "Only Vishnu's own message can answer a question about who he meant.");
+    return toolOutcome("refused", `Only ${OWNER_NAME}'s own message can answer a question about who he meant.`);
   }
   const values = input as { option?: unknown; email?: unknown; name?: unknown; drop?: unknown };
   const answer = await answerContactQuestion(

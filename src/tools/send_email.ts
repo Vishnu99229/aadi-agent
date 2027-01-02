@@ -3,12 +3,13 @@ import { newEmailIntentField } from "../sent_email_reference.js";
 import { recipientNamesField, requestedGreetingField } from "../email_grounding.js";
 import type { LlmTool } from "../llm.js";
 import type { ToolTurn } from "./index.js";
+import { COMPANY, OWNER_NAME } from "../profile.js";
 
 export const definition: Extract<LlmTool, { type: "function" }> = {
   type: "function",
   name: "send_email",
   description:
-    "Write an email or a reply and request its delivery (some wait for his tap on a Send card). Use ONLY when his message, typed or spoken in any language, tells you to send one. It writes the email and finds who it goes to: pass people as you saw them (in his message, or in what a tool showed in this chat), never a pronoun, and what the email should say, never a body you wrote. A photo's address from context goes in both photo_address and to. An existing draft is delivered with confirm_send_pending_draft; for a draft use draft_new_email or draft_reply. If it says to ask Vishnu, ask him; never pick an address yourself.",
+    `Write an email or a reply and request its delivery (some wait for his tap on a Send card). Use ONLY when his message, typed or spoken in any language, tells you to send one. It writes the email and finds who it goes to: pass people as you saw them (in his message, or in what a tool showed in this chat), never a pronoun, and what the email should say, never a body you wrote. A photo's address from context goes in both photo_address and to. An existing draft is delivered with confirm_send_pending_draft; for a draft use draft_new_email or draft_reply. If it says to ask ${OWNER_NAME}, ask him; never pick an address yourself.`,
   inputSchema: {
     type: "object",
     properties: {
@@ -37,7 +38,7 @@ export const definition: Extract<LlmTool, { type: "function" }> = {
       account: {
         type: "string",
         enum: ["work", "personal"],
-        description: "Mailbox to send from. Defaults to work (Epicode).",
+        description: `Mailbox to send from. Defaults to work (${COMPANY}).`,
       },
       send_on: {
         type: "string",

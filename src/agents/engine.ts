@@ -59,6 +59,7 @@ import {
   type TaskError,
   type TaskState,
 } from "./types.js";
+import { OWNER_NAME } from "../profile.js";
 
 /**
  * Runs workflows. A task is written to SQLite before it is dispatched, claimed
@@ -522,7 +523,7 @@ async function driveWorkflow(workflowId: string): Promise<WorkflowSummary> {
       }
       if (turnStopped()) {
         forceTaskState(task.task_id, "canceled", {
-          error: { code: "canceled", message: "Not started: Vishnu pressed Stop first.", retryable: false },
+          error: { code: "canceled", message: `Not started: ${OWNER_NAME} pressed Stop first.`, retryable: false },
         });
         started += 1;
         continue;
@@ -685,7 +686,7 @@ export interface DelegateInput {
   maxAttempts?: number;
   parentTaskId?: string;
   depth?: number;
-  /** What Vishnu fixed for it (task_scope.ts). Omitted: nothing. */
+  /** What the owner fixed for it (task_scope.ts). Omitted: nothing. */
   rules?: TaskRules;
   brief?: JobBrief;
 }

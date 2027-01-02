@@ -1,8 +1,9 @@
 import { redactEmailCodes } from "./otp_redaction.js";
+import { RECORD_NAME } from "./profile.js";
 
 /** How a draft he was shown is recorded in the conversation (shownDraftHeader). */
-export const SHOWN_DRAFT_MARK = "[Draft shown to Vishnu for approval";
-const QUOTE_OPEN = 'Vishnu is replying to this earlier message from you:\n"""\n';
+export const SHOWN_DRAFT_MARK = `[Draft shown to ${RECORD_NAME} for approval`;
+const QUOTE_OPEN = `${RECORD_NAME} is replying to this earlier message from you:\n"""\n`;
 const QUOTE_CLOSE = '\n"""\n\n';
 
 /**
